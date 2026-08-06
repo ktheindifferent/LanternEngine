@@ -123,6 +123,55 @@ impl Frame {
         }
     }
 
+    pub fn vignette(&mut self, color: Color, intensity: f32) {
+        let intensity = intensity.clamp(0.0, 1.0);
+        if intensity <= 0.0 || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let tint = color.argb();
+        let tr = ((tint >> 16) & 0xff) as f32;
+        let tg = ((tint >> 8) & 0xff) as f32;
+        let tb = (tint & 0xff) as f32;
+        let cx = (self.width.saturating_sub(1)) as f32 * 0.5;
+        let cy = (self.height.saturating_sub(1)) as f32 * 0.5;
+        let max_dist = (cx * cx + cy * cy).sqrt().max(0.001);
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let edge = ((dx * dx + dy * dy).sqrt() / max_dist).powf(1.7);
+                let amount = (edge * intensity).clamp(0.0, 1.0);
+                if amount <= 0.0 {
+                    continue;
+                }
+                let index = y * self.width + x;
+                let pixel = self.pixels[index];
+                let r = ((pixel >> 16) & 0xff) as f32;
+                let g = ((pixel >> 8) & 0xff) as f32;
+                let b = (pixel & 0xff) as f32;
+                let nr = (r + (tr - r) * amount).clamp(0.0, 255.0) as u32;
+                let ng = (g + (tg - g) * amount).clamp(0.0, 255.0) as u32;
+                let nb = (b + (tb - b) * amount).clamp(0.0, 255.0) as u32;
+                self.pixels[index] = 0xff00_0000 | (nr << 16) | (ng << 8) | nb;
+            }
+        }
+    }
+
+    pub fn grain(&mut self, seed: u32, amount: f32) {
+        let amount = amount.max(0.0);
+        if amount <= 0.0 {
+            return;
+        }
+        for (i, pixel) in self.pixels.iter_mut().enumerate() {
+            let noise = grain_noise(seed, i as u32) as f32 / 255.0 - 0.5;
+            let delta = noise * amount * 255.0;
+            let r = (((*pixel >> 16) & 0xff) as f32 + delta).clamp(0.0, 255.0) as u32;
+            let g = (((*pixel >> 8) & 0xff) as f32 + delta).clamp(0.0, 255.0) as u32;
+            let b = ((*pixel & 0xff) as f32 + delta).clamp(0.0, 255.0) as u32;
+            *pixel = 0xff00_0000 | (r << 16) | (g << 8) | b;
+        }
+    }
+
     pub fn blit_argb(&mut self, x: i32, y: i32, width: usize, height: usize, pixels: &[u32]) {
         if pixels.len() < width * height {
             return;
@@ -234,6 +283,14 @@ impl Frame {
     }
 }
 
+fn grain_noise(seed: u32, index: u32) -> u8 {
+    let mut v = seed ^ index.wrapping_mul(0x9e37_79b9);
+    v ^= v >> 16;
+    v = v.wrapping_mul(0x7feb_352d);
+    v ^= v >> 15;
+    (v >> 24) as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::Frame;
@@ -262,5 +319,30 @@ mod tests {
         frame.bloom(0.5, 0.8);
 
         assert_eq!(frame.pixels(), before.as_slice());
+    }
+
+    #[test]
+    fn vignette_darkens_edges_more_than_center() {
+        let mut frame = Frame::new(9, 9);
+        frame.clear(Color::rgb(120, 120, 120));
+
+        frame.vignette(Color::BLACK, 0.7);
+
+        let center = frame.pixels()[4 * 9 + 4] & 0xff;
+        let corner = frame.pixels()[0] & 0xff;
+        assert!(corner < center);
+    }
+
+    #[test]
+    fn grain_is_deterministic_for_seed() {
+        let mut a = Frame::new(8, 8);
+        a.clear(Color::rgb(80, 80, 80));
+        let mut b = Frame::new(8, 8);
+        b.clear(Color::rgb(80, 80, 80));
+
+        a.grain(42, 0.08);
+        b.grain(42, 0.08);
+
+        assert_eq!(a.pixels(), b.pixels());
     }
 }
