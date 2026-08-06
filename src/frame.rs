@@ -63,6 +63,66 @@ impl Frame {
         }
     }
 
+    pub fn bloom(&mut self, threshold: f32, intensity: f32) {
+        let threshold = threshold.clamp(0.0, 1.0);
+        let intensity = intensity.max(0.0);
+        if intensity <= 0.0 || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let source = self.pixels.clone();
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let mut acc_r = 0.0;
+                let mut acc_g = 0.0;
+                let mut acc_b = 0.0;
+                let mut weight_sum = 0.0;
+                for oy in -2..=2 {
+                    let sy = y as i32 + oy;
+                    if sy < 0 || sy >= self.height as i32 {
+                        continue;
+                    }
+                    for ox in -2..=2 {
+                        let sx = x as i32 + ox;
+                        if sx < 0 || sx >= self.width as i32 {
+                            continue;
+                        }
+                        let weight = match ox.abs().max(oy.abs()) {
+                            0 => 0.45,
+                            1 => 0.22,
+                            _ => 0.08,
+                        };
+                        let pixel = source[sy as usize * self.width + sx as usize];
+                        let r = ((pixel >> 16) & 0xff) as f32;
+                        let g = ((pixel >> 8) & 0xff) as f32;
+                        let b = (pixel & 0xff) as f32;
+                        let luma = (r * 0.2126 + g * 0.7152 + b * 0.0722) / 255.0;
+                        if luma < threshold {
+                            continue;
+                        }
+                        let excess =
+                            ((luma - threshold) / (1.0 - threshold).max(0.001)).clamp(0.0, 1.0);
+                        acc_r += r * weight * excess;
+                        acc_g += g * weight * excess;
+                        acc_b += b * weight * excess;
+                        weight_sum += weight;
+                    }
+                }
+                if weight_sum <= 0.0 {
+                    continue;
+                }
+                let index = y * self.width + x;
+                let dst = self.pixels[index];
+                let r = ((dst >> 16) & 0xff) as f32;
+                let g = ((dst >> 8) & 0xff) as f32;
+                let b = (dst & 0xff) as f32;
+                let nr = (r + acc_r / weight_sum * intensity).clamp(0.0, 255.0) as u32;
+                let ng = (g + acc_g / weight_sum * intensity).clamp(0.0, 255.0) as u32;
+                let nb = (b + acc_b / weight_sum * intensity).clamp(0.0, 255.0) as u32;
+                self.pixels[index] = 0xff00_0000 | (nr << 16) | (ng << 8) | nb;
+            }
+        }
+    }
+
     pub fn blit_argb(&mut self, x: i32, y: i32, width: usize, height: usize, pixels: &[u32]) {
         if pixels.len() < width * height {
             return;
@@ -171,5 +231,36 @@ impl Frame {
                 y0 += sy;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Frame;
+    use crate::Color;
+
+    #[test]
+    fn bloom_spreads_bright_pixels_to_neighbors() {
+        let mut frame = Frame::new(7, 7);
+        frame.clear(Color::BLACK);
+        frame.set(3, 3, Color::rgb(255, 220, 120));
+        let before = frame.pixels()[3 * 7 + 4];
+
+        frame.bloom(0.45, 0.55);
+
+        let after = frame.pixels()[3 * 7 + 4];
+        assert!(after > before, "neighbor pixel should receive bloom");
+    }
+
+    #[test]
+    fn bloom_ignores_dark_pixels_below_threshold() {
+        let mut frame = Frame::new(5, 5);
+        frame.clear(Color::BLACK);
+        frame.set(2, 2, Color::rgb(30, 30, 30));
+        let before = frame.pixels().to_vec();
+
+        frame.bloom(0.5, 0.8);
+
+        assert_eq!(frame.pixels(), before.as_slice());
     }
 }
