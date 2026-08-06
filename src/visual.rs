@@ -1,7 +1,7 @@
 use std::fs::read_to_string;
 use std::path::{Path, PathBuf};
 
-use crate::{Color, Fog, Frame, Mesh, Vec3};
+use crate::{Color, Fog, Frame, Mesh, Vec2, Vec3, Vertex};
 
 #[derive(Clone, Copy, Debug)]
 pub struct SceneAtmosphere {
@@ -151,6 +151,145 @@ impl VisualAssetCatalog {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisualMaterialDef {
+    pub id: String,
+    pub texture: Option<String>,
+    pub albedo: Color,
+    pub ambient: f32,
+    pub emissive: Color,
+    pub emissive_intensity: f32,
+    pub alpha_cutoff: f32,
+}
+
+impl Default for VisualMaterialDef {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            texture: None,
+            albedo: Color::WHITE,
+            ambient: 0.24,
+            emissive: Color::BLACK,
+            emissive_intensity: 0.0,
+            alpha_cutoff: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VisualMaterialCatalog {
+    materials: Vec<VisualMaterialDef>,
+}
+
+impl VisualMaterialCatalog {
+    pub fn load(path: &str) -> Result<Self, String> {
+        let text = read_to_string(path).map_err(|err| err.to_string())?;
+        Self::parse(&text)
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut materials = Vec::new();
+        for (line_number, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<_> = line.split_whitespace().collect();
+            if parts.len() != 11 {
+                return Err(format!(
+                    "material manifest line {} has wrong field count",
+                    line_number + 1
+                ));
+            }
+            materials.push(VisualMaterialDef {
+                id: parts[0].to_string(),
+                texture: (parts[1] != "-").then(|| parts[1].to_string()),
+                albedo: Color::rgb(
+                    parse_u8(parts[2], line_number)?,
+                    parse_u8(parts[3], line_number)?,
+                    parse_u8(parts[4], line_number)?,
+                ),
+                ambient: parse_f32(parts[5], line_number)?,
+                emissive: Color::rgb(
+                    parse_u8(parts[6], line_number)?,
+                    parse_u8(parts[7], line_number)?,
+                    parse_u8(parts[8], line_number)?,
+                ),
+                emissive_intensity: parse_f32(parts[9], line_number)?,
+                alpha_cutoff: parse_f32(parts[10], line_number)?,
+            });
+        }
+        Ok(Self { materials })
+    }
+
+    pub fn materials(&self) -> &[VisualMaterialDef] {
+        &self.materials
+    }
+
+    pub fn find(&self, id: &str) -> Option<&VisualMaterialDef> {
+        self.materials.iter().find(|material| material.id == id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerrainPatchConfig {
+    pub origin_x: i32,
+    pub origin_z: i32,
+    pub steps_x: usize,
+    pub steps_z: usize,
+    pub cell_size: f32,
+    pub uv_scale: f32,
+}
+
+impl TerrainPatchConfig {
+    pub fn square(origin_x: i32, origin_z: i32, steps: usize, cell_size: f32) -> Self {
+        Self {
+            origin_x,
+            origin_z,
+            steps_x: steps,
+            steps_z: steps,
+            cell_size,
+            uv_scale: 0.08,
+        }
+    }
+}
+
+pub fn build_terrain_patch(
+    config: TerrainPatchConfig,
+    mut height_at: impl FnMut(i32, i32) -> f32,
+    mut color_at: impl FnMut(i32, i32) -> Color,
+) -> Mesh {
+    let width = config.steps_x.max(1);
+    let depth = config.steps_z.max(1);
+    let mut vertices = Vec::with_capacity((width + 1) * (depth + 1));
+    for z in 0..=depth {
+        for x in 0..=width {
+            let world_x = config.origin_x + x as i32;
+            let world_z = config.origin_z + z as i32;
+            let px = world_x as f32 * config.cell_size;
+            let pz = world_z as f32 * config.cell_size;
+            vertices.push(Vertex::with_normal_uv(
+                Vec3::new(px, height_at(world_x, world_z), pz),
+                Vec3::Y,
+                Vec2::new(px * config.uv_scale, pz * config.uv_scale),
+                color_at(world_x, world_z),
+            ));
+        }
+    }
+
+    let mut indices = Vec::with_capacity(width * depth * 6);
+    for z in 0..depth {
+        for x in 0..width {
+            let a = z * (width + 1) + x;
+            let b = a + 1;
+            let c = a + width + 1;
+            let d = c + 1;
+            indices.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+    }
+    Mesh::new(vertices, indices)
+}
+
 fn load_visual_mesh(mesh: &str, color: Color, base_dir: impl AsRef<Path>) -> Result<Mesh, String> {
     match mesh {
         "cube" => Ok(Mesh::cube(1.0, color)),
@@ -190,7 +329,10 @@ fn parse_f32(value: &str, line_number: usize) -> Result<f32, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{VisualAssetCatalog, VisualManifest};
+    use super::{
+        TerrainPatchConfig, VisualAssetCatalog, VisualManifest, VisualMaterialCatalog,
+        build_terrain_patch,
+    };
     use crate::Color;
 
     #[test]
@@ -215,5 +357,31 @@ mod tests {
         assert_eq!(marker.mesh.indices().len(), 6);
         assert_eq!(marker.texture.as_deref(), Some("trail_sign"));
         assert_eq!(marker.scale.x, 0.58);
+    }
+
+    #[test]
+    fn material_catalog_parses_lighting_fields() {
+        let catalog =
+            VisualMaterialCatalog::parse("lamp trail_sign 220 160 80 0.5 255 180 90 0.8 0.1\n")
+                .unwrap();
+        let lamp = catalog.find("lamp").unwrap();
+
+        assert_eq!(lamp.texture.as_deref(), Some("trail_sign"));
+        assert_eq!(lamp.emissive, Color::rgb(255, 180, 90));
+        assert_eq!(lamp.emissive_intensity, 0.8);
+        assert_eq!(lamp.alpha_cutoff, 0.1);
+    }
+
+    #[test]
+    fn terrain_patch_builds_expected_grid() {
+        let mesh = build_terrain_patch(
+            TerrainPatchConfig::square(10, 20, 2, 1.0),
+            |x, z| (x + z) as f32 * 0.01,
+            |_, _| Color::rgb(50, 80, 50),
+        );
+
+        assert_eq!(mesh.vertices().len(), 9);
+        assert_eq!(mesh.indices().len(), 24);
+        assert!(mesh.bounds().max.y > mesh.bounds().min.y);
     }
 }

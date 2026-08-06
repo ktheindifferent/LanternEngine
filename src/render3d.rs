@@ -22,6 +22,9 @@ pub struct Material<'a> {
     pub texture: Option<&'a TextureAsset>,
     pub texture_filter: TextureFilter,
     pub ambient: f32,
+    pub emissive: Color,
+    pub emissive_intensity: f32,
+    pub alpha_cutoff: f32,
     pub light: DirectionalLight,
     pub point_light: Option<PointLight>,
     pub fog: Option<Fog>,
@@ -34,6 +37,9 @@ impl Default for Material<'_> {
             texture: None,
             texture_filter: TextureFilter::Nearest,
             ambient: 0.24,
+            emissive: Color::BLACK,
+            emissive_intensity: 0.0,
+            alpha_cutoff: 0.0,
             light: DirectionalLight::default(),
             point_light: None,
             fog: None,
@@ -375,6 +381,11 @@ impl Renderer3D {
                                     texture.sample_linear(attrs.uv.x, attrs.uv.y)
                                 }
                             };
+                            if material.alpha_cutoff > 0.0
+                                && color_luma(texel) < material.alpha_cutoff
+                            {
+                                continue;
+                            }
                             color = color.multiply(texel);
                         }
                         let light_dir = material.light.direction.normalized() * -1.0;
@@ -397,6 +408,12 @@ impl Renderer3D {
                                     color.shade(point_diffuse).multiply(point.color),
                                 );
                             }
+                        }
+                        if material.emissive_intensity > 0.0 {
+                            lit = add_color(
+                                lit,
+                                material.emissive.shade(material.emissive_intensity),
+                            );
                         }
                         let final_color = if let Some(fog) = material.fog {
                             let amount = ((attrs.view_depth - fog.start)
@@ -568,6 +585,10 @@ fn add_color(a: Color, b: Color) -> Color {
         a.g().saturating_add(b.g()),
         a.b().saturating_add(b.b()),
     )
+}
+
+fn color_luma(color: Color) -> f32 {
+    (color.r() as f32 * 0.2126 + color.g() as f32 * 0.7152 + color.b() as f32 * 0.0722) / 255.0
 }
 
 fn transform_bounds(bounds: crate::Aabb, transform: Mat4) -> crate::Aabb {

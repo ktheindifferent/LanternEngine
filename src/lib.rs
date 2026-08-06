@@ -51,5 +51,6 @@ pub use scene::{Scene, SceneSignal, SceneStack};
 pub use scene3d::{MeshInstance, Scene3D, Transform3D};
 pub use settings::Settings;
 pub use visual::{
-    SceneAtmosphere, VisualAsset, VisualAssetCatalog, VisualManifest, VisualMaterialEntry,
+    SceneAtmosphere, TerrainPatchConfig, VisualAsset, VisualAssetCatalog, VisualManifest,
+    VisualMaterialCatalog, VisualMaterialDef, VisualMaterialEntry, build_terrain_patch,
 };
