@@ -23,6 +23,7 @@ pub mod scene;
 pub mod scene3d;
 mod sdl;
 pub mod settings;
+pub mod visual;
 
 pub use action::{ActionBinding, ActionInput, ActionMap, ButtonBinding};
 pub use animation::{Timer, pulse};
@@ -49,3 +50,4 @@ pub use replay::{InputFrame, InputReplay};
 pub use scene::{Scene, SceneSignal, SceneStack};
 pub use scene3d::{MeshInstance, Scene3D, Transform3D};
 pub use settings::Settings;
+pub use visual::{SceneAtmosphere, VisualManifest, VisualMaterialEntry};

@@ -203,6 +203,52 @@ impl Mesh {
         Self { vertices, indices }
     }
 
+    pub fn plane(size: f32, color: Color) -> Self {
+        let h = size * 0.5;
+        Self::new(
+            vec![
+                Vertex::with_normal_uv(Vec3::new(-h, 0.0, -h), Vec3::Y, Vec2::new(0.0, 0.0), color),
+                Vertex::with_normal_uv(Vec3::new(h, 0.0, -h), Vec3::Y, Vec2::new(1.0, 0.0), color),
+                Vertex::with_normal_uv(Vec3::new(h, 0.0, h), Vec3::Y, Vec2::new(1.0, 1.0), color),
+                Vertex::with_normal_uv(Vec3::new(-h, 0.0, h), Vec3::Y, Vec2::new(0.0, 1.0), color),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+        )
+    }
+
+    pub fn upright_quad(width: f32, height: f32, color: Color) -> Self {
+        let w = width * 0.5;
+        Self::new(
+            vec![
+                Vertex::with_normal_uv(
+                    Vec3::new(-w, 0.0, 0.0),
+                    Vec3::new(0.0, 0.0, -1.0),
+                    Vec2::new(0.0, 1.0),
+                    color,
+                ),
+                Vertex::with_normal_uv(
+                    Vec3::new(w, 0.0, 0.0),
+                    Vec3::new(0.0, 0.0, -1.0),
+                    Vec2::new(1.0, 1.0),
+                    color,
+                ),
+                Vertex::with_normal_uv(
+                    Vec3::new(w, height, 0.0),
+                    Vec3::new(0.0, 0.0, -1.0),
+                    Vec2::new(1.0, 0.0),
+                    color,
+                ),
+                Vertex::with_normal_uv(
+                    Vec3::new(-w, height, 0.0),
+                    Vec3::new(0.0, 0.0, -1.0),
+                    Vec2::new(0.0, 0.0),
+                    color,
+                ),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+        )
+    }
+
     pub fn grid(
         width: usize,
         depth: usize,
