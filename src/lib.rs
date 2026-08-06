@@ -50,4 +50,6 @@ pub use replay::{InputFrame, InputReplay};
 pub use scene::{Scene, SceneSignal, SceneStack};
 pub use scene3d::{MeshInstance, Scene3D, Transform3D};
 pub use settings::Settings;
-pub use visual::{SceneAtmosphere, VisualManifest, VisualMaterialEntry};
+pub use visual::{
+    SceneAtmosphere, VisualAsset, VisualAssetCatalog, VisualManifest, VisualMaterialEntry,
+};
