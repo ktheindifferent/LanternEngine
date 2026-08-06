@@ -43,14 +43,15 @@ pub use math::{Color, Mat4, Vec2, Vec3};
 pub use mesh::{Mesh, Vertex};
 pub use registry::AssetRegistry;
 pub use render3d::{
-    DepthBuffer, DirectionalLight, Fog, Material, PointLight, RenderOptions, RenderStats,
-    Renderer3D, TextureFilter,
+    DepthBuffer, DirectionalLight, Fog, Material, MeshBatch, PointLight, RenderOptions,
+    RenderStats, Renderer3D, TextureFilter,
 };
 pub use replay::{InputFrame, InputReplay};
 pub use scene::{Scene, SceneSignal, SceneStack};
 pub use scene3d::{MeshInstance, Scene3D, Transform3D};
 pub use settings::Settings;
 pub use visual::{
-    SceneAtmosphere, TerrainPatchConfig, VisualAsset, VisualAssetCatalog, VisualManifest,
-    VisualMaterialCatalog, VisualMaterialDef, VisualMaterialEntry, build_terrain_patch,
+    SceneAtmosphere, TerrainPatchConfig, VisualAsset, VisualAssetCatalog, VisualCatalogDiagnostics,
+    VisualManifest, VisualMaterialCatalog, VisualMaterialDef, VisualMaterialEntry,
+    build_terrain_patch, validate_visual_catalogs,
 };

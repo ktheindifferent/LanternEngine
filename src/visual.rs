@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::read_to_string;
 use std::path::{Path, PathBuf};
 
@@ -151,6 +152,25 @@ impl VisualAssetCatalog {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VisualCatalogDiagnostics {
+    pub errors: Vec<String>,
+}
+
+impl VisualCatalogDiagnostics {
+    pub fn is_ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+
+    pub fn require_ok(self) -> Result<(), String> {
+        if self.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(self.errors.join("\n"))
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct VisualMaterialDef {
     pub id: String,
@@ -229,6 +249,78 @@ impl VisualMaterialCatalog {
     pub fn find(&self, id: &str) -> Option<&VisualMaterialDef> {
         self.materials.iter().find(|material| material.id == id)
     }
+}
+
+pub fn validate_visual_catalogs(
+    visuals: &VisualManifest,
+    materials: &VisualMaterialCatalog,
+    texture_ids: &[&str],
+) -> VisualCatalogDiagnostics {
+    let mut diagnostics = VisualCatalogDiagnostics::default();
+    let mut visual_ids = HashSet::new();
+    let mut material_ids = HashSet::new();
+    let texture_ids: HashSet<_> = texture_ids.iter().copied().collect();
+
+    for visual in visuals.entries() {
+        if !visual_ids.insert(visual.id.as_str()) {
+            diagnostics
+                .errors
+                .push(format!("duplicate visual id '{}'", visual.id));
+        }
+        if visual.scale.x <= 0.0 || visual.scale.y <= 0.0 || visual.scale.z <= 0.0 {
+            diagnostics
+                .errors
+                .push(format!("visual '{}' has non-positive scale", visual.id));
+        }
+        if let Some(texture) = visual.texture.as_deref() {
+            if !texture_ids.contains(texture) {
+                diagnostics.errors.push(format!(
+                    "visual '{}' references missing texture '{}'",
+                    visual.id, texture
+                ));
+            }
+        }
+        if materials.find(&visual.id).is_none() {
+            diagnostics
+                .errors
+                .push(format!("visual '{}' has no material definition", visual.id));
+        }
+    }
+
+    for material in materials.materials() {
+        if !material_ids.insert(material.id.as_str()) {
+            diagnostics
+                .errors
+                .push(format!("duplicate material id '{}'", material.id));
+        }
+        if let Some(texture) = material.texture.as_deref() {
+            if !texture_ids.contains(texture) {
+                diagnostics.errors.push(format!(
+                    "material '{}' references missing texture '{}'",
+                    material.id, texture
+                ));
+            }
+        }
+        if material.ambient < 0.0 {
+            diagnostics
+                .errors
+                .push(format!("material '{}' has negative ambient", material.id));
+        }
+        if material.emissive_intensity < 0.0 {
+            diagnostics.errors.push(format!(
+                "material '{}' has negative emissive intensity",
+                material.id
+            ));
+        }
+        if !(0.0..=1.0).contains(&material.alpha_cutoff) {
+            diagnostics.errors.push(format!(
+                "material '{}' has alpha cutoff outside 0..1",
+                material.id
+            ));
+        }
+    }
+
+    diagnostics
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -331,7 +423,7 @@ fn parse_f32(value: &str, line_number: usize) -> Result<f32, String> {
 mod tests {
     use super::{
         TerrainPatchConfig, VisualAssetCatalog, VisualManifest, VisualMaterialCatalog,
-        build_terrain_patch,
+        build_terrain_patch, validate_visual_catalogs,
     };
     use crate::Color;
 
@@ -383,5 +475,26 @@ mod tests {
         assert_eq!(mesh.vertices().len(), 9);
         assert_eq!(mesh.indices().len(), 24);
         assert!(mesh.bounds().max.y > mesh.bounds().min.y);
+    }
+
+    #[test]
+    fn diagnostics_report_missing_materials_and_textures() {
+        let visuals = VisualManifest::parse("marker cube missing_tex 80 80 80 1 1 1\n").unwrap();
+        let materials = VisualMaterialCatalog::parse("").unwrap();
+        let diagnostics = validate_visual_catalogs(&visuals, &materials, &["known_tex"]);
+
+        assert!(!diagnostics.is_ok());
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("missing texture"))
+        );
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("no material"))
+        );
     }
 }

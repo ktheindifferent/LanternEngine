@@ -30,6 +30,34 @@ pub struct Material<'a> {
     pub fog: Option<Fog>,
 }
 
+pub struct MeshBatch<'a> {
+    pub mesh: &'a Mesh,
+    pub material: Material<'a>,
+    transforms: Vec<Mat4>,
+}
+
+impl<'a> MeshBatch<'a> {
+    pub fn new(mesh: &'a Mesh, material: Material<'a>) -> Self {
+        Self {
+            mesh,
+            material,
+            transforms: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, transform: Mat4) {
+        self.transforms.push(transform);
+    }
+
+    pub fn transforms(&self) -> &[Mat4] {
+        &self.transforms
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.transforms.is_empty()
+    }
+}
+
 impl Default for Material<'_> {
     fn default() -> Self {
         Self {
@@ -332,6 +360,25 @@ impl Renderer3D {
         self.draw_mesh_material(frame, mesh, transform, view_projection, material);
     }
 
+    pub fn draw_mesh_batch(
+        &mut self,
+        frame: &mut Frame,
+        batch: &MeshBatch<'_>,
+        view_projection: Mat4,
+        frustum: Option<Frustum>,
+    ) {
+        for transform in batch.transforms() {
+            self.draw_mesh_material_with_frustum(
+                frame,
+                batch.mesh,
+                *transform,
+                view_projection,
+                &batch.material,
+                frustum,
+            );
+        }
+    }
+
     fn draw_triangle(
         &mut self,
         frame: &mut Frame,
@@ -617,8 +664,8 @@ fn mix3_weighted(a: Color, b: Color, c: Color, w0: f32, w1: f32, w2: f32) -> Col
 mod tests {
     use super::{Material, PointLight, RenderOptions, Renderer3D, TextureFilter};
     use crate::{
-        Camera3D, Color, Frame, Mat4, Mesh, MeshInstance, Scene3D, TextureAsset, Transform3D, Vec3,
-        Vertex,
+        Camera3D, Color, Frame, Mat4, Mesh, MeshBatch, MeshInstance, Scene3D, TextureAsset,
+        Transform3D, Vec3, Vertex,
     };
 
     #[test]
@@ -680,6 +727,28 @@ mod tests {
                 .iter()
                 .any(|pixel| *pixel != Color::BLACK.argb())
         );
+    }
+
+    #[test]
+    fn renderer_draws_mesh_batches() {
+        let mut frame = Frame::new(64, 48);
+        frame.clear(Color::BLACK);
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 5.0),
+            ..Camera3D::default()
+        };
+        let mesh = Mesh::cube(0.6, Color::rgb(120, 160, 90));
+        let mut batch = MeshBatch::new(&mesh, Material::default());
+        batch.push(Mat4::translation(Vec3::new(-0.5, 0.0, 0.0)));
+        batch.push(Mat4::translation(Vec3::new(0.5, 0.0, 0.0)));
+        let view_projection = camera.view_projection(frame.width() as f32 / frame.height() as f32);
+
+        renderer.begin(&frame);
+        renderer.draw_mesh_batch(&mut frame, &batch, view_projection, None);
+
+        assert_eq!(renderer.stats().instances_submitted, 2);
+        assert!(renderer.stats().pixels_drawn > 0);
     }
 
     #[test]
