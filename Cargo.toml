@@ -1,0 +1,9 @@
+[package]
+name = "lantern_engine"
+version = "0.1.0"
+edition = "2024"
+license = "All rights reserved"
+authors = ["Mr. Wane project owner"]
+build = "build.rs"
+
+[dependencies]

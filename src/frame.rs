@@ -1,0 +1,175 @@
+use std::fs::File;
+use std::io::Write;
+
+use crate::Color;
+
+pub struct Frame {
+    width: usize,
+    height: usize,
+    pixels: Vec<u32>,
+}
+
+impl Frame {
+    pub fn new(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            pixels: vec![0; width * height],
+        }
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    pub fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+
+    pub fn write_ppm(&self, path: &str) -> Result<(), String> {
+        let mut file = File::create(path).map_err(|err| err.to_string())?;
+        writeln!(file, "P6\n{} {}\n255", self.width, self.height).map_err(|err| err.to_string())?;
+        for pixel in &self.pixels {
+            let r = ((pixel >> 16) & 0xff) as u8;
+            let g = ((pixel >> 8) & 0xff) as u8;
+            let b = (pixel & 0xff) as u8;
+            file.write_all(&[r, g, b]).map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn clear(&mut self, color: Color) {
+        self.pixels.fill(color.argb());
+    }
+
+    pub fn fade(&mut self, color: Color, amount: f32) {
+        let amount = amount.clamp(0.0, 1.0);
+        let tint = color.argb();
+        let tr = ((tint >> 16) & 0xff) as f32;
+        let tg = ((tint >> 8) & 0xff) as f32;
+        let tb = (tint & 0xff) as f32;
+        for pixel in &mut self.pixels {
+            let r = ((*pixel >> 16) & 0xff) as f32;
+            let g = ((*pixel >> 8) & 0xff) as f32;
+            let b = (*pixel & 0xff) as f32;
+            let nr = (r + (tr - r) * amount).clamp(0.0, 255.0) as u32;
+            let ng = (g + (tg - g) * amount).clamp(0.0, 255.0) as u32;
+            let nb = (b + (tb - b) * amount).clamp(0.0, 255.0) as u32;
+            *pixel = 0xff00_0000 | (nr << 16) | (ng << 8) | nb;
+        }
+    }
+
+    pub fn blit_argb(&mut self, x: i32, y: i32, width: usize, height: usize, pixels: &[u32]) {
+        if pixels.len() < width * height {
+            return;
+        }
+        for sy in 0..height as i32 {
+            let dy = y + sy;
+            if dy < 0 || dy >= self.height as i32 {
+                continue;
+            }
+            for sx in 0..width as i32 {
+                let dx = x + sx;
+                if dx < 0 || dx >= self.width as i32 {
+                    continue;
+                }
+                self.pixels[dy as usize * self.width + dx as usize] =
+                    pixels[sy as usize * width + sx as usize];
+            }
+        }
+    }
+
+    pub fn blit_argb_alpha(&mut self, x: i32, y: i32, width: usize, height: usize, pixels: &[u32]) {
+        if pixels.len() < width * height {
+            return;
+        }
+        for sy in 0..height as i32 {
+            let dy = y + sy;
+            if dy < 0 || dy >= self.height as i32 {
+                continue;
+            }
+            for sx in 0..width as i32 {
+                let dx = x + sx;
+                if dx < 0 || dx >= self.width as i32 {
+                    continue;
+                }
+                let src = pixels[sy as usize * width + sx as usize];
+                let alpha = ((src >> 24) & 0xff) as f32 / 255.0;
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let dst_index = dy as usize * self.width + dx as usize;
+                let dst = self.pixels[dst_index];
+                let sr = ((src >> 16) & 0xff) as f32;
+                let sg = ((src >> 8) & 0xff) as f32;
+                let sb = (src & 0xff) as f32;
+                let dr = ((dst >> 16) & 0xff) as f32;
+                let dg = ((dst >> 8) & 0xff) as f32;
+                let db = (dst & 0xff) as f32;
+                let r = (dr + (sr - dr) * alpha).clamp(0.0, 255.0) as u32;
+                let g = (dg + (sg - dg) * alpha).clamp(0.0, 255.0) as u32;
+                let b = (db + (sb - db) * alpha).clamp(0.0, 255.0) as u32;
+                self.pixels[dst_index] = 0xff00_0000 | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+
+    pub fn set(&mut self, x: i32, y: i32, color: Color) {
+        if x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32 {
+            self.pixels[y as usize * self.width + x as usize] = color.argb();
+        }
+    }
+
+    pub fn set_argb(&mut self, x: i32, y: i32, argb: u32) {
+        if x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32 {
+            self.pixels[y as usize * self.width + x as usize] = argb;
+        }
+    }
+
+    pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) {
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.width as i32);
+        let y1 = (y + h).min(self.height as i32);
+        for yy in y0..y1 {
+            let row = yy as usize * self.width;
+            for xx in x0..x1 {
+                self.pixels[row + xx as usize] = color.argb();
+            }
+        }
+    }
+
+    pub fn rect_outline(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) {
+        self.line(x, y, x + w - 1, y, color);
+        self.line(x, y + h - 1, x + w - 1, y + h - 1, color);
+        self.line(x, y, x, y + h - 1, color);
+        self.line(x + w - 1, y, x + w - 1, y + h - 1, color);
+    }
+
+    pub fn line(&mut self, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: Color) {
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        loop {
+            self.set(x0, y0, color);
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
+        }
+    }
+}

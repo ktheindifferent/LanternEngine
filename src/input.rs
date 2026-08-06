@@ -1,0 +1,172 @@
+pub const KEY_COUNT: usize = 512;
+pub const MOUSE_BUTTON_COUNT: usize = 8;
+
+#[derive(Clone, Copy)]
+pub enum Key {
+    W = 26,
+    A = 4,
+    C = 6,
+    Q = 20,
+    R = 21,
+    S = 22,
+    D = 7,
+    E = 8,
+    F = 9,
+    I = 12,
+    J = 13,
+    K = 14,
+    L = 15,
+    M = 16,
+    N = 17,
+    O = 18,
+    P = 19,
+    X = 27,
+    Z = 29,
+    F11 = 68,
+    Space = 44,
+    Return = 40,
+    Tab = 43,
+    LeftCtrl = 224,
+    LeftShift = 225,
+    LeftAlt = 226,
+    Right = 79,
+    Left = 80,
+    Down = 81,
+    Up = 82,
+    Escape = 41,
+    Num1 = 30,
+    Num2 = 31,
+    Num3 = 32,
+}
+
+#[derive(Clone, Copy)]
+pub enum MouseButton {
+    Left = 1,
+    Middle = 2,
+    Right = 3,
+    X1 = 4,
+    X2 = 5,
+}
+
+pub struct Input {
+    pub(crate) keys: [bool; KEY_COUNT],
+    pub(crate) pressed: [bool; KEY_COUNT],
+    pub(crate) mouse_buttons: [bool; MOUSE_BUTTON_COUNT],
+    pub(crate) mouse_pressed: [bool; MOUSE_BUTTON_COUNT],
+    pub mouse_dx: i32,
+    pub mouse_dy: i32,
+    pub mouse_x: i32,
+    pub mouse_y: i32,
+    pub quit: bool,
+}
+
+impl Default for Input {
+    fn default() -> Self {
+        Self {
+            keys: [false; KEY_COUNT],
+            pressed: [false; KEY_COUNT],
+            mouse_buttons: [false; MOUSE_BUTTON_COUNT],
+            mouse_pressed: [false; MOUSE_BUTTON_COUNT],
+            mouse_dx: 0,
+            mouse_dy: 0,
+            mouse_x: 0,
+            mouse_y: 0,
+            quit: false,
+        }
+    }
+}
+
+impl Input {
+    pub fn down(&self, key: Key) -> bool {
+        self.keys[key as usize]
+    }
+
+    pub fn pressed(&self, key: Key) -> bool {
+        self.pressed[key as usize]
+    }
+
+    pub fn mouse_down(&self, button: MouseButton) -> bool {
+        self.mouse_buttons[button as usize]
+    }
+
+    pub fn mouse_pressed(&self, button: MouseButton) -> bool {
+        self.mouse_pressed[button as usize]
+    }
+
+    pub(crate) fn set_mouse_button(&mut self, button: u8, down: bool) {
+        let index = button as usize;
+        if index < MOUSE_BUTTON_COUNT {
+            self.mouse_pressed[index] |= down && !self.mouse_buttons[index];
+            self.mouse_buttons[index] = down;
+        }
+    }
+
+    pub(crate) fn begin_frame(&mut self) {
+        self.pressed = [false; KEY_COUNT];
+        self.mouse_pressed = [false; MOUSE_BUTTON_COUNT];
+        self.mouse_dx = 0;
+        self.mouse_dy = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton};
+
+    #[test]
+    fn exposed_key_scancodes_fit_input_storage() {
+        let keys = [
+            Key::W,
+            Key::A,
+            Key::C,
+            Key::Q,
+            Key::R,
+            Key::S,
+            Key::D,
+            Key::E,
+            Key::F,
+            Key::I,
+            Key::J,
+            Key::K,
+            Key::L,
+            Key::M,
+            Key::N,
+            Key::O,
+            Key::P,
+            Key::X,
+            Key::Z,
+            Key::F11,
+            Key::Space,
+            Key::Return,
+            Key::Tab,
+            Key::LeftCtrl,
+            Key::LeftShift,
+            Key::LeftAlt,
+            Key::Right,
+            Key::Left,
+            Key::Down,
+            Key::Up,
+            Key::Escape,
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+        ];
+        for key in keys {
+            assert!((key as usize) < KEY_COUNT);
+        }
+    }
+
+    #[test]
+    fn exposed_mouse_buttons_fit_input_storage() {
+        let buttons = [
+            MouseButton::Left,
+            MouseButton::Middle,
+            MouseButton::Right,
+            MouseButton::X1,
+            MouseButton::X2,
+        ];
+        for button in buttons {
+            assert!((button as usize) < MOUSE_BUTTON_COUNT);
+        }
+    }
+}

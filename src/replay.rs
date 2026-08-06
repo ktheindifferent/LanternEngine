@@ -1,0 +1,221 @@
+use std::fs::read_to_string;
+
+use crate::{Input, KEY_COUNT, Key};
+
+#[derive(Clone, Copy, Default)]
+pub struct InputFrame {
+    pub mouse_dx: i32,
+    pub mouse_dy: i32,
+    pub mouse_x: i32,
+    pub mouse_y: i32,
+    pub quit: bool,
+    pub keys: u64,
+    pub pressed: u64,
+    pub mouse_buttons: u16,
+    pub mouse_pressed: u16,
+}
+
+impl InputFrame {
+    pub fn capture(input: &Input, keys: &[Key]) -> Self {
+        let mut frame = Self {
+            mouse_dx: input.mouse_dx,
+            mouse_dy: input.mouse_dy,
+            mouse_x: input.mouse_x,
+            mouse_y: input.mouse_y,
+            quit: input.quit,
+            keys: 0,
+            pressed: 0,
+            mouse_buttons: 0,
+            mouse_pressed: 0,
+        };
+        for (i, key) in keys.iter().take(64).enumerate() {
+            if input.down(*key) {
+                frame.keys |= 1 << i;
+            }
+            if input.pressed(*key) {
+                frame.pressed |= 1 << i;
+            }
+        }
+        for i in 0..crate::MOUSE_BUTTON_COUNT.min(16) {
+            if input.mouse_buttons[i] {
+                frame.mouse_buttons |= 1 << i;
+            }
+            if input.mouse_pressed[i] {
+                frame.mouse_pressed |= 1 << i;
+            }
+        }
+        frame
+    }
+
+    pub fn apply(self, input: &mut Input, keys: &[Key]) {
+        input.begin_frame();
+        input.mouse_dx = self.mouse_dx;
+        input.mouse_dy = self.mouse_dy;
+        input.mouse_x = self.mouse_x;
+        input.mouse_y = self.mouse_y;
+        input.quit = self.quit;
+        for (i, key) in keys.iter().take(64).enumerate() {
+            let index = *key as usize;
+            if index < KEY_COUNT {
+                input.keys[index] = (self.keys & (1 << i)) != 0;
+                input.pressed[index] = (self.pressed & (1 << i)) != 0;
+            }
+        }
+        for i in 0..crate::MOUSE_BUTTON_COUNT.min(16) {
+            input.mouse_buttons[i] = (self.mouse_buttons & (1 << i)) != 0;
+            input.mouse_pressed[i] = (self.mouse_pressed & (1 << i)) != 0;
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct InputReplay {
+    frames: Vec<InputFrame>,
+    cursor: usize,
+}
+
+impl InputReplay {
+    pub fn record(&mut self, frame: InputFrame) {
+        self.frames.push(frame);
+    }
+
+    pub fn next_frame(&mut self) -> Option<InputFrame> {
+        let frame = self.frames.get(self.cursor).copied();
+        if frame.is_some() {
+            self.cursor += 1;
+        }
+        frame
+    }
+
+    pub fn rewind(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn frames(&self) -> &[InputFrame] {
+        &self.frames
+    }
+
+    pub fn save(&self, path: &str) -> Result<(), String> {
+        let mut text = String::new();
+        for frame in &self.frames {
+            text.push_str(&format!(
+                "{} {} {} {} {} {} {} {} {}\n",
+                frame.mouse_dx,
+                frame.mouse_dy,
+                frame.mouse_x,
+                frame.mouse_y,
+                if frame.quit { 1 } else { 0 },
+                frame.keys,
+                frame.pressed,
+                frame.mouse_buttons,
+                frame.mouse_pressed
+            ));
+        }
+        std::fs::write(path, text).map_err(|err| err.to_string())
+    }
+
+    pub fn load(path: &str) -> Result<Self, String> {
+        let text = read_to_string(path).map_err(|err| err.to_string())?;
+        let mut replay = Self::default();
+        for (line_number, line) in text.lines().enumerate() {
+            let parts: Vec<_> = line.split_whitespace().collect();
+            if parts.len() != 5 && parts.len() != 9 {
+                return Err(format!(
+                    "replay line {} has wrong field count",
+                    line_number + 1
+                ));
+            }
+            let frame = if parts.len() == 5 {
+                InputFrame {
+                    mouse_dx: parts[0].parse().map_err(|_| "invalid replay mouse_dx")?,
+                    mouse_dy: parts[1].parse().map_err(|_| "invalid replay mouse_dy")?,
+                    quit: parts[2] == "1",
+                    keys: parts[3].parse().map_err(|_| "invalid replay keys")?,
+                    pressed: parts[4].parse().map_err(|_| "invalid replay pressed")?,
+                    ..InputFrame::default()
+                }
+            } else {
+                InputFrame {
+                    mouse_dx: parts[0].parse().map_err(|_| "invalid replay mouse_dx")?,
+                    mouse_dy: parts[1].parse().map_err(|_| "invalid replay mouse_dy")?,
+                    mouse_x: parts[2].parse().map_err(|_| "invalid replay mouse_x")?,
+                    mouse_y: parts[3].parse().map_err(|_| "invalid replay mouse_y")?,
+                    quit: parts[4] == "1",
+                    keys: parts[5].parse().map_err(|_| "invalid replay keys")?,
+                    pressed: parts[6].parse().map_err(|_| "invalid replay pressed")?,
+                    mouse_buttons: parts[7]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_buttons")?,
+                    mouse_pressed: parts[8]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_pressed")?,
+                }
+            };
+            replay.record(frame);
+        }
+        Ok(replay)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InputFrame, InputReplay};
+
+    #[test]
+    fn replay_advances_and_rewinds() {
+        let mut replay = InputReplay::default();
+        replay.record(InputFrame {
+            mouse_dx: 3,
+            ..InputFrame::default()
+        });
+        assert_eq!(replay.next_frame().unwrap().mouse_dx, 3);
+        assert!(replay.next_frame().is_none());
+        replay.rewind();
+        assert_eq!(replay.next_frame().unwrap().mouse_dx, 3);
+    }
+
+    #[test]
+    fn replay_saves_and_loads_text_format() {
+        let path = "/tmp/lantern_replay_test.txt";
+        let mut replay = InputReplay::default();
+        replay.record(InputFrame {
+            mouse_dx: 4,
+            mouse_dy: -2,
+            mouse_x: 30,
+            mouse_y: 22,
+            keys: 7,
+            pressed: 2,
+            mouse_buttons: 2,
+            mouse_pressed: 2,
+            quit: true,
+        });
+
+        replay.save(path).unwrap();
+        let loaded = InputReplay::load(path).unwrap();
+
+        assert_eq!(loaded.frames()[0].mouse_dx, 4);
+        assert_eq!(loaded.frames()[0].mouse_dy, -2);
+        assert_eq!(loaded.frames()[0].mouse_x, 30);
+        assert_eq!(loaded.frames()[0].mouse_y, 22);
+        assert_eq!(loaded.frames()[0].keys, 7);
+        assert_eq!(loaded.frames()[0].pressed, 2);
+        assert_eq!(loaded.frames()[0].mouse_buttons, 2);
+        assert_eq!(loaded.frames()[0].mouse_pressed, 2);
+        assert!(loaded.frames()[0].quit);
+    }
+
+    #[test]
+    fn replay_loads_legacy_text_format() {
+        let path = "/tmp/lantern_replay_legacy_test.txt";
+        std::fs::write(path, "4 -2 1 7 2\n").unwrap();
+
+        let loaded = InputReplay::load(path).unwrap();
+
+        assert_eq!(loaded.frames()[0].mouse_dx, 4);
+        assert_eq!(loaded.frames()[0].mouse_dy, -2);
+        assert!(loaded.frames()[0].quit);
+        assert_eq!(loaded.frames()[0].keys, 7);
+        assert_eq!(loaded.frames()[0].pressed, 2);
+        assert_eq!(loaded.frames()[0].mouse_buttons, 0);
+    }
+}

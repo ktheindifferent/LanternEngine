@@ -1,0 +1,864 @@
+use crate::{Color, Frame, Frustum, Mat4, Mesh, Scene3D, TextureAsset, Vec2, Vec3, Vertex};
+
+#[derive(Clone, Copy, Debug)]
+pub struct DirectionalLight {
+    pub direction: Vec3,
+    pub color: Color,
+    pub intensity: f32,
+}
+
+impl Default for DirectionalLight {
+    fn default() -> Self {
+        Self {
+            direction: Vec3::new(-0.35, -0.85, -0.25).normalized(),
+            color: Color::WHITE,
+            intensity: 0.85,
+        }
+    }
+}
+
+pub struct Material<'a> {
+    pub albedo: Color,
+    pub texture: Option<&'a TextureAsset>,
+    pub texture_filter: TextureFilter,
+    pub ambient: f32,
+    pub light: DirectionalLight,
+    pub point_light: Option<PointLight>,
+    pub fog: Option<Fog>,
+}
+
+impl Default for Material<'_> {
+    fn default() -> Self {
+        Self {
+            albedo: Color::WHITE,
+            texture: None,
+            texture_filter: TextureFilter::Nearest,
+            ambient: 0.24,
+            light: DirectionalLight::default(),
+            point_light: None,
+            fog: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PointLight {
+    pub position: Vec3,
+    pub color: Color,
+    pub intensity: f32,
+    pub radius: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureFilter {
+    Nearest,
+    Linear,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Fog {
+    pub color: Color,
+    pub start: f32,
+    pub end: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct DepthBuffer {
+    width: usize,
+    height: usize,
+    values: Vec<f32>,
+}
+
+impl DepthBuffer {
+    pub fn new(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            values: vec![f32::INFINITY; width * height],
+        }
+    }
+
+    pub fn resize(&mut self, width: usize, height: usize) {
+        if self.width != width || self.height != height {
+            self.width = width;
+            self.height = height;
+            self.values.resize(width * height, f32::INFINITY);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.values.fill(f32::INFINITY);
+    }
+
+    fn test_and_write(&mut self, x: i32, y: i32, depth: f32) -> bool {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return false;
+        }
+        let index = y as usize * self.width + x as usize;
+        if depth < self.values[index] {
+            self.values[index] = depth;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScreenVertex {
+    x: f32,
+    y: f32,
+    z: f32,
+    inv_w: f32,
+    uv: Vec2,
+    normal: Vec3,
+    world_pos: Vec3,
+    color: Color,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClipVertex {
+    clip: [f32; 4],
+    uv: Vec2,
+    normal: Vec3,
+    world_pos: Vec3,
+    color: Color,
+}
+
+pub struct Renderer3D {
+    depth: DepthBuffer,
+    stats: RenderStats,
+    options: RenderOptions,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderStats {
+    pub instances_submitted: usize,
+    pub instances_culled: usize,
+    pub triangles_submitted: usize,
+    pub triangles_drawn: usize,
+    pub triangles_culled: usize,
+    pub triangles_clipped: usize,
+    pub pixels_drawn: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RenderOptions {
+    pub backface_culling: bool,
+    pub perspective_correct: bool,
+    pub frustum_culling: bool,
+    pub depth_clipping: bool,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            backface_culling: false,
+            perspective_correct: true,
+            frustum_culling: true,
+            depth_clipping: true,
+        }
+    }
+}
+
+impl Renderer3D {
+    pub fn new(width: usize, height: usize) -> Self {
+        Self {
+            depth: DepthBuffer::new(width, height),
+            stats: RenderStats::default(),
+            options: RenderOptions::default(),
+        }
+    }
+
+    pub fn depth(&self) -> &DepthBuffer {
+        &self.depth
+    }
+
+    pub fn stats(&self) -> RenderStats {
+        self.stats
+    }
+
+    pub fn options(&self) -> RenderOptions {
+        self.options
+    }
+
+    pub fn set_options(&mut self, options: RenderOptions) {
+        self.options = options;
+    }
+
+    pub fn begin(&mut self, frame: &Frame) {
+        self.depth.resize(frame.width(), frame.height());
+        self.depth.clear();
+        self.stats = RenderStats::default();
+    }
+
+    pub fn draw_scene(&mut self, frame: &mut Frame, scene: &Scene3D<'_>, view_projection: Mat4) {
+        let frustum = self
+            .options
+            .frustum_culling
+            .then(|| Frustum::from_matrix(view_projection));
+        for instance in scene.instances() {
+            self.stats.instances_submitted += 1;
+            if let Some(frustum) = frustum {
+                if !frustum.intersects_aabb(instance.world_bounds()) {
+                    self.stats.instances_culled += 1;
+                    continue;
+                }
+            }
+            self.draw_mesh_material(
+                frame,
+                instance.mesh,
+                instance.transform.matrix(),
+                view_projection,
+                &instance.material,
+            );
+        }
+    }
+
+    pub fn draw_mesh(
+        &mut self,
+        frame: &mut Frame,
+        mesh: &Mesh,
+        transform: Mat4,
+        view_projection: Mat4,
+    ) {
+        self.draw_mesh_material(
+            frame,
+            mesh,
+            transform,
+            view_projection,
+            &Material::default(),
+        );
+    }
+
+    pub fn draw_mesh_material(
+        &mut self,
+        frame: &mut Frame,
+        mesh: &Mesh,
+        transform: Mat4,
+        view_projection: Mat4,
+        material: &Material<'_>,
+    ) {
+        let mvp = view_projection * transform;
+        let clipped_vertices: Vec<ClipVertex> = mesh
+            .vertices()
+            .iter()
+            .map(|vertex| clip_vertex(*vertex, transform, mvp))
+            .collect();
+
+        for triangle in mesh.indices().chunks_exact(3) {
+            self.stats.triangles_submitted += 1;
+            let Some(a) = clipped_vertices.get(triangle[0]).copied() else {
+                continue;
+            };
+            let Some(b) = clipped_vertices.get(triangle[1]).copied() else {
+                continue;
+            };
+            let Some(c) = clipped_vertices.get(triangle[2]).copied() else {
+                continue;
+            };
+            let polygon = if self.options.depth_clipping {
+                let clipped = clip_depth_polygon([a, b, c].as_slice());
+                if clipped.len() != 3 {
+                    self.stats.triangles_clipped += 1;
+                }
+                clipped
+            } else {
+                vec![a, b, c]
+            };
+            if polygon.len() < 3 {
+                self.stats.triangles_culled += 1;
+                continue;
+            }
+            for i in 1..polygon.len() - 1 {
+                let Some(a) = project_vertex(polygon[0], frame.width(), frame.height()) else {
+                    continue;
+                };
+                let Some(b) = project_vertex(polygon[i], frame.width(), frame.height()) else {
+                    continue;
+                };
+                let Some(c) = project_vertex(polygon[i + 1], frame.width(), frame.height()) else {
+                    continue;
+                };
+                self.draw_triangle(frame, a, b, c, material);
+            }
+        }
+    }
+
+    pub fn draw_mesh_material_culled(
+        &mut self,
+        frame: &mut Frame,
+        mesh: &Mesh,
+        transform: Mat4,
+        view_projection: Mat4,
+        material: &Material<'_>,
+    ) {
+        let frustum = self
+            .options
+            .frustum_culling
+            .then(|| Frustum::from_matrix(view_projection));
+        self.draw_mesh_material_with_frustum(
+            frame,
+            mesh,
+            transform,
+            view_projection,
+            material,
+            frustum,
+        );
+    }
+
+    pub fn draw_mesh_material_with_frustum(
+        &mut self,
+        frame: &mut Frame,
+        mesh: &Mesh,
+        transform: Mat4,
+        view_projection: Mat4,
+        material: &Material<'_>,
+        frustum: Option<Frustum>,
+    ) {
+        self.stats.instances_submitted += 1;
+        if let Some(frustum) = frustum {
+            if !frustum.intersects_aabb(transform_bounds(mesh.bounds(), transform)) {
+                self.stats.instances_culled += 1;
+                return;
+            }
+        }
+        self.draw_mesh_material(frame, mesh, transform, view_projection, material);
+    }
+
+    fn draw_triangle(
+        &mut self,
+        frame: &mut Frame,
+        a: ScreenVertex,
+        b: ScreenVertex,
+        c: ScreenVertex,
+        material: &Material<'_>,
+    ) {
+        let area = edge(a.x, a.y, b.x, b.y, c.x, c.y);
+        if area.abs() < 0.0001 {
+            self.stats.triangles_culled += 1;
+            return;
+        }
+        if self.options.backface_culling && area < 0.0 {
+            self.stats.triangles_culled += 1;
+            return;
+        }
+        self.stats.triangles_drawn += 1;
+
+        let min_x = a.x.min(b.x).min(c.x).floor().max(0.0) as i32;
+        let max_x = a.x.max(b.x).max(c.x).ceil().min(frame.width() as f32 - 1.0) as i32;
+        let min_y = a.y.min(b.y).min(c.y).floor().max(0.0) as i32;
+        let max_y =
+            a.y.max(b.y)
+                .max(c.y)
+                .ceil()
+                .min(frame.height() as f32 - 1.0) as i32;
+
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                let w0 = edge(b.x, b.y, c.x, c.y, px, py) / area;
+                let w1 = edge(c.x, c.y, a.x, a.y, px, py) / area;
+                let w2 = edge(a.x, a.y, b.x, b.y, px, py) / area;
+                if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0) || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0) {
+                    let depth = a.z * w0 + b.z * w1 + c.z * w2;
+                    if self.depth.test_and_write(x, y, depth) {
+                        let attrs = interpolate_attrs(a, b, c, w0, w1, w2, self.options);
+                        let mut color = material.albedo.multiply(attrs.color);
+                        if let Some(texture) = material.texture {
+                            let texel = match material.texture_filter {
+                                TextureFilter::Nearest => {
+                                    texture.sample_nearest(attrs.uv.x, attrs.uv.y)
+                                }
+                                TextureFilter::Linear => {
+                                    texture.sample_linear(attrs.uv.x, attrs.uv.y)
+                                }
+                            };
+                            color = color.multiply(texel);
+                        }
+                        let light_dir = material.light.direction.normalized() * -1.0;
+                        let diffuse =
+                            attrs.normal.dot(light_dir).max(0.0) * material.light.intensity;
+                        let mut lit = color
+                            .shade((material.ambient + diffuse).clamp(0.0, 1.5))
+                            .multiply(material.light.color);
+                        if let Some(point) = material.point_light {
+                            let to_light = point.position - attrs.world_pos;
+                            let dist = to_light.len();
+                            if dist < point.radius {
+                                let attenuation = 1.0 - dist / point.radius;
+                                let point_diffuse =
+                                    attrs.normal.dot(to_light.normalized()).max(0.0)
+                                        * point.intensity
+                                        * attenuation;
+                                lit = add_color(
+                                    lit,
+                                    color.shade(point_diffuse).multiply(point.color),
+                                );
+                            }
+                        }
+                        let final_color = if let Some(fog) = material.fog {
+                            let amount = ((attrs.view_depth - fog.start)
+                                / (fog.end - fog.start).max(0.001))
+                            .clamp(0.0, 1.0);
+                            lit.mix(fog.color, amount)
+                        } else {
+                            lit
+                        };
+                        frame.set(x, y, final_color);
+                        self.stats.pixels_drawn += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn clip_vertex(vertex: Vertex, transform: Mat4, mvp: Mat4) -> ClipVertex {
+    let world = transform.transform_point(vertex.pos);
+    ClipVertex {
+        clip: mvp.transform_point(vertex.pos),
+        uv: vertex.uv,
+        normal: transform.transform_vector(vertex.normal).normalized(),
+        world_pos: point3(world),
+        color: vertex.color,
+    }
+}
+
+fn project_vertex(vertex: ClipVertex, width: usize, height: usize) -> Option<ScreenVertex> {
+    let clip = vertex.clip;
+    if clip[3].abs() < 0.0001 {
+        return None;
+    }
+    let inv_w = 1.0 / clip[3];
+    let mut ndc = Vec3::new(clip[0] * inv_w, clip[1] * inv_w, clip[2] * inv_w);
+    if ndc.z < -1.0001 || ndc.z > 1.0001 {
+        return None;
+    }
+    ndc.z = ndc.z.clamp(-1.0, 1.0);
+    Some(ScreenVertex {
+        x: (ndc.x * 0.5 + 0.5) * width as f32,
+        y: (1.0 - (ndc.y * 0.5 + 0.5)) * height as f32,
+        z: ndc.z,
+        inv_w,
+        uv: vertex.uv,
+        normal: vertex.normal,
+        world_pos: vertex.world_pos,
+        color: vertex.color,
+    })
+}
+
+fn clip_depth_polygon(vertices: &[ClipVertex]) -> Vec<ClipVertex> {
+    let near = clip_against_plane(vertices, |v| v.clip[2] + v.clip[3]);
+    clip_against_plane(&near, |v| v.clip[3] - v.clip[2])
+}
+
+fn clip_against_plane(
+    vertices: &[ClipVertex],
+    distance: impl Fn(ClipVertex) -> f32,
+) -> Vec<ClipVertex> {
+    let mut out = Vec::new();
+    let Some(mut prev) = vertices.last().copied() else {
+        return out;
+    };
+    let mut prev_dist = distance(prev);
+    let mut prev_inside = prev_dist >= 0.0;
+    for current in vertices.iter().copied() {
+        let current_dist = distance(current);
+        let current_inside = current_dist >= 0.0;
+        if current_inside != prev_inside {
+            let t = prev_dist / (prev_dist - current_dist);
+            out.push(lerp_clip_vertex(prev, current, t));
+        }
+        if current_inside {
+            out.push(current);
+        }
+        prev = current;
+        prev_dist = current_dist;
+        prev_inside = current_inside;
+    }
+    out
+}
+
+fn lerp_clip_vertex(a: ClipVertex, b: ClipVertex, t: f32) -> ClipVertex {
+    let t = t.clamp(0.0, 1.0);
+    ClipVertex {
+        clip: [
+            a.clip[0] + (b.clip[0] - a.clip[0]) * t,
+            a.clip[1] + (b.clip[1] - a.clip[1]) * t,
+            a.clip[2] + (b.clip[2] - a.clip[2]) * t,
+            a.clip[3] + (b.clip[3] - a.clip[3]) * t,
+        ],
+        uv: a.uv + (b.uv - a.uv) * t,
+        normal: (a.normal + (b.normal - a.normal) * t).normalized(),
+        world_pos: a.world_pos + (b.world_pos - a.world_pos) * t,
+        color: a.color.mix(b.color, t),
+    }
+}
+
+fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+#[derive(Clone, Copy)]
+struct InterpolatedAttrs {
+    uv: Vec2,
+    normal: Vec3,
+    world_pos: Vec3,
+    color: Color,
+    view_depth: f32,
+}
+
+fn interpolate_attrs(
+    a: ScreenVertex,
+    b: ScreenVertex,
+    c: ScreenVertex,
+    w0: f32,
+    w1: f32,
+    w2: f32,
+    options: RenderOptions,
+) -> InterpolatedAttrs {
+    if options.perspective_correct {
+        let inv_w = (a.inv_w * w0 + b.inv_w * w1 + c.inv_w * w2).max(0.000001);
+        let uv = (a.uv * a.inv_w * w0 + b.uv * b.inv_w * w1 + c.uv * c.inv_w * w2) / inv_w;
+        let normal =
+            ((a.normal * a.inv_w * w0 + b.normal * b.inv_w * w1 + c.normal * c.inv_w * w2) / inv_w)
+                .normalized();
+        let world_pos =
+            (a.world_pos * a.inv_w * w0 + b.world_pos * b.inv_w * w1 + c.world_pos * c.inv_w * w2)
+                / inv_w;
+        let color = mix3_weighted(
+            a.color,
+            b.color,
+            c.color,
+            a.inv_w * w0 / inv_w,
+            b.inv_w * w1 / inv_w,
+            c.inv_w * w2 / inv_w,
+        );
+        InterpolatedAttrs {
+            uv,
+            normal,
+            world_pos,
+            color,
+            view_depth: 1.0 / inv_w,
+        }
+    } else {
+        InterpolatedAttrs {
+            uv: a.uv * w0 + b.uv * w1 + c.uv * w2,
+            normal: (a.normal * w0 + b.normal * w1 + c.normal * w2).normalized(),
+            world_pos: a.world_pos * w0 + b.world_pos * w1 + c.world_pos * w2,
+            color: mix3_weighted(a.color, b.color, c.color, w0, w1, w2),
+            view_depth: 1.0 / (a.inv_w * w0 + b.inv_w * w1 + c.inv_w * w2).max(0.000001),
+        }
+    }
+}
+
+fn point3(v: [f32; 4]) -> Vec3 {
+    if v[3].abs() > 0.0001 {
+        Vec3::new(v[0] / v[3], v[1] / v[3], v[2] / v[3])
+    } else {
+        Vec3::new(v[0], v[1], v[2])
+    }
+}
+
+fn add_color(a: Color, b: Color) -> Color {
+    Color::rgb(
+        a.r().saturating_add(b.r()),
+        a.g().saturating_add(b.g()),
+        a.b().saturating_add(b.b()),
+    )
+}
+
+fn transform_bounds(bounds: crate::Aabb, transform: Mat4) -> crate::Aabb {
+    let mut corners = bounds.corners().into_iter();
+    let first = corners.next().unwrap_or(Vec3::ZERO);
+    let first = point3(transform.transform_point(first));
+    let mut min = first;
+    let mut max = first;
+    for corner in corners {
+        let point = point3(transform.transform_point(corner));
+        min = Vec3::new(min.x.min(point.x), min.y.min(point.y), min.z.min(point.z));
+        max = Vec3::new(max.x.max(point.x), max.y.max(point.y), max.z.max(point.z));
+    }
+    crate::Aabb::new(min, max)
+}
+
+fn mix3_weighted(a: Color, b: Color, c: Color, w0: f32, w1: f32, w2: f32) -> Color {
+    Color::rgb(
+        (a.r() as f32 * w0 + b.r() as f32 * w1 + c.r() as f32 * w2).clamp(0.0, 255.0) as u8,
+        (a.g() as f32 * w0 + b.g() as f32 * w1 + c.g() as f32 * w2).clamp(0.0, 255.0) as u8,
+        (a.b() as f32 * w0 + b.b() as f32 * w1 + c.b() as f32 * w2).clamp(0.0, 255.0) as u8,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Material, PointLight, RenderOptions, Renderer3D, TextureFilter};
+    use crate::{
+        Camera3D, Color, Frame, Mat4, Mesh, MeshInstance, Scene3D, TextureAsset, Transform3D, Vec3,
+        Vertex,
+    };
+
+    #[test]
+    fn renderer_draws_visible_cube_pixels() {
+        let mut frame = Frame::new(64, 48);
+        frame.clear(Color::BLACK);
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        renderer.begin(&frame);
+        let aspect = frame.width() as f32 / frame.height() as f32;
+        renderer.draw_mesh(
+            &mut frame,
+            &Mesh::cube(1.0, Color::rgb(200, 80, 40)),
+            Mat4::IDENTITY,
+            camera.view_projection(aspect),
+        );
+
+        assert!(
+            frame
+                .pixels()
+                .iter()
+                .any(|pixel| *pixel != Color::BLACK.argb())
+        );
+        assert!(renderer.stats().triangles_submitted > 0);
+        assert!(renderer.stats().pixels_drawn > 0);
+    }
+
+    #[test]
+    fn renderer_draws_textured_material() {
+        let mut frame = Frame::new(64, 48);
+        frame.clear(Color::BLACK);
+        let texture = TextureAsset::solid(2, 2, Color::rgb(40, 220, 90));
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let material = Material {
+            texture: Some(&texture),
+            texture_filter: TextureFilter::Linear,
+            ..Material::default()
+        };
+        renderer.begin(&frame);
+        let aspect = frame.width() as f32 / frame.height() as f32;
+        renderer.draw_mesh_material(
+            &mut frame,
+            &Mesh::cube(1.0, Color::WHITE),
+            Mat4::IDENTITY,
+            camera.view_projection(aspect),
+            &material,
+        );
+
+        assert!(
+            frame
+                .pixels()
+                .iter()
+                .any(|pixel| *pixel != Color::BLACK.argb())
+        );
+    }
+
+    #[test]
+    fn point_light_brightens_nearby_geometry() {
+        let mut unlit = Frame::new(64, 48);
+        unlit.clear(Color::BLACK);
+        let mut lit = Frame::new(64, 48);
+        lit.clear(Color::BLACK);
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let mesh = Mesh::cube(1.0, Color::rgb(80, 80, 80));
+        let aspect = unlit.width() as f32 / unlit.height() as f32;
+        let vp = camera.view_projection(aspect);
+        let mut renderer = Renderer3D::new(unlit.width(), unlit.height());
+
+        renderer.begin(&unlit);
+        renderer.draw_mesh_material(
+            &mut unlit,
+            &mesh,
+            Mat4::IDENTITY,
+            vp,
+            &Material {
+                ambient: 0.05,
+                light: super::DirectionalLight {
+                    intensity: 0.0,
+                    ..Default::default()
+                },
+                ..Material::default()
+            },
+        );
+        renderer.begin(&lit);
+        renderer.draw_mesh_material(
+            &mut lit,
+            &mesh,
+            Mat4::IDENTITY,
+            vp,
+            &Material {
+                ambient: 0.05,
+                light: super::DirectionalLight {
+                    intensity: 0.0,
+                    ..Default::default()
+                },
+                point_light: Some(PointLight {
+                    position: Vec3::new(0.0, 0.0, 2.0),
+                    color: Color::WHITE,
+                    intensity: 2.0,
+                    radius: 5.0,
+                }),
+                ..Material::default()
+            },
+        );
+
+        let unlit_sum: u64 = unlit.pixels().iter().map(|p| (*p & 0xff) as u64).sum();
+        let lit_sum: u64 = lit.pixels().iter().map(|p| (*p & 0xff) as u64).sum();
+        assert!(lit_sum > unlit_sum);
+    }
+
+    #[test]
+    fn renderer_draws_scene_instances() {
+        let mut frame = Frame::new(64, 48);
+        frame.clear(Color::BLACK);
+        let mesh = Mesh::cube(1.0, Color::rgb(160, 160, 220));
+        let mut scene = Scene3D::new();
+        scene.add(MeshInstance::new(
+            &mesh,
+            Transform3D::from_position(Vec3::ZERO),
+            Material::default(),
+        ));
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        renderer.begin(&frame);
+        let aspect = frame.width() as f32 / frame.height() as f32;
+        renderer.draw_scene(&mut frame, &scene, camera.view_projection(aspect));
+
+        assert!(renderer.stats().triangles_submitted > 0);
+        assert!(renderer.stats().pixels_drawn > 0);
+    }
+
+    #[test]
+    fn renderer_reports_culled_degenerate_triangles() {
+        let mut frame = Frame::new(64, 48);
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        renderer.set_options(RenderOptions {
+            backface_culling: true,
+            perspective_correct: true,
+            frustum_culling: true,
+            depth_clipping: true,
+        });
+        let mesh = Mesh::new(
+            vec![
+                Vertex::new(Vec3::ZERO, Color::WHITE),
+                Vertex::new(Vec3::ZERO, Color::WHITE),
+                Vertex::new(Vec3::ZERO, Color::WHITE),
+            ],
+            vec![0, 1, 2],
+        );
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+
+        renderer.begin(&frame);
+        let aspect = frame.width() as f32 / frame.height() as f32;
+        renderer.draw_mesh(
+            &mut frame,
+            &mesh,
+            Mat4::IDENTITY,
+            camera.view_projection(aspect),
+        );
+
+        assert!(renderer.options().backface_culling);
+        assert_eq!(renderer.stats().triangles_submitted, 1);
+        assert_eq!(renderer.stats().triangles_culled, 1);
+    }
+
+    #[test]
+    fn renderer_culls_scene_instances_outside_frustum() {
+        let mut frame = Frame::new(64, 48);
+        let mesh = Mesh::cube(1.0, Color::WHITE);
+        let mut scene = Scene3D::new();
+        scene.add(MeshInstance::new(
+            &mesh,
+            Transform3D::from_position(Vec3::new(500.0, 0.0, 0.0)),
+            Material::default(),
+        ));
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+
+        renderer.begin(&frame);
+        let aspect = frame.width() as f32 / frame.height() as f32;
+        renderer.draw_scene(&mut frame, &scene, camera.view_projection(aspect));
+
+        assert_eq!(renderer.stats().instances_submitted, 1);
+        assert_eq!(renderer.stats().instances_culled, 1);
+        assert_eq!(renderer.stats().triangles_submitted, 0);
+    }
+
+    #[test]
+    fn renderer_culls_direct_mesh_draws_outside_frustum() {
+        let mut frame = Frame::new(64, 48);
+        let mesh = Mesh::cube(1.0, Color::WHITE);
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+
+        renderer.begin(&frame);
+        let aspect = frame.width() as f32 / frame.height() as f32;
+        renderer.draw_mesh_material_culled(
+            &mut frame,
+            &mesh,
+            Mat4::translation(Vec3::new(500.0, 0.0, 0.0)),
+            camera.view_projection(aspect),
+            &Material::default(),
+        );
+
+        assert_eq!(renderer.stats().instances_submitted, 1);
+        assert_eq!(renderer.stats().instances_culled, 1);
+        assert_eq!(renderer.stats().triangles_submitted, 0);
+    }
+
+    #[test]
+    fn renderer_clips_triangle_crossing_near_plane() {
+        let mut frame = Frame::new(64, 48);
+        frame.clear(Color::BLACK);
+        let mesh = Mesh::new(
+            vec![
+                Vertex::new(Vec3::new(-0.8, -0.6, -0.2), Color::WHITE),
+                Vertex::new(Vec3::new(0.8, -0.6, -0.2), Color::WHITE),
+                Vertex::new(Vec3::new(0.0, 0.8, 0.03), Color::WHITE),
+            ],
+            vec![0, 1, 2],
+        );
+        let camera = Camera3D {
+            pos: Vec3::ZERO,
+            near: 0.1,
+            ..Camera3D::default()
+        };
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+
+        renderer.begin(&frame);
+        let aspect = frame.width() as f32 / frame.height() as f32;
+        renderer.draw_mesh(
+            &mut frame,
+            &mesh,
+            Mat4::IDENTITY,
+            camera.view_projection(aspect),
+        );
+
+        assert_eq!(renderer.stats().triangles_submitted, 1);
+        assert!(renderer.stats().triangles_clipped > 0);
+        assert!(renderer.stats().pixels_drawn > 0);
+    }
+}

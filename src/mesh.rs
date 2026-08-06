@@ -1,0 +1,359 @@
+use crate::{Aabb, Color, Vec2, Vec3};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Vertex {
+    pub pos: Vec3,
+    pub normal: Vec3,
+    pub uv: Vec2,
+    pub color: Color,
+}
+
+impl Vertex {
+    pub const fn new(pos: Vec3, color: Color) -> Self {
+        Self {
+            pos,
+            normal: Vec3::Y,
+            uv: Vec2::new(0.0, 0.0),
+            color,
+        }
+    }
+
+    pub const fn with_normal_uv(pos: Vec3, normal: Vec3, uv: Vec2, color: Color) -> Self {
+        Self {
+            pos,
+            normal,
+            uv,
+            color,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Mesh {
+    vertices: Vec<Vertex>,
+    indices: Vec<usize>,
+}
+
+impl Mesh {
+    pub fn new(vertices: impl Into<Vec<Vertex>>, indices: impl Into<Vec<usize>>) -> Self {
+        Self {
+            vertices: vertices.into(),
+            indices: indices.into(),
+        }
+    }
+
+    pub fn vertices(&self) -> &[Vertex] {
+        &self.vertices
+    }
+
+    pub fn indices(&self) -> &[usize] {
+        &self.indices
+    }
+
+    pub fn bounds(&self) -> Aabb {
+        let Some(first) = self.vertices.first() else {
+            return Aabb::default();
+        };
+        let mut min = first.pos;
+        let mut max = first.pos;
+        for vertex in &self.vertices[1..] {
+            min = Vec3::new(
+                min.x.min(vertex.pos.x),
+                min.y.min(vertex.pos.y),
+                min.z.min(vertex.pos.z),
+            );
+            max = Vec3::new(
+                max.x.max(vertex.pos.x),
+                max.y.max(vertex.pos.y),
+                max.z.max(vertex.pos.z),
+            );
+        }
+        Aabb::new(min, max)
+    }
+
+    pub fn load_obj(path: &str, color: Color) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
+        Self::from_obj_str(&text, color)
+    }
+
+    pub fn from_obj_str(text: &str, color: Color) -> Result<Self, String> {
+        let mut positions = Vec::new();
+        let mut texcoords = Vec::new();
+        let mut normals = Vec::new();
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+
+        for (line_number, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<_> = line.split_whitespace().collect();
+            match parts.as_slice() {
+                ["v", x, y, z, ..] => positions.push(Vec3::new(
+                    parse_f32(x, line_number)?,
+                    parse_f32(y, line_number)?,
+                    parse_f32(z, line_number)?,
+                )),
+                ["vt", u, v, ..] => texcoords.push(Vec2::new(
+                    parse_f32(u, line_number)?,
+                    1.0 - parse_f32(v, line_number)?,
+                )),
+                ["vn", x, y, z, ..] => normals.push(
+                    Vec3::new(
+                        parse_f32(x, line_number)?,
+                        parse_f32(y, line_number)?,
+                        parse_f32(z, line_number)?,
+                    )
+                    .normalized(),
+                ),
+                ["f", face @ ..] if face.len() >= 3 => {
+                    let start = vertices.len();
+                    for token in face {
+                        vertices.push(parse_obj_vertex(
+                            token,
+                            &positions,
+                            &texcoords,
+                            &normals,
+                            color,
+                            line_number,
+                        )?);
+                    }
+                    for i in 1..face.len() - 1 {
+                        indices.extend_from_slice(&[start, start + i, start + i + 1]);
+                    }
+                }
+                ["f", ..] => {
+                    return Err(format!(
+                        "obj line {} has too few face vertices",
+                        line_number + 1
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        let mut mesh = Self { vertices, indices };
+        if mesh
+            .vertices
+            .iter()
+            .any(|vertex| vertex.normal.len() < 0.001)
+        {
+            mesh.recalculate_normals();
+        }
+        Ok(mesh)
+    }
+
+    pub fn cube(size: f32, color: Color) -> Self {
+        let h = size * 0.5;
+        let vertices = vec![
+            Vertex::with_normal_uv(
+                Vec3::new(-h, -h, -h),
+                Vec3::new(0.0, 0.0, -1.0),
+                Vec2::new(0.0, 1.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(h, -h, -h),
+                Vec3::new(0.0, 0.0, -1.0),
+                Vec2::new(1.0, 1.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(h, h, -h),
+                Vec3::new(0.0, 0.0, -1.0),
+                Vec2::new(1.0, 0.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(-h, h, -h),
+                Vec3::new(0.0, 0.0, -1.0),
+                Vec2::new(0.0, 0.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(-h, -h, h),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec2::new(1.0, 1.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(h, -h, h),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec2::new(0.0, 1.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(h, h, h),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec2::new(0.0, 0.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(-h, h, h),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec2::new(1.0, 0.0),
+                color,
+            ),
+        ];
+        let indices = vec![
+            0, 1, 2, 0, 2, 3, 5, 4, 7, 5, 7, 6, 4, 0, 3, 4, 3, 7, 1, 5, 6, 1, 6, 2, 3, 2, 6, 3, 6,
+            7, 4, 5, 1, 4, 1, 0,
+        ];
+        Self { vertices, indices }
+    }
+
+    pub fn grid(
+        width: usize,
+        depth: usize,
+        cell_size: f32,
+        mut height_at: impl FnMut(usize, usize) -> f32,
+        color: Color,
+    ) -> Self {
+        let mut vertices = Vec::with_capacity((width + 1) * (depth + 1));
+        let origin_x = width as f32 * cell_size * -0.5;
+        let origin_z = depth as f32 * cell_size * -0.5;
+        for z in 0..=depth {
+            for x in 0..=width {
+                let y = height_at(x, z);
+                vertices.push(Vertex::with_normal_uv(
+                    Vec3::new(
+                        origin_x + x as f32 * cell_size,
+                        y,
+                        origin_z + z as f32 * cell_size,
+                    ),
+                    Vec3::Y,
+                    Vec2::new(
+                        x as f32 / width.max(1) as f32,
+                        z as f32 / depth.max(1) as f32,
+                    ),
+                    color,
+                ));
+            }
+        }
+        let stride = width + 1;
+        let mut indices = Vec::with_capacity(width * depth * 6);
+        for z in 0..depth {
+            for x in 0..width {
+                let a = z * stride + x;
+                let b = a + 1;
+                let c = a + stride;
+                let d = c + 1;
+                indices.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        }
+        let mut mesh = Self { vertices, indices };
+        mesh.recalculate_normals();
+        mesh
+    }
+
+    pub fn recalculate_normals(&mut self) {
+        for vertex in &mut self.vertices {
+            vertex.normal = Vec3::ZERO;
+        }
+        for tri in self.indices.chunks_exact(3) {
+            let a = self.vertices[tri[0]].pos;
+            let b = self.vertices[tri[1]].pos;
+            let c = self.vertices[tri[2]].pos;
+            let normal = (b - a).cross(c - a).normalized();
+            self.vertices[tri[0]].normal += normal;
+            self.vertices[tri[1]].normal += normal;
+            self.vertices[tri[2]].normal += normal;
+        }
+        for vertex in &mut self.vertices {
+            vertex.normal = vertex.normal.normalized();
+        }
+    }
+}
+
+fn parse_f32(value: &str, line_number: usize) -> Result<f32, String> {
+    value
+        .parse()
+        .map_err(|_| format!("obj line {} has invalid number", line_number + 1))
+}
+
+fn parse_obj_vertex(
+    token: &str,
+    positions: &[Vec3],
+    texcoords: &[Vec2],
+    normals: &[Vec3],
+    color: Color,
+    line_number: usize,
+) -> Result<Vertex, String> {
+    let mut fields = token.split('/');
+    let position = parse_obj_index(
+        fields.next().unwrap_or_default(),
+        positions.len(),
+        line_number,
+    )?;
+    let texcoord = fields
+        .next()
+        .filter(|field| !field.is_empty())
+        .map(|field| parse_obj_index(field, texcoords.len(), line_number))
+        .transpose()?;
+    let normal = fields
+        .next()
+        .filter(|field| !field.is_empty())
+        .map(|field| parse_obj_index(field, normals.len(), line_number))
+        .transpose()?;
+
+    Ok(Vertex::with_normal_uv(
+        positions[position],
+        normal.map(|index| normals[index]).unwrap_or(Vec3::ZERO),
+        texcoord
+            .map(|index| texcoords[index])
+            .unwrap_or(Vec2::new(0.0, 0.0)),
+        color,
+    ))
+}
+
+fn parse_obj_index(value: &str, len: usize, line_number: usize) -> Result<usize, String> {
+    let raw: isize = value
+        .parse()
+        .map_err(|_| format!("obj line {} has invalid index", line_number + 1))?;
+    if raw == 0 {
+        return Err(format!("obj line {} uses zero index", line_number + 1));
+    }
+    let index = if raw < 0 { len as isize + raw } else { raw - 1 };
+    if index < 0 || index >= len as isize {
+        return Err(format!("obj line {} index out of range", line_number + 1));
+    }
+    Ok(index as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Mesh;
+    use crate::Color;
+
+    #[test]
+    fn obj_loader_triangulates_quad_faces() {
+        let mesh = Mesh::from_obj_str(
+            "\
+v -1 0 -1
+v 1 0 -1
+v 1 0 1
+v -1 0 1
+vt 0 0
+vt 1 0
+vt 1 1
+vt 0 1
+f 1/1 2/2 3/3 4/4
+",
+            Color::WHITE,
+        )
+        .unwrap();
+
+        assert_eq!(mesh.vertices().len(), 4);
+        assert_eq!(mesh.indices().len(), 6);
+    }
+
+    #[test]
+    fn mesh_bounds_cover_vertices() {
+        let mesh = Mesh::cube(2.0, Color::WHITE);
+        let bounds = mesh.bounds();
+
+        assert!(bounds.contains(crate::Vec3::new(-1.0, -1.0, -1.0)));
+        assert!(bounds.contains(crate::Vec3::new(1.0, 1.0, 1.0)));
+    }
+}
