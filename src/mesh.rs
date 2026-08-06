@@ -249,6 +249,73 @@ impl Mesh {
         )
     }
 
+    pub fn tapered_cylinder(
+        sides: usize,
+        bottom_radius: f32,
+        top_radius: f32,
+        height: f32,
+        color: Color,
+    ) -> Self {
+        let sides = sides.max(3);
+        let mut vertices = Vec::with_capacity(sides * 4 + 2);
+        let mut indices = Vec::with_capacity(sides * 12);
+
+        for i in 0..sides {
+            let t = i as f32 / sides as f32;
+            let angle = t * std::f32::consts::TAU;
+            let (sin, cos) = angle.sin_cos();
+            let normal = Vec3::new(cos, 0.0, sin).normalized();
+            vertices.push(Vertex::with_normal_uv(
+                Vec3::new(cos * bottom_radius, 0.0, sin * bottom_radius),
+                normal,
+                Vec2::new(t, 1.0),
+                color,
+            ));
+            vertices.push(Vertex::with_normal_uv(
+                Vec3::new(cos * top_radius, height, sin * top_radius),
+                normal,
+                Vec2::new(t, 0.0),
+                color,
+            ));
+        }
+
+        for i in 0..sides {
+            let next = (i + 1) % sides;
+            let a = i * 2;
+            let b = next * 2;
+            indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+        }
+
+        let bottom_center = vertices.len();
+        vertices.push(Vertex::with_normal_uv(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec2::new(0.5, 0.5),
+            color,
+        ));
+        let top_center = vertices.len();
+        vertices.push(Vertex::with_normal_uv(
+            Vec3::new(0.0, height, 0.0),
+            Vec3::Y,
+            Vec2::new(0.5, 0.5),
+            color,
+        ));
+
+        for i in 0..sides {
+            let next = (i + 1) % sides;
+            let a = i * 2;
+            let b = next * 2;
+            indices.extend_from_slice(&[bottom_center, a, b]);
+            indices.extend_from_slice(&[top_center, b + 1, a + 1]);
+        }
+
+        Self { vertices, indices }
+    }
+
+    pub fn cone(sides: usize, radius: f32, height: f32, color: Color) -> Self {
+        Self::tapered_cylinder(sides, radius, 0.0, height, color)
+    }
+
     pub fn grid(
         width: usize,
         depth: usize,
@@ -401,5 +468,27 @@ f 1/1 2/2 3/3 4/4
 
         assert!(bounds.contains(crate::Vec3::new(-1.0, -1.0, -1.0)));
         assert!(bounds.contains(crate::Vec3::new(1.0, 1.0, 1.0)));
+    }
+
+    #[test]
+    fn tapered_cylinder_builds_closed_silhouette() {
+        let mesh = Mesh::tapered_cylinder(8, 0.5, 0.2, 1.5, Color::WHITE);
+        let bounds = mesh.bounds();
+
+        assert_eq!(mesh.vertices().len(), 18);
+        assert_eq!(mesh.indices().len(), 96);
+        assert!(bounds.contains(crate::Vec3::new(-0.5, 0.0, 0.0)));
+        assert!(bounds.contains(crate::Vec3::new(0.5, 1.5, 0.0)));
+    }
+
+    #[test]
+    fn cone_builds_pointed_top() {
+        let mesh = Mesh::cone(6, 0.75, 1.25, Color::WHITE);
+        let bounds = mesh.bounds();
+
+        assert_eq!(mesh.vertices().len(), 14);
+        assert_eq!(mesh.indices().len(), 72);
+        assert!(bounds.contains(crate::Vec3::new(0.75, 0.0, 0.0)));
+        assert!(bounds.contains(crate::Vec3::new(0.0, 1.25, 0.0)));
     }
 }

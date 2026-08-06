@@ -386,6 +386,10 @@ fn load_visual_mesh(mesh: &str, color: Color, base_dir: impl AsRef<Path>) -> Res
     match mesh {
         "cube" => Ok(Mesh::cube(1.0, color)),
         "plane" => Ok(Mesh::plane(1.0, color)),
+        "cone" => Ok(Mesh::cone(8, 0.5, 1.0, color)),
+        "tapered_cylinder" | "trunk" | "post" => {
+            Ok(Mesh::tapered_cylinder(8, 0.5, 0.32, 1.0, color))
+        }
         "upright_quad" | "billboard" => Ok(Mesh::upright_quad(1.0, 1.0, color)),
         path => {
             let path = resolve_mesh_path(path, base_dir);
@@ -449,6 +453,29 @@ mod tests {
         assert_eq!(marker.mesh.indices().len(), 6);
         assert_eq!(marker.texture.as_deref(), Some("trail_sign"));
         assert_eq!(marker.scale.x, 0.58);
+    }
+
+    #[test]
+    fn visual_catalog_resolves_tapered_primitives() {
+        let manifest =
+            VisualManifest::parse("post tapered_cylinder cedar_bark 80 60 40 0.2 1.4 0.2\n")
+                .unwrap();
+        let catalog = VisualAssetCatalog::from_manifest(&manifest, "").unwrap();
+        let post = catalog.find("post").unwrap();
+
+        assert!(post.mesh.indices().len() > 36);
+        assert_eq!(post.scale.y, 1.4);
+    }
+
+    #[test]
+    fn visual_catalog_resolves_cone_primitives() {
+        let manifest =
+            VisualManifest::parse("crown cone cedar_bark 42 88 45 1.2 1.6 1.2\n").unwrap();
+        let catalog = VisualAssetCatalog::from_manifest(&manifest, "").unwrap();
+        let crown = catalog.find("crown").unwrap();
+
+        assert!(crown.mesh.bounds().max.y > 0.9);
+        assert_eq!(crown.scale.x, 1.2);
     }
 
     #[test]
