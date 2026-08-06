@@ -27,6 +27,7 @@ pub struct Material<'a> {
     pub alpha_cutoff: f32,
     pub light: DirectionalLight,
     pub point_light: Option<PointLight>,
+    pub point_lights: &'a [PointLight],
     pub fog: Option<Fog>,
 }
 
@@ -70,6 +71,7 @@ impl Default for Material<'_> {
             alpha_cutoff: 0.0,
             light: DirectionalLight::default(),
             point_light: None,
+            point_lights: &[],
             fog: None,
         }
     }
@@ -442,19 +444,12 @@ impl Renderer3D {
                             .shade((material.ambient + diffuse).clamp(0.0, 1.5))
                             .multiply(material.light.color);
                         if let Some(point) = material.point_light {
-                            let to_light = point.position - attrs.world_pos;
-                            let dist = to_light.len();
-                            if dist < point.radius {
-                                let attenuation = 1.0 - dist / point.radius;
-                                let point_diffuse =
-                                    attrs.normal.dot(to_light.normalized()).max(0.0)
-                                        * point.intensity
-                                        * attenuation;
-                                lit = add_color(
-                                    lit,
-                                    color.shade(point_diffuse).multiply(point.color),
-                                );
-                            }
+                            lit =
+                                apply_point_light(lit, color, attrs.normal, attrs.world_pos, point);
+                        }
+                        for &point in material.point_lights {
+                            lit =
+                                apply_point_light(lit, color, attrs.normal, attrs.world_pos, point);
                         }
                         if material.emissive_intensity > 0.0 {
                             lit = add_color(
@@ -634,6 +629,23 @@ fn add_color(a: Color, b: Color) -> Color {
     )
 }
 
+fn apply_point_light(
+    lit: Color,
+    color: Color,
+    normal: Vec3,
+    world_pos: Vec3,
+    point: PointLight,
+) -> Color {
+    let to_light = point.position - world_pos;
+    let dist = to_light.len();
+    if dist >= point.radius {
+        return lit;
+    }
+    let attenuation = 1.0 - dist / point.radius;
+    let point_diffuse = normal.dot(to_light.normalized()).max(0.0) * point.intensity * attenuation;
+    add_color(lit, color.shade(point_diffuse).multiply(point.color))
+}
+
 fn color_luma(color: Color) -> f32 {
     (color.r() as f32 * 0.2126 + color.g() as f32 * 0.7152 + color.b() as f32 * 0.0722) / 255.0
 }
@@ -806,6 +818,69 @@ mod tests {
         let unlit_sum: u64 = unlit.pixels().iter().map(|p| (*p & 0xff) as u64).sum();
         let lit_sum: u64 = lit.pixels().iter().map(|p| (*p & 0xff) as u64).sum();
         assert!(lit_sum > unlit_sum);
+    }
+
+    #[test]
+    fn additional_point_lights_stack_on_materials() {
+        let mut single = Frame::new(64, 48);
+        single.clear(Color::BLACK);
+        let mut stacked = Frame::new(64, 48);
+        stacked.clear(Color::BLACK);
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let mesh = Mesh::cube(1.0, Color::rgb(70, 70, 70));
+        let aspect = single.width() as f32 / single.height() as f32;
+        let vp = camera.view_projection(aspect);
+        let mut renderer = Renderer3D::new(single.width(), single.height());
+        let key = PointLight {
+            position: Vec3::new(0.0, 0.0, 2.0),
+            color: Color::WHITE,
+            intensity: 1.2,
+            radius: 5.0,
+        };
+        let fills = [
+            PointLight {
+                position: Vec3::new(-1.5, 0.0, 2.0),
+                color: Color::rgb(255, 150, 90),
+                intensity: 1.2,
+                radius: 4.0,
+            },
+            PointLight {
+                position: Vec3::new(1.5, 0.0, 2.0),
+                color: Color::rgb(120, 180, 255),
+                intensity: 1.0,
+                radius: 4.0,
+            },
+        ];
+        let base = Material {
+            ambient: 0.05,
+            light: super::DirectionalLight {
+                intensity: 0.0,
+                ..Default::default()
+            },
+            point_light: Some(key),
+            ..Material::default()
+        };
+
+        renderer.begin(&single);
+        renderer.draw_mesh_material(&mut single, &mesh, Mat4::IDENTITY, vp, &base);
+        renderer.begin(&stacked);
+        renderer.draw_mesh_material(
+            &mut stacked,
+            &mesh,
+            Mat4::IDENTITY,
+            vp,
+            &Material {
+                point_lights: &fills,
+                ..base
+            },
+        );
+
+        let single_sum: u64 = single.pixels().iter().map(|p| (*p & 0xff) as u64).sum();
+        let stacked_sum: u64 = stacked.pixels().iter().map(|p| (*p & 0xff) as u64).sum();
+        assert!(stacked_sum > single_sum);
     }
 
     #[test]
