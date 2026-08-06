@@ -3,6 +3,14 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
+    if std::env::var("TARGET")
+        .ok()
+        .is_some_and(|target| target.contains("emscripten"))
+    {
+        println!("cargo:rustc-link-arg=-sUSE_SDL=2");
+        return;
+    }
+
     if let Ok(output) = Command::new("sdl2-config").arg("--libs").output() {
         if output.status.success() {
             let libs = String::from_utf8_lossy(&output.stdout);
