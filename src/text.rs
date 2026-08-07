@@ -8,7 +8,7 @@ pub enum TextAlign {
     Right,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct TextStyle {
     pub scale: i32,
     pub char_spacing: i32,
