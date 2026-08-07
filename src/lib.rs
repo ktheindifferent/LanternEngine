@@ -52,7 +52,7 @@ pub use scene::{Scene, SceneSignal, SceneStack};
 pub use scene3d::{MeshInstance, Scene3D, Transform3D};
 pub use settings::Settings;
 pub use text::{draw_text, draw_text_scaled, draw_text_styled, draw_text_wrapped, measure_text,
-    measure_text_styled, TextMetrics, TextStyle};
+    measure_text_styled, measure_text_wrapped, TextAlign, TextMetrics, TextStyle};
 pub use visual::{
     SceneAtmosphere, TerrainPatchConfig, VisualAsset, VisualAssetCatalog, VisualCatalogDiagnostics,
     VisualManifest, VisualMaterialCatalog, VisualMaterialDef, VisualMaterialEntry,

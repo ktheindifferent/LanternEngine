@@ -12,5 +12,5 @@ pub use crate::{
 
 pub use crate::text::{
     draw_text, draw_text_scaled, draw_text_styled, draw_text_wrapped, measure_text, measure_text_styled,
-    TextMetrics, TextStyle,
+    measure_text_wrapped, TextAlign, TextMetrics, TextStyle,
 };

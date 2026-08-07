@@ -288,6 +288,7 @@ impl SdlApp {
                         input.mouse_y = i32_at(&event, 24);
                         input.mouse_dx += i32_at(&event, 28);
                         input.mouse_dy += i32_at(&event, 32);
+                        input.update_drag_state(input.mouse_x, input.mouse_y);
                     }
                     SDL_MOUSEBUTTONDOWN | SDL_MOUSEBUTTONUP => {
                         let x = i32_at(&event, 20);

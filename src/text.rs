@@ -1,11 +1,20 @@
 use crate::{Color, Frame};
 
 #[derive(Clone, Copy, Debug, Default)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub struct TextStyle {
     pub scale: i32,
     pub char_spacing: i32,
     pub line_spacing: i32,
     pub shadow: Option<Color>,
+    pub align: TextAlign,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +30,7 @@ impl TextStyle {
             char_spacing: 1,
             line_spacing: 1,
             shadow: None,
+            align: TextAlign::Left,
         }
     }
 }
@@ -59,8 +69,7 @@ pub fn measure_text(text: &str, scale: i32) -> (i32, i32) {
 
 pub fn measure_text_styled(text: &str, style: TextStyle) -> (i32, i32) {
     let style = normalized_style(style);
-    let line_height = glyph_height() * style.scale + style.line_spacing * style.scale;
-
+    let line_height = line_height_for(style).max(1);
     let mut max_width = 0;
     let mut lines = 0;
 
@@ -77,8 +86,34 @@ pub fn measure_text_styled(text: &str, style: TextStyle) -> (i32, i32) {
 
     (
         max_width,
-        (lines.max(1) as i32) * line_height.max(1),
+        (lines.max(1)) * line_height,
     )
+}
+
+pub fn measure_text_wrapped(text: &str, max_width: i32, style: TextStyle) -> TextMetrics {
+    let style = normalized_style(style);
+    if max_width <= 0 {
+        let (width, height) = measure_text_styled(text, style);
+        return TextMetrics { width, height };
+    }
+
+    let lines = wrap_lines(text, max_width, style);
+    let mut metrics = TextMetrics {
+        width: 0,
+        height: 0,
+    };
+    let line_height = line_height_for(style).max(1);
+
+    for line in &lines {
+        let width = measure_text_styled(line, style).0;
+        metrics.width = metrics.width.max(width);
+        metrics.height += line_height;
+    }
+    if metrics.height == 0 {
+        metrics.height = line_height;
+    }
+
+    metrics
 }
 
 pub fn draw_text_wrapped(
@@ -95,52 +130,33 @@ pub fn draw_text_wrapped(
         return draw_text_styled(frame, x, y, text, color, style);
     }
 
-    let line_height = glyph_height() * style.scale + style.line_spacing * style.scale;
+    let lines = wrap_lines(text, max_width, style);
+    if lines.is_empty() {
+        return TextMetrics {
+            width: 0,
+            height: line_height_for(style).max(1),
+        };
+    }
+
+    let mut cursor_y = y;
     let mut metrics = TextMetrics {
         width: 0,
         height: 0,
     };
-    let mut cursor_y = y;
-    let mut draw_line = |yy: i32, segment: &str| {
-        if segment.is_empty() {
-            return;
-        }
-        let _ = draw_text_styled(frame, x, yy, segment, color, style);
-        let segment_width = measure_text_styled(segment, style).0;
-        metrics.width = metrics.width.max(segment_width);
-    };
+    let line_height = line_height_for(style).max(1);
 
-    for paragraph in text.split('\n') {
-        if paragraph.is_empty() {
-            metrics.height = metrics.height.max(cursor_y - y + line_height.max(1));
-            cursor_y += line_height.max(1);
-            continue;
-        }
-
-        let mut line = String::new();
-        for word in paragraph.split_ascii_whitespace() {
-            let candidate = if line.is_empty() {
-                word.to_string()
-            } else {
-                format!("{line} {word}")
-            };
-            let candidate_width = measure_text_styled(&candidate, style).0;
-            if !line.is_empty() && candidate_width > max_width {
-                draw_line(cursor_y, &line);
-                metrics.height = metrics.height.max(cursor_y - y + line_height.max(1));
-                cursor_y += line_height.max(1);
-                line.clear();
-            }
-            if line.is_empty() {
-                line.push_str(word);
-            } else {
-                line.push(' ');
-                line.push_str(word);
-            }
-        }
-        draw_line(cursor_y, &line);
-        metrics.height = metrics.height.max(cursor_y - y + line_height.max(1));
-        cursor_y += line_height.max(1);
+    for line in &lines {
+        let line_width = measure_text_styled(line, style).0;
+        let free = (max_width - line_width).max(0);
+        let line_x = match style.align {
+            TextAlign::Left => x,
+            TextAlign::Center => x + free / 2,
+            TextAlign::Right => x + free,
+        };
+        let _ = draw_text_styled(frame, line_x, cursor_y, line, color, style);
+        metrics.width = metrics.width.max(line_width);
+        metrics.height += line_height;
+        cursor_y += line_height;
     }
 
     metrics
@@ -157,7 +173,7 @@ pub fn draw_text_styled(
     let style = normalized_style(style);
     let mut cursor_x = x;
     let mut cursor_y = y;
-    let line_height = glyph_height() * style.scale + style.line_spacing * style.scale;
+    let line_height = line_height_for(style).max(1);
     let mut max_x = x;
     let mut lines = 1;
 
@@ -192,7 +208,6 @@ pub fn draw_text_styled(
         max_x = max_x.max(cursor_x);
     }
 
-    let line_height = line_height.max(1);
     TextMetrics {
         width: max_x - x,
         height: lines.max(1) * line_height,
@@ -205,7 +220,108 @@ fn normalized_style(style: TextStyle) -> TextStyle {
         char_spacing: style.char_spacing.max(0),
         line_spacing: style.line_spacing.max(0),
         shadow: style.shadow,
+        align: style.align,
     }
+}
+
+fn wrap_lines(text: &str, max_width: i32, style: TextStyle) -> Vec<String> {
+    if max_width <= 0 {
+        return text.split('\n').map(str::to_string).collect();
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+
+    for paragraph in text.split('\n') {
+        if paragraph.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+
+        for word in paragraph.split_ascii_whitespace() {
+            let word_width = measure_text_styled(word, style).0;
+
+            if current.is_empty() {
+                if word_width <= max_width {
+                    current.push_str(word);
+                } else {
+                    let parts = split_long_word(word, max_width, style);
+                    if let Some((first, rest)) = parts.split_first() {
+                        current.push_str(first);
+                        for part in rest {
+                            lines.push(std::mem::take(&mut current));
+                            current.push_str(part);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let candidate = format!("{current} {word}");
+            if measure_text_styled(&candidate, style).0 <= max_width {
+                current.push(' ');
+                current.push_str(word);
+            } else {
+                lines.push(std::mem::take(&mut current));
+                if word_width <= max_width {
+                    current.push_str(word);
+                } else {
+                    let parts = split_long_word(word, max_width, style);
+                    if let Some((first, rest)) = parts.split_first() {
+                        current.push_str(first);
+                        for part in rest {
+                            lines.push(std::mem::take(&mut current));
+                            current.push_str(part);
+                        }
+                    }
+                }
+            }
+        }
+
+        lines.push(std::mem::take(&mut current));
+    }
+
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+
+    lines
+}
+
+fn split_long_word(word: &str, max_width: i32, style: TextStyle) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut segment = String::new();
+
+    for ch in word.chars() {
+        let mut candidate = segment.clone();
+        candidate.push(ch);
+        if segment.is_empty() {
+            segment = candidate;
+            if measure_text_styled(&segment, style).0 > max_width {
+                return vec![word.to_string()];
+            }
+            continue;
+        }
+
+        if measure_text_styled(&candidate, style).0 <= max_width {
+            segment = candidate;
+        } else {
+            lines.push(std::mem::take(&mut segment));
+            segment = String::new();
+            segment.push(ch);
+            if measure_text_styled(&segment, style).0 > max_width {
+                return vec![word.to_string()];
+            }
+        }
+    }
+
+    if !segment.is_empty() {
+        lines.push(segment);
+    }
+    if lines.is_empty() {
+        lines.push(word.to_string());
+    }
+    lines
 }
 
 fn glyph_width() -> i32 {
@@ -214,6 +330,10 @@ fn glyph_width() -> i32 {
 
 fn glyph_height() -> i32 {
     7
+}
+
+fn line_height_for(style: TextStyle) -> i32 {
+    glyph_height() * style.scale + style.line_spacing * style.scale
 }
 
 fn draw_glyph(frame: &mut Frame, x: i32, y: i32, ch: char, color: Color, scale: i32) {

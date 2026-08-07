@@ -134,6 +134,7 @@ pub struct Input {
     pub(crate) mouse_buttons: [bool; MOUSE_BUTTON_COUNT],
     pub(crate) mouse_pressed: [bool; MOUSE_BUTTON_COUNT],
     pub(crate) mouse_released: [bool; MOUSE_BUTTON_COUNT],
+    pub(crate) mouse_dragged: [bool; MOUSE_BUTTON_COUNT],
     mouse_pressed_pos: [Option<(i32, i32)>; MOUSE_BUTTON_COUNT],
     mouse_released_pos: [Option<(i32, i32)>; MOUSE_BUTTON_COUNT],
     pub mouse_dx: i32,
@@ -153,6 +154,7 @@ impl Default for Input {
             mouse_buttons: [false; MOUSE_BUTTON_COUNT],
             mouse_pressed: [false; MOUSE_BUTTON_COUNT],
             mouse_released: [false; MOUSE_BUTTON_COUNT],
+            mouse_dragged: [false; MOUSE_BUTTON_COUNT],
             mouse_pressed_pos: [None; MOUSE_BUTTON_COUNT],
             mouse_released_pos: [None; MOUSE_BUTTON_COUNT],
             mouse_dx: 0,
@@ -191,6 +193,30 @@ impl Input {
         self.mouse_released[button as usize]
     }
 
+    pub fn mouse_dragged(&self, button: MouseButton) -> bool {
+        self.mouse_dragged[button as usize]
+    }
+
+    pub fn mouse_clicked(&self, button: MouseButton) -> bool {
+        self.mouse_released(button) && !self.mouse_dragged(button)
+    }
+
+    pub fn mouse_click_position(&self, button: MouseButton) -> Option<(i32, i32)> {
+        if self.mouse_clicked(button) {
+            self.mouse_released_pos[button as usize]
+        } else {
+            None
+        }
+    }
+
+    pub fn mouse_context_click(&self) -> bool {
+        self.mouse_clicked(MouseButton::Right)
+    }
+
+    pub fn mouse_context_click_position(&self) -> Option<(i32, i32)> {
+        self.mouse_click_position(MouseButton::Right)
+    }
+
     pub fn mouse_pressed_position(&self, button: MouseButton) -> Option<(i32, i32)> {
         if self.mouse_pressed(button) {
             self.mouse_pressed_pos[button as usize]
@@ -213,12 +239,26 @@ impl Input {
             self.mouse_pressed[index] |= down && !self.mouse_buttons[index];
             self.mouse_released[index] |= !down && self.mouse_buttons[index];
             if down && !self.mouse_buttons[index] {
+                self.mouse_dragged[index] = false;
+            }
+            self.update_drag_state(x, y);
+            if down && !self.mouse_buttons[index] {
                 self.mouse_pressed_pos[index] = Some((x, y));
             }
             if !down && self.mouse_buttons[index] {
                 self.mouse_released_pos[index] = Some((x, y));
             }
-            self.mouse_buttons[index] = down;
+        self.mouse_buttons[index] = down;
+        }
+    }
+
+    pub(crate) fn update_drag_state(&mut self, x: i32, y: i32) {
+        for i in 0..MOUSE_BUTTON_COUNT {
+            if self.mouse_buttons[i] && !self.mouse_dragged[i] {
+                if let Some((px, py)) = self.mouse_pressed_pos[i] {
+                    self.mouse_dragged[i] = (x - px).abs() > 4 || (y - py).abs() > 4;
+                }
+            }
         }
     }
 
@@ -226,6 +266,7 @@ impl Input {
         self.pressed = [false; KEY_COUNT];
         self.mouse_pressed = [false; MOUSE_BUTTON_COUNT];
         self.mouse_released = [false; MOUSE_BUTTON_COUNT];
+        self.mouse_dragged = [false; MOUSE_BUTTON_COUNT];
         self.mouse_pressed_pos = [None; MOUSE_BUTTON_COUNT];
         self.mouse_released_pos = [None; MOUSE_BUTTON_COUNT];
         self.mouse_dx = 0;
