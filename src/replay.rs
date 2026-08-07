@@ -6,6 +6,8 @@ use crate::{Input, KEY_COUNT, Key};
 pub struct InputFrame {
     pub mouse_dx: i32,
     pub mouse_dy: i32,
+    pub mouse_wheel_x: i32,
+    pub mouse_wheel_y: i32,
     pub mouse_x: i32,
     pub mouse_y: i32,
     pub quit: bool,
@@ -20,6 +22,8 @@ impl InputFrame {
         let mut frame = Self {
             mouse_dx: input.mouse_dx,
             mouse_dy: input.mouse_dy,
+            mouse_wheel_x: input.mouse_wheel_x,
+            mouse_wheel_y: input.mouse_wheel_y,
             mouse_x: input.mouse_x,
             mouse_y: input.mouse_y,
             quit: input.quit,
@@ -51,6 +55,8 @@ impl InputFrame {
         input.begin_frame();
         input.mouse_dx = self.mouse_dx;
         input.mouse_dy = self.mouse_dy;
+        input.mouse_wheel_x = self.mouse_wheel_x;
+        input.mouse_wheel_y = self.mouse_wheel_y;
         input.mouse_x = self.mouse_x;
         input.mouse_y = self.mouse_y;
         input.quit = self.quit;
@@ -99,9 +105,11 @@ impl InputReplay {
         let mut text = String::new();
         for frame in &self.frames {
             text.push_str(&format!(
-                "{} {} {} {} {} {} {} {} {}\n",
+                "{} {} {} {} {} {} {} {} {} {} {}\n",
                 frame.mouse_dx,
                 frame.mouse_dy,
+                frame.mouse_wheel_x,
+                frame.mouse_wheel_y,
                 frame.mouse_x,
                 frame.mouse_y,
                 if frame.quit { 1 } else { 0 },
@@ -119,7 +127,7 @@ impl InputReplay {
         let mut replay = Self::default();
         for (line_number, line) in text.lines().enumerate() {
             let parts: Vec<_> = line.split_whitespace().collect();
-            if parts.len() != 5 && parts.len() != 9 {
+            if parts.len() != 5 && parts.len() != 9 && parts.len() != 11 {
                 return Err(format!(
                     "replay line {} has wrong field count",
                     line_number + 1
@@ -134,7 +142,7 @@ impl InputReplay {
                     pressed: parts[4].parse().map_err(|_| "invalid replay pressed")?,
                     ..InputFrame::default()
                 }
-            } else {
+            } else if parts.len() == 9 {
                 InputFrame {
                     mouse_dx: parts[0].parse().map_err(|_| "invalid replay mouse_dx")?,
                     mouse_dy: parts[1].parse().map_err(|_| "invalid replay mouse_dy")?,
@@ -147,6 +155,29 @@ impl InputReplay {
                         .parse()
                         .map_err(|_| "invalid replay mouse_buttons")?,
                     mouse_pressed: parts[8]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_pressed")?,
+                    ..InputFrame::default()
+                }
+            } else {
+                InputFrame {
+                    mouse_dx: parts[0].parse().map_err(|_| "invalid replay mouse_dx")?,
+                    mouse_dy: parts[1].parse().map_err(|_| "invalid replay mouse_dy")?,
+                    mouse_wheel_x: parts[2]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_wheel_x")?,
+                    mouse_wheel_y: parts[3]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_wheel_y")?,
+                    mouse_x: parts[4].parse().map_err(|_| "invalid replay mouse_x")?,
+                    mouse_y: parts[5].parse().map_err(|_| "invalid replay mouse_y")?,
+                    quit: parts[6] == "1",
+                    keys: parts[7].parse().map_err(|_| "invalid replay keys")?,
+                    pressed: parts[8].parse().map_err(|_| "invalid replay pressed")?,
+                    mouse_buttons: parts[9]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_buttons")?,
+                    mouse_pressed: parts[10]
                         .parse()
                         .map_err(|_| "invalid replay mouse_pressed")?,
                 }
@@ -181,6 +212,8 @@ mod tests {
         replay.record(InputFrame {
             mouse_dx: 4,
             mouse_dy: -2,
+            mouse_wheel_x: 1,
+            mouse_wheel_y: -3,
             mouse_x: 30,
             mouse_y: 22,
             keys: 7,
@@ -195,6 +228,8 @@ mod tests {
 
         assert_eq!(loaded.frames()[0].mouse_dx, 4);
         assert_eq!(loaded.frames()[0].mouse_dy, -2);
+        assert_eq!(loaded.frames()[0].mouse_wheel_x, 1);
+        assert_eq!(loaded.frames()[0].mouse_wheel_y, -3);
         assert_eq!(loaded.frames()[0].mouse_x, 30);
         assert_eq!(loaded.frames()[0].mouse_y, 22);
         assert_eq!(loaded.frames()[0].keys, 7);

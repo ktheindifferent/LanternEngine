@@ -1,3 +1,5 @@
+#[cfg(target_os = "emscripten")]
+use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
 use crate::{Audio, EngineConfig, Frame, Input, Log, sdl};
@@ -85,8 +87,41 @@ pub struct Engine {
     frame: Frame,
     audio: Audio,
     log: Log,
+    #[cfg_attr(target_os = "emscripten", allow(dead_code))]
     target_frame: Option<Duration>,
     fixed_timestep: Option<f32>,
+}
+
+struct RunClock {
+    last: Instant,
+    capture_path: Option<String>,
+}
+
+impl RunClock {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            capture_path: std::env::var("MR_WANE_CAPTURE_FRAME").ok(),
+        }
+    }
+}
+
+#[cfg(target_os = "emscripten")]
+struct BrowserRunLoop<G: Game> {
+    engine: Engine,
+    game: G,
+    clock: RunClock,
+}
+
+#[cfg(target_os = "emscripten")]
+unsafe extern "C" {
+    fn emscripten_cancel_main_loop();
+    fn emscripten_set_main_loop_arg(
+        func: extern "C" fn(*mut c_void),
+        arg: *mut c_void,
+        fps: i32,
+        simulate_infinite_loop: i32,
+    );
 }
 
 impl Engine {
@@ -152,71 +187,78 @@ impl Engine {
     }
 
     pub fn run<G: Game>(&mut self, game: &mut G) -> Result<(), String> {
-        let mut last = Instant::now();
-        let capture_path = std::env::var("MR_WANE_CAPTURE_FRAME").ok();
+        let mut clock = RunClock::new();
         while !self.input.quit {
-            self.input.begin_frame();
-            self.sdl.poll(&mut self.input);
+            self.run_frame(game, &mut clock)?;
+        }
+        Ok(())
+    }
 
-            let frame_start = Instant::now();
-            let dt = (frame_start - last).as_secs_f32().min(0.05);
-            last = frame_start;
+    fn run_frame<G: Game>(&mut self, game: &mut G, clock: &mut RunClock) -> Result<(), String> {
+        self.input.begin_frame();
+        self.sdl.poll(&mut self.input);
 
-            let mut control = EngineControl::new(Diagnostics {
-                frame_seconds: dt,
-                audio_sample_rate: self.audio.sample_rate(),
-                fullscreen: self.sdl.fullscreen(),
-                mouse_captured: self.sdl.mouse_captured(),
-            });
-            if let Some(fixed_dt) = self.fixed_timestep {
-                game.update(&self.input, &mut self.audio, &mut control, fixed_dt);
+        let frame_start = Instant::now();
+        let dt = (frame_start - clock.last).as_secs_f32().min(0.05);
+        clock.last = frame_start;
+
+        let mut control = EngineControl::new(Diagnostics {
+            frame_seconds: dt,
+            audio_sample_rate: self.audio.sample_rate(),
+            fullscreen: self.sdl.fullscreen(),
+            mouse_captured: self.sdl.mouse_captured(),
+        });
+        if let Some(fixed_dt) = self.fixed_timestep {
+            game.update(&self.input, &mut self.audio, &mut control, fixed_dt);
+        } else {
+            game.update(&self.input, &mut self.audio, &mut control, dt);
+        }
+        if let Some(fullscreen) = control.requested_fullscreen {
+            if let Err(err) = self.sdl.set_fullscreen(fullscreen) {
+                self.log.warn(&format!("fullscreen change failed: {err}"));
+                return Err(err);
+            }
+            self.log.info(if fullscreen {
+                "fullscreen enabled"
             } else {
-                game.update(&self.input, &mut self.audio, &mut control, dt);
-            }
-            if let Some(fullscreen) = control.requested_fullscreen {
-                if let Err(err) = self.sdl.set_fullscreen(fullscreen) {
-                    self.log.warn(&format!("fullscreen change failed: {err}"));
-                    return Err(err);
-                }
-                self.log.info(if fullscreen {
-                    "fullscreen enabled"
-                } else {
-                    "fullscreen disabled"
-                });
-            }
-            if let Some(captured) = control.requested_mouse_capture {
-                if let Err(err) = self.sdl.set_mouse_capture(captured) {
-                    self.log
-                        .warn(&format!("mouse capture change failed: {err}"));
-                    return Err(err);
-                }
-                self.log.info(if captured {
-                    "mouse captured"
-                } else {
-                    "mouse released"
-                });
-            }
-            if control.quit {
-                self.input.quit = true;
-            }
-            if let Err(err) = self.sdl.queue_audio(self.audio.drain()) {
-                self.log.warn(&format!("audio queue failed: {err}"));
+                "fullscreen disabled"
+            });
+        }
+        if let Some(captured) = control.requested_mouse_capture {
+            if let Err(err) = self.sdl.set_mouse_capture(captured) {
+                self.log
+                    .warn(&format!("mouse capture change failed: {err}"));
                 return Err(err);
             }
-            self.audio.clear_queue();
-            game.render(&mut self.frame);
-            if let Err(err) = self.sdl.present(&self.frame) {
-                self.log.warn(&format!("present failed: {err}"));
-                return Err(err);
-            }
-            if let Some(path) = control.requested_capture.as_deref() {
-                self.frame.write_ppm(path)?;
-            }
-            if let Some(path) = capture_path.as_deref() {
-                self.frame.write_ppm(path)?;
-                self.input.quit = true;
-            }
+            self.log.info(if captured {
+                "mouse captured"
+            } else {
+                "mouse released"
+            });
+        }
+        if control.quit {
+            self.input.quit = true;
+        }
+        if let Err(err) = self.sdl.queue_audio(self.audio.drain()) {
+            self.log.warn(&format!("audio queue failed: {err}"));
+            return Err(err);
+        }
+        self.audio.clear_queue();
+        game.render(&mut self.frame);
+        if let Err(err) = self.sdl.present(&self.frame) {
+            self.log.warn(&format!("present failed: {err}"));
+            return Err(err);
+        }
+        if let Some(path) = control.requested_capture.as_deref() {
+            self.frame.write_ppm(path)?;
+        }
+        if let Some(path) = clock.capture_path.as_deref() {
+            self.frame.write_ppm(path)?;
+            self.input.quit = true;
+        }
 
+        #[cfg(not(target_os = "emscripten"))]
+        {
             if let Some(target_frame) = self.target_frame {
                 let elapsed = frame_start.elapsed();
                 if elapsed < target_frame {
@@ -224,6 +266,43 @@ impl Engine {
                 }
             }
         }
+
         Ok(())
+    }
+
+    #[cfg(target_os = "emscripten")]
+    pub fn run_browser<G: Game + 'static>(self, game: G) -> Result<(), String> {
+        let state = Box::new(BrowserRunLoop {
+            engine: self,
+            game,
+            clock: RunClock::new(),
+        });
+        let ptr = Box::into_raw(state).cast::<c_void>();
+        unsafe {
+            emscripten_set_main_loop_arg(browser_tick::<G>, ptr, 0, 0);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "emscripten")]
+extern "C" fn browser_tick<G: Game>(ptr: *mut c_void) {
+    let state = unsafe { &mut *ptr.cast::<BrowserRunLoop<G>>() };
+    match state.engine.run_frame(&mut state.game, &mut state.clock) {
+        Ok(()) if state.engine.input.quit => unsafe {
+            drop(Box::from_raw(ptr.cast::<BrowserRunLoop<G>>()));
+            emscripten_cancel_main_loop();
+        },
+        Ok(()) => {}
+        Err(err) => {
+            state
+                .engine
+                .log
+                .warn(&format!("browser loop failed: {err}"));
+            unsafe {
+                drop(Box::from_raw(ptr.cast::<BrowserRunLoop<G>>()));
+                emscripten_cancel_main_loop();
+            }
+        }
     }
 }

@@ -249,6 +249,61 @@ impl Mesh {
         )
     }
 
+    pub fn crossed_upright_quads(width: f32, height: f32, color: Color) -> Self {
+        let w = width * 0.5;
+        let vertices = vec![
+            Vertex::with_normal_uv(
+                Vec3::new(-w, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, -1.0),
+                Vec2::new(0.0, 1.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(w, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, -1.0),
+                Vec2::new(1.0, 1.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(w, height, 0.0),
+                Vec3::new(0.0, 0.0, -1.0),
+                Vec2::new(1.0, 0.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(-w, height, 0.0),
+                Vec3::new(0.0, 0.0, -1.0),
+                Vec2::new(0.0, 0.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(0.0, 0.0, -w),
+                Vec3::new(-1.0, 0.0, 0.0),
+                Vec2::new(0.0, 1.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(0.0, 0.0, w),
+                Vec3::new(-1.0, 0.0, 0.0),
+                Vec2::new(1.0, 1.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(0.0, height, w),
+                Vec3::new(-1.0, 0.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(0.0, height, -w),
+                Vec3::new(-1.0, 0.0, 0.0),
+                Vec2::new(0.0, 0.0),
+                color,
+            ),
+        ];
+        Self::new(vertices, vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7])
+    }
+
     pub fn tapered_cylinder(
         sides: usize,
         bottom_radius: f32,
@@ -490,5 +545,16 @@ f 1/1 2/2 3/3 4/4
         assert_eq!(mesh.indices().len(), 72);
         assert!(bounds.contains(crate::Vec3::new(0.75, 0.0, 0.0)));
         assert!(bounds.contains(crate::Vec3::new(0.0, 1.25, 0.0)));
+    }
+
+    #[test]
+    fn crossed_upright_quads_build_vegetation_billboard() {
+        let mesh = Mesh::crossed_upright_quads(1.0, 1.25, Color::WHITE);
+        let bounds = mesh.bounds();
+
+        assert_eq!(mesh.vertices().len(), 8);
+        assert_eq!(mesh.indices().len(), 12);
+        assert!(bounds.contains(crate::Vec3::new(-0.5, 0.0, 0.0)));
+        assert!(bounds.contains(crate::Vec3::new(0.0, 1.25, 0.5)));
     }
 }

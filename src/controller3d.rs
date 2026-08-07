@@ -100,7 +100,7 @@ mod tests {
     #[test]
     fn controller_moves_camera_forward() {
         let mut input = Input::default();
-        input.keys[Key::W as usize] = true;
+        input.set_key_down(Key::W, true);
         let mut camera = Camera3D {
             pos: Vec3::new(0.0, 1.65, 0.0),
             ..Camera3D::default()

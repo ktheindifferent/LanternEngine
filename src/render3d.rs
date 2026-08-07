@@ -1,4 +1,4 @@
-use crate::{Color, Frame, Frustum, Mat4, Mesh, Scene3D, TextureAsset, Vec2, Vec3, Vertex};
+use crate::{Aabb, Color, Frame, Frustum, Mat4, Mesh, Scene3D, TextureAsset, Vec2, Vec3, Vertex};
 
 #[derive(Clone, Copy, Debug)]
 pub struct DirectionalLight {
@@ -43,6 +43,14 @@ impl<'a> MeshBatch<'a> {
             mesh,
             material,
             transforms: Vec::new(),
+        }
+    }
+
+    pub fn with_capacity(mesh: &'a Mesh, material: Material<'a>, capacity: usize) -> Self {
+        Self {
+            mesh,
+            material,
+            transforms: Vec::with_capacity(capacity),
         }
     }
 
@@ -126,6 +134,14 @@ impl DepthBuffer {
         self.values.fill(f32::INFINITY);
     }
 
+    fn test(&self, x: i32, y: i32, depth: f32) -> bool {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return false;
+        }
+        let index = y as usize * self.width + x as usize;
+        depth < self.values[index]
+    }
+
     fn test_and_write(&mut self, x: i32, y: i32, depth: f32) -> bool {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return false;
@@ -137,6 +153,14 @@ impl DepthBuffer {
         } else {
             false
         }
+    }
+
+    fn write(&mut self, x: i32, y: i32, depth: f32) {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let index = y as usize * self.width + x as usize;
+        self.values[index] = depth;
     }
 }
 
@@ -352,9 +376,30 @@ impl Renderer3D {
         material: &Material<'_>,
         frustum: Option<Frustum>,
     ) {
+        self.draw_mesh_material_with_bounds(
+            frame,
+            mesh,
+            mesh.bounds(),
+            transform,
+            view_projection,
+            material,
+            frustum,
+        );
+    }
+
+    pub fn draw_mesh_material_with_bounds(
+        &mut self,
+        frame: &mut Frame,
+        mesh: &Mesh,
+        bounds: Aabb,
+        transform: Mat4,
+        view_projection: Mat4,
+        material: &Material<'_>,
+        frustum: Option<Frustum>,
+    ) {
         self.stats.instances_submitted += 1;
         if let Some(frustum) = frustum {
-            if !frustum.intersects_aabb(transform_bounds(mesh.bounds(), transform)) {
+            if !frustum.intersects_aabb(transform_bounds(bounds, transform)) {
                 self.stats.instances_culled += 1;
                 return;
             }
@@ -408,6 +453,11 @@ impl Renderer3D {
                 .max(c.y)
                 .ceil()
                 .min(frame.height() as f32 - 1.0) as i32;
+        let opaque_depth = material.alpha_cutoff <= 0.0;
+        let light_dir = material.light.direction.normalized() * -1.0;
+        let fog = material
+            .fog
+            .map(|fog| (fog, 1.0 / (fog.end - fog.start).max(0.001)));
 
         for y in min_y..=max_y {
             for x in min_x..=max_x {
@@ -418,7 +468,12 @@ impl Renderer3D {
                 let w2 = edge(a.x, a.y, b.x, b.y, px, py) / area;
                 if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0) || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0) {
                     let depth = a.z * w0 + b.z * w1 + c.z * w2;
-                    if self.depth.test_and_write(x, y, depth) {
+                    let visible = if opaque_depth {
+                        self.depth.test_and_write(x, y, depth)
+                    } else {
+                        self.depth.test(x, y, depth)
+                    };
+                    if visible {
                         let attrs = interpolate_attrs(a, b, c, w0, w1, w2, self.options);
                         let mut color = material.albedo.multiply(attrs.color);
                         if let Some(texture) = material.texture {
@@ -437,7 +492,6 @@ impl Renderer3D {
                             }
                             color = color.multiply(texel);
                         }
-                        let light_dir = material.light.direction.normalized() * -1.0;
                         let diffuse =
                             attrs.normal.dot(light_dir).max(0.0) * material.light.intensity;
                         let mut lit = color
@@ -457,14 +511,16 @@ impl Renderer3D {
                                 material.emissive.shade(material.emissive_intensity),
                             );
                         }
-                        let final_color = if let Some(fog) = material.fog {
-                            let amount = ((attrs.view_depth - fog.start)
-                                / (fog.end - fog.start).max(0.001))
-                            .clamp(0.0, 1.0);
+                        let final_color = if let Some((fog, inv_fog_range)) = fog {
+                            let amount =
+                                ((attrs.view_depth - fog.start) * inv_fog_range).clamp(0.0, 1.0);
                             lit.mix(fog.color, amount)
                         } else {
                             lit
                         };
+                        if !opaque_depth {
+                            self.depth.write(x, y, depth);
+                        }
                         frame.set(x, y, final_color);
                         self.stats.pixels_drawn += 1;
                     }
@@ -733,6 +789,50 @@ mod tests {
             &material,
         );
 
+        assert!(
+            frame
+                .pixels()
+                .iter()
+                .any(|pixel| *pixel != Color::BLACK.argb())
+        );
+    }
+
+    #[test]
+    fn alpha_cutoff_pixels_do_not_write_depth() {
+        let mut frame = Frame::new(64, 48);
+        frame.clear(Color::BLACK);
+        let transparent = TextureAsset::solid(2, 2, Color::BLACK);
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let aspect = frame.width() as f32 / frame.height() as f32;
+        let vp = camera.view_projection(aspect);
+        let cutout = Material {
+            texture: Some(&transparent),
+            texture_filter: TextureFilter::Nearest,
+            alpha_cutoff: 0.1,
+            ..Material::default()
+        };
+
+        renderer.begin(&frame);
+        renderer.draw_mesh_material(
+            &mut frame,
+            &Mesh::upright_quad(3.0, 3.0, Color::WHITE),
+            Mat4::translation(Vec3::new(0.0, -1.5, 1.2)),
+            vp,
+            &cutout,
+        );
+        renderer.draw_mesh_material(
+            &mut frame,
+            &Mesh::cube(1.0, Color::rgb(180, 60, 40)),
+            Mat4::IDENTITY,
+            vp,
+            &Material::default(),
+        );
+
+        assert!(renderer.stats().pixels_drawn > 0);
         assert!(
             frame
                 .pixels()

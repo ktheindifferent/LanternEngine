@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::read_to_string;
 use std::path::{Path, PathBuf};
 
-use crate::{Color, Fog, Frame, Mesh, Vec2, Vec3, Vertex};
+use crate::{Aabb, Color, Fog, Frame, Mesh, Vec2, Vec3, Vertex};
 
 #[derive(Clone, Copy, Debug)]
 pub struct SceneAtmosphere {
@@ -99,6 +99,7 @@ impl VisualManifest {
 pub struct VisualAsset {
     pub id: String,
     pub mesh: Mesh,
+    pub bounds: Aabb,
     pub texture: Option<String>,
     pub albedo: Color,
     pub scale: Vec3,
@@ -109,9 +110,12 @@ impl VisualAsset {
         entry: &VisualMaterialEntry,
         base_dir: impl AsRef<Path>,
     ) -> Result<Self, String> {
+        let mesh = load_visual_mesh(&entry.mesh, entry.albedo, base_dir)?;
+        let bounds = mesh.bounds();
         Ok(Self {
             id: entry.id.clone(),
-            mesh: load_visual_mesh(&entry.mesh, entry.albedo, base_dir)?,
+            mesh,
+            bounds,
             texture: entry.texture.clone(),
             albedo: entry.albedo,
             scale: entry.scale,
@@ -122,6 +126,7 @@ impl VisualAsset {
 #[derive(Clone, Debug, Default)]
 pub struct VisualAssetCatalog {
     assets: Vec<VisualAsset>,
+    index_by_id: HashMap<String, usize>,
 }
 
 impl VisualAssetCatalog {
@@ -137,10 +142,16 @@ impl VisualAssetCatalog {
     ) -> Result<Self, String> {
         let base_dir = base_dir.as_ref();
         let mut assets = Vec::with_capacity(manifest.entries().len());
+        let mut index_by_id = HashMap::with_capacity(manifest.entries().len());
         for entry in manifest.entries() {
-            assets.push(VisualAsset::from_entry(entry, base_dir)?);
+            let asset = VisualAsset::from_entry(entry, base_dir)?;
+            index_by_id.insert(asset.id.clone(), assets.len());
+            assets.push(asset);
         }
-        Ok(Self { assets })
+        Ok(Self {
+            assets,
+            index_by_id,
+        })
     }
 
     pub fn assets(&self) -> &[VisualAsset] {
@@ -148,7 +159,9 @@ impl VisualAssetCatalog {
     }
 
     pub fn find(&self, id: &str) -> Option<&VisualAsset> {
-        self.assets.iter().find(|asset| asset.id == id)
+        self.index_by_id
+            .get(id)
+            .and_then(|&index| self.assets.get(index))
     }
 }
 
@@ -199,6 +212,7 @@ impl Default for VisualMaterialDef {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VisualMaterialCatalog {
     materials: Vec<VisualMaterialDef>,
+    index_by_id: HashMap<String, usize>,
 }
 
 impl VisualMaterialCatalog {
@@ -209,6 +223,7 @@ impl VisualMaterialCatalog {
 
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut materials = Vec::new();
+        let mut index_by_id = HashMap::new();
         for (line_number, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -221,7 +236,7 @@ impl VisualMaterialCatalog {
                     line_number + 1
                 ));
             }
-            materials.push(VisualMaterialDef {
+            let material = VisualMaterialDef {
                 id: parts[0].to_string(),
                 texture: (parts[1] != "-").then(|| parts[1].to_string()),
                 albedo: Color::rgb(
@@ -237,9 +252,14 @@ impl VisualMaterialCatalog {
                 ),
                 emissive_intensity: parse_f32(parts[9], line_number)?,
                 alpha_cutoff: parse_f32(parts[10], line_number)?,
-            });
+            };
+            index_by_id.insert(material.id.clone(), materials.len());
+            materials.push(material);
         }
-        Ok(Self { materials })
+        Ok(Self {
+            materials,
+            index_by_id,
+        })
     }
 
     pub fn materials(&self) -> &[VisualMaterialDef] {
@@ -247,7 +267,9 @@ impl VisualMaterialCatalog {
     }
 
     pub fn find(&self, id: &str) -> Option<&VisualMaterialDef> {
-        self.materials.iter().find(|material| material.id == id)
+        self.index_by_id
+            .get(id)
+            .and_then(|&index| self.materials.get(index))
     }
 }
 
@@ -391,6 +413,7 @@ fn load_visual_mesh(mesh: &str, color: Color, base_dir: impl AsRef<Path>) -> Res
             Ok(Mesh::tapered_cylinder(8, 0.5, 0.32, 1.0, color))
         }
         "upright_quad" | "billboard" => Ok(Mesh::upright_quad(1.0, 1.0, color)),
+        "crossed_quad" | "crossed_billboard" => Ok(Mesh::crossed_upright_quads(1.0, 1.0, color)),
         path => {
             let path = resolve_mesh_path(path, base_dir);
             Mesh::load_obj(
@@ -476,6 +499,17 @@ mod tests {
 
         assert!(crown.mesh.bounds().max.y > 0.9);
         assert_eq!(crown.scale.x, 1.2);
+    }
+
+    #[test]
+    fn visual_catalog_resolves_crossed_quad_primitives() {
+        let manifest =
+            VisualManifest::parse("grass crossed_quad cedar_bark 44 83 39 0.34 0.34 1\n").unwrap();
+        let catalog = VisualAssetCatalog::from_manifest(&manifest, "").unwrap();
+        let grass = catalog.find("grass").unwrap();
+
+        assert_eq!(grass.mesh.vertices().len(), 8);
+        assert_eq!(grass.mesh.indices().len(), 12);
     }
 
     #[test]

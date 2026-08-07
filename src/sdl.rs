@@ -17,6 +17,7 @@ const SDL_KEYUP: u32 = 0x301;
 const SDL_MOUSEMOTION: u32 = 0x400;
 const SDL_MOUSEBUTTONDOWN: u32 = 0x401;
 const SDL_MOUSEBUTTONUP: u32 = 0x402;
+const SDL_MOUSEWHEEL: u32 = 0x403;
 
 #[repr(C)]
 struct SDL_Window {
@@ -73,6 +74,7 @@ unsafe extern "C" {
         w: c_int,
         h: c_int,
     ) -> *mut SDL_Texture;
+    fn SDL_RenderSetLogicalSize(renderer: *mut SDL_Renderer, w: c_int, h: c_int) -> c_int;
     fn SDL_DestroyTexture(texture: *mut SDL_Texture);
     fn SDL_DestroyRenderer(renderer: *mut SDL_Renderer);
     fn SDL_DestroyWindow(window: *mut SDL_Window);
@@ -152,6 +154,9 @@ impl SdlApp {
 
             let renderer = SDL_CreateRenderer(window, -1, 0);
             if renderer.is_null() {
+                return Err(last_error());
+            }
+            if SDL_RenderSetLogicalSize(renderer, width, height) != 0 {
                 return Err(last_error());
             }
 
@@ -274,6 +279,10 @@ impl SdlApp {
                         input.mouse_x = i32_at(&event, 20);
                         input.mouse_y = i32_at(&event, 24);
                         input.set_mouse_button(button, kind == SDL_MOUSEBUTTONDOWN);
+                    }
+                    SDL_MOUSEWHEEL => {
+                        input.mouse_wheel_x += i32_at(&event, 16);
+                        input.mouse_wheel_y += i32_at(&event, 20);
                     }
                     _ => {}
                 }

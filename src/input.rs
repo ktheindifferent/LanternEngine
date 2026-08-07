@@ -55,6 +55,8 @@ pub struct Input {
     pub(crate) mouse_pressed: [bool; MOUSE_BUTTON_COUNT],
     pub mouse_dx: i32,
     pub mouse_dy: i32,
+    pub mouse_wheel_x: i32,
+    pub mouse_wheel_y: i32,
     pub mouse_x: i32,
     pub mouse_y: i32,
     pub quit: bool,
@@ -69,6 +71,8 @@ impl Default for Input {
             mouse_pressed: [false; MOUSE_BUTTON_COUNT],
             mouse_dx: 0,
             mouse_dy: 0,
+            mouse_wheel_x: 0,
+            mouse_wheel_y: 0,
             mouse_x: 0,
             mouse_y: 0,
             quit: false,
@@ -83,6 +87,10 @@ impl Input {
 
     pub fn pressed(&self, key: Key) -> bool {
         self.pressed[key as usize]
+    }
+
+    pub fn set_key_down(&mut self, key: Key, down: bool) {
+        self.keys[key as usize] = down;
     }
 
     pub fn mouse_down(&self, button: MouseButton) -> bool {
@@ -106,6 +114,8 @@ impl Input {
         self.mouse_pressed = [false; MOUSE_BUTTON_COUNT];
         self.mouse_dx = 0;
         self.mouse_dy = 0;
+        self.mouse_wheel_x = 0;
+        self.mouse_wheel_y = 0;
     }
 }
 
