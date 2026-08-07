@@ -9,3 +9,8 @@ pub use crate::{
     VisualManifest, VisualMaterialCatalog, VisualMaterialDef, VisualMaterialEntry,
     build_terrain_patch, resolve_aabb_move, validate_visual_catalogs,
 };
+
+pub use crate::text::{
+    draw_text, draw_text_scaled, draw_text_styled, draw_text_wrapped, measure_text, measure_text_styled,
+    TextMetrics, TextStyle,
+};

@@ -133,6 +133,9 @@ pub struct Input {
     pub(crate) pressed: [bool; KEY_COUNT],
     pub(crate) mouse_buttons: [bool; MOUSE_BUTTON_COUNT],
     pub(crate) mouse_pressed: [bool; MOUSE_BUTTON_COUNT],
+    pub(crate) mouse_released: [bool; MOUSE_BUTTON_COUNT],
+    mouse_pressed_pos: [Option<(i32, i32)>; MOUSE_BUTTON_COUNT],
+    mouse_released_pos: [Option<(i32, i32)>; MOUSE_BUTTON_COUNT],
     pub mouse_dx: i32,
     pub mouse_dy: i32,
     pub mouse_wheel_x: i32,
@@ -149,6 +152,9 @@ impl Default for Input {
             pressed: [false; KEY_COUNT],
             mouse_buttons: [false; MOUSE_BUTTON_COUNT],
             mouse_pressed: [false; MOUSE_BUTTON_COUNT],
+            mouse_released: [false; MOUSE_BUTTON_COUNT],
+            mouse_pressed_pos: [None; MOUSE_BUTTON_COUNT],
+            mouse_released_pos: [None; MOUSE_BUTTON_COUNT],
             mouse_dx: 0,
             mouse_dy: 0,
             mouse_wheel_x: 0,
@@ -181,10 +187,37 @@ impl Input {
         self.mouse_pressed[button as usize]
     }
 
-    pub(crate) fn set_mouse_button(&mut self, button: u8, down: bool) {
+    pub fn mouse_released(&self, button: MouseButton) -> bool {
+        self.mouse_released[button as usize]
+    }
+
+    pub fn mouse_pressed_position(&self, button: MouseButton) -> Option<(i32, i32)> {
+        if self.mouse_pressed(button) {
+            self.mouse_pressed_pos[button as usize]
+        } else {
+            None
+        }
+    }
+
+    pub fn mouse_released_position(&self, button: MouseButton) -> Option<(i32, i32)> {
+        if self.mouse_released(button) {
+            self.mouse_released_pos[button as usize]
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn set_mouse_button(&mut self, button: u8, down: bool, x: i32, y: i32) {
         let index = button as usize;
         if index < MOUSE_BUTTON_COUNT {
             self.mouse_pressed[index] |= down && !self.mouse_buttons[index];
+            self.mouse_released[index] |= !down && self.mouse_buttons[index];
+            if down && !self.mouse_buttons[index] {
+                self.mouse_pressed_pos[index] = Some((x, y));
+            }
+            if !down && self.mouse_buttons[index] {
+                self.mouse_released_pos[index] = Some((x, y));
+            }
             self.mouse_buttons[index] = down;
         }
     }
@@ -192,6 +225,9 @@ impl Input {
     pub(crate) fn begin_frame(&mut self) {
         self.pressed = [false; KEY_COUNT];
         self.mouse_pressed = [false; MOUSE_BUTTON_COUNT];
+        self.mouse_released = [false; MOUSE_BUTTON_COUNT];
+        self.mouse_pressed_pos = [None; MOUSE_BUTTON_COUNT];
+        self.mouse_released_pos = [None; MOUSE_BUTTON_COUNT];
         self.mouse_dx = 0;
         self.mouse_dy = 0;
         self.mouse_wheel_x = 0;

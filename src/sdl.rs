@@ -80,6 +80,8 @@ unsafe extern "C" {
     fn SDL_DestroyWindow(window: *mut SDL_Window);
     fn SDL_SetWindowFullscreen(window: *mut SDL_Window, flags: u32) -> c_int;
     fn SDL_PollEvent(event: *mut SDL_Event) -> c_int;
+    fn SDL_GetPerformanceCounter() -> u64;
+    fn SDL_GetPerformanceFrequency() -> u64;
     fn SDL_SetRelativeMouseMode(enabled: c_int) -> c_int;
     fn SDL_UpdateTexture(
         texture: *mut SDL_Texture,
@@ -220,6 +222,19 @@ impl SdlApp {
         self.fullscreen
     }
 
+    pub fn now_ticks(&self) -> u64 {
+        unsafe { SDL_GetPerformanceCounter() }
+    }
+
+    pub fn performance_frequency(&self) -> f64 {
+        let freq = unsafe { SDL_GetPerformanceFrequency() };
+        if freq == 0 {
+            0.0
+        } else {
+            freq as f64
+        }
+    }
+
     pub fn set_fullscreen(&mut self, fullscreen: bool) -> Result<(), String> {
         unsafe {
             let flags = if fullscreen {
@@ -275,10 +290,12 @@ impl SdlApp {
                         input.mouse_dy += i32_at(&event, 32);
                     }
                     SDL_MOUSEBUTTONDOWN | SDL_MOUSEBUTTONUP => {
+                        let x = i32_at(&event, 20);
+                        let y = i32_at(&event, 24);
+                        input.mouse_x = x;
+                        input.mouse_y = y;
                         let button = event.data[16];
-                        input.mouse_x = i32_at(&event, 20);
-                        input.mouse_y = i32_at(&event, 24);
-                        input.set_mouse_button(button, kind == SDL_MOUSEBUTTONDOWN);
+                        input.set_mouse_button(button, kind == SDL_MOUSEBUTTONDOWN, x, y);
                     }
                     SDL_MOUSEWHEEL => {
                         input.mouse_wheel_x += i32_at(&event, 16);

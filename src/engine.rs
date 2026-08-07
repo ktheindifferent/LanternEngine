@@ -93,16 +93,54 @@ pub struct Engine {
 }
 
 struct RunClock {
+    #[cfg(not(target_os = "emscripten"))]
+    last_ticks: u64,
+    #[cfg(not(target_os = "emscripten"))]
+    perf_freq: f64,
+    #[cfg(target_os = "emscripten")]
     last: Instant,
     capture_path: Option<String>,
 }
 
 impl RunClock {
+    #[cfg(not(target_os = "emscripten"))]
+    fn new() -> Self {
+        Self {
+            last_ticks: 0,
+            perf_freq: 0.0,
+            capture_path: std::env::var("MR_WANE_CAPTURE_FRAME").ok(),
+        }
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    fn tick(&mut self, sdl: &sdl::SdlApp) -> f32 {
+        if self.last_ticks == 0 {
+            self.last_ticks = sdl.now_ticks();
+            self.perf_freq = sdl.performance_frequency();
+            return 0.0;
+        }
+
+        let now = sdl.now_ticks();
+        let freq = self.perf_freq.max(1.0);
+        let dt = (now.saturating_sub(self.last_ticks)) as f64 / freq;
+        self.last_ticks = now;
+        dt.min(0.05) as f32
+    }
+
+    #[cfg(target_os = "emscripten")]
     fn new() -> Self {
         Self {
             last: Instant::now(),
             capture_path: std::env::var("MR_WANE_CAPTURE_FRAME").ok(),
         }
+    }
+
+    #[cfg(target_os = "emscripten")]
+    fn tick(&mut self) -> f32 {
+        let frame_start = Instant::now();
+        let dt = (frame_start - self.last).as_secs_f32().min(0.05);
+        self.last = frame_start;
+        dt
     }
 }
 
@@ -198,9 +236,12 @@ impl Engine {
         self.input.begin_frame();
         self.sdl.poll(&mut self.input);
 
-        let frame_start = Instant::now();
-        let dt = (frame_start - clock.last).as_secs_f32().min(0.05);
-        clock.last = frame_start;
+        #[cfg(not(target_os = "emscripten"))]
+        let frame_start = self.sdl.now_ticks();
+        #[cfg(not(target_os = "emscripten"))]
+        let dt = clock.tick(&self.sdl);
+        #[cfg(target_os = "emscripten")]
+        let dt = clock.tick();
 
         let mut control = EngineControl::new(Diagnostics {
             frame_seconds: dt,
@@ -259,12 +300,17 @@ impl Engine {
 
         #[cfg(not(target_os = "emscripten"))]
         {
-            if let Some(target_frame) = self.target_frame {
-                let elapsed = frame_start.elapsed();
-                if elapsed < target_frame {
-                    std::thread::sleep(target_frame - elapsed);
-                }
+        if let Some(target_frame) = self.target_frame {
+            let elapsed_ticks = self.sdl.now_ticks().saturating_sub(frame_start);
+            let perf_freq = self.sdl.performance_frequency().max(1.0);
+            let _target_ticks = (target_frame.as_secs_f64() * perf_freq)
+                .round()
+                .max(0.0) as u64;
+            let elapsed = Duration::from_secs_f64(elapsed_ticks as f64 / perf_freq);
+            if elapsed < target_frame {
+                std::thread::sleep(target_frame - elapsed);
             }
+        }
         }
 
         Ok(())

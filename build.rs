@@ -11,6 +11,20 @@ fn main() {
         return;
     }
 
+    if let Ok(output) = Command::new("sdl3-config").arg("--libs").output() {
+        if output.status.success() {
+            let libs = String::from_utf8_lossy(&output.stdout);
+            for part in libs.split_whitespace() {
+                if let Some(path) = part.strip_prefix("-L") {
+                    println!("cargo:rustc-link-search=native={path}");
+                } else if let Some(lib) = part.strip_prefix("-l") {
+                    println!("cargo:rustc-link-lib={lib}");
+                }
+            }
+            return;
+        }
+    }
+
     if let Ok(output) = Command::new("sdl2-config").arg("--libs").output() {
         if output.status.success() {
             let libs = String::from_utf8_lossy(&output.stdout);
@@ -25,5 +39,5 @@ fn main() {
         }
     }
 
-    println!("cargo:rustc-link-lib=SDL2");
+    println!("cargo:rustc-link-lib=SDL3");
 }
