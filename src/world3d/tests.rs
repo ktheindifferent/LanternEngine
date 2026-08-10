@@ -1,0 +1,618 @@
+use super::{
+    BobAnimation, FlickerAnimation, ScatterArea, ScatterConfig, SpinAnimation, World3D,
+    WorldBuilder, WorldCollider, WorldCommand, WorldControllerConfig, WorldEntity, WorldEventKind,
+    WorldInteractable, WorldRayHitKind, WorldRuntime, WorldTrigger, bob_transform,
+    build_world_selection_marker, camera_center_ray, collider_for_entity, draw_world_debug_overlay,
+    flicker_light, raycast_world, raycast_world_colliders, scatter_world_entities,
+    selection_marker_transform, spin_transform, update_first_person_in_world,
+};
+use crate::{
+    Aabb, AssetRegistry, Camera3D, Color, FirstPersonController, Frame, Input, Key, PointLight,
+    Ray3, TextureAsset, Transform3D, Vec3, VisualAssetCatalog, VisualManifest,
+    VisualMaterialCatalog, VisualRenderConfig, WorldDebugOverlayConfig,
+};
+
+#[test]
+fn world_manifest_parses_records() {
+    let world = World3D::parse(
+        "\
+entity crate crate_visual 0 1 2 0 0.5 0 1 2 1
+spawn player 0 1.65 5 0.25
+light warm 0 3 2 255 190 120 1.4 6
+collider wall -4 0 -6 4 3 -5.5
+interactable switch_use switch 3 toggle_visible crate
+trigger entry -1 0 -1 1 2 1 once set_light_intensity warm 2
+",
+    )
+    .unwrap();
+
+    assert_eq!(world.entities().len(), 1);
+    assert_eq!(world.spawns().len(), 1);
+    assert_eq!(world.lights().len(), 1);
+    assert_eq!(world.colliders().len(), 1);
+    assert_eq!(world.interactables().len(), 1);
+    assert_eq!(world.triggers().len(), 1);
+    assert_eq!(world.spawn("player").unwrap().position.y, 1.65);
+}
+
+#[test]
+fn world_manifest_merges_interaction_commands() {
+    let world = World3D::parse(
+        "\
+entity switch crate 0 0 0 0 0 0 1 1 1
+entity crate crate 0 0 0 0 0 0 1 1 1
+spawn home 1 2 3 0.5
+light warm 0 3 2 255 190 120 1.4 6
+interactable switch_use switch 3 toggle_visible crate
+interactable switch_use switch 3 move_to_spawn crate home
+trigger entry -1 0 -1 1 2 1 once emit_signal entered
+trigger entry -1 0 -1 1 2 1 once play_sound wake
+",
+    )
+    .unwrap();
+
+    assert_eq!(world.interactable("switch_use").unwrap().commands.len(), 2);
+    assert_eq!(world.trigger("entry").unwrap().commands.len(), 2);
+    assert!(matches!(
+        world.interactable("switch_use").unwrap().commands[1],
+        WorldCommand::MoveEntityToSpawn { .. }
+    ));
+}
+
+#[test]
+fn world_records_replace_matching_ids() {
+    let mut world = World3D::parse("entity crate crate 0 0 0 0 0 0 1 1 1\n").unwrap();
+    world.add_entity(WorldEntity {
+        id: "crate".to_string(),
+        visual: "crate".to_string(),
+        transform: Transform3D::from_position(Vec3::new(2.0, 0.0, 0.0)),
+    });
+
+    assert_eq!(world.entities().len(), 1);
+    assert_eq!(world.entity("crate").unwrap().transform.position.x, 2.0);
+}
+
+#[test]
+fn world_builder_creates_records() {
+    let world = WorldBuilder::new()
+        .entity(
+            "crate",
+            "crate_visual",
+            Transform3D::from_position(Vec3::new(1.0, 2.0, 3.0)),
+        )
+        .spawn("player", Vec3::new(0.0, 1.65, 4.0), 0.25)
+        .light(
+            "lamp",
+            PointLight {
+                position: Vec3::new(2.0, 3.0, 4.0),
+                color: Color::WHITE,
+                intensity: 2.0,
+                radius: 8.0,
+            },
+        )
+        .collider(
+            "floor",
+            Aabb::new(Vec3::new(-2.0, -0.1, -2.0), Vec3::new(2.0, 0.0, 2.0)),
+        )
+        .build();
+
+    assert_eq!(world.entities().len(), 1);
+    assert_eq!(world.spawns().len(), 1);
+    assert_eq!(world.lights().len(), 1);
+    assert_eq!(world.colliders().len(), 1);
+    assert_eq!(World3D::builder().build().entities().len(), 0);
+}
+
+#[test]
+fn world_builder_creates_interactions() {
+    let world = WorldBuilder::new()
+        .entity("switch", "crate", Transform3D::default())
+        .entity("crate", "crate", Transform3D::default())
+        .interactable(WorldInteractable::new(
+            "switch_use",
+            "switch",
+            [WorldCommand::ToggleEntityVisible {
+                id: "crate".to_string(),
+            }],
+        ))
+        .trigger(WorldTrigger {
+            once: true,
+            ..WorldTrigger::new(
+                "entry",
+                Aabb::new(Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 2.0, 1.0)),
+                [WorldCommand::SetEntityEnabled {
+                    id: "crate".to_string(),
+                    enabled: false,
+                }],
+            )
+        })
+        .build();
+
+    assert_eq!(world.interactables().len(), 1);
+    assert_eq!(world.triggers().len(), 1);
+    assert_eq!(
+        world.interactable_for_target("switch").unwrap().id,
+        "switch_use"
+    );
+}
+
+#[test]
+fn world_builds_scene_from_visual_catalogs() {
+    let visuals = VisualAssetCatalog::from_manifest(
+        &VisualManifest::parse("crate cube crate_tex 255 255 255 1 1 1\n").unwrap(),
+        "",
+    )
+    .unwrap();
+    let materials =
+        VisualMaterialCatalog::parse("crate crate_tex 255 255 255 0.24 0 0 0 0 0\n").unwrap();
+    let mut textures = AssetRegistry::default();
+    textures.insert_texture("crate_tex", TextureAsset::solid(2, 2, Color::WHITE));
+    let world = World3D::parse("entity box crate 0 1 0 0 0 0 1 1 1\n").unwrap();
+
+    let scene = world
+        .build_scene(
+            &visuals,
+            &materials,
+            &textures,
+            VisualRenderConfig::default(),
+        )
+        .unwrap();
+
+    assert_eq!(scene.instances().len(), 1);
+}
+
+#[test]
+fn runtime_filters_and_updates_entities() {
+    let visuals = VisualAssetCatalog::from_manifest(
+        &VisualManifest::parse("crate cube crate_tex 255 255 255 1 1 1\n").unwrap(),
+        "",
+    )
+    .unwrap();
+    let materials =
+        VisualMaterialCatalog::parse("crate crate_tex 255 255 255 0.24 0 0 0 0 0\n").unwrap();
+    let mut textures = AssetRegistry::default();
+    textures.insert_texture("crate_tex", TextureAsset::solid(2, 2, Color::WHITE));
+    let world = WorldBuilder::new()
+        .entity("near", "crate", Transform3D::from_position(Vec3::ZERO))
+        .entity(
+            "far",
+            "crate",
+            Transform3D::from_position(Vec3::new(10.0, 0.0, 0.0)),
+        )
+        .build();
+    let mut runtime = WorldRuntime::new(world);
+
+    runtime
+        .update_entity_transform("far", Transform3D::from_position(Vec3::new(2.0, 0.0, 0.0)))
+        .unwrap();
+    assert_eq!(runtime.nearby_entities(Vec3::ZERO, 3.0).len(), 2);
+
+    assert!(runtime.set_entity_visible("near", false));
+    assert!(!runtime.entity_active("near"));
+    let scene = runtime
+        .build_scene(
+            &visuals,
+            &materials,
+            &textures,
+            VisualRenderConfig::default(),
+        )
+        .unwrap();
+    assert_eq!(scene.instances().len(), 1);
+
+    assert!(runtime.set_entity_enabled("far", false));
+    assert_eq!(runtime.active_entities().count(), 0);
+    assert!(!runtime.set_entity_enabled("missing", false));
+}
+
+#[test]
+fn runtime_applies_interactions_and_triggers() {
+    let world = WorldBuilder::new()
+        .entity("switch", "crate", Transform3D::default())
+        .entity("crate", "crate", Transform3D::default())
+        .spawn("home", Vec3::new(3.0, 0.0, 0.0), 0.25)
+        .light(
+            "warm",
+            PointLight {
+                position: Vec3::ZERO,
+                color: Color::WHITE,
+                intensity: 1.0,
+                radius: 4.0,
+            },
+        )
+        .interactable(WorldInteractable::new(
+            "switch_use",
+            "switch",
+            [
+                WorldCommand::ToggleEntityVisible {
+                    id: "crate".to_string(),
+                },
+                WorldCommand::TranslateEntity {
+                    id: "switch".to_string(),
+                    delta: Vec3::new(1.0, 0.0, 0.0),
+                },
+                WorldCommand::MoveEntityToSpawn {
+                    id: "crate".to_string(),
+                    spawn: "home".to_string(),
+                },
+                WorldCommand::SetLightIntensity {
+                    id: "warm".to_string(),
+                    intensity: 2.0,
+                },
+                WorldCommand::EmitSignal {
+                    signal: "used".to_string(),
+                },
+            ],
+        ))
+        .trigger(WorldTrigger {
+            once: true,
+            ..WorldTrigger::new(
+                "entry",
+                Aabb::new(Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 2.0, 1.0)),
+                [WorldCommand::SetEntityEnabled {
+                    id: "crate".to_string(),
+                    enabled: false,
+                }],
+            )
+        })
+        .build();
+    let mut runtime = WorldRuntime::new(world);
+
+    let events = runtime
+        .interact_with_target("switch", Vec3::new(0.0, 0.0, 0.5))
+        .unwrap();
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0].kind, WorldEventKind::InteractionFired);
+    assert!(!runtime.entity_visible("crate"));
+    assert_eq!(
+        runtime.entity("switch").unwrap().transform.position,
+        Vec3::new(1.0, 0.0, 0.0)
+    );
+    assert_eq!(
+        runtime.entity("crate").unwrap().transform.position,
+        Vec3::new(3.0, 0.0, 0.0)
+    );
+    assert_eq!(runtime.world().light("warm").unwrap().light.intensity, 2.0);
+
+    let events = runtime.triggers_at(Vec3::ZERO).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, WorldEventKind::TriggerFired);
+    assert!(!runtime.entity_enabled("crate"));
+    assert!(runtime.triggers_at(Vec3::ZERO).unwrap().is_empty());
+}
+
+#[test]
+fn runtime_entity_colliders_follow_active_entities() {
+    let visuals = VisualAssetCatalog::from_manifest(
+        &VisualManifest::parse("crate cube - 255 255 255 1 1 1\n").unwrap(),
+        "",
+    )
+    .unwrap();
+    let world = WorldBuilder::new()
+        .entity("crate", "crate", Transform3D::from_position(Vec3::ZERO))
+        .build();
+    let mut runtime = WorldRuntime::new(world);
+
+    runtime.sync_entity_colliders(&visuals).unwrap();
+    let bounds = Aabb::from_center_size(Vec3::ZERO, Vec3::new(0.5, 0.5, 0.5));
+    assert!(runtime.collides(bounds));
+    assert!(runtime.entity_collider_bounds("crate").is_some());
+
+    runtime.set_entity_visible("crate", false);
+    assert!(!runtime.collides(bounds));
+}
+
+#[test]
+fn world_reports_missing_visuals() {
+    let visuals = VisualAssetCatalog::default();
+    let world = World3D::parse("entity box missing 0 0 0 0 0 0 1 1 1\n").unwrap();
+
+    let diagnostics = world.validate(&visuals);
+
+    assert!(!diagnostics.is_ok());
+    assert!(diagnostics.errors[0].contains("missing visual"));
+}
+
+#[test]
+fn world_reports_bad_interaction_references() {
+    let visuals = VisualAssetCatalog::default();
+    let world = World3D::parse(
+        "\
+interactable use_missing missing 3 toggle_visible also_missing
+trigger entry -1 0 -1 1 1 1 once set_light_intensity missing_light 1
+",
+    )
+    .unwrap();
+
+    let diagnostics = world.validate(&visuals);
+
+    assert!(!diagnostics.is_ok());
+    assert!(
+        diagnostics
+            .errors
+            .iter()
+            .any(|error| error.contains("targets missing entity"))
+    );
+    assert!(
+        diagnostics
+            .errors
+            .iter()
+            .any(|error| error.contains("missing light"))
+    );
+}
+
+#[test]
+fn world_ground_height_uses_topmost_collider() {
+    let world = World3D::parse(
+        "\
+collider floor -5 -1 -5 5 0 5
+collider platform -1 0 -1 1 2 1
+",
+    )
+    .unwrap();
+
+    assert_eq!(world.ground_height_at(0.0, 0.0, -10.0), 2.0);
+    assert_eq!(world.ground_height_at(4.0, 4.0, -10.0), 0.0);
+}
+
+#[test]
+fn world_controller_uses_floor_and_wall_colliders() {
+    let mut world = World3D::default();
+    world.add_collider(WorldCollider {
+        id: "floor".to_string(),
+        bounds: Aabb::new(Vec3::new(-4.0, -0.2, -4.0), Vec3::new(4.0, 0.0, 4.0)),
+    });
+    world.add_collider(WorldCollider {
+        id: "wall".to_string(),
+        bounds: Aabb::new(Vec3::new(-1.0, 0.0, -0.8), Vec3::new(1.0, 2.0, -0.2)),
+    });
+    let mut input = Input::default();
+    input.set_key_down(Key::W, true);
+    let mut camera = Camera3D {
+        pos: Vec3::new(0.0, 1.65, 0.0),
+        ..Camera3D::default()
+    };
+    let mut controller = FirstPersonController::default();
+
+    update_first_person_in_world(
+        &mut controller,
+        &input,
+        &mut camera,
+        &world,
+        0.1,
+        WorldControllerConfig::default(),
+    );
+
+    assert_eq!(camera.pos.z, 0.0);
+    assert_eq!(camera.pos.y, controller.eye_height);
+}
+
+#[test]
+fn raycast_picks_nearest_world_target() {
+    let visuals = VisualAssetCatalog::from_manifest(
+        &VisualManifest::parse("crate cube - 255 255 255 1 1 1\n").unwrap(),
+        "",
+    )
+    .unwrap();
+    let mut world = WorldBuilder::new()
+        .entity(
+            "crate",
+            "crate",
+            Transform3D::from_position(Vec3::new(0.0, 0.0, -3.0)),
+        )
+        .collider(
+            "wall",
+            Aabb::new(Vec3::new(-1.0, -1.0, -6.0), Vec3::new(1.0, 1.0, -5.0)),
+        )
+        .build();
+    let ray = Ray3::new(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0));
+
+    let hit = raycast_world(&world, &visuals, ray, 10.0).unwrap().unwrap();
+    assert_eq!(hit.kind, WorldRayHitKind::Entity);
+    assert_eq!(hit.id, "crate");
+    assert!((hit.distance - 2.5).abs() < 0.01);
+
+    world.add_collider(WorldCollider {
+        id: "near_wall".to_string(),
+        bounds: Aabb::new(Vec3::new(-1.0, -1.0, -2.0), Vec3::new(1.0, 1.0, -1.0)),
+    });
+    let hit = raycast_world_colliders(&world, ray, 10.0).unwrap();
+    assert_eq!(hit.kind, WorldRayHitKind::Collider);
+    assert_eq!(hit.id, "near_wall");
+    assert!((hit.point.z + 1.0).abs() < 0.01);
+}
+
+#[test]
+fn selection_marker_uses_hit_point() {
+    let visuals = VisualAssetCatalog::from_manifest(
+        &VisualManifest::parse("marker cube marker_tex 255 255 255 1 1 1\n").unwrap(),
+        "",
+    )
+    .unwrap();
+    let materials =
+        VisualMaterialCatalog::parse("marker marker_tex 255 245 120 0.4 255 220 80 0.5 0\n")
+            .unwrap();
+    let mut textures = AssetRegistry::default();
+    textures.insert_texture("marker_tex", TextureAsset::solid(2, 2, Color::WHITE));
+    let hit = super::WorldRayHit {
+        id: "crate".to_string(),
+        kind: WorldRayHitKind::Entity,
+        distance: 2.0,
+        point: Vec3::new(1.0, 2.0, 3.0),
+        bounds: Aabb::from_center_size(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)),
+    };
+
+    let transform = selection_marker_transform(&hit, 0.25);
+    let marker = build_world_selection_marker(
+        &hit,
+        "marker",
+        &visuals,
+        &materials,
+        &textures,
+        VisualRenderConfig::default(),
+        0.25,
+    )
+    .unwrap();
+
+    assert_eq!(transform.position, hit.point);
+    assert_eq!(marker.transform.position, hit.point);
+    assert_eq!(marker.transform.scale, Vec3::new(0.25, 0.25, 0.25));
+}
+
+#[test]
+fn debug_overlay_draws_visible_world_boxes() {
+    let world = WorldBuilder::new()
+        .entity(
+            "crate",
+            "crate",
+            Transform3D::from_position(Vec3::new(0.0, 0.0, -4.0)),
+        )
+        .collider(
+            "wall",
+            Aabb::new(Vec3::new(-1.0, -1.0, -5.0), Vec3::new(1.0, 1.0, -4.0)),
+        )
+        .trigger(WorldTrigger::new(
+            "entry",
+            Aabb::new(Vec3::new(-0.5, -0.5, -3.5), Vec3::new(0.5, 0.5, -3.0)),
+            [WorldCommand::EmitSignal {
+                signal: "entry".to_string(),
+            }],
+        ))
+        .build();
+    let visuals = VisualAssetCatalog::from_manifest(
+        &VisualManifest::parse("crate cube - 255 255 255 1 1 1\n").unwrap(),
+        "",
+    )
+    .unwrap();
+    let mut runtime = WorldRuntime::new(world);
+    runtime.sync_entity_colliders(&visuals).unwrap();
+    let camera = Camera3D::default();
+    let mut frame = Frame::new(80, 60);
+
+    let stats = draw_world_debug_overlay(
+        &mut frame,
+        &runtime,
+        camera.view_projection(80.0 / 60.0),
+        None,
+        WorldDebugOverlayConfig::default(),
+    );
+
+    assert!(stats.boxes >= 3);
+    assert!(stats.lines > 0);
+    assert!(frame.pixels().iter().any(|pixel| *pixel != 0));
+}
+
+#[test]
+fn debug_overlay_skips_boxes_behind_camera() {
+    let world = WorldBuilder::new()
+        .collider(
+            "behind",
+            Aabb::new(Vec3::new(-1.0, -1.0, 4.0), Vec3::new(1.0, 1.0, 5.0)),
+        )
+        .build();
+    let runtime = WorldRuntime::new(world);
+    let camera = Camera3D::default();
+    let mut frame = Frame::new(80, 60);
+
+    let stats = draw_world_debug_overlay(
+        &mut frame,
+        &runtime,
+        camera.view_projection(80.0 / 60.0),
+        None,
+        WorldDebugOverlayConfig::default(),
+    );
+
+    assert_eq!(stats.boxes, 0);
+    assert_eq!(stats.lines, 0);
+}
+
+#[test]
+fn camera_center_ray_uses_camera_forward() {
+    let camera = Camera3D {
+        pos: Vec3::new(1.0, 2.0, 3.0),
+        yaw: std::f32::consts::FRAC_PI_2,
+        ..Camera3D::default()
+    };
+
+    let ray = camera_center_ray(camera);
+
+    assert_eq!(ray.origin, camera.pos);
+    assert!(ray.dir.x > 0.99);
+}
+
+#[test]
+fn scatter_entities_are_deterministic_and_grounded() {
+    let config = ScatterConfig {
+        min_scale: 0.5,
+        max_scale: 1.5,
+        ..ScatterConfig::new(3, ScatterArea::new(-2.0, 2.0, -2.0, 2.0), 42)
+    };
+    let a = scatter_world_entities("tree", "pine", config, |x, z| x + z);
+    let b = scatter_world_entities("tree", "pine", config, |x, z| x + z);
+
+    assert_eq!(a, b);
+    assert_eq!(a.len(), 3);
+    assert!(
+        (a[0].transform.position.y - (a[0].transform.position.x + a[0].transform.position.z)).abs()
+            < 0.001
+    );
+}
+
+#[test]
+fn collider_for_entity_uses_visual_bounds() {
+    let visuals = VisualAssetCatalog::from_manifest(
+        &VisualManifest::parse("crate cube - 255 255 255 2 3 4\n").unwrap(),
+        "",
+    )
+    .unwrap();
+    let entity = WorldEntity {
+        id: "box".to_string(),
+        visual: "crate".to_string(),
+        transform: Transform3D::from_position(Vec3::new(1.0, 2.0, 3.0)),
+    };
+
+    let collider = collider_for_entity(&entity, visuals.find("crate").unwrap());
+
+    assert!(collider.bounds.contains(Vec3::new(0.0, 0.5, 1.0)));
+    assert!(collider.bounds.contains(Vec3::new(2.0, 3.5, 5.0)));
+}
+
+#[test]
+fn animation_helpers_adjust_transforms_and_lights() {
+    let transform = Transform3D::default();
+    let bobbed = bob_transform(
+        transform,
+        0.25,
+        BobAnimation {
+            amplitude: 2.0,
+            frequency: 1.0,
+            phase: 0.0,
+        },
+    );
+    let spun = spin_transform(
+        transform,
+        2.0,
+        SpinAnimation {
+            axis: Vec3::Y,
+            radians_per_second: 0.5,
+        },
+    );
+    let light = flicker_light(
+        PointLight {
+            position: Vec3::ZERO,
+            color: Color::WHITE,
+            intensity: 1.0,
+            radius: 5.0,
+        },
+        0.25,
+        FlickerAnimation {
+            base_intensity: 1.0,
+            amplitude: 0.5,
+            frequency: 1.0,
+            phase: 0.0,
+        },
+    );
+
+    assert!(bobbed.position.y > 1.9);
+    assert_eq!(spun.rotation.y, 1.0);
+    assert!(light.intensity > 1.4);
+}

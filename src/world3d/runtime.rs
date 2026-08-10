@@ -1,0 +1,387 @@
+use std::collections::{HashMap, HashSet};
+
+use super::picking::{nearest_hit, raycast_entities};
+use super::*;
+use crate::{Camera3D, FirstPersonController, Input, Ray3, VisualAssetCatalog};
+
+impl WorldRuntime {
+    pub fn new(world: World3D) -> Self {
+        Self {
+            world,
+            hidden_entities: HashSet::new(),
+            disabled_entities: HashSet::new(),
+            fired_triggers: HashSet::new(),
+            entity_colliders: HashMap::new(),
+        }
+    }
+
+    pub fn world(&self) -> &World3D {
+        &self.world
+    }
+
+    pub fn world_mut(&mut self) -> &mut World3D {
+        &mut self.world
+    }
+
+    pub fn entity(&self, id: &str) -> Option<&WorldEntity> {
+        self.world.entity(id)
+    }
+
+    pub fn entity_mut(&mut self, id: &str) -> Option<&mut WorldEntity> {
+        self.world.entity_mut(id)
+    }
+
+    pub fn update_entity_transform(
+        &mut self,
+        id: &str,
+        transform: Transform3D,
+    ) -> Result<(), String> {
+        let entity = self
+            .world
+            .entity_mut(id)
+            .ok_or_else(|| format!("world entity '{id}' does not exist"))?;
+        entity.transform = transform;
+        Ok(())
+    }
+
+    pub fn set_entity_visible(&mut self, id: &str, visible: bool) -> bool {
+        if self.world.entity(id).is_none() {
+            return false;
+        }
+        if visible {
+            self.hidden_entities.remove(id);
+        } else {
+            self.hidden_entities.insert(id.to_string());
+        }
+        true
+    }
+
+    pub fn entity_visible(&self, id: &str) -> bool {
+        self.world.entity(id).is_some() && !self.hidden_entities.contains(id)
+    }
+
+    pub fn set_entity_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        if self.world.entity(id).is_none() {
+            return false;
+        }
+        if enabled {
+            self.disabled_entities.remove(id);
+        } else {
+            self.disabled_entities.insert(id.to_string());
+        }
+        true
+    }
+
+    pub fn entity_enabled(&self, id: &str) -> bool {
+        self.world.entity(id).is_some() && !self.disabled_entities.contains(id)
+    }
+
+    pub fn entity_active(&self, id: &str) -> bool {
+        self.entity_visible(id) && self.entity_enabled(id)
+    }
+
+    pub fn apply_command(&mut self, command: &WorldCommand) -> Result<WorldEvent, String> {
+        match command {
+            WorldCommand::SetEntityVisible { id, visible } => {
+                if !self.set_entity_visible(id, *visible) {
+                    return Err(format!("world entity '{id}' does not exist"));
+                }
+            }
+            WorldCommand::ToggleEntityVisible { id } => {
+                let visible = self.entity_visible(id);
+                if !self.set_entity_visible(id, !visible) {
+                    return Err(format!("world entity '{id}' does not exist"));
+                }
+            }
+            WorldCommand::SetEntityEnabled { id, enabled } => {
+                if !self.set_entity_enabled(id, *enabled) {
+                    return Err(format!("world entity '{id}' does not exist"));
+                }
+            }
+            WorldCommand::ToggleEntityEnabled { id } => {
+                let enabled = self.entity_enabled(id);
+                if !self.set_entity_enabled(id, !enabled) {
+                    return Err(format!("world entity '{id}' does not exist"));
+                }
+            }
+            WorldCommand::SetEntityTransform { id, transform } => {
+                self.update_entity_transform(id, *transform)?;
+            }
+            WorldCommand::TranslateEntity { id, delta } => {
+                let entity = self
+                    .world
+                    .entity_mut(id)
+                    .ok_or_else(|| format!("world entity '{id}' does not exist"))?;
+                entity.transform.position += *delta;
+            }
+            WorldCommand::MoveEntityToSpawn { id, spawn } => {
+                let spawn_position = self
+                    .world
+                    .spawn(spawn)
+                    .ok_or_else(|| format!("world spawn '{spawn}' does not exist"))?
+                    .position;
+                let entity = self
+                    .world
+                    .entity_mut(id)
+                    .ok_or_else(|| format!("world entity '{id}' does not exist"))?;
+                entity.transform.position = spawn_position;
+            }
+            WorldCommand::SetLightIntensity { id, intensity } => {
+                let light = self
+                    .world
+                    .light_mut(id)
+                    .ok_or_else(|| format!("world light '{id}' does not exist"))?;
+                light.light.intensity = intensity.max(0.0);
+            }
+            WorldCommand::SetSpawn { id, position, yaw } => {
+                let spawn = self
+                    .world
+                    .spawn_mut(id)
+                    .ok_or_else(|| format!("world spawn '{id}' does not exist"))?;
+                spawn.position = *position;
+                spawn.yaw = *yaw;
+            }
+            WorldCommand::EmitSignal { .. } | WorldCommand::PlaySound { .. } => {}
+        }
+
+        Ok(WorldEvent {
+            kind: WorldEventKind::CommandApplied,
+            source: String::new(),
+            command: command.clone(),
+        })
+    }
+
+    pub fn interact(&mut self, interactable_id: &str) -> Result<Vec<WorldEvent>, String> {
+        let interactable = self
+            .world
+            .interactable(interactable_id)
+            .ok_or_else(|| format!("world interactable '{interactable_id}' does not exist"))?
+            .clone();
+        self.apply_commands(
+            WorldEventKind::InteractionFired,
+            &interactable.id,
+            &interactable.commands,
+        )
+    }
+
+    pub fn interact_with_target(
+        &mut self,
+        target: &str,
+        origin: Vec3,
+    ) -> Result<Vec<WorldEvent>, String> {
+        let interactable = self
+            .world
+            .interactable_for_target(target)
+            .ok_or_else(|| format!("world target '{target}' has no interactable"))?
+            .clone();
+        let target_position = self
+            .world
+            .entity(target)
+            .ok_or_else(|| format!("world entity '{target}' does not exist"))?
+            .transform
+            .position;
+        if (target_position - origin).len() > interactable.max_distance {
+            return Ok(Vec::new());
+        }
+        self.apply_commands(
+            WorldEventKind::InteractionFired,
+            &interactable.id,
+            &interactable.commands,
+        )
+    }
+
+    pub fn triggers_at(&mut self, position: Vec3) -> Result<Vec<WorldEvent>, String> {
+        let triggers: Vec<WorldTrigger> = self
+            .world
+            .triggers()
+            .iter()
+            .filter(|trigger| trigger.bounds.contains(position))
+            .filter(|trigger| !trigger.once || !self.fired_triggers.contains(&trigger.id))
+            .cloned()
+            .collect();
+        let mut events = Vec::new();
+        for trigger in triggers {
+            if trigger.once {
+                self.fired_triggers.insert(trigger.id.clone());
+            }
+            events.extend(self.apply_commands(
+                WorldEventKind::TriggerFired,
+                &trigger.id,
+                &trigger.commands,
+            )?);
+        }
+        Ok(events)
+    }
+
+    pub fn active_entities(&self) -> impl Iterator<Item = &WorldEntity> {
+        self.world
+            .entities
+            .iter()
+            .filter(|entity| self.entity_active(&entity.id))
+    }
+
+    pub fn sync_entity_colliders(&mut self, visuals: &VisualAssetCatalog) -> Result<(), String> {
+        self.entity_colliders.clear();
+        for entity in self.world.entities() {
+            let asset = visuals.find(&entity.visual).ok_or_else(|| {
+                format!(
+                    "entity '{}' references missing visual '{}'",
+                    entity.id, entity.visual
+                )
+            })?;
+            self.entity_colliders
+                .insert(entity.id.clone(), collider_for_entity(entity, asset).bounds);
+        }
+        Ok(())
+    }
+
+    pub fn entity_collider_bounds(&self, id: &str) -> Option<Aabb> {
+        self.entity_colliders.get(id).copied()
+    }
+
+    pub fn collider_bounds(&self) -> Vec<Aabb> {
+        let mut bounds: Vec<Aabb> = self.world.collider_bounds().collect();
+        bounds.extend(self.entity_colliders.iter().filter_map(|(id, bounds)| {
+            if self.entity_active(id) {
+                Some(*bounds)
+            } else {
+                None
+            }
+        }));
+        bounds
+    }
+
+    pub fn collides(&self, bounds: Aabb) -> bool {
+        self.collider_bounds()
+            .into_iter()
+            .any(|collider| collider.intersects(bounds))
+    }
+
+    pub fn ground_height_at(&self, x: f32, z: f32, fallback: f32) -> f32 {
+        self.collider_bounds()
+            .into_iter()
+            .filter(|bounds| {
+                x >= bounds.min.x && x <= bounds.max.x && z >= bounds.min.z && z <= bounds.max.z
+            })
+            .map(|bounds| bounds.max.y)
+            .fold(fallback, f32::max)
+    }
+
+    pub fn update_first_person(
+        &self,
+        controller: &mut FirstPersonController,
+        input: &Input,
+        camera: &mut Camera3D,
+        dt: f32,
+        config: WorldControllerConfig,
+    ) {
+        controller.update(
+            input,
+            camera,
+            dt,
+            |position| self.ground_height_at(position.x, position.z, config.ground_fallback),
+            |position| self.collides(player_world_bounds(position, config)),
+        );
+    }
+
+    pub fn nearby_entities(&self, position: Vec3, radius: f32) -> Vec<&WorldEntity> {
+        let radius_sq = radius.max(0.0) * radius.max(0.0);
+        self.active_entities()
+            .filter(|entity| {
+                let delta = entity.transform.position - position;
+                delta.dot(delta) <= radius_sq
+            })
+            .collect()
+    }
+
+    pub fn build_scene<'a>(
+        &'a self,
+        visuals: &'a VisualAssetCatalog,
+        materials: &VisualMaterialCatalog,
+        textures: &'a AssetRegistry,
+        config: VisualRenderConfig<'a>,
+    ) -> Result<Scene3D<'a>, String> {
+        let mut scene = Scene3D::new();
+        for entity in self.active_entities() {
+            scene.add(
+                self.world
+                    .build_entity_instance(entity, visuals, materials, textures, config)?,
+            );
+        }
+        Ok(scene)
+    }
+
+    pub fn raycast_entities(
+        &self,
+        visuals: &VisualAssetCatalog,
+        ray: Ray3,
+        max_dist: f32,
+    ) -> Result<Option<WorldRayHit>, String> {
+        raycast_entities(self.active_entities(), visuals, ray, max_dist)
+    }
+
+    pub fn raycast(
+        &self,
+        visuals: &VisualAssetCatalog,
+        ray: Ray3,
+        max_dist: f32,
+    ) -> Result<Option<WorldRayHit>, String> {
+        let collider_hit = raycast_world_colliders(&self.world, ray, max_dist);
+        let entity_hit = self.raycast_entities(visuals, ray, max_dist)?;
+        Ok(nearest_hit(collider_hit, entity_hit))
+    }
+
+    fn apply_commands(
+        &mut self,
+        kind: WorldEventKind,
+        source: &str,
+        commands: &[WorldCommand],
+    ) -> Result<Vec<WorldEvent>, String> {
+        let mut events = Vec::with_capacity(commands.len());
+        for command in commands {
+            let mut event = self.apply_command(command)?;
+            event.kind = kind.clone();
+            event.source = source.to_string();
+            events.push(event);
+        }
+        Ok(events)
+    }
+}
+
+pub fn player_world_bounds(position: Vec3, config: WorldControllerConfig) -> Aabb {
+    let half_width = config.body_size.x.max(0.0) * 0.5;
+    let half_depth = config.body_size.z.max(0.0) * 0.5;
+    Aabb::new(
+        Vec3::new(
+            position.x - half_width,
+            position.y - config.body_size.y.max(0.0) + config.ground_clearance.max(0.0),
+            position.z - half_depth,
+        ),
+        Vec3::new(position.x + half_width, position.y, position.z + half_depth),
+    )
+}
+
+pub fn world_position_blocked(
+    world: &World3D,
+    position: Vec3,
+    config: WorldControllerConfig,
+) -> bool {
+    world.collides(player_world_bounds(position, config))
+}
+
+pub fn update_first_person_in_world(
+    controller: &mut FirstPersonController,
+    input: &Input,
+    camera: &mut Camera3D,
+    world: &World3D,
+    dt: f32,
+    config: WorldControllerConfig,
+) {
+    controller.update(
+        input,
+        camera,
+        dt,
+        |position| world.ground_height_at(position.x, position.z, config.ground_fallback),
+        |position| world_position_blocked(world, position, config),
+    );
+}

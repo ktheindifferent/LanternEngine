@@ -8,6 +8,7 @@ const WORLD_PATH: &str = concat!(
 #[derive(Clone, Copy, PartialEq)]
 enum DemoAction {
     Interact,
+    DebugOverlay,
 }
 
 struct Demo {
@@ -21,6 +22,7 @@ struct Demo {
     controller: FirstPersonController,
     actions: ActionMap<DemoAction>,
     picked: Option<WorldRayHit>,
+    debug_overlay: bool,
     time: f32,
 }
 
@@ -98,8 +100,10 @@ marker marker_tex 255 245 120 0.45 255 220 90 0.8 0
             actions: ActionMap::new_buttons([
                 ButtonBinding::key(DemoAction::Interact, Key::E),
                 ButtonBinding::mouse(DemoAction::Interact, MouseButton::Left),
+                ButtonBinding::key(DemoAction::DebugOverlay, Key::F),
             ]),
             picked: None,
+            debug_overlay: false,
             time: 0.0,
         }
     }
@@ -110,6 +114,9 @@ impl Game for Demo {
         self.time += dt;
         if input.pressed(Key::Escape) {
             control.quit();
+        }
+        if self.actions.pressed(input, DemoAction::DebugOverlay) {
+            self.debug_overlay = !self.debug_overlay;
         }
 
         let base = Transform3D::from_position(Vec3::new(0.0, 0.65, 0.0));
@@ -245,6 +252,18 @@ impl Game for Demo {
             self.renderer.draw_scene(frame, &marker_scene, vp);
         }
 
+        let overlay_stats = if self.debug_overlay {
+            Some(draw_world_debug_overlay(
+                frame,
+                &self.world,
+                vp,
+                self.picked.as_ref(),
+                WorldDebugOverlayConfig::default(),
+            ))
+        } else {
+            None
+        };
+
         let cx = frame.width() as i32 / 2;
         let cy = frame.height() as i32 / 2;
         let crosshair = if self.picked.is_some() {
@@ -267,6 +286,15 @@ impl Game for Demo {
             );
         } else {
             draw_text(frame, 6, 6, "Lantern SDL3 demo", Color::WHITE);
+        }
+        if let Some(stats) = overlay_stats {
+            draw_text(
+                frame,
+                6,
+                16,
+                &format!("debug boxes: {} lines: {}", stats.boxes, stats.lines),
+                Color::rgb(160, 235, 255),
+            );
         }
     }
 }
