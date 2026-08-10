@@ -6,6 +6,7 @@ pub mod camera;
 pub mod collision3d;
 pub mod config;
 pub mod controller3d;
+pub mod devtools;
 pub mod draw;
 pub mod engine;
 pub mod frame;
@@ -35,6 +36,10 @@ pub use camera::{Camera2D, Camera3D, RayHit, cast_grid_ray};
 pub use collision3d::{Aabb, Ray3, resolve_aabb_move};
 pub use config::EngineConfig;
 pub use controller3d::FirstPersonController;
+pub use devtools::{
+    DeveloperConsole, DeveloperConsoleConfig, DeveloperConsoleStats, FileWatcher,
+    draw_developer_console_overlay,
+};
 pub use engine::{Diagnostics, Engine, EngineControl, Game};
 pub use frame::Frame;
 pub use frustum::{Frustum, Plane};

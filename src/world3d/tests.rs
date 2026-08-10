@@ -7,10 +7,13 @@ use super::{
     selection_marker_transform, spin_transform, update_first_person_in_world,
 };
 use crate::{
-    Aabb, AssetRegistry, Camera3D, Color, FirstPersonController, Frame, Input, Key, PointLight,
-    Ray3, TextureAsset, Transform3D, Vec3, VisualAssetCatalog, VisualManifest,
+    Aabb, AssetRegistry, Camera3D, Color, FileWatcher, FirstPersonController, Frame, Input, Key,
+    PointLight, Ray3, TextureAsset, Transform3D, Vec3, VisualAssetCatalog, VisualManifest,
     VisualMaterialCatalog, VisualRenderConfig, WorldDebugOverlayConfig,
 };
+use std::fs::{remove_file, write};
+use std::thread::sleep;
+use std::time::Duration;
 
 #[test]
 fn world_manifest_parses_records() {
@@ -341,6 +344,62 @@ trigger entry -1 0 -1 1 1 1 once set_light_intensity missing_light 1
 }
 
 #[test]
+fn world_reload_reports_changed_files() {
+    let path = std::env::temp_dir().join(format!(
+        "lantern_world_reload_{}_{}.txt",
+        std::process::id(),
+        unique_suffix()
+    ));
+    let path_str = path.to_str().unwrap();
+    write(
+        &path,
+        "entity crate crate 0 0 0 0 0 0 1 1 1\nspawn player 0 1 0 0\n",
+    )
+    .unwrap();
+    let visuals = VisualAssetCatalog::from_manifest(
+        &VisualManifest::parse("crate cube - 255 255 255 1 1 1\n").unwrap(),
+        "",
+    )
+    .unwrap();
+    let mut watcher = FileWatcher::new(&path).unwrap();
+
+    assert!(
+        World3D::reload_if_changed(path_str, &mut watcher, &visuals)
+            .unwrap()
+            .is_none()
+    );
+    sleep(Duration::from_millis(20));
+    write(
+        &path,
+        "entity crate crate 1 0 0 0 0 0 1 1 1\nspawn player 0 1 0 0\n",
+    )
+    .unwrap();
+    let world = World3D::reload_if_changed(path_str, &mut watcher, &visuals)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(world.entity("crate").unwrap().transform.position.x, 1.0);
+    remove_file(path).unwrap();
+}
+
+#[test]
+fn world_load_validated_returns_diagnostics() {
+    let path = std::env::temp_dir().join(format!(
+        "lantern_world_invalid_{}_{}.txt",
+        std::process::id(),
+        unique_suffix()
+    ));
+    let path_str = path.to_str().unwrap();
+    write(&path, "entity crate missing 0 0 0 0 0 0 1 1 1\n").unwrap();
+    let visuals = VisualAssetCatalog::default();
+
+    let err = World3D::load_validated(path_str, &visuals).unwrap_err();
+
+    assert!(err.contains("missing visual"));
+    remove_file(path).unwrap();
+}
+
+#[test]
 fn world_ground_height_uses_topmost_collider() {
     let world = World3D::parse(
         "\
@@ -615,4 +674,11 @@ fn animation_helpers_adjust_transforms_and_lights() {
     assert!(bobbed.position.y > 1.9);
     assert_eq!(spun.rotation.y, 1.0);
     assert!(light.intensity > 1.4);
+}
+
+fn unique_suffix() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
 }

@@ -9,6 +9,8 @@ const WORLD_PATH: &str = concat!(
 enum DemoAction {
     Interact,
     DebugOverlay,
+    ReloadWorld,
+    Console,
 }
 
 struct Demo {
@@ -23,6 +25,11 @@ struct Demo {
     actions: ActionMap<DemoAction>,
     picked: Option<WorldRayHit>,
     debug_overlay: bool,
+    console_visible: bool,
+    console: DeveloperConsole,
+    world_watcher: FileWatcher,
+    validation_errors: Vec<String>,
+    last_dt: f32,
     time: f32,
 }
 
@@ -73,11 +80,12 @@ marker marker_tex 255 245 120 0.45 255 220 90 0.8 0
             "marker_tex",
             TextureAsset::solid(4, 4, Color::rgb(255, 245, 120)),
         );
-        let world = World3D::load(WORLD_PATH).unwrap();
+        let world = World3D::load_validated(WORLD_PATH, &visuals).unwrap();
         let spawn = world.spawn("player").unwrap();
         let spawn_position = spawn.position;
         let spawn_yaw = spawn.yaw;
-        world.validate(&visuals).require_ok().unwrap();
+        let mut console = DeveloperConsole::new(12);
+        console.push("world loaded");
 
         Self {
             renderer: Renderer3D::new(width, height),
@@ -101,22 +109,78 @@ marker marker_tex 255 245 120 0.45 255 220 90 0.8 0
                 ButtonBinding::key(DemoAction::Interact, Key::E),
                 ButtonBinding::mouse(DemoAction::Interact, MouseButton::Left),
                 ButtonBinding::key(DemoAction::DebugOverlay, Key::F),
+                ButtonBinding::key(DemoAction::ReloadWorld, Key::R),
+                ButtonBinding::key(DemoAction::Console, Key::Tab),
             ]),
             picked: None,
             debug_overlay: false,
+            console_visible: true,
+            console,
+            world_watcher: FileWatcher::new(WORLD_PATH).unwrap(),
+            validation_errors: Vec::new(),
+            last_dt: 0.0,
             time: 0.0,
+        }
+    }
+
+    fn reload_world(&mut self, reason: &str) {
+        match World3D::load_validated(WORLD_PATH, &self.visuals) {
+            Ok(world) => {
+                self.world = WorldRuntime::new(world);
+                let _ = self.world.sync_entity_colliders(&self.visuals);
+                let _ = self.world_watcher.mark_seen();
+                self.validation_errors.clear();
+                self.console.push(format!("world reloaded: {reason}"));
+            }
+            Err(err) => {
+                self.validation_errors = err.lines().map(str::to_string).collect();
+                if self.validation_errors.is_empty() {
+                    self.validation_errors.push(err);
+                }
+                self.console.push(format!("world reload failed: {reason}"));
+            }
+        }
+    }
+
+    fn record_events(&mut self, events: Vec<WorldEvent>) {
+        for event in events {
+            self.console.push(format_world_event(&event));
         }
     }
 }
 
 impl Game for Demo {
     fn update(&mut self, input: &Input, _audio: &mut Audio, control: &mut EngineControl, dt: f32) {
+        self.last_dt = dt;
         self.time += dt;
         if input.pressed(Key::Escape) {
             control.quit();
         }
         if self.actions.pressed(input, DemoAction::DebugOverlay) {
             self.debug_overlay = !self.debug_overlay;
+        }
+        if self.actions.pressed(input, DemoAction::Console) {
+            self.console_visible = !self.console_visible;
+        }
+        if self.actions.pressed(input, DemoAction::ReloadWorld) {
+            self.reload_world("manual");
+        } else {
+            match World3D::reload_if_changed(WORLD_PATH, &mut self.world_watcher, &self.visuals) {
+                Ok(Some(world)) => {
+                    self.world = WorldRuntime::new(world);
+                    let _ = self.world.sync_entity_colliders(&self.visuals);
+                    self.validation_errors.clear();
+                    self.console.push("world reloaded: file changed");
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.validation_errors = err.lines().map(str::to_string).collect();
+                    if self.validation_errors.is_empty() {
+                        self.validation_errors.push(err);
+                    }
+                    self.console.push("world reload failed: file changed");
+                }
+            }
         }
 
         let base = Transform3D::from_position(Vec3::new(0.0, 0.65, 0.0));
@@ -153,11 +217,15 @@ impl Game for Demo {
         if self.actions.pressed(input, DemoAction::Interact) {
             if let Some(hit) = &self.picked {
                 if hit.kind == WorldRayHitKind::Entity {
-                    let _ = self.world.interact_with_target(&hit.id, self.camera.pos);
+                    if let Ok(events) = self.world.interact_with_target(&hit.id, self.camera.pos) {
+                        self.record_events(events);
+                    }
                 }
             }
         }
-        let _ = self.world.triggers_at(self.camera.pos);
+        if let Ok(events) = self.world.triggers_at(self.camera.pos) {
+            self.record_events(events);
+        }
     }
 
     fn render(&mut self, frame: &mut Frame) {
@@ -296,6 +364,79 @@ impl Game for Demo {
                 Color::rgb(160, 235, 255),
             );
         }
+        if self.console_visible || !self.validation_errors.is_empty() {
+            let console_lines = self.console_lines(overlay_stats);
+            draw_developer_console_overlay(
+                frame,
+                &console_lines,
+                DeveloperConsoleConfig {
+                    x: 6,
+                    y: 28,
+                    width: 228,
+                    max_lines: 12,
+                    ..DeveloperConsoleConfig::default()
+                },
+            );
+        }
+    }
+}
+
+impl Demo {
+    fn console_lines(&self, overlay_stats: Option<WorldDebugOverlayStats>) -> Vec<String> {
+        let fps = if self.last_dt > 0.0001 {
+            1.0 / self.last_dt
+        } else {
+            0.0
+        };
+        let picked = self.picked.as_ref().map_or("-", |hit| hit.id.as_str());
+        let mut lines = vec![
+            format!("fps {:.0} dt {:.2}ms", fps, self.last_dt * 1000.0),
+            format!(
+                "camera {:.2} {:.2} {:.2} yaw {:.2}",
+                self.camera.pos.x, self.camera.pos.y, self.camera.pos.z, self.camera.yaw
+            ),
+            format!("picked {picked}"),
+        ];
+        if let Some(stats) = overlay_stats {
+            lines.push(format!(
+                "overlay boxes {} lines {}",
+                stats.boxes, stats.lines
+            ));
+        }
+        for error in &self.validation_errors {
+            lines.push(format!("error {error}"));
+        }
+        lines.extend(self.console.lines().rev().take(6).map(str::to_string));
+        lines
+    }
+}
+
+fn format_world_event(event: &WorldEvent) -> String {
+    let source = if event.source.is_empty() {
+        "command"
+    } else {
+        event.source.as_str()
+    };
+    match &event.command {
+        WorldCommand::EmitSignal { signal } => format!("{source}: signal {signal}"),
+        WorldCommand::PlaySound { id } => format!("{source}: sound {id}"),
+        WorldCommand::ToggleEntityVisible { id } => format!("{source}: toggle visible {id}"),
+        WorldCommand::SetEntityVisible { id, visible } => {
+            format!("{source}: visible {id} {visible}")
+        }
+        WorldCommand::SetEntityEnabled { id, enabled } => {
+            format!("{source}: enabled {id} {enabled}")
+        }
+        WorldCommand::ToggleEntityEnabled { id } => format!("{source}: toggle enabled {id}"),
+        WorldCommand::SetEntityTransform { id, .. } => format!("{source}: transform {id}"),
+        WorldCommand::TranslateEntity { id, .. } => format!("{source}: translate {id}"),
+        WorldCommand::MoveEntityToSpawn { id, spawn } => {
+            format!("{source}: move {id} to {spawn}")
+        }
+        WorldCommand::SetLightIntensity { id, intensity } => {
+            format!("{source}: light {id} {intensity:.2}")
+        }
+        WorldCommand::SetSpawn { id, .. } => format!("{source}: set spawn {id}"),
     }
 }
 

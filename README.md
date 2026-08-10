@@ -17,8 +17,10 @@ cargo run --example sdl3_demo
 
 The demo is a small playable 3D loop: first-person movement, world collision,
 center-screen picking, and an authored switch interaction driven by Lantern's
-world runtime APIs. Its sample world lives at `examples/assets/world_demo.txt`,
-and `F` toggles the world debug overlay.
+world runtime APIs. Its sample world lives at `examples/assets/world_demo.txt`.
+`F` toggles the world debug overlay, `R` reloads the world file, and `Tab`
+toggles the developer console. The demo also reloads the world automatically
+when the world file changes.
 
 Run the one-frame SDL3 smoke test with:
 
@@ -35,6 +37,10 @@ visibility/enabled state, first-person controller collision, raycast picking,
 interactables, trigger volumes, reusable world commands/events, builder-based
 authoring, debug overlay drawing, and simple bob/spin and light flicker
 animation.
+
+Lantern's developer tooling includes a timestamp `FileWatcher`, validated world
+reload helpers, a bounded `DeveloperConsole`, and an overlay renderer for frame
+time, camera state, picked targets, validation errors, and recent events.
 
 World files support flat interaction records:
 

@@ -1,12 +1,30 @@
 use std::fs::read_to_string;
 
 use super::*;
-use crate::{Color, PointLight, VisualAssetCatalog};
+use crate::{Color, FileWatcher, PointLight, VisualAssetCatalog};
 
 impl World3D {
     pub fn load(path: &str) -> Result<Self, String> {
         let text = read_to_string(path).map_err(|err| err.to_string())?;
         Self::parse(&text)
+    }
+
+    pub fn load_validated(path: &str, visuals: &VisualAssetCatalog) -> Result<Self, String> {
+        let world = Self::load(path)?;
+        world.validate(visuals).require_ok()?;
+        Ok(world)
+    }
+
+    pub fn reload_if_changed(
+        path: &str,
+        watcher: &mut FileWatcher,
+        visuals: &VisualAssetCatalog,
+    ) -> Result<Option<Self>, String> {
+        if watcher.check_changed()? {
+            Self::load_validated(path, visuals).map(Some)
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
