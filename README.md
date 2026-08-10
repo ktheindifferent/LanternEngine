@@ -18,11 +18,12 @@ cargo run --example sdl3_demo
 The demo is a small playable 3D loop: first-person movement, world collision,
 center-screen picking, and an authored switch interaction driven by Lantern's
 world runtime APIs. Its sample assets live under `examples/assets/`:
-`world_demo.txt`, `visuals.txt`, `materials.txt`, `textures.txt`, and small
-PPM textures. `F` toggles the world debug overlay, `R` reloads the asset bundle,
-and `Tab` toggles the developer console. The demo also reloads the bundle
-automatically when the world, included world files, visual/material manifests,
-texture manifest, or texture files change.
+`world_demo.txt`, `world_entities.txt`, `prefabs.txt`, `environment.txt`,
+`visuals.txt`, `materials.txt`, `textures.txt`, and small PPM textures. `F`
+toggles the world debug overlay, `R` reloads the asset bundle, and `Tab` toggles
+the developer console. The demo also reloads the bundle automatically when the
+world, included world files, prefab/environment manifests, visual/material
+manifests, texture manifest, or texture files change.
 
 Run the one-frame SDL3 smoke test with:
 
@@ -33,25 +34,43 @@ scripts/sdl3_smoke.sh
 Texture manifests can reference `.ppm` or `.png` files.
 
 Lantern also includes a small manifest-driven 3D world layer. It supports
-`entity`, `spawn`, `light`, and `collider` records, plus helpers for scatter
-placement, generated colliders, world-to-scene rendering, runtime entity
-visibility/enabled state, first-person controller collision, raycast picking,
-interactables, trigger volumes, reusable world commands/events, builder-based
-authoring, debug overlay drawing, and simple bob/spin and light flicker
-animation.
+`entity`, `use_prefab`, `spawn`, `light`, and `collider` records, plus helpers
+for scatter placement, generated colliders, world-to-scene rendering, runtime
+entity visibility/enabled state, first-person controller collision, raycast
+picking, interactables, trigger volumes, reusable world commands/events,
+builder-based authoring, debug overlay drawing, and simple bob/spin and light
+flicker animation.
 
 Lantern's developer tooling includes a timestamp `FileWatcher`, validated world
-reload helpers, `WorldAssetBundle` for all-or-nothing scene asset reloads, a
-bounded `DeveloperConsole`, and an overlay renderer for frame time, camera
-state, picked targets, validation errors, and recent events.
+reload helpers, prefab catalogs, environment manifests, `WorldAssetBundle` for
+all-or-nothing scene asset reloads, a bounded `DeveloperConsole`, and an overlay
+renderer for frame time, camera state, picked targets, validation errors, and
+recent events.
 
 World files support flat interaction records:
 
 ```txt
 include world_entities.txt
-tags switch interactable debug
-interactable switch_use switch 3.0 toggle_visible crate
+use_prefab switch_panel switch 1.35 0.35 -1.2 0 0.65 0 1 1 1
 trigger entry -1 0 3 1 2 5 once set_light_intensity warm 2.0
+```
+
+Prefab files support reusable authoring records:
+
+```txt
+prefab switch_panel switch 1 1 1
+prefab_tags switch_panel interactable debug
+prefab_collider switch_panel visual
+prefab_interactable switch_panel toggles_crate 3.0 toggle_visible crate
+```
+
+Environment files can tune render settings without recompiling:
+
+```txt
+sky_top 60 85 135
+fog 125 145 150 5 18
+light -0.4 -1.0 -0.2 255 255 255 0.9
+terrain_albedo 125 150 105
 ```
 
 

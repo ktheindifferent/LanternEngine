@@ -7,6 +7,11 @@ const WORLD_PATH: &str = concat!(
 const VISUALS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/visuals.txt");
 const MATERIALS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/materials.txt");
 const TEXTURES_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/textures.txt");
+const PREFABS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/prefabs.txt");
+const ENVIRONMENT_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/examples/assets/environment.txt"
+);
 
 #[derive(Clone, Copy, PartialEq)]
 enum DemoAction {
@@ -188,28 +193,14 @@ impl Game for Demo {
     }
 
     fn render(&mut self, frame: &mut Frame) {
-        let atmosphere = SceneAtmosphere {
-            sky_top: Color::rgb(60, 85, 135),
-            sky_horizon: Color::rgb(150, 175, 195),
-            ground_horizon: Color::rgb(82, 105, 84),
-            ground_near: Color::rgb(42, 58, 46),
-            fog: Fog {
-                color: Color::rgb(125, 145, 150),
-                start: 5.0,
-                end: 18.0,
-            },
-        };
+        let atmosphere = self.bundle.environment.atmosphere;
         atmosphere.draw_background(frame);
         self.renderer.begin(frame);
 
         let vp = self
             .camera
             .view_projection(frame.width() as f32 / frame.height() as f32);
-        let light = DirectionalLight {
-            direction: Vec3::new(-0.4, -1.0, -0.2).normalized(),
-            color: Color::WHITE,
-            intensity: 0.9,
-        };
+        let light = self.bundle.environment.light;
         let mut point_lights = self.world.world().point_lights();
         if let Some(point) = point_lights.first_mut() {
             *point = flicker_light(
@@ -230,7 +221,7 @@ impl Game for Demo {
             Mat4::IDENTITY,
             vp,
             &Material {
-                albedo: Color::rgb(125, 150, 105),
+                albedo: self.bundle.environment.terrain_albedo,
                 light,
                 point_lights: &point_lights,
                 fog: Some(atmosphere.fog),
@@ -245,6 +236,7 @@ impl Game for Demo {
                 &self.bundle.materials,
                 &self.bundle.textures,
                 VisualRenderConfig {
+                    light,
                     ..default_world_render_config(&point_lights, Some(atmosphere.fog))
                 },
             )
@@ -371,12 +363,11 @@ impl Demo {
 }
 
 fn load_bundle() -> Result<WorldAssetBundle, String> {
-    WorldAssetBundle::load(WorldAssetBundlePaths::new(
-        WORLD_PATH,
-        VISUALS_PATH,
-        MATERIALS_PATH,
-        TEXTURES_PATH,
-    ))
+    WorldAssetBundle::load(
+        WorldAssetBundlePaths::new(WORLD_PATH, VISUALS_PATH, MATERIALS_PATH, TEXTURES_PATH)
+            .with_prefabs(PREFABS_PATH)
+            .with_environment(ENVIRONMENT_PATH),
+    )
 }
 
 fn format_world_event(event: &WorldEvent) -> String {

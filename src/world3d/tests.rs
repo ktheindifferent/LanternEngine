@@ -1,10 +1,11 @@
 use super::{
     BobAnimation, FlickerAnimation, ScatterArea, ScatterConfig, SpinAnimation, World3D,
     WorldBuilder, WorldCollider, WorldCommand, WorldControllerConfig, WorldEntity, WorldEventKind,
-    WorldInteractable, WorldRayHitKind, WorldRuntime, WorldTrigger, bob_transform,
-    build_world_selection_marker, camera_center_ray, collider_for_entity, draw_world_debug_overlay,
-    flicker_light, raycast_world, raycast_world_colliders, scatter_world_entities,
-    selection_marker_transform, spin_transform, update_first_person_in_world,
+    WorldInteractable, WorldPrefabCatalog, WorldRayHitKind, WorldRuntime, WorldTrigger,
+    bob_transform, build_world_selection_marker, camera_center_ray, collider_for_entity,
+    draw_world_debug_overlay, flicker_light, raycast_world, raycast_world_colliders,
+    scatter_world_entities, selection_marker_transform, spin_transform,
+    update_first_person_in_world,
 };
 use crate::{
     Aabb, AssetRegistry, Camera3D, Color, FileWatcher, FirstPersonController, Frame, Input, Key,
@@ -91,6 +92,39 @@ tags crate prop pickup
     assert_eq!(world.entities_with_tag("prop").count(), 1);
     assert!(world.spawn("player").is_some());
     remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn world_parse_expands_prefabs() {
+    let visuals = VisualAssetCatalog::from_manifest(
+        &VisualManifest::parse("crate cube - 255 255 255 1 1 1\n").unwrap(),
+        "",
+    )
+    .unwrap();
+    let prefabs = WorldPrefabCatalog::parse(
+        "\
+prefab crate_box crate 1 1 1
+prefab_tags crate_box prop pickup
+prefab_collider crate_box visual
+prefab_interactable crate_box use 2.5 emit_signal {id}_used
+",
+    )
+    .unwrap();
+
+    let world = World3D::parse_with_prefabs(
+        "use_prefab crate_box crate_a 2 0.5 1 0 0 0 1 1 1\n",
+        &prefabs,
+        &visuals,
+    )
+    .unwrap();
+
+    assert_eq!(
+        world.entity("crate_a").unwrap().transform.position,
+        Vec3::new(2.0, 0.5, 1.0)
+    );
+    assert!(world.entity_has_tag("crate_a", "pickup"));
+    assert!(world.collider("crate_a").is_some());
+    assert!(world.interactable("crate_a_use").is_some());
 }
 
 #[test]

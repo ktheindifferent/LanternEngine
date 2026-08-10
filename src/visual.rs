@@ -7,13 +7,29 @@ use crate::{
     MeshInstance, PointLight, TextureFilter, Transform3D, Vec2, Vec3, Vertex,
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SceneAtmosphere {
     pub sky_top: Color,
     pub sky_horizon: Color,
     pub ground_horizon: Color,
     pub ground_near: Color,
     pub fog: Fog,
+}
+
+impl Default for SceneAtmosphere {
+    fn default() -> Self {
+        Self {
+            sky_top: Color::rgb(60, 85, 135),
+            sky_horizon: Color::rgb(150, 175, 195),
+            ground_horizon: Color::rgb(82, 105, 84),
+            ground_near: Color::rgb(42, 58, 46),
+            fog: Fog {
+                color: Color::rgb(125, 145, 150),
+                start: 5.0,
+                end: 18.0,
+            },
+        }
+    }
 }
 
 impl SceneAtmosphere {

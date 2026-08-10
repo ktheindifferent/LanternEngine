@@ -1,0 +1,9 @@
+# Lantern SDL3 demo prefab catalog.
+prefab crate_box crate 1 1 1
+prefab_tags crate_box prop pickup
+
+prefab switch_panel switch 1 1 1
+prefab_tags switch_panel interactable debug
+prefab_interactable switch_panel toggles_crate 3.0 toggle_visible crate
+prefab_interactable switch_panel toggles_crate 3.0 set_light_intensity warm 2.0
+prefab_interactable switch_panel toggles_crate 3.0 emit_signal switch_used

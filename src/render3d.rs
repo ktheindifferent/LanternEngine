@@ -99,7 +99,7 @@ pub enum TextureFilter {
     Linear,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fog {
     pub color: Color,
     pub start: f32,

@@ -8,9 +8,11 @@ use crate::{
 mod animation;
 mod authoring;
 mod bundle;
+mod environment;
 mod manifest;
 mod overlay;
 mod picking;
+mod prefab;
 mod runtime;
 #[cfg(test)]
 mod tests;
@@ -18,11 +20,13 @@ mod tests;
 pub use animation::{bob_transform, flicker_light, spin_transform};
 pub use authoring::{collider_for_entity, default_world_render_config, scatter_world_entities};
 pub use bundle::{WorldAssetBundle, WorldAssetBundlePaths};
+pub use environment::WorldEnvironment;
 pub use overlay::{WorldDebugOverlayConfig, WorldDebugOverlayStats, draw_world_debug_overlay};
 pub use picking::{
     build_world_selection_marker, camera_center_ray, raycast_world, raycast_world_colliders,
     raycast_world_entities, selection_marker_transform,
 };
+pub use prefab::{WorldPrefab, WorldPrefabCatalog, WorldPrefabCollider, WorldPrefabInteractable};
 pub use runtime::{player_world_bounds, update_first_person_in_world, world_position_blocked};
 
 #[derive(Clone, Debug, PartialEq)]

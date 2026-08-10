@@ -10,6 +10,8 @@ pub struct WorldAssetBundlePaths {
     pub visuals: PathBuf,
     pub materials: PathBuf,
     pub textures: PathBuf,
+    pub prefabs: Option<PathBuf>,
+    pub environment: Option<PathBuf>,
 }
 
 impl WorldAssetBundlePaths {
@@ -24,7 +26,19 @@ impl WorldAssetBundlePaths {
             visuals: visuals.into(),
             materials: materials.into(),
             textures: textures.into(),
+            prefabs: None,
+            environment: None,
         }
+    }
+
+    pub fn with_prefabs(mut self, prefabs: impl Into<PathBuf>) -> Self {
+        self.prefabs = Some(prefabs.into());
+        self
+    }
+
+    pub fn with_environment(mut self, environment: impl Into<PathBuf>) -> Self {
+        self.environment = Some(environment.into());
+        self
     }
 }
 
@@ -36,6 +50,8 @@ pub struct WorldAssetBundle {
     pub visuals: VisualAssetCatalog,
     pub materials: VisualMaterialCatalog,
     pub textures: AssetRegistry,
+    pub prefabs: Option<WorldPrefabCatalog>,
+    pub environment: WorldEnvironment,
     watchers: Vec<FileWatcher>,
 }
 
@@ -50,6 +66,8 @@ impl WorldAssetBundle {
             visuals: loaded.visuals,
             materials: loaded.materials,
             textures: loaded.textures,
+            prefabs: loaded.prefabs,
+            environment: loaded.environment,
             watchers,
         })
     }
@@ -61,6 +79,8 @@ impl WorldAssetBundle {
         self.visuals = loaded.visuals;
         self.materials = loaded.materials;
         self.textures = loaded.textures;
+        self.prefabs = loaded.prefabs;
+        self.environment = loaded.environment;
         self.watchers = bundle_watchers(&self.paths)?;
         Ok(())
     }
@@ -83,6 +103,8 @@ struct LoadedWorldBundle {
     visuals: VisualAssetCatalog,
     materials: VisualMaterialCatalog,
     textures: AssetRegistry,
+    prefabs: Option<WorldPrefabCatalog>,
+    environment: WorldEnvironment,
 }
 
 fn load_bundle_data(paths: &WorldAssetBundlePaths) -> Result<LoadedWorldBundle, String> {
@@ -99,7 +121,25 @@ fn load_bundle_data(paths: &WorldAssetBundlePaths) -> Result<LoadedWorldBundle, 
     let texture_ids: Vec<_> = textures.texture_ids().collect();
     validate_visual_catalogs(&visual_manifest, &materials, &texture_ids).require_ok()?;
 
-    let world = World3D::load_validated(path_str(&paths.world)?, &visuals)?;
+    let prefabs = paths
+        .prefabs
+        .as_deref()
+        .map(|path| WorldPrefabCatalog::load(path_str(path)?))
+        .transpose()?;
+    if let Some(prefabs) = &prefabs {
+        prefabs.validate(&visuals).require_ok()?;
+    }
+    let world = if let Some(prefabs) = &prefabs {
+        World3D::load_with_prefabs_validated(path_str(&paths.world)?, prefabs, &visuals)?
+    } else {
+        World3D::load_validated(path_str(&paths.world)?, &visuals)?
+    };
+    let environment = paths
+        .environment
+        .as_deref()
+        .map(|path| WorldEnvironment::load(path_str(path)?))
+        .transpose()?
+        .unwrap_or_default();
 
     Ok(LoadedWorldBundle {
         world,
@@ -107,6 +147,8 @@ fn load_bundle_data(paths: &WorldAssetBundlePaths) -> Result<LoadedWorldBundle, 
         visuals,
         materials,
         textures,
+        prefabs,
+        environment,
     })
 }
 
@@ -117,6 +159,12 @@ fn bundle_watchers(paths: &WorldAssetBundlePaths) -> Result<Vec<FileWatcher>, St
         FileWatcher::new(&paths.materials)?,
         FileWatcher::new(&paths.textures)?,
     ];
+    if let Some(prefabs) = &paths.prefabs {
+        watchers.push(FileWatcher::new(prefabs)?);
+    }
+    if let Some(environment) = &paths.environment {
+        watchers.push(FileWatcher::new(environment)?);
+    }
     for include in world_include_paths(&paths.world, 0)? {
         watchers.push(FileWatcher::new(include)?);
     }
@@ -234,6 +282,121 @@ mod tests {
         assert_eq!(
             bundle.world.entity("crate").unwrap().transform.position.x,
             2.0
+        );
+        remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_loads_prefabs_and_environment() {
+        let (dir, paths) = write_bundle_files("bundle_prefabs", "crate_tex=textures/crate.ppm\n");
+        let prefabs = dir.join("prefabs.txt");
+        let environment = dir.join("environment.txt");
+        write(
+            &prefabs,
+            "\
+prefab crate_box crate 1 1 1
+prefab_tags crate_box prop pickup
+prefab_collider crate_box visual
+",
+        )
+        .unwrap();
+        write(
+            &paths.world,
+            "use_prefab crate_box crate 0 0 0 0 0 0 1 1 1\n",
+        )
+        .unwrap();
+        write(
+            &environment,
+            "\
+fog 20 30 40 2 12
+light -1 -1 -1 200 210 220 0.8
+terrain_albedo 70 90 110
+",
+        )
+        .unwrap();
+        let paths = paths.with_prefabs(prefabs).with_environment(environment);
+
+        let bundle = WorldAssetBundle::load(paths).unwrap();
+
+        assert!(bundle.world.entity_has_tag("crate", "pickup"));
+        assert!(bundle.world.collider("crate").is_some());
+        assert_eq!(
+            bundle.environment.terrain_albedo,
+            crate::Color::rgb(70, 90, 110)
+        );
+        remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_reload_detects_prefab_changes() {
+        let (dir, paths) =
+            write_bundle_files("bundle_prefab_reload", "crate_tex=textures/crate.ppm\n");
+        let prefabs = dir.join("prefabs.txt");
+        write(
+            &prefabs,
+            "\
+prefab crate_box crate 1 1 1
+prefab_tags crate_box prop
+",
+        )
+        .unwrap();
+        write(
+            &paths.world,
+            "use_prefab crate_box crate 0 0 0 0 0 0 1 1 1\n",
+        )
+        .unwrap();
+        let mut bundle = WorldAssetBundle::load(paths.with_prefabs(&prefabs)).unwrap();
+
+        sleep(Duration::from_millis(20));
+        write(
+            &prefabs,
+            "\
+prefab crate_box crate 1 1 1
+prefab_tags crate_box prop pickup
+",
+        )
+        .unwrap();
+        assert!(bundle.reload_if_changed().unwrap());
+
+        assert!(bundle.world.entity_has_tag("crate", "pickup"));
+        remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_reload_detects_environment_changes() {
+        let (dir, paths) =
+            write_bundle_files("bundle_environment", "crate_tex=textures/crate.ppm\n");
+        let environment = dir.join("environment.txt");
+        write(&environment, "terrain_albedo 70 90 110\n").unwrap();
+        let mut bundle = WorldAssetBundle::load(paths.with_environment(&environment)).unwrap();
+
+        sleep(Duration::from_millis(20));
+        write(&environment, "terrain_albedo 20 30 40\n").unwrap();
+        assert!(bundle.reload_if_changed().unwrap());
+
+        assert_eq!(
+            bundle.environment.terrain_albedo,
+            crate::Color::rgb(20, 30, 40)
+        );
+        remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_reload_keeps_last_valid_environment_on_failure() {
+        let (dir, paths) =
+            write_bundle_files("bundle_bad_environment", "crate_tex=textures/crate.ppm\n");
+        let environment = dir.join("environment.txt");
+        write(&environment, "terrain_albedo 70 90 110\n").unwrap();
+        let mut bundle = WorldAssetBundle::load(paths.with_environment(&environment)).unwrap();
+
+        sleep(Duration::from_millis(20));
+        write(&environment, "fog 1 2 3 9 2\n").unwrap();
+        let err = bundle.reload_if_changed().unwrap_err();
+
+        assert!(err.contains("fog end"));
+        assert_eq!(
+            bundle.environment.terrain_albedo,
+            crate::Color::rgb(70, 90, 110)
         );
         remove_dir_all(dir).unwrap();
     }

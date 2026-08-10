@@ -1,0 +1,8 @@
+# Lantern SDL3 demo render environment.
+sky_top 60 85 135
+sky_horizon 150 175 195
+ground_horizon 82 105 84
+ground_near 42 58 46
+fog 125 145 150 5 18
+light -0.4 -1.0 -0.2 255 255 255 0.9
+terrain_albedo 125 150 105

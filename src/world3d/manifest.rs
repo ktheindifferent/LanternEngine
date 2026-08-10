@@ -15,6 +15,24 @@ impl World3D {
         Ok(world)
     }
 
+    pub fn load_with_prefabs(
+        path: &str,
+        prefabs: &WorldPrefabCatalog,
+        visuals: &VisualAssetCatalog,
+    ) -> Result<Self, String> {
+        Self::load_with_depth_and_prefabs(Path::new(path), 0, Some((prefabs, visuals)))
+    }
+
+    pub fn load_with_prefabs_validated(
+        path: &str,
+        prefabs: &WorldPrefabCatalog,
+        visuals: &VisualAssetCatalog,
+    ) -> Result<Self, String> {
+        let world = Self::load_with_prefabs(path, prefabs, visuals)?;
+        world.validate(visuals).require_ok()?;
+        Ok(world)
+    }
+
     pub fn reload_if_changed(
         path: &str,
         watcher: &mut FileWatcher,
@@ -31,7 +49,23 @@ impl World3D {
         Self::parse_with_base(text, None, 0)
     }
 
+    pub fn parse_with_prefabs(
+        text: &str,
+        prefabs: &WorldPrefabCatalog,
+        visuals: &VisualAssetCatalog,
+    ) -> Result<Self, String> {
+        Self::parse_with_base_and_prefabs(text, None, 0, Some((prefabs, visuals)))
+    }
+
     fn load_with_depth(path: &Path, depth: usize) -> Result<Self, String> {
+        Self::load_with_depth_and_prefabs(path, depth, None)
+    }
+
+    fn load_with_depth_and_prefabs(
+        path: &Path,
+        depth: usize,
+        prefabs: Option<(&WorldPrefabCatalog, &VisualAssetCatalog)>,
+    ) -> Result<Self, String> {
         if depth > 16 {
             return Err(format!(
                 "world include depth exceeded while loading '{}'",
@@ -41,10 +75,19 @@ impl World3D {
         let text = read_to_string(path)
             .map_err(|err| format!("failed to read world file '{}': {}", path.display(), err))?;
         let base_dir = path.parent().map(Path::to_path_buf);
-        Self::parse_with_base(&text, base_dir.as_deref(), depth)
+        Self::parse_with_base_and_prefabs(&text, base_dir.as_deref(), depth, prefabs)
     }
 
     fn parse_with_base(text: &str, base_dir: Option<&Path>, depth: usize) -> Result<Self, String> {
+        Self::parse_with_base_and_prefabs(text, base_dir, depth, None)
+    }
+
+    fn parse_with_base_and_prefabs(
+        text: &str,
+        base_dir: Option<&Path>,
+        depth: usize,
+        prefabs: Option<(&WorldPrefabCatalog, &VisualAssetCatalog)>,
+    ) -> Result<Self, String> {
         let mut world = Self::default();
         for (line_number, line) in text.lines().enumerate() {
             let line = line.trim();
@@ -76,6 +119,41 @@ impl World3D {
                         },
                         tags: Vec::new(),
                     });
+                }
+                ["use_prefab", prefab, id, px, py, pz, rx, ry, rz, sx, sy, sz] => {
+                    let Some((prefabs, visuals)) = prefabs else {
+                        return Err(format!(
+                            "world line {} has 'use_prefab' record without prefab catalog",
+                            line_number + 1
+                        ));
+                    };
+                    let prefab_world = prefabs
+                        .instantiate(
+                            prefab,
+                            id,
+                            Transform3D {
+                                position: Vec3::new(
+                                    parse_f32("use_prefab", px, line_number)?,
+                                    parse_f32("use_prefab", py, line_number)?,
+                                    parse_f32("use_prefab", pz, line_number)?,
+                                ),
+                                rotation: Vec3::new(
+                                    parse_f32("use_prefab", rx, line_number)?,
+                                    parse_f32("use_prefab", ry, line_number)?,
+                                    parse_f32("use_prefab", rz, line_number)?,
+                                ),
+                                scale: Vec3::new(
+                                    parse_f32("use_prefab", sx, line_number)?,
+                                    parse_f32("use_prefab", sy, line_number)?,
+                                    parse_f32("use_prefab", sz, line_number)?,
+                                ),
+                            },
+                            visuals,
+                        )
+                        .map_err(|err| {
+                            format!("world line {} use_prefab: {}", line_number + 1, err)
+                        })?;
+                    world.merge(prefab_world);
                 }
                 ["spawn", id, x, y, z, yaw] => {
                     world.add_spawn(WorldSpawn {
@@ -141,9 +219,10 @@ impl World3D {
                 ["include", include_path] => {
                     let include_path = resolve_include_path(base_dir, include_path);
                     let included =
-                        Self::load_with_depth(&include_path, depth + 1).map_err(|err| {
-                            format!("world line {} include: {}", line_number + 1, err)
-                        })?;
+                        Self::load_with_depth_and_prefabs(&include_path, depth + 1, prefabs)
+                            .map_err(|err| {
+                                format!("world line {} include: {}", line_number + 1, err)
+                            })?;
                     world.merge(included);
                 }
                 ["interactable", id, target, max_distance, command @ ..] if !command.is_empty() => {
@@ -326,7 +405,10 @@ fn parse_trigger_once(value: &str, line_number: usize) -> Result<bool, String> {
     }
 }
 
-fn parse_world_command(parts: &[&str], line_number: usize) -> Result<WorldCommand, String> {
+pub(super) fn parse_world_command(
+    parts: &[&str],
+    line_number: usize,
+) -> Result<WorldCommand, String> {
     match parts {
         ["set_visible", id, visible] => Ok(WorldCommand::SetEntityVisible {
             id: (*id).to_string(),
