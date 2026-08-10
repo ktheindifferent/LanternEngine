@@ -1,11 +1,11 @@
 use super::{
-    BobAnimation, FlickerAnimation, ScatterArea, ScatterConfig, SpinAnimation, World3D,
-    WorldBuilder, WorldCollider, WorldCommand, WorldControllerConfig, WorldEntity, WorldEventKind,
-    WorldFlow, WorldInteractable, WorldPrefabCatalog, WorldRayHitKind, WorldRuntime,
-    WorldRuntimeSnapshot, WorldState, WorldStateValue, WorldTransitionKind, WorldTrigger,
-    bob_transform, build_world_selection_marker, camera_center_ray, collider_for_entity,
-    draw_world_debug_overlay, flicker_light, raycast_world, raycast_world_colliders,
-    scatter_world_entities, selection_marker_transform, spin_transform,
+    BobAnimation, FlickerAnimation, ScatterArea, ScatterConfig, SpinAnimation, StoragePaths,
+    World3D, WorldBuilder, WorldCollider, WorldCommand, WorldControllerConfig, WorldEntity,
+    WorldEventKind, WorldFlow, WorldInteractable, WorldPrefabCatalog, WorldRayHitKind,
+    WorldRuntime, WorldRuntimeSnapshot, WorldSaveStore, WorldState, WorldStateValue,
+    WorldTransitionKind, WorldTrigger, bob_transform, build_world_selection_marker,
+    camera_center_ray, collider_for_entity, draw_world_debug_overlay, flicker_light, raycast_world,
+    raycast_world_colliders, scatter_world_entities, selection_marker_transform, spin_transform,
     update_first_person_in_world,
 };
 use crate::{
@@ -411,6 +411,53 @@ fn runtime_snapshot_restore_reports_missing_world_records() {
     let err = WorldRuntime::from_snapshot(world, snapshot).unwrap_err();
 
     assert!(err.contains("missing hidden entity"));
+}
+
+#[test]
+fn world_save_store_persists_slots() {
+    let root = std::env::temp_dir().join(format!("lantern_save_store_{}", std::process::id()));
+    let _ = remove_dir_all(&root);
+    let store = WorldSaveStore::new(&root);
+    let mut snapshot = WorldRuntimeSnapshot::default();
+    snapshot.state.set_flag("switch_used", true);
+    snapshot.state.set_counter("switches", 2);
+
+    let slot = store.save_slot("quick", "Quick Save", &snapshot).unwrap();
+    let loaded = store.load_slot("quick").unwrap();
+    let slots = store.list_slots().unwrap();
+
+    assert_eq!(slot.id, "quick");
+    assert_eq!(loaded.label, "Quick Save");
+    assert!(loaded.snapshot().unwrap().state.flag("switch_used"));
+    assert_eq!(loaded.snapshot().unwrap().state.counter("switches"), 2);
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0].id, "quick");
+    assert!(store.delete_slot("quick").unwrap());
+    assert!(!store.delete_slot("quick").unwrap());
+    assert!(store.list_slots().unwrap().is_empty());
+    remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn storage_paths_resolve_world_save_dir() {
+    let paths = StoragePaths::with_data_dir("LanternTest", "/tmp/lantern_test_data");
+
+    assert_eq!(paths.app_id(), "LanternTest");
+    assert_eq!(
+        paths.world_save_dir(),
+        std::path::Path::new("/tmp/lantern_test_data").join("world_saves")
+    );
+}
+
+#[test]
+fn world_save_store_rejects_unsafe_slot_ids() {
+    let root = std::env::temp_dir().join(format!("lantern_save_bad_slot_{}", std::process::id()));
+    let store = WorldSaveStore::new(root);
+    let err = store
+        .save_slot("../bad", "Bad", &WorldRuntimeSnapshot::default())
+        .unwrap_err();
+
+    assert!(err.contains("unsupported characters"));
 }
 
 #[test]

@@ -1,5 +1,4 @@
 use lantern_engine::prelude::*;
-use std::fs::{read_to_string, write};
 
 const WORLD_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -14,7 +13,7 @@ const ENVIRONMENT_PATH: &str = concat!(
     "/examples/assets/environment.txt"
 );
 const LEVEL_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/level.txt");
-const SNAPSHOT_PATH: &str = "/tmp/lantern_world_snapshot.txt";
+const SAVE_SLOT: &str = "quick";
 const CAMERA_PROFILE: &str = "player_cam";
 const CONTROLLER_PROFILE: &str = "player";
 
@@ -34,6 +33,7 @@ struct Demo {
     static_meshes: Vec<WorldStaticMesh>,
     bundle: WorldAssetBundle,
     world: WorldRuntime,
+    saves: WorldSaveStore,
     flow: WorldFlow,
     camera: Camera3D,
     controller: FirstPersonController,
@@ -59,6 +59,8 @@ impl Demo {
             .unwrap_or_default();
         let mut console = DeveloperConsole::new(12);
         console.push("asset bundle loaded");
+        let saves = WorldSaveStore::for_app("LanternEngineSdl3Demo").unwrap();
+        console.push(format!("save dir {}", saves.root().display()));
         let mut world = WorldRuntime::new(bundle.world.clone());
         let _ = world.sync_entity_colliders(&bundle.visuals);
         let (terrain, static_meshes) = build_level_render_assets(&bundle);
@@ -69,6 +71,7 @@ impl Demo {
             static_meshes,
             bundle,
             world,
+            saves,
             flow,
             camera,
             controller,
@@ -522,24 +525,24 @@ impl Demo {
 
     fn save_snapshot(&mut self) {
         let snapshot = self.world.snapshot();
-        match write(SNAPSHOT_PATH, snapshot.to_text()) {
-            Ok(()) => self
+        match self.saves.save_slot(SAVE_SLOT, "Quick Save", &snapshot) {
+            Ok(slot) => self
                 .console
-                .push(format!("snapshot saved: {SNAPSHOT_PATH}")),
+                .push(format!("slot {} saved at {}", slot.id, slot.updated_at)),
             Err(err) => self.console.push(format!("snapshot save failed: {err}")),
         }
     }
 
     fn load_snapshot(&mut self) {
-        match read_to_string(SNAPSHOT_PATH)
-            .map_err(|err| err.to_string())
-            .and_then(|text| WorldRuntimeSnapshot::from_text(&text))
+        match self
+            .saves
+            .load_slot(SAVE_SLOT)
+            .and_then(|slot| slot.snapshot())
             .and_then(|snapshot| self.world.restore_snapshot(snapshot))
         {
             Ok(()) => {
                 let _ = self.world.sync_entity_colliders(&self.bundle.visuals);
-                self.console
-                    .push(format!("snapshot loaded: {SNAPSHOT_PATH}"));
+                self.console.push(format!("slot {SAVE_SLOT} loaded"));
             }
             Err(err) => self.console.push(format!("snapshot load failed: {err}")),
         }

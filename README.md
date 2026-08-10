@@ -21,10 +21,11 @@ world runtime APIs. Its sample assets live under `examples/assets/`:
 `world_demo.txt`, `world_entities.txt`, `prefabs.txt`, `environment.txt`,
 `level.txt`, `visuals.txt`, `materials.txt`, `textures.txt`, and small PPM
 textures. `F` toggles the world debug overlay, `R` reloads the asset bundle,
-`K` saves a world runtime snapshot to `/tmp/lantern_world_snapshot.txt`, `L`
-loads it, and `Tab` toggles the developer console. The demo also reloads the bundle
-automatically when the world, included world files, prefab/environment/level
-manifests, visual/material manifests, texture manifest, or texture files change.
+`K` saves the `quick` world save slot, `L` loads it, and `Tab` toggles the
+developer console. The demo stores slots under Lantern's platform app data
+directory and reloads the bundle automatically when the world, included world
+files, prefab/environment/level manifests, visual/material manifests, texture
+manifest, or texture files change.
 
 Run the one-frame SDL3 smoke test with:
 
@@ -55,6 +56,18 @@ fired_trigger entry
 entity_transform crate 1 2 3 0 0 0 1 1 1
 spawn player 0 1.65 5 0
 light warm 2.0
+```
+
+`WorldSaveStore` wraps snapshots in named slots with metadata:
+
+```txt
+lantern_save_slot 1
+id quick
+label Quick Save
+created_at 1786400000
+updated_at 1786400000
+snapshot
+flag switch_used true
 ```
 
 Lantern's developer tooling includes a timestamp `FileWatcher`, validated world

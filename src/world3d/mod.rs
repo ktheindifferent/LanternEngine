@@ -17,6 +17,7 @@ mod overlay;
 mod picking;
 mod prefab;
 mod runtime;
+mod save;
 mod snapshot;
 mod state;
 #[cfg(test)]
@@ -38,6 +39,7 @@ pub use picking::{
 };
 pub use prefab::{WorldPrefab, WorldPrefabCatalog, WorldPrefabCollider, WorldPrefabInteractable};
 pub use runtime::{player_world_bounds, update_first_person_in_world, world_position_blocked};
+pub use save::{SaveSlot, StoragePaths, WorldSaveStore};
 pub use snapshot::{
     WorldRuntimeSnapshot, WorldSnapshotEntity, WorldSnapshotLight, WorldSnapshotSpawn,
 };
