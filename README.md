@@ -23,6 +23,11 @@ scripts/sdl3_smoke.sh
 
 Texture manifests can reference `.ppm` or `.png` files.
 
+Lantern also includes a small manifest-driven 3D world layer. It supports
+`entity`, `spawn`, `light`, and `collider` records, plus helpers for scatter
+placement, generated colliders, world-to-scene rendering, and simple bob/spin
+and light flicker animation.
+
 
 TODO:
 - Rebrand to OpenLanternEngine

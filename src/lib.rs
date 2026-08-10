@@ -25,6 +25,7 @@ mod sdl;
 pub mod settings;
 pub mod text;
 pub mod visual;
+pub mod world3d;
 
 pub use action::{ActionBinding, ActionInput, ActionMap, ButtonBinding};
 pub use animation::{Timer, pulse};
@@ -60,4 +61,10 @@ pub use visual::{
     VisualManifest, VisualMaterialCatalog, VisualMaterialDef, VisualMaterialEntry,
     VisualRenderConfig, build_terrain_patch, build_visual_batch, build_visual_instance,
     build_visual_material, validate_visual_catalogs,
+};
+pub use world3d::{
+    BobAnimation, FlickerAnimation, ScatterArea, ScatterConfig, SpinAnimation, World3D,
+    WorldCollider, WorldDiagnostics, WorldEntity, WorldLight, WorldSpawn, bob_transform,
+    collider_for_entity, default_world_render_config, flicker_light, scatter_world_entities,
+    spin_transform,
 };

@@ -6,6 +6,7 @@ struct Demo {
     visuals: VisualAssetCatalog,
     materials: VisualMaterialCatalog,
     textures: AssetRegistry,
+    world: World3D,
     time: f32,
 }
 
@@ -39,6 +40,15 @@ impl Demo {
                 );
                 registry
             },
+            world: World3D::parse(
+                "\
+entity crate crate 0 1.15 0 0 0 0 1 1 1
+spawn player 0 1.65 5 0
+light warm 0 1.8 1.4 255 190 120 1.4 5
+collider floor -4 -0.2 -4 4 0 4
+",
+            )
+            .unwrap(),
             time: 0.0,
         }
     }
@@ -79,12 +89,19 @@ impl Game for Demo {
             color: Color::WHITE,
             intensity: 0.9,
         };
-        let point = PointLight {
-            position: Vec3::new(0.0, 1.8, 1.4),
-            color: Color::rgb(255, 190, 120),
-            intensity: 1.4,
-            radius: 5.0,
-        };
+        let mut point_lights = self.world.point_lights();
+        if let Some(point) = point_lights.first_mut() {
+            *point = flicker_light(
+                *point,
+                self.time,
+                FlickerAnimation {
+                    base_intensity: 1.4,
+                    amplitude: 0.35,
+                    frequency: 1.7,
+                    phase: 0.0,
+                },
+            );
+        }
 
         self.renderer.draw_mesh_material(
             frame,
@@ -94,33 +111,67 @@ impl Game for Demo {
             &Material {
                 albedo: Color::rgb(125, 150, 105),
                 light,
-                point_light: Some(point),
+                point_lights: &point_lights,
                 fog: Some(atmosphere.fog),
                 ..Material::default()
             },
         );
-        let crate_asset = self.visuals.find("crate").unwrap();
-        let crate_instance = build_visual_instance(
-            crate_asset,
-            Transform3D {
-                position: Vec3::new(0.0, 1.15, 0.0),
-                rotation: Vec3::new(self.time * 0.4, self.time, 0.0),
-                ..Transform3D::default()
+
+        let mut world = self.world.clone();
+        let mut crate_entity = world.entity("crate").unwrap().clone();
+        crate_entity.transform = spin_transform(
+            crate_entity.transform,
+            self.time,
+            SpinAnimation {
+                axis: Vec3::new(0.35, 1.0, 0.0),
+                radians_per_second: 1.0,
             },
+        );
+        crate_entity.transform = bob_transform(
+            crate_entity.transform,
+            self.time,
+            BobAnimation {
+                amplitude: 0.08,
+                frequency: 1.0,
+                phase: 0.0,
+            },
+        );
+        world.add_entity(crate_entity);
+        let scene = world
+            .build_scene(
+                &self.visuals,
+                &self.materials,
+                &self.textures,
+                VisualRenderConfig {
+                    ..default_world_render_config(&point_lights, Some(atmosphere.fog))
+                },
+            )
+            .unwrap();
+        self.renderer.set_options(RenderOptions {
+            backface_culling: false,
+            perspective_correct: true,
+            frustum_culling: true,
+            depth_clipping: true,
+        });
+        self.renderer.draw_scene(frame, &scene, vp);
+
+        let marker = build_visual_instance(
+            self.visuals.find("crate").unwrap(),
+            Transform3D::from_position(Vec3::new(-1.7, 0.55, -1.4)),
             &self.materials,
             &self.textures,
             VisualRenderConfig {
                 texture_filter: TextureFilter::Nearest,
                 light,
-                point_light: Some(point),
+                point_lights: &point_lights,
                 fog: Some(atmosphere.fog),
                 ..VisualRenderConfig::default()
             },
         )
         .unwrap();
-        let mut scene = Scene3D::new();
-        scene.add(crate_instance);
-        self.renderer.draw_scene(frame, &scene, vp);
+        let mut marker_scene = Scene3D::new();
+        marker_scene.add(marker);
+        self.renderer.draw_scene(frame, &marker_scene, vp);
 
         draw_text(frame, 6, 6, "Lantern SDL3 demo - Esc quits", Color::WHITE);
     }

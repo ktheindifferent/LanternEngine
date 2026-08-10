@@ -1,6 +1,6 @@
 use crate::{Aabb, Color, Frame, Frustum, Mat4, Mesh, Scene3D, TextureAsset, Vec2, Vec3, Vertex};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectionalLight {
     pub direction: Vec3,
     pub color: Color,
@@ -85,7 +85,7 @@ impl Default for Material<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointLight {
     pub position: Vec3,
     pub color: Color,

@@ -1,6 +1,6 @@
 use crate::{Aabb, Mat4, Material, Mesh, Vec3};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transform3D {
     pub position: Vec3,
     pub rotation: Vec3,
