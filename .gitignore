@@ -1,4 +1,5 @@
 /target/
 *.ppm
+!examples/assets/textures/*.ppm
 *.sav
 *.log

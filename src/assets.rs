@@ -30,7 +30,7 @@ impl TextureAsset {
         let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
         let mut cursor = 0;
         let magic = next_ppm_token(&bytes, &mut cursor).ok_or("missing ppm magic")?;
-        if magic != "P6" {
+        if magic != "P6" && magic != "P3" {
             return Err("unsupported ppm format".to_string());
         }
         let width: usize = next_ppm_token(&bytes, &mut cursor)
@@ -47,6 +47,20 @@ impl TextureAsset {
             .map_err(|_| "invalid ppm max value".to_string())?;
         if max != 255 {
             return Err("only 8-bit ppm files are supported".to_string());
+        }
+        if magic == "P3" {
+            let mut pixels = Vec::with_capacity(width * height);
+            for _ in 0..width * height {
+                let r = parse_ppm_u8(&bytes, &mut cursor, "red")?;
+                let g = parse_ppm_u8(&bytes, &mut cursor, "green")?;
+                let b = parse_ppm_u8(&bytes, &mut cursor, "blue")?;
+                pixels.push(Color::rgb(r, g, b));
+            }
+            return Ok(Self {
+                width,
+                height,
+                pixels,
+            });
         }
         while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
             cursor += 1;
@@ -196,6 +210,17 @@ fn next_ppm_token(bytes: &[u8], cursor: &mut usize) -> Option<String> {
     (start < *cursor).then(|| String::from_utf8_lossy(&bytes[start..*cursor]).into_owned())
 }
 
+fn parse_ppm_u8(bytes: &[u8], cursor: &mut usize, channel: &str) -> Result<u8, String> {
+    let value: u16 = next_ppm_token(bytes, cursor)
+        .ok_or_else(|| format!("missing ppm {channel} channel"))?
+        .parse()
+        .map_err(|_| format!("invalid ppm {channel} channel"))?;
+    if value > 255 {
+        return Err(format!("ppm {channel} channel is outside 0..255"));
+    }
+    Ok(value as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::TextureAsset;
@@ -241,5 +266,19 @@ mod tests {
         assert_eq!(texture.height, 1);
         assert_eq!(texture.pixels[0], Color::rgb(255, 0, 0));
         assert_eq!(texture.pixels[1], Color::rgb(0, 128, 0));
+    }
+
+    #[test]
+    fn ascii_ppm_loader_decodes_pixels() {
+        let path = "/tmp/lantern_texture_test_ascii.ppm";
+        std::fs::write(path, "P3\n2 1\n255\n255 0 0\n0 255 0\n").unwrap();
+
+        let texture = TextureAsset::load(path).unwrap();
+
+        assert_eq!(texture.width, 2);
+        assert_eq!(texture.height, 1);
+        assert_eq!(texture.pixels[0], Color::rgb(255, 0, 0));
+        assert_eq!(texture.pixels[1], Color::rgb(0, 255, 0));
+        std::fs::remove_file(path).unwrap();
     }
 }

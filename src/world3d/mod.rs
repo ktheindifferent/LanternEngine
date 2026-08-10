@@ -7,6 +7,7 @@ use crate::{
 
 mod animation;
 mod authoring;
+mod bundle;
 mod manifest;
 mod overlay;
 mod picking;
@@ -16,6 +17,7 @@ mod tests;
 
 pub use animation::{bob_transform, flicker_light, spin_transform};
 pub use authoring::{collider_for_entity, default_world_render_config, scatter_world_entities};
+pub use bundle::{WorldAssetBundle, WorldAssetBundlePaths};
 pub use overlay::{WorldDebugOverlayConfig, WorldDebugOverlayStats, draw_world_debug_overlay};
 pub use picking::{
     build_world_selection_marker, camera_center_ray, raycast_world, raycast_world_colliders,
@@ -28,6 +30,7 @@ pub struct WorldEntity {
     pub id: String,
     pub visual: String,
     pub transform: Transform3D,
+    pub tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -369,6 +372,27 @@ impl World3D {
         }
     }
 
+    pub fn merge(&mut self, other: World3D) {
+        for entity in other.entities {
+            self.add_entity(entity);
+        }
+        for spawn in other.spawns {
+            self.add_spawn(spawn);
+        }
+        for light in other.lights {
+            self.add_light(light);
+        }
+        for collider in other.colliders {
+            self.add_collider(collider);
+        }
+        for interactable in other.interactables {
+            self.add_interactable(interactable);
+        }
+        for trigger in other.triggers {
+            self.add_trigger(trigger);
+        }
+    }
+
     pub fn entities(&self) -> &[WorldEntity] {
         &self.entities
     }
@@ -403,6 +427,25 @@ impl World3D {
         self.index_by_entity_id
             .get(id)
             .and_then(|&index| self.entities.get_mut(index))
+    }
+
+    pub fn set_entity_tags(&mut self, id: &str, tags: impl Into<Vec<String>>) -> bool {
+        let Some(entity) = self.entity_mut(id) else {
+            return false;
+        };
+        entity.tags = tags.into();
+        true
+    }
+
+    pub fn entity_has_tag(&self, id: &str, tag: &str) -> bool {
+        self.entity(id)
+            .is_some_and(|entity| entity.tags.iter().any(|entity_tag| entity_tag == tag))
+    }
+
+    pub fn entities_with_tag<'a>(&'a self, tag: &'a str) -> impl Iterator<Item = &'a WorldEntity> {
+        self.entities
+            .iter()
+            .filter(move |entity| entity.tags.iter().any(|entity_tag| entity_tag == tag))
     }
 
     pub fn spawn(&self, id: &str) -> Option<&WorldSpawn> {

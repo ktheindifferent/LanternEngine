@@ -1,12 +1,12 @@
 use std::fs::read_to_string;
+use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::{Color, FileWatcher, PointLight, VisualAssetCatalog};
 
 impl World3D {
     pub fn load(path: &str) -> Result<Self, String> {
-        let text = read_to_string(path).map_err(|err| err.to_string())?;
-        Self::parse(&text)
+        Self::load_with_depth(Path::new(path), 0)
     }
 
     pub fn load_validated(path: &str, visuals: &VisualAssetCatalog) -> Result<Self, String> {
@@ -28,6 +28,23 @@ impl World3D {
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_with_base(text, None, 0)
+    }
+
+    fn load_with_depth(path: &Path, depth: usize) -> Result<Self, String> {
+        if depth > 16 {
+            return Err(format!(
+                "world include depth exceeded while loading '{}'",
+                path.display()
+            ));
+        }
+        let text = read_to_string(path)
+            .map_err(|err| format!("failed to read world file '{}': {}", path.display(), err))?;
+        let base_dir = path.parent().map(Path::to_path_buf);
+        Self::parse_with_base(&text, base_dir.as_deref(), depth)
+    }
+
+    fn parse_with_base(text: &str, base_dir: Option<&Path>, depth: usize) -> Result<Self, String> {
         let mut world = Self::default();
         for (line_number, line) in text.lines().enumerate() {
             let line = line.trim();
@@ -42,32 +59,33 @@ impl World3D {
                         visual: (*visual).to_string(),
                         transform: Transform3D {
                             position: Vec3::new(
-                                parse_f32(px, line_number)?,
-                                parse_f32(py, line_number)?,
-                                parse_f32(pz, line_number)?,
+                                parse_f32("entity", px, line_number)?,
+                                parse_f32("entity", py, line_number)?,
+                                parse_f32("entity", pz, line_number)?,
                             ),
                             rotation: Vec3::new(
-                                parse_f32(rx, line_number)?,
-                                parse_f32(ry, line_number)?,
-                                parse_f32(rz, line_number)?,
+                                parse_f32("entity", rx, line_number)?,
+                                parse_f32("entity", ry, line_number)?,
+                                parse_f32("entity", rz, line_number)?,
                             ),
                             scale: Vec3::new(
-                                parse_f32(sx, line_number)?,
-                                parse_f32(sy, line_number)?,
-                                parse_f32(sz, line_number)?,
+                                parse_f32("entity", sx, line_number)?,
+                                parse_f32("entity", sy, line_number)?,
+                                parse_f32("entity", sz, line_number)?,
                             ),
                         },
+                        tags: Vec::new(),
                     });
                 }
                 ["spawn", id, x, y, z, yaw] => {
                     world.add_spawn(WorldSpawn {
                         id: (*id).to_string(),
                         position: Vec3::new(
-                            parse_f32(x, line_number)?,
-                            parse_f32(y, line_number)?,
-                            parse_f32(z, line_number)?,
+                            parse_f32("spawn", x, line_number)?,
+                            parse_f32("spawn", y, line_number)?,
+                            parse_f32("spawn", z, line_number)?,
                         ),
-                        yaw: parse_f32(yaw, line_number)?,
+                        yaw: parse_f32("spawn", yaw, line_number)?,
                     });
                 }
                 ["light", id, x, y, z, r, g, b, intensity, radius] => {
@@ -75,17 +93,17 @@ impl World3D {
                         id: (*id).to_string(),
                         light: PointLight {
                             position: Vec3::new(
-                                parse_f32(x, line_number)?,
-                                parse_f32(y, line_number)?,
-                                parse_f32(z, line_number)?,
+                                parse_f32("light", x, line_number)?,
+                                parse_f32("light", y, line_number)?,
+                                parse_f32("light", z, line_number)?,
                             ),
                             color: Color::rgb(
-                                parse_u8(r, line_number)?,
-                                parse_u8(g, line_number)?,
-                                parse_u8(b, line_number)?,
+                                parse_u8("light", r, line_number)?,
+                                parse_u8("light", g, line_number)?,
+                                parse_u8("light", b, line_number)?,
                             ),
-                            intensity: parse_f32(intensity, line_number)?,
-                            radius: parse_f32(radius, line_number)?,
+                            intensity: parse_f32("light", intensity, line_number)?,
+                            radius: parse_f32("light", radius, line_number)?,
                         },
                     });
                 }
@@ -94,23 +112,45 @@ impl World3D {
                         id: (*id).to_string(),
                         bounds: Aabb::new(
                             Vec3::new(
-                                parse_f32(min_x, line_number)?,
-                                parse_f32(min_y, line_number)?,
-                                parse_f32(min_z, line_number)?,
+                                parse_f32("collider", min_x, line_number)?,
+                                parse_f32("collider", min_y, line_number)?,
+                                parse_f32("collider", min_z, line_number)?,
                             ),
                             Vec3::new(
-                                parse_f32(max_x, line_number)?,
-                                parse_f32(max_y, line_number)?,
-                                parse_f32(max_z, line_number)?,
+                                parse_f32("collider", max_x, line_number)?,
+                                parse_f32("collider", max_y, line_number)?,
+                                parse_f32("collider", max_z, line_number)?,
                             ),
                         ),
                     });
+                }
+                ["tags", id, tags @ ..] if !tags.is_empty() => {
+                    if !world.set_entity_tags(
+                        id,
+                        tags.iter()
+                            .map(|tag| (*tag).to_string())
+                            .collect::<Vec<_>>(),
+                    ) {
+                        return Err(format!(
+                            "world line {} has tags for missing entity '{}'",
+                            line_number + 1,
+                            id
+                        ));
+                    }
+                }
+                ["include", include_path] => {
+                    let include_path = resolve_include_path(base_dir, include_path);
+                    let included =
+                        Self::load_with_depth(&include_path, depth + 1).map_err(|err| {
+                            format!("world line {} include: {}", line_number + 1, err)
+                        })?;
+                    world.merge(included);
                 }
                 ["interactable", id, target, max_distance, command @ ..] if !command.is_empty() => {
                     world.add_interactable(WorldInteractable {
                         id: (*id).to_string(),
                         target: (*target).to_string(),
-                        max_distance: parse_f32(max_distance, line_number)?,
+                        max_distance: parse_f32("interactable", max_distance, line_number)?,
                         commands: vec![parse_world_command(command, line_number)?],
                     });
                 }
@@ -130,14 +170,14 @@ impl World3D {
                         id: (*id).to_string(),
                         bounds: Aabb::new(
                             Vec3::new(
-                                parse_f32(min_x, line_number)?,
-                                parse_f32(min_y, line_number)?,
-                                parse_f32(min_z, line_number)?,
+                                parse_f32("trigger", min_x, line_number)?,
+                                parse_f32("trigger", min_y, line_number)?,
+                                parse_f32("trigger", min_z, line_number)?,
                             ),
                             Vec3::new(
-                                parse_f32(max_x, line_number)?,
-                                parse_f32(max_y, line_number)?,
-                                parse_f32(max_z, line_number)?,
+                                parse_f32("trigger", max_x, line_number)?,
+                                parse_f32("trigger", max_y, line_number)?,
+                                parse_f32("trigger", max_z, line_number)?,
                             ),
                         ),
                         once: parse_trigger_once(mode, line_number)?,
@@ -145,9 +185,11 @@ impl World3D {
                     });
                 }
                 _ => {
+                    let record = parts.first().copied().unwrap_or("empty");
                     return Err(format!(
-                        "world line {} has unknown record or wrong field count",
-                        line_number + 1
+                        "world line {} has unknown or malformed '{}' record",
+                        line_number + 1,
+                        record
                     ));
                 }
             }
@@ -235,25 +277,40 @@ impl World3D {
     }
 }
 
-fn parse_f32(value: &str, line_number: usize) -> Result<f32, String> {
-    value
-        .parse()
-        .map_err(|_| format!("world line {} has invalid number", line_number + 1))
+fn resolve_include_path(base_dir: Option<&Path>, include_path: &str) -> PathBuf {
+    let include_path = Path::new(include_path);
+    if include_path.is_absolute() {
+        include_path.to_path_buf()
+    } else {
+        base_dir.unwrap_or_else(|| Path::new("")).join(include_path)
+    }
 }
 
-fn parse_u8(value: &str, line_number: usize) -> Result<u8, String> {
-    value
-        .parse()
-        .map_err(|_| format!("world line {} has invalid color", line_number + 1))
+fn parse_f32(record: &str, value: &str, line_number: usize) -> Result<f32, String> {
+    value.parse().map_err(|_| {
+        format!(
+            "world line {} '{record}' record has invalid number",
+            line_number + 1
+        )
+    })
 }
 
-fn parse_bool(value: &str, line_number: usize) -> Result<bool, String> {
+fn parse_u8(record: &str, value: &str, line_number: usize) -> Result<u8, String> {
+    value.parse().map_err(|_| {
+        format!(
+            "world line {} '{record}' record has invalid color",
+            line_number + 1
+        )
+    })
+}
+
+fn parse_bool(record: &str, value: &str, line_number: usize) -> Result<bool, String> {
     match value {
         "true" | "1" | "yes" | "on" => Ok(true),
         "false" | "0" | "no" | "off" => Ok(false),
         _ => Err(format!(
-            "world line {} has invalid boolean",
-            line_number + 1
+            "world line {} '{record}' record has invalid boolean",
+            line_number + 1,
         )),
     }
 }
@@ -263,7 +320,7 @@ fn parse_trigger_once(value: &str, line_number: usize) -> Result<bool, String> {
         "once" => Ok(true),
         "repeat" | "repeating" => Ok(false),
         _ => Err(format!(
-            "world line {} has invalid trigger mode",
+            "world line {} 'trigger' record has invalid trigger mode",
             line_number + 1
         )),
     }
@@ -273,14 +330,14 @@ fn parse_world_command(parts: &[&str], line_number: usize) -> Result<WorldComman
     match parts {
         ["set_visible", id, visible] => Ok(WorldCommand::SetEntityVisible {
             id: (*id).to_string(),
-            visible: parse_bool(visible, line_number)?,
+            visible: parse_bool("set_visible", visible, line_number)?,
         }),
         ["toggle_visible", id] => Ok(WorldCommand::ToggleEntityVisible {
             id: (*id).to_string(),
         }),
         ["set_enabled", id, enabled] => Ok(WorldCommand::SetEntityEnabled {
             id: (*id).to_string(),
-            enabled: parse_bool(enabled, line_number)?,
+            enabled: parse_bool("set_enabled", enabled, line_number)?,
         }),
         ["toggle_enabled", id] => Ok(WorldCommand::ToggleEntityEnabled {
             id: (*id).to_string(),
@@ -290,19 +347,19 @@ fn parse_world_command(parts: &[&str], line_number: usize) -> Result<WorldComman
                 id: (*id).to_string(),
                 transform: Transform3D {
                     position: Vec3::new(
-                        parse_f32(px, line_number)?,
-                        parse_f32(py, line_number)?,
-                        parse_f32(pz, line_number)?,
+                        parse_f32("set_transform", px, line_number)?,
+                        parse_f32("set_transform", py, line_number)?,
+                        parse_f32("set_transform", pz, line_number)?,
                     ),
                     rotation: Vec3::new(
-                        parse_f32(rx, line_number)?,
-                        parse_f32(ry, line_number)?,
-                        parse_f32(rz, line_number)?,
+                        parse_f32("set_transform", rx, line_number)?,
+                        parse_f32("set_transform", ry, line_number)?,
+                        parse_f32("set_transform", rz, line_number)?,
                     ),
                     scale: Vec3::new(
-                        parse_f32(sx, line_number)?,
-                        parse_f32(sy, line_number)?,
-                        parse_f32(sz, line_number)?,
+                        parse_f32("set_transform", sx, line_number)?,
+                        parse_f32("set_transform", sy, line_number)?,
+                        parse_f32("set_transform", sz, line_number)?,
                     ),
                 },
             })
@@ -310,9 +367,9 @@ fn parse_world_command(parts: &[&str], line_number: usize) -> Result<WorldComman
         ["translate", id, x, y, z] => Ok(WorldCommand::TranslateEntity {
             id: (*id).to_string(),
             delta: Vec3::new(
-                parse_f32(x, line_number)?,
-                parse_f32(y, line_number)?,
-                parse_f32(z, line_number)?,
+                parse_f32("translate", x, line_number)?,
+                parse_f32("translate", y, line_number)?,
+                parse_f32("translate", z, line_number)?,
             ),
         }),
         ["move_to_spawn", id, spawn] => Ok(WorldCommand::MoveEntityToSpawn {
@@ -321,16 +378,16 @@ fn parse_world_command(parts: &[&str], line_number: usize) -> Result<WorldComman
         }),
         ["set_light_intensity", id, intensity] => Ok(WorldCommand::SetLightIntensity {
             id: (*id).to_string(),
-            intensity: parse_f32(intensity, line_number)?,
+            intensity: parse_f32("set_light_intensity", intensity, line_number)?,
         }),
         ["set_spawn", id, x, y, z, yaw] => Ok(WorldCommand::SetSpawn {
             id: (*id).to_string(),
             position: Vec3::new(
-                parse_f32(x, line_number)?,
-                parse_f32(y, line_number)?,
-                parse_f32(z, line_number)?,
+                parse_f32("set_spawn", x, line_number)?,
+                parse_f32("set_spawn", y, line_number)?,
+                parse_f32("set_spawn", z, line_number)?,
             ),
-            yaw: parse_f32(yaw, line_number)?,
+            yaw: parse_f32("set_spawn", yaw, line_number)?,
         }),
         ["emit_signal", signal] => Ok(WorldCommand::EmitSignal {
             signal: (*signal).to_string(),

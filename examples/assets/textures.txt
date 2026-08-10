@@ -1,0 +1,3 @@
+crate_tex=textures/crate.ppm
+switch_tex=textures/switch.ppm
+marker_tex=textures/marker.ppm

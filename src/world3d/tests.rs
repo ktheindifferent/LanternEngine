@@ -11,6 +11,7 @@ use crate::{
     PointLight, Ray3, TextureAsset, Transform3D, Vec3, VisualAssetCatalog, VisualManifest,
     VisualMaterialCatalog, VisualRenderConfig, WorldDebugOverlayConfig,
 };
+use std::fs::{create_dir_all, remove_dir_all};
 use std::fs::{remove_file, write};
 use std::thread::sleep;
 use std::time::Duration;
@@ -63,12 +64,50 @@ trigger entry -1 0 -1 1 2 1 once play_sound wake
 }
 
 #[test]
+fn world_load_supports_includes_and_tags() {
+    let dir = std::env::temp_dir().join(format!(
+        "lantern_world_include_{}_{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    create_dir_all(&dir).unwrap();
+    write(
+        dir.join("props.txt"),
+        "\
+entity crate crate 0 0 0 0 0 0 1 1 1
+tags crate prop pickup
+",
+    )
+    .unwrap();
+    write(
+        dir.join("world.txt"),
+        "include props.txt\nspawn player 0 1 0 0\n",
+    )
+    .unwrap();
+
+    let world = World3D::load(dir.join("world.txt").to_str().unwrap()).unwrap();
+
+    assert!(world.entity_has_tag("crate", "pickup"));
+    assert_eq!(world.entities_with_tag("prop").count(), 1);
+    assert!(world.spawn("player").is_some());
+    remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn world_parse_errors_name_record_type() {
+    let err = World3D::parse("entity crate crate nope 0 0 0 0 0 1 1 1\n").unwrap_err();
+
+    assert!(err.contains("'entity' record"));
+}
+
+#[test]
 fn world_records_replace_matching_ids() {
     let mut world = World3D::parse("entity crate crate 0 0 0 0 0 0 1 1 1\n").unwrap();
     world.add_entity(WorldEntity {
         id: "crate".to_string(),
         visual: "crate".to_string(),
         transform: Transform3D::from_position(Vec3::new(2.0, 0.0, 0.0)),
+        tags: Vec::new(),
     });
 
     assert_eq!(world.entities().len(), 1);
@@ -627,6 +666,7 @@ fn collider_for_entity_uses_visual_bounds() {
         id: "box".to_string(),
         visual: "crate".to_string(),
         transform: Transform3D::from_position(Vec3::new(1.0, 2.0, 3.0)),
+        tags: Vec::new(),
     };
 
     let collider = collider_for_entity(&entity, visuals.find("crate").unwrap());

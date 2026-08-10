@@ -1,0 +1,288 @@
+use std::fs::read_to_string;
+use std::path::{Path, PathBuf};
+
+use super::*;
+use crate::{AssetManifest, FileWatcher, VisualManifest, validate_visual_catalogs};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorldAssetBundlePaths {
+    pub world: PathBuf,
+    pub visuals: PathBuf,
+    pub materials: PathBuf,
+    pub textures: PathBuf,
+}
+
+impl WorldAssetBundlePaths {
+    pub fn new(
+        world: impl Into<PathBuf>,
+        visuals: impl Into<PathBuf>,
+        materials: impl Into<PathBuf>,
+        textures: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            world: world.into(),
+            visuals: visuals.into(),
+            materials: materials.into(),
+            textures: textures.into(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct WorldAssetBundle {
+    pub paths: WorldAssetBundlePaths,
+    pub world: World3D,
+    pub visual_manifest: VisualManifest,
+    pub visuals: VisualAssetCatalog,
+    pub materials: VisualMaterialCatalog,
+    pub textures: AssetRegistry,
+    watchers: Vec<FileWatcher>,
+}
+
+impl WorldAssetBundle {
+    pub fn load(paths: WorldAssetBundlePaths) -> Result<Self, String> {
+        let loaded = load_bundle_data(&paths)?;
+        let watchers = bundle_watchers(&paths)?;
+        Ok(Self {
+            paths,
+            world: loaded.world,
+            visual_manifest: loaded.visual_manifest,
+            visuals: loaded.visuals,
+            materials: loaded.materials,
+            textures: loaded.textures,
+            watchers,
+        })
+    }
+
+    pub fn reload(&mut self) -> Result<(), String> {
+        let loaded = load_bundle_data(&self.paths)?;
+        self.world = loaded.world;
+        self.visual_manifest = loaded.visual_manifest;
+        self.visuals = loaded.visuals;
+        self.materials = loaded.materials;
+        self.textures = loaded.textures;
+        self.watchers = bundle_watchers(&self.paths)?;
+        Ok(())
+    }
+
+    pub fn reload_if_changed(&mut self) -> Result<bool, String> {
+        let mut changed = false;
+        for watcher in &mut self.watchers {
+            changed |= watcher.check_changed()?;
+        }
+        if changed {
+            self.reload()?;
+        }
+        Ok(changed)
+    }
+}
+
+struct LoadedWorldBundle {
+    world: World3D,
+    visual_manifest: VisualManifest,
+    visuals: VisualAssetCatalog,
+    materials: VisualMaterialCatalog,
+    textures: AssetRegistry,
+}
+
+fn load_bundle_data(paths: &WorldAssetBundlePaths) -> Result<LoadedWorldBundle, String> {
+    let texture_manifest = AssetManifest::load(path_str(&paths.textures)?)?;
+    let texture_base = paths.textures.parent().unwrap_or_else(|| Path::new(""));
+    let (textures, texture_diagnostics) =
+        AssetRegistry::load_textures_with_base_and_diagnostics(&texture_manifest, texture_base);
+    texture_diagnostics.require_ok()?;
+
+    let visual_manifest = VisualManifest::load(path_str(&paths.visuals)?)?;
+    let visual_base = paths.visuals.parent().unwrap_or_else(|| Path::new(""));
+    let visuals = VisualAssetCatalog::from_manifest(&visual_manifest, visual_base)?;
+    let materials = VisualMaterialCatalog::load(path_str(&paths.materials)?)?;
+    let texture_ids: Vec<_> = textures.texture_ids().collect();
+    validate_visual_catalogs(&visual_manifest, &materials, &texture_ids).require_ok()?;
+
+    let world = World3D::load_validated(path_str(&paths.world)?, &visuals)?;
+
+    Ok(LoadedWorldBundle {
+        world,
+        visual_manifest,
+        visuals,
+        materials,
+        textures,
+    })
+}
+
+fn bundle_watchers(paths: &WorldAssetBundlePaths) -> Result<Vec<FileWatcher>, String> {
+    let mut watchers = vec![
+        FileWatcher::new(&paths.world)?,
+        FileWatcher::new(&paths.visuals)?,
+        FileWatcher::new(&paths.materials)?,
+        FileWatcher::new(&paths.textures)?,
+    ];
+    for include in world_include_paths(&paths.world, 0)? {
+        watchers.push(FileWatcher::new(include)?);
+    }
+    let texture_manifest = AssetManifest::load(path_str(&paths.textures)?)?;
+    let texture_base = paths.textures.parent().unwrap_or_else(|| Path::new(""));
+    for entry in texture_manifest.entries() {
+        watchers.push(FileWatcher::new(texture_base.join(&entry.path))?);
+    }
+    Ok(watchers)
+}
+
+fn world_include_paths(path: &Path, depth: usize) -> Result<Vec<PathBuf>, String> {
+    if depth > 16 {
+        return Err(format!(
+            "world include depth exceeded while watching '{}'",
+            path.display()
+        ));
+    }
+    let text = read_to_string(path).map_err(|err| {
+        format!(
+            "failed to read world file '{}' for watching: {}",
+            path.display(),
+            err
+        )
+    })?;
+    let base_dir = path.parent().unwrap_or_else(|| Path::new(""));
+    let mut includes = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<_> = line.split_whitespace().collect();
+        if let ["include", include_path] = parts.as_slice() {
+            let include_path = {
+                let include_path = Path::new(include_path);
+                if include_path.is_absolute() {
+                    include_path.to_path_buf()
+                } else {
+                    base_dir.join(include_path)
+                }
+            };
+            includes.push(include_path.clone());
+            includes.extend(world_include_paths(&include_path, depth + 1)?);
+        }
+    }
+    Ok(includes)
+}
+
+fn path_str(path: &Path) -> Result<&str, String> {
+    path.to_str()
+        .ok_or_else(|| format!("path '{}' is not valid utf-8", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{create_dir_all, remove_dir_all, write};
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    use super::{WorldAssetBundle, WorldAssetBundlePaths};
+
+    #[test]
+    fn bundle_loads_file_backed_world_assets() {
+        let (dir, paths) = write_bundle_files("bundle_load", "crate_tex=textures/crate.ppm\n");
+
+        let bundle = WorldAssetBundle::load(paths).unwrap();
+
+        assert_eq!(bundle.world.entities().len(), 1);
+        assert!(bundle.visuals.find("crate").is_some());
+        assert!(bundle.materials.find("crate").is_some());
+        assert_eq!(bundle.textures.len(), 1);
+        remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_reload_keeps_last_valid_assets_on_failure() {
+        let (dir, paths) = write_bundle_files("bundle_reload", "crate_tex=textures/crate.ppm\n");
+        let mut bundle = WorldAssetBundle::load(paths.clone()).unwrap();
+
+        sleep(Duration::from_millis(20));
+        write(
+            &paths.materials,
+            "crate missing_tex 255 255 255 0.24 0 0 0 0 0\n",
+        )
+        .unwrap();
+        let err = bundle.reload_if_changed().unwrap_err();
+
+        assert!(err.contains("missing texture"));
+        assert!(bundle.materials.find("crate").is_some());
+        assert!(bundle.textures.texture("crate_tex").is_some());
+        remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_reload_detects_included_world_changes() {
+        let (dir, paths) =
+            write_bundle_files("bundle_include_reload", "crate_tex=textures/crate.ppm\n");
+        write(
+            dir.join("props.txt"),
+            "entity crate crate 0 0 0 0 0 0 1 1 1\n",
+        )
+        .unwrap();
+        write(dir.join("world.txt"), "include props.txt\n").unwrap();
+        let mut bundle = WorldAssetBundle::load(paths.clone()).unwrap();
+
+        sleep(Duration::from_millis(20));
+        write(
+            dir.join("props.txt"),
+            "entity crate crate 2 0 0 0 0 0 1 1 1\n",
+        )
+        .unwrap();
+        assert!(bundle.reload_if_changed().unwrap());
+
+        assert_eq!(
+            bundle.world.entity("crate").unwrap().transform.position.x,
+            2.0
+        );
+        remove_dir_all(dir).unwrap();
+    }
+
+    fn write_bundle_files(
+        name: &str,
+        texture_manifest: &str,
+    ) -> (std::path::PathBuf, WorldAssetBundlePaths) {
+        let dir = std::env::temp_dir().join(format!(
+            "lantern_{name}_{}_{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let textures = dir.join("textures");
+        create_dir_all(&textures).unwrap();
+        write(
+            textures.join("crate.ppm"),
+            "P3\n2 2\n255\n255 0 0 0 255 0\n0 0 255 255 255 0\n",
+        )
+        .unwrap();
+        write(dir.join("textures.txt"), texture_manifest).unwrap();
+        write(
+            dir.join("visuals.txt"),
+            "crate cube crate_tex 255 255 255 1 1 1\n",
+        )
+        .unwrap();
+        write(
+            dir.join("materials.txt"),
+            "crate crate_tex 255 255 255 0.24 0 0 0 0 0\n",
+        )
+        .unwrap();
+        write(
+            dir.join("world.txt"),
+            "entity crate crate 0 0 0 0 0 0 1 1 1\n",
+        )
+        .unwrap();
+        let paths = WorldAssetBundlePaths::new(
+            dir.join("world.txt"),
+            dir.join("visuals.txt"),
+            dir.join("materials.txt"),
+            dir.join("textures.txt"),
+        );
+        (dir, paths)
+    }
+
+    fn unique_suffix() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    }
+}

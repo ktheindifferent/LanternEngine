@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use crate::{AssetManifest, TextureAsset};
 
@@ -21,7 +22,7 @@ impl AssetLoadDiagnostics {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct AssetRegistry {
     textures: BTreeMap<String, TextureAsset>,
 }
@@ -34,16 +35,26 @@ impl AssetRegistry {
     pub fn load_textures_with_diagnostics(
         manifest: &AssetManifest,
     ) -> (Self, AssetLoadDiagnostics) {
+        Self::load_textures_with_base_and_diagnostics(manifest, "")
+    }
+
+    pub fn load_textures_with_base_and_diagnostics(
+        manifest: &AssetManifest,
+        base_dir: impl AsRef<Path>,
+    ) -> (Self, AssetLoadDiagnostics) {
+        let base_dir = base_dir.as_ref();
         let mut registry = Self::default();
         let mut diagnostics = AssetLoadDiagnostics::default();
         for entry in manifest.entries() {
-            match TextureAsset::load(&entry.path) {
+            let path = base_dir.join(&entry.path);
+            let path = path.to_string_lossy();
+            match TextureAsset::load(&path) {
                 Ok(texture) => {
                     registry.textures.insert(entry.id.clone(), texture);
                 }
                 Err(err) => diagnostics.errors.push(format!(
                     "texture '{}' failed to load from '{}': {}",
-                    entry.id, entry.path, err
+                    entry.id, path, err
                 )),
             }
         }

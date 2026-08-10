@@ -4,6 +4,9 @@ const WORLD_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/examples/assets/world_demo.txt"
 );
+const VISUALS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/visuals.txt");
+const MATERIALS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/materials.txt");
+const TEXTURES_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/textures.txt");
 
 #[derive(Clone, Copy, PartialEq)]
 enum DemoAction {
@@ -16,9 +19,7 @@ enum DemoAction {
 struct Demo {
     renderer: Renderer3D,
     terrain: Mesh,
-    visuals: VisualAssetCatalog,
-    materials: VisualMaterialCatalog,
-    textures: AssetRegistry,
+    bundle: WorldAssetBundle,
     world: WorldRuntime,
     camera: Camera3D,
     controller: FirstPersonController,
@@ -27,7 +28,6 @@ struct Demo {
     debug_overlay: bool,
     console_visible: bool,
     console: DeveloperConsole,
-    world_watcher: FileWatcher,
     validation_errors: Vec<String>,
     last_dt: f32,
     time: f32,
@@ -35,57 +35,14 @@ struct Demo {
 
 impl Demo {
     fn new(width: usize, height: usize) -> Self {
-        let visuals = VisualAssetCatalog::from_manifest(
-            &VisualManifest::parse(
-                "\
-crate cube crate_tex 255 255 255 1 1 1
-switch cube switch_tex 255 255 255 0.45 0.45 0.45
-marker cube marker_tex 255 255 255 0.18 0.18 0.18
-",
-            )
-            .unwrap(),
-            "",
-        )
-        .unwrap();
-        let materials = VisualMaterialCatalog::parse(
-            "\
-crate crate_tex 255 255 255 0.24 0 0 0 0 0
-switch switch_tex 180 230 255 0.35 60 120 255 0.25 0
-marker marker_tex 255 245 120 0.45 255 220 90 0.8 0
-",
-        )
-        .unwrap();
-        let mut textures = AssetRegistry::default();
-        textures.insert_texture(
-            "crate_tex",
-            TextureAsset::checkerboard(
-                16,
-                16,
-                4,
-                Color::rgb(190, 80, 52),
-                Color::rgb(235, 170, 90),
-            ),
-        );
-        textures.insert_texture(
-            "switch_tex",
-            TextureAsset::checkerboard(
-                16,
-                16,
-                4,
-                Color::rgb(50, 90, 125),
-                Color::rgb(120, 220, 250),
-            ),
-        );
-        textures.insert_texture(
-            "marker_tex",
-            TextureAsset::solid(4, 4, Color::rgb(255, 245, 120)),
-        );
-        let world = World3D::load_validated(WORLD_PATH, &visuals).unwrap();
-        let spawn = world.spawn("player").unwrap();
+        let bundle = load_bundle().unwrap();
+        let spawn = bundle.world.spawn("player").unwrap();
         let spawn_position = spawn.position;
         let spawn_yaw = spawn.yaw;
         let mut console = DeveloperConsole::new(12);
-        console.push("world loaded");
+        console.push("asset bundle loaded");
+        let mut world = WorldRuntime::new(bundle.world.clone());
+        let _ = world.sync_entity_colliders(&bundle.visuals);
 
         Self {
             renderer: Renderer3D::new(width, height),
@@ -94,10 +51,8 @@ marker marker_tex 255 245 120 0.45 255 220 90 0.8 0
                 |x, z| ((x as f32 * 0.45).sin() + (z as f32 * 0.35).cos()) * 0.12,
                 |_, _| Color::rgb(80, 110, 72),
             ),
-            visuals,
-            materials,
-            textures,
-            world: WorldRuntime::new(world),
+            bundle,
+            world,
             camera: Camera3D {
                 pos: spawn_position,
                 yaw: spawn_yaw,
@@ -116,7 +71,6 @@ marker marker_tex 255 245 120 0.45 255 220 90 0.8 0
             debug_overlay: false,
             console_visible: true,
             console,
-            world_watcher: FileWatcher::new(WORLD_PATH).unwrap(),
             validation_errors: Vec::new(),
             last_dt: 0.0,
             time: 0.0,
@@ -124,20 +78,21 @@ marker marker_tex 255 245 120 0.45 255 220 90 0.8 0
     }
 
     fn reload_world(&mut self, reason: &str) {
-        match World3D::load_validated(WORLD_PATH, &self.visuals) {
-            Ok(world) => {
-                self.world = WorldRuntime::new(world);
-                let _ = self.world.sync_entity_colliders(&self.visuals);
-                let _ = self.world_watcher.mark_seen();
+        match self.bundle.reload() {
+            Ok(()) => {
+                self.world = WorldRuntime::new(self.bundle.world.clone());
+                let _ = self.world.sync_entity_colliders(&self.bundle.visuals);
                 self.validation_errors.clear();
-                self.console.push(format!("world reloaded: {reason}"));
+                self.console
+                    .push(format!("asset bundle reloaded: {reason}"));
             }
             Err(err) => {
                 self.validation_errors = err.lines().map(str::to_string).collect();
                 if self.validation_errors.is_empty() {
                     self.validation_errors.push(err);
                 }
-                self.console.push(format!("world reload failed: {reason}"));
+                self.console
+                    .push(format!("asset bundle reload failed: {reason}"));
             }
         }
     }
@@ -165,20 +120,21 @@ impl Game for Demo {
         if self.actions.pressed(input, DemoAction::ReloadWorld) {
             self.reload_world("manual");
         } else {
-            match World3D::reload_if_changed(WORLD_PATH, &mut self.world_watcher, &self.visuals) {
-                Ok(Some(world)) => {
-                    self.world = WorldRuntime::new(world);
-                    let _ = self.world.sync_entity_colliders(&self.visuals);
+            match self.bundle.reload_if_changed() {
+                Ok(true) => {
+                    self.world = WorldRuntime::new(self.bundle.world.clone());
+                    let _ = self.world.sync_entity_colliders(&self.bundle.visuals);
                     self.validation_errors.clear();
-                    self.console.push("world reloaded: file changed");
+                    self.console.push("asset bundle reloaded: file changed");
                 }
-                Ok(None) => {}
+                Ok(false) => {}
                 Err(err) => {
                     self.validation_errors = err.lines().map(str::to_string).collect();
                     if self.validation_errors.is_empty() {
                         self.validation_errors.push(err);
                     }
-                    self.console.push("world reload failed: file changed");
+                    self.console
+                        .push("asset bundle reload failed: file changed");
                 }
             }
         }
@@ -202,7 +158,7 @@ impl Game for Demo {
             },
         );
         let _ = self.world.update_entity_transform("crate", crate_transform);
-        let _ = self.world.sync_entity_colliders(&self.visuals);
+        let _ = self.world.sync_entity_colliders(&self.bundle.visuals);
 
         self.world.update_first_person(
             &mut self.controller,
@@ -213,7 +169,10 @@ impl Game for Demo {
         );
 
         let ray = camera_center_ray(self.camera);
-        self.picked = self.world.raycast(&self.visuals, ray, 6.0).unwrap_or(None);
+        self.picked = self
+            .world
+            .raycast(&self.bundle.visuals, ray, 6.0)
+            .unwrap_or(None);
         if self.actions.pressed(input, DemoAction::Interact) {
             if let Some(hit) = &self.picked {
                 if hit.kind == WorldRayHitKind::Entity {
@@ -282,9 +241,9 @@ impl Game for Demo {
         let scene = self
             .world
             .build_scene(
-                &self.visuals,
-                &self.materials,
-                &self.textures,
+                &self.bundle.visuals,
+                &self.bundle.materials,
+                &self.bundle.textures,
                 VisualRenderConfig {
                     ..default_world_render_config(&point_lights, Some(atmosphere.fog))
                 },
@@ -302,9 +261,9 @@ impl Game for Demo {
             let marker = build_world_selection_marker(
                 hit,
                 "marker",
-                &self.visuals,
-                &self.materials,
-                &self.textures,
+                &self.bundle.visuals,
+                &self.bundle.materials,
+                &self.bundle.textures,
                 VisualRenderConfig {
                     texture_filter: TextureFilter::Nearest,
                     light,
@@ -409,6 +368,15 @@ impl Demo {
         lines.extend(self.console.lines().rev().take(6).map(str::to_string));
         lines
     }
+}
+
+fn load_bundle() -> Result<WorldAssetBundle, String> {
+    WorldAssetBundle::load(WorldAssetBundlePaths::new(
+        WORLD_PATH,
+        VISUALS_PATH,
+        MATERIALS_PATH,
+        TEXTURES_PATH,
+    ))
 }
 
 fn format_world_event(event: &WorldEvent) -> String {

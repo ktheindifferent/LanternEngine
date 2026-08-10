@@ -16,6 +16,7 @@ impl WorldBuilder {
             id: id.into(),
             visual: visual.into(),
             transform,
+            tags: Vec::new(),
         });
         self
     }
@@ -86,6 +87,7 @@ pub fn scatter_world_entities(
                 rotation: Vec3::new(0.0, yaw, 0.0),
                 scale: Vec3::new(scale, scale, scale),
             },
+            tags: Vec::new(),
         });
     }
     entities
