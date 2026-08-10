@@ -33,16 +33,90 @@ pub struct WorldCollider {
     pub bounds: Aabb,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorldCommand {
+    SetEntityVisible { id: String, visible: bool },
+    ToggleEntityVisible { id: String },
+    SetEntityEnabled { id: String, enabled: bool },
+    ToggleEntityEnabled { id: String },
+    SetEntityTransform { id: String, transform: Transform3D },
+    TranslateEntity { id: String, delta: Vec3 },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldInteractable {
+    pub id: String,
+    pub target: String,
+    pub max_distance: f32,
+    pub commands: Vec<WorldCommand>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldTrigger {
+    pub id: String,
+    pub bounds: Aabb,
+    pub once: bool,
+    pub commands: Vec<WorldCommand>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorldEventKind {
+    CommandApplied,
+    InteractionFired,
+    TriggerFired,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldEvent {
+    pub kind: WorldEventKind,
+    pub source: String,
+    pub command: WorldCommand,
+}
+
+impl WorldInteractable {
+    pub fn new(
+        id: impl Into<String>,
+        target: impl Into<String>,
+        commands: impl Into<Vec<WorldCommand>>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            target: target.into(),
+            max_distance: 3.0,
+            commands: commands.into(),
+        }
+    }
+}
+
+impl WorldTrigger {
+    pub fn new(
+        id: impl Into<String>,
+        bounds: Aabb,
+        commands: impl Into<Vec<WorldCommand>>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            bounds,
+            once: false,
+            commands: commands.into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct World3D {
     entities: Vec<WorldEntity>,
     spawns: Vec<WorldSpawn>,
     lights: Vec<WorldLight>,
     colliders: Vec<WorldCollider>,
+    interactables: Vec<WorldInteractable>,
+    triggers: Vec<WorldTrigger>,
     index_by_entity_id: HashMap<String, usize>,
     index_by_spawn_id: HashMap<String, usize>,
     index_by_light_id: HashMap<String, usize>,
     index_by_collider_id: HashMap<String, usize>,
+    index_by_interactable_id: HashMap<String, usize>,
+    index_by_trigger_id: HashMap<String, usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -60,6 +134,7 @@ pub struct WorldRuntime {
     world: World3D,
     hidden_entities: HashSet<String>,
     disabled_entities: HashSet<String>,
+    fired_triggers: HashSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -215,6 +290,16 @@ impl WorldBuilder {
         self
     }
 
+    pub fn interactable(mut self, interactable: WorldInteractable) -> Self {
+        self.world.add_interactable(interactable);
+        self
+    }
+
+    pub fn trigger(mut self, trigger: WorldTrigger) -> Self {
+        self.world.add_trigger(trigger);
+        self
+    }
+
     pub fn build(self) -> World3D {
         self.world
     }
@@ -360,6 +445,26 @@ impl World3D {
         }
     }
 
+    pub fn add_interactable(&mut self, interactable: WorldInteractable) {
+        if let Some(&index) = self.index_by_interactable_id.get(&interactable.id) {
+            self.interactables[index] = interactable;
+        } else {
+            self.index_by_interactable_id
+                .insert(interactable.id.clone(), self.interactables.len());
+            self.interactables.push(interactable);
+        }
+    }
+
+    pub fn add_trigger(&mut self, trigger: WorldTrigger) {
+        if let Some(&index) = self.index_by_trigger_id.get(&trigger.id) {
+            self.triggers[index] = trigger;
+        } else {
+            self.index_by_trigger_id
+                .insert(trigger.id.clone(), self.triggers.len());
+            self.triggers.push(trigger);
+        }
+    }
+
     pub fn entities(&self) -> &[WorldEntity] {
         &self.entities
     }
@@ -374,6 +479,14 @@ impl World3D {
 
     pub fn colliders(&self) -> &[WorldCollider] {
         &self.colliders
+    }
+
+    pub fn interactables(&self) -> &[WorldInteractable] {
+        &self.interactables
+    }
+
+    pub fn triggers(&self) -> &[WorldTrigger] {
+        &self.triggers
     }
 
     pub fn entity(&self, id: &str) -> Option<&WorldEntity> {
@@ -404,6 +517,24 @@ impl World3D {
         self.index_by_collider_id
             .get(id)
             .and_then(|&index| self.colliders.get(index))
+    }
+
+    pub fn interactable(&self, id: &str) -> Option<&WorldInteractable> {
+        self.index_by_interactable_id
+            .get(id)
+            .and_then(|&index| self.interactables.get(index))
+    }
+
+    pub fn trigger(&self, id: &str) -> Option<&WorldTrigger> {
+        self.index_by_trigger_id
+            .get(id)
+            .and_then(|&index| self.triggers.get(index))
+    }
+
+    pub fn interactable_for_target(&self, target: &str) -> Option<&WorldInteractable> {
+        self.interactables
+            .iter()
+            .find(|interactable| interactable.target == target)
     }
 
     pub fn point_lights(&self) -> Vec<PointLight> {
@@ -514,6 +645,7 @@ impl WorldRuntime {
             world,
             hidden_entities: HashSet::new(),
             disabled_entities: HashSet::new(),
+            fired_triggers: HashSet::new(),
         }
     }
 
@@ -582,6 +714,111 @@ impl WorldRuntime {
         self.entity_visible(id) && self.entity_enabled(id)
     }
 
+    pub fn apply_command(&mut self, command: &WorldCommand) -> Result<WorldEvent, String> {
+        match command {
+            WorldCommand::SetEntityVisible { id, visible } => {
+                if !self.set_entity_visible(id, *visible) {
+                    return Err(format!("world entity '{id}' does not exist"));
+                }
+            }
+            WorldCommand::ToggleEntityVisible { id } => {
+                let visible = self.entity_visible(id);
+                if !self.set_entity_visible(id, !visible) {
+                    return Err(format!("world entity '{id}' does not exist"));
+                }
+            }
+            WorldCommand::SetEntityEnabled { id, enabled } => {
+                if !self.set_entity_enabled(id, *enabled) {
+                    return Err(format!("world entity '{id}' does not exist"));
+                }
+            }
+            WorldCommand::ToggleEntityEnabled { id } => {
+                let enabled = self.entity_enabled(id);
+                if !self.set_entity_enabled(id, !enabled) {
+                    return Err(format!("world entity '{id}' does not exist"));
+                }
+            }
+            WorldCommand::SetEntityTransform { id, transform } => {
+                self.update_entity_transform(id, *transform)?;
+            }
+            WorldCommand::TranslateEntity { id, delta } => {
+                let entity = self
+                    .world
+                    .entity_mut(id)
+                    .ok_or_else(|| format!("world entity '{id}' does not exist"))?;
+                entity.transform.position += *delta;
+            }
+        }
+
+        Ok(WorldEvent {
+            kind: WorldEventKind::CommandApplied,
+            source: String::new(),
+            command: command.clone(),
+        })
+    }
+
+    pub fn interact(&mut self, interactable_id: &str) -> Result<Vec<WorldEvent>, String> {
+        let interactable = self
+            .world
+            .interactable(interactable_id)
+            .ok_or_else(|| format!("world interactable '{interactable_id}' does not exist"))?
+            .clone();
+        self.apply_commands(
+            WorldEventKind::InteractionFired,
+            &interactable.id,
+            &interactable.commands,
+        )
+    }
+
+    pub fn interact_with_target(
+        &mut self,
+        target: &str,
+        origin: Vec3,
+    ) -> Result<Vec<WorldEvent>, String> {
+        let interactable = self
+            .world
+            .interactable_for_target(target)
+            .ok_or_else(|| format!("world target '{target}' has no interactable"))?
+            .clone();
+        let target_position = self
+            .world
+            .entity(target)
+            .ok_or_else(|| format!("world entity '{target}' does not exist"))?
+            .transform
+            .position;
+        if (target_position - origin).len() > interactable.max_distance {
+            return Ok(Vec::new());
+        }
+        self.apply_commands(
+            WorldEventKind::InteractionFired,
+            &interactable.id,
+            &interactable.commands,
+        )
+    }
+
+    pub fn triggers_at(&mut self, position: Vec3) -> Result<Vec<WorldEvent>, String> {
+        let triggers: Vec<WorldTrigger> = self
+            .world
+            .triggers()
+            .iter()
+            .filter(|trigger| trigger.bounds.contains(position))
+            .filter(|trigger| !trigger.once || !self.fired_triggers.contains(&trigger.id))
+            .cloned()
+            .collect();
+        let mut events = Vec::new();
+        for trigger in triggers {
+            if trigger.once {
+                self.fired_triggers.insert(trigger.id.clone());
+            }
+            events.extend(self.apply_commands(
+                WorldEventKind::TriggerFired,
+                &trigger.id,
+                &trigger.commands,
+            )?);
+        }
+        Ok(events)
+    }
+
     pub fn active_entities(&self) -> impl Iterator<Item = &WorldEntity> {
         self.world
             .entities
@@ -634,6 +871,22 @@ impl WorldRuntime {
         let collider_hit = raycast_world_colliders(&self.world, ray, max_dist);
         let entity_hit = self.raycast_entities(visuals, ray, max_dist)?;
         Ok(nearest_hit(collider_hit, entity_hit))
+    }
+
+    fn apply_commands(
+        &mut self,
+        kind: WorldEventKind,
+        source: &str,
+        commands: &[WorldCommand],
+    ) -> Result<Vec<WorldEvent>, String> {
+        let mut events = Vec::with_capacity(commands.len());
+        for command in commands {
+            let mut event = self.apply_command(command)?;
+            event.kind = kind.clone();
+            event.source = source.to_string();
+            events.push(event);
+        }
+        Ok(events)
     }
 }
 
@@ -867,9 +1120,10 @@ fn nearest_hit(a: Option<WorldRayHit>, b: Option<WorldRayHit>) -> Option<WorldRa
 mod tests {
     use super::{
         BobAnimation, FlickerAnimation, ScatterArea, ScatterConfig, SpinAnimation, World3D,
-        WorldBuilder, WorldCollider, WorldControllerConfig, WorldEntity, WorldRayHitKind,
-        WorldRuntime, bob_transform, camera_center_ray, collider_for_entity, flicker_light,
-        raycast_world, raycast_world_colliders, scatter_world_entities, spin_transform,
+        WorldBuilder, WorldCollider, WorldCommand, WorldControllerConfig, WorldEntity,
+        WorldEventKind, WorldInteractable, WorldRayHitKind, WorldRuntime, WorldTrigger,
+        bob_transform, camera_center_ray, collider_for_entity, flicker_light, raycast_world,
+        raycast_world_colliders, scatter_world_entities, spin_transform,
         update_first_person_in_world,
     };
     use crate::{
@@ -942,6 +1196,39 @@ collider wall -4 0 -6 4 3 -5.5
     }
 
     #[test]
+    fn world_builder_creates_interactions() {
+        let world = WorldBuilder::new()
+            .entity("switch", "crate", Transform3D::default())
+            .entity("crate", "crate", Transform3D::default())
+            .interactable(WorldInteractable::new(
+                "switch_use",
+                "switch",
+                [WorldCommand::ToggleEntityVisible {
+                    id: "crate".to_string(),
+                }],
+            ))
+            .trigger(WorldTrigger {
+                once: true,
+                ..WorldTrigger::new(
+                    "entry",
+                    Aabb::new(Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 2.0, 1.0)),
+                    [WorldCommand::SetEntityEnabled {
+                        id: "crate".to_string(),
+                        enabled: false,
+                    }],
+                )
+            })
+            .build();
+
+        assert_eq!(world.interactables().len(), 1);
+        assert_eq!(world.triggers().len(), 1);
+        assert_eq!(
+            world.interactable_for_target("switch").unwrap().id,
+            "switch_use"
+        );
+    }
+
+    #[test]
     fn world_builds_scene_from_visual_catalogs() {
         let visuals = VisualAssetCatalog::from_manifest(
             &VisualManifest::parse("crate cube crate_tex 255 255 255 1 1 1\n").unwrap(),
@@ -1007,6 +1294,56 @@ collider wall -4 0 -6 4 3 -5.5
         assert!(runtime.set_entity_enabled("far", false));
         assert_eq!(runtime.active_entities().count(), 0);
         assert!(!runtime.set_entity_enabled("missing", false));
+    }
+
+    #[test]
+    fn runtime_applies_interactions_and_triggers() {
+        let world = WorldBuilder::new()
+            .entity("switch", "crate", Transform3D::default())
+            .entity("crate", "crate", Transform3D::default())
+            .interactable(WorldInteractable::new(
+                "switch_use",
+                "switch",
+                [
+                    WorldCommand::ToggleEntityVisible {
+                        id: "crate".to_string(),
+                    },
+                    WorldCommand::TranslateEntity {
+                        id: "switch".to_string(),
+                        delta: Vec3::new(1.0, 0.0, 0.0),
+                    },
+                ],
+            ))
+            .trigger(WorldTrigger {
+                once: true,
+                ..WorldTrigger::new(
+                    "entry",
+                    Aabb::new(Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 2.0, 1.0)),
+                    [WorldCommand::SetEntityEnabled {
+                        id: "crate".to_string(),
+                        enabled: false,
+                    }],
+                )
+            })
+            .build();
+        let mut runtime = WorldRuntime::new(world);
+
+        let events = runtime
+            .interact_with_target("switch", Vec3::new(0.0, 0.0, 0.5))
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, WorldEventKind::InteractionFired);
+        assert!(!runtime.entity_visible("crate"));
+        assert_eq!(
+            runtime.entity("switch").unwrap().transform.position,
+            Vec3::new(1.0, 0.0, 0.0)
+        );
+
+        let events = runtime.triggers_at(Vec3::ZERO).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, WorldEventKind::TriggerFired);
+        assert!(!runtime.entity_enabled("crate"));
+        assert!(runtime.triggers_at(Vec3::ZERO).unwrap().is_empty());
     }
 
     #[test]

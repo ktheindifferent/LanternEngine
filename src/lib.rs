@@ -64,8 +64,9 @@ pub use visual::{
 };
 pub use world3d::{
     BobAnimation, FlickerAnimation, ScatterArea, ScatterConfig, SpinAnimation, World3D,
-    WorldBuilder, WorldCollider, WorldControllerConfig, WorldDiagnostics, WorldEntity, WorldLight,
-    WorldRayHit, WorldRayHitKind, WorldRuntime, WorldSpawn, bob_transform, camera_center_ray,
+    WorldBuilder, WorldCollider, WorldCommand, WorldControllerConfig, WorldDiagnostics,
+    WorldEntity, WorldEvent, WorldEventKind, WorldInteractable, WorldLight, WorldRayHit,
+    WorldRayHitKind, WorldRuntime, WorldSpawn, WorldTrigger, bob_transform, camera_center_ray,
     collider_for_entity, default_world_render_config, flicker_light, player_world_bounds,
     raycast_world, raycast_world_colliders, raycast_world_entities, scatter_world_entities,
     spin_transform, update_first_person_in_world, world_position_blocked,
