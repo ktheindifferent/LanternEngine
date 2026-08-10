@@ -141,7 +141,12 @@ impl WorldRuntime {
                 spawn.position = *position;
                 spawn.yaw = *yaw;
             }
-            WorldCommand::EmitSignal { .. } | WorldCommand::PlaySound { .. } => {}
+            WorldCommand::SetCameraProfile { .. }
+            | WorldCommand::SetControllerProfile { .. }
+            | WorldCommand::StartTransition { .. }
+            | WorldCommand::MovePlayerToSpawn { .. }
+            | WorldCommand::EmitSignal { .. }
+            | WorldCommand::PlaySound { .. } => {}
         }
 
         Ok(WorldEvent {

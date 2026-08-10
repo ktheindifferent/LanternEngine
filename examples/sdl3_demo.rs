@@ -30,6 +30,7 @@ struct Demo {
     static_meshes: Vec<WorldStaticMesh>,
     bundle: WorldAssetBundle,
     world: WorldRuntime,
+    flow: WorldFlow,
     camera: Camera3D,
     controller: FirstPersonController,
     controller_config: WorldControllerConfig,
@@ -46,9 +47,12 @@ struct Demo {
 impl Demo {
     fn new(width: usize, height: usize) -> Self {
         let bundle = load_bundle().unwrap();
-        let camera = bundle.world.camera_for_profile(CAMERA_PROFILE).unwrap();
-        let controller_config = controller_config(&bundle);
-        let controller = first_person_controller(&bundle);
+        let flow = WorldFlow::with_profiles(CAMERA_PROFILE, CONTROLLER_PROFILE);
+        let camera = flow.camera(&bundle.world).unwrap().unwrap();
+        let controller_config = flow.controller_config(&bundle.world).unwrap_or_default();
+        let controller = flow
+            .first_person_controller(&bundle.world)
+            .unwrap_or_default();
         let mut console = DeveloperConsole::new(12);
         console.push("asset bundle loaded");
         let mut world = WorldRuntime::new(bundle.world.clone());
@@ -61,6 +65,7 @@ impl Demo {
             static_meshes,
             bundle,
             world,
+            flow,
             camera,
             controller,
             controller_config,
@@ -87,6 +92,7 @@ impl Demo {
                 self.world = WorldRuntime::new(self.bundle.world.clone());
                 let _ = self.world.sync_entity_colliders(&self.bundle.visuals);
                 (self.terrain, self.static_meshes) = build_level_render_assets(&self.bundle);
+                self.flow = WorldFlow::with_profiles(CAMERA_PROFILE, CONTROLLER_PROFILE);
                 self.apply_play_profiles();
                 self.validation_errors.clear();
                 self.console
@@ -104,9 +110,17 @@ impl Demo {
     }
 
     fn record_events(&mut self, events: Vec<WorldEvent>) {
+        let flow_events = match self.flow.apply_events(self.world.world(), &events) {
+            Ok(flow_events) => flow_events,
+            Err(err) => {
+                self.console.push(format!("flow error: {err}"));
+                Vec::new()
+            }
+        };
         for event in events {
             self.console.push(format_world_event(&event));
         }
+        self.apply_flow_events(&flow_events);
     }
 }
 
@@ -114,6 +128,8 @@ impl Game for Demo {
     fn update(&mut self, input: &Input, _audio: &mut Audio, control: &mut EngineControl, dt: f32) {
         self.last_dt = dt;
         self.time += dt;
+        self.flow.update_transition(dt);
+        self.flow.clear_finished_transition();
         if input.pressed(Key::Escape) {
             control.quit();
         }
@@ -131,6 +147,7 @@ impl Game for Demo {
                     self.world = WorldRuntime::new(self.bundle.world.clone());
                     let _ = self.world.sync_entity_colliders(&self.bundle.visuals);
                     (self.terrain, self.static_meshes) = build_level_render_assets(&self.bundle);
+                    self.flow = WorldFlow::with_profiles(CAMERA_PROFILE, CONTROLLER_PROFILE);
                     self.apply_play_profiles();
                     self.validation_errors.clear();
                     self.console.push("asset bundle reloaded: file changed");
@@ -349,6 +366,10 @@ impl Game for Demo {
                 Color::rgb(160, 235, 255),
             );
         }
+        let transition_alpha = self.flow.transition_alpha();
+        if transition_alpha > 0.0 {
+            frame.fade(Color::BLACK, transition_alpha);
+        }
         if self.console_visible || !self.validation_errors.is_empty() {
             let console_lines = self.console_lines(overlay_stats);
             draw_developer_console_overlay(
@@ -380,8 +401,21 @@ impl Demo {
                 "camera {:.2} {:.2} {:.2} yaw {:.2}",
                 self.camera.pos.x, self.camera.pos.y, self.camera.pos.z, self.camera.yaw
             ),
+            format!(
+                "profiles cam {} ctrl {}",
+                self.flow.active_camera_profile().unwrap_or("-"),
+                self.flow.active_controller_profile().unwrap_or("-")
+            ),
             format!("picked {picked}"),
         ];
+        if let Some(transition) = self.flow.transition() {
+            lines.push(format!(
+                "transition {} {:.0}% alpha {:.2}",
+                transition.id,
+                transition.progress() * 100.0,
+                transition.alpha()
+            ));
+        }
         if let Some(stats) = overlay_stats {
             lines.push(format!(
                 "overlay boxes {} lines {}",
@@ -404,11 +438,49 @@ impl Demo {
     }
 
     fn apply_play_profiles(&mut self) {
-        if let Ok(camera) = self.bundle.world.camera_for_profile(CAMERA_PROFILE) {
+        if let Ok(Some(camera)) = self.flow.camera(&self.bundle.world) {
             self.camera = camera;
         }
-        self.controller_config = controller_config(&self.bundle);
-        self.controller = first_person_controller(&self.bundle);
+        self.controller_config = self
+            .flow
+            .controller_config(&self.bundle.world)
+            .unwrap_or_default();
+        self.controller = self
+            .flow
+            .first_person_controller(&self.bundle.world)
+            .unwrap_or_default();
+    }
+
+    fn apply_flow_events(&mut self, flow_events: &[WorldFlowEvent]) {
+        for event in flow_events {
+            match &event.command {
+                WorldCommand::SetCameraProfile { .. } => {
+                    if let Ok(Some(camera)) = self.flow.camera(self.world.world()) {
+                        self.camera = camera;
+                    }
+                }
+                WorldCommand::SetControllerProfile { .. } => {
+                    self.controller_config = self
+                        .flow
+                        .controller_config(self.world.world())
+                        .unwrap_or_default();
+                    self.controller = self
+                        .flow
+                        .first_person_controller(self.world.world())
+                        .unwrap_or_default();
+                }
+                WorldCommand::MovePlayerToSpawn { .. } => {
+                    if let Some(spawn_id) = self.flow.take_player_spawn() {
+                        if let Some(spawn) = self.world.world().spawn(&spawn_id) {
+                            self.camera.pos = spawn.position;
+                            self.camera.yaw = spawn.yaw;
+                        }
+                    }
+                }
+                WorldCommand::StartTransition { .. } => {}
+                _ => {}
+            }
+        }
     }
 }
 
@@ -426,22 +498,6 @@ fn build_level_render_assets(bundle: &WorldAssetBundle) -> (Option<Mesh>, Vec<Wo
         || (None, Vec::new()),
         |level| (level.build_terrain_mesh(), level.static_meshes()),
     )
-}
-
-fn controller_config(bundle: &WorldAssetBundle) -> WorldControllerConfig {
-    bundle
-        .world
-        .controller_profile(CONTROLLER_PROFILE)
-        .map_or(WorldControllerConfig::default(), |profile| profile.config)
-}
-
-fn first_person_controller(bundle: &WorldAssetBundle) -> FirstPersonController {
-    bundle
-        .world
-        .controller_profile(CONTROLLER_PROFILE)
-        .map_or(FirstPersonController::default(), |profile| {
-            profile.first_person_controller()
-        })
 }
 
 fn format_world_event(event: &WorldEvent) -> String {
@@ -470,6 +526,10 @@ fn format_world_event(event: &WorldEvent) -> String {
             format!("{source}: light {id} {intensity:.2}")
         }
         WorldCommand::SetSpawn { id, .. } => format!("{source}: set spawn {id}"),
+        WorldCommand::SetCameraProfile { id } => format!("{source}: camera profile {id}"),
+        WorldCommand::SetControllerProfile { id } => format!("{source}: controller profile {id}"),
+        WorldCommand::StartTransition { id } => format!("{source}: transition {id}"),
+        WorldCommand::MovePlayerToSpawn { spawn } => format!("{source}: player spawn {spawn}"),
     }
 }
 

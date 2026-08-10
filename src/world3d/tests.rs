@@ -1,9 +1,9 @@
 use super::{
     BobAnimation, FlickerAnimation, ScatterArea, ScatterConfig, SpinAnimation, World3D,
     WorldBuilder, WorldCollider, WorldCommand, WorldControllerConfig, WorldEntity, WorldEventKind,
-    WorldInteractable, WorldPrefabCatalog, WorldRayHitKind, WorldRuntime, WorldTransitionKind,
-    WorldTrigger, bob_transform, build_world_selection_marker, camera_center_ray,
-    collider_for_entity, draw_world_debug_overlay, flicker_light, raycast_world,
+    WorldFlow, WorldInteractable, WorldPrefabCatalog, WorldRayHitKind, WorldRuntime,
+    WorldTransitionKind, WorldTrigger, bob_transform, build_world_selection_marker,
+    camera_center_ray, collider_for_entity, draw_world_debug_overlay, flicker_light, raycast_world,
     raycast_world_colliders, scatter_world_entities, selection_marker_transform, spin_transform,
     update_first_person_in_world,
 };
@@ -132,6 +132,10 @@ fn world_validation_reports_bad_profiles() {
 camera player_cam missing_spawn -0.16 0 0.05 500
 controller player 0 1.65 0.6 0 -0.05 0 6.5 5 14 0.003 1.65
 transition spawn_to_play fade -0.35
+trigger bad -1 0 -1 1 2 1 once set_camera_profile missing_camera
+trigger bad -1 0 -1 1 2 1 once set_controller_profile missing_controller
+trigger bad -1 0 -1 1 2 1 once start_transition missing_transition
+trigger bad -1 0 -1 1 2 1 once move_player_to_spawn missing_spawn
 ",
     )
     .unwrap();
@@ -174,6 +178,67 @@ transition spawn_to_play fade -0.35
             .iter()
             .any(|err| err.contains("invalid movement settings"))
     );
+    assert!(
+        diagnostics
+            .errors
+            .iter()
+            .any(|err| err.contains("missing camera profile"))
+    );
+    assert!(
+        diagnostics
+            .errors
+            .iter()
+            .any(|err| err.contains("missing controller profile"))
+    );
+    assert!(
+        diagnostics
+            .errors
+            .iter()
+            .any(|err| err.contains("missing transition"))
+    );
+}
+
+#[test]
+fn world_flow_consumes_authored_flow_commands() {
+    let world = World3D::parse(
+        "\
+spawn player 0 1.65 5 0.25
+camera player_cam player -0.16 70 0.05 500
+controller player 0.6 1.65 0.6 0 0.05 4 6.5 5 14 0.003 1.65
+transition spawn_to_play fade 0.4
+trigger entry -1 0 -1 1 2 1 once set_camera_profile player_cam
+trigger entry -1 0 -1 1 2 1 once set_controller_profile player
+trigger entry -1 0 -1 1 2 1 once start_transition spawn_to_play
+trigger entry -1 0 -1 1 2 1 once move_player_to_spawn player
+",
+    )
+    .unwrap();
+    let mut runtime = WorldRuntime::new(world);
+    let events = runtime.triggers_at(Vec3::ZERO).unwrap();
+    let mut flow = WorldFlow::new();
+    let flow_events = flow.apply_events(runtime.world(), &events).unwrap();
+
+    assert_eq!(flow_events.len(), 4);
+    assert_eq!(flow.active_camera_profile(), Some("player_cam"));
+    assert_eq!(flow.active_controller_profile(), Some("player"));
+    assert_eq!(
+        flow.camera(runtime.world()).unwrap().unwrap().pos,
+        Vec3::new(0.0, 1.65, 5.0)
+    );
+    assert_eq!(
+        flow.controller_config(runtime.world()).unwrap().body_size,
+        Vec3::new(0.6, 1.65, 0.6)
+    );
+    assert_eq!(flow.transition().unwrap().id, "spawn_to_play");
+    assert_eq!(flow.transition_alpha(), 0.0);
+    flow.update_transition(0.2);
+    assert_eq!(flow.transition().unwrap().progress(), 0.5);
+    assert_eq!(flow.transition_alpha(), 1.0);
+    flow.update_transition(0.2);
+    assert!(flow.transition().unwrap().finished());
+    assert_eq!(flow.transition_alpha(), 0.0);
+    assert_eq!(flow.take_player_spawn().as_deref(), Some("player"));
+    assert_eq!(flow.recent_events().len(), 4);
 }
 
 #[test]

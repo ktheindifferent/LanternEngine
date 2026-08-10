@@ -269,6 +269,14 @@ fn instantiate_command(command: &WorldCommand, instance_id: &str) -> WorldComman
             position: *position,
             yaw: *yaw,
         },
+        WorldCommand::SetCameraProfile { id } => WorldCommand::SetCameraProfile { id: id.clone() },
+        WorldCommand::SetControllerProfile { id } => {
+            WorldCommand::SetControllerProfile { id: id.clone() }
+        }
+        WorldCommand::StartTransition { id } => WorldCommand::StartTransition { id: id.clone() },
+        WorldCommand::MovePlayerToSpawn { spawn } => WorldCommand::MovePlayerToSpawn {
+            spawn: spawn.clone(),
+        },
         WorldCommand::EmitSignal { signal } => WorldCommand::EmitSignal {
             signal: instance_token(signal, instance_id),
         },

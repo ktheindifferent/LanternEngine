@@ -10,6 +10,7 @@ mod animation;
 mod authoring;
 mod bundle;
 mod environment;
+mod flow;
 mod level;
 mod manifest;
 mod overlay;
@@ -23,6 +24,7 @@ pub use animation::{bob_transform, flicker_light, spin_transform};
 pub use authoring::{collider_for_entity, default_world_render_config, scatter_world_entities};
 pub use bundle::{WorldAssetBundle, WorldAssetBundlePaths};
 pub use environment::WorldEnvironment;
+pub use flow::{WorldFlow, WorldFlowEvent, WorldTransitionState};
 pub use level::{
     WorldLevel, WorldStaticGeometry, WorldStaticGeometryKind, WorldStaticMesh, WorldStaticVisual,
     WorldTerrain, WorldTerrainHeight,
@@ -132,6 +134,18 @@ pub enum WorldCommand {
         id: String,
         position: Vec3,
         yaw: f32,
+    },
+    SetCameraProfile {
+        id: String,
+    },
+    SetControllerProfile {
+        id: String,
+    },
+    StartTransition {
+        id: String,
+    },
+    MovePlayerToSpawn {
+        spawn: String,
     },
     EmitSignal {
         signal: String,

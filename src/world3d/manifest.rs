@@ -625,6 +625,18 @@ pub(super) fn parse_world_command(
             ),
             yaw: parse_f32("set_spawn", yaw, line_number)?,
         }),
+        ["set_camera_profile", id] => Ok(WorldCommand::SetCameraProfile {
+            id: (*id).to_string(),
+        }),
+        ["set_controller_profile", id] => Ok(WorldCommand::SetControllerProfile {
+            id: (*id).to_string(),
+        }),
+        ["start_transition", id] => Ok(WorldCommand::StartTransition {
+            id: (*id).to_string(),
+        }),
+        ["move_player_to_spawn", spawn] => Ok(WorldCommand::MovePlayerToSpawn {
+            spawn: (*spawn).to_string(),
+        }),
         ["emit_signal", signal] => Ok(WorldCommand::EmitSignal {
             signal: (*signal).to_string(),
         }),
@@ -682,6 +694,34 @@ fn validate_world_commands(
                     diagnostics
                         .errors
                         .push(format!("{source} command references missing spawn '{id}'"));
+                }
+            }
+            WorldCommand::SetCameraProfile { id } => {
+                if world.camera_profile(id).is_none() {
+                    diagnostics.errors.push(format!(
+                        "{source} command references missing camera profile '{id}'"
+                    ));
+                }
+            }
+            WorldCommand::SetControllerProfile { id } => {
+                if world.controller_profile(id).is_none() {
+                    diagnostics.errors.push(format!(
+                        "{source} command references missing controller profile '{id}'"
+                    ));
+                }
+            }
+            WorldCommand::StartTransition { id } => {
+                if world.transition(id).is_none() {
+                    diagnostics.errors.push(format!(
+                        "{source} command references missing transition '{id}'"
+                    ));
+                }
+            }
+            WorldCommand::MovePlayerToSpawn { spawn } => {
+                if world.spawn(spawn).is_none() {
+                    diagnostics.errors.push(format!(
+                        "{source} command references missing spawn '{spawn}'"
+                    ));
                 }
             }
             WorldCommand::EmitSignal { .. } | WorldCommand::PlaySound { .. } => {}
