@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::read_to_string;
 
 use crate::{
-    Aabb, AssetRegistry, Color, Fog, MeshInstance, PointLight, Scene3D, Transform3D, Vec3,
-    VisualAsset, VisualAssetCatalog, VisualMaterialCatalog, VisualRenderConfig,
-    build_visual_instance,
+    Aabb, AssetRegistry, Camera3D, Color, FirstPersonController, Fog, Input, MeshInstance,
+    PointLight, Ray3, Scene3D, Transform3D, Vec3, VisualAsset, VisualAssetCatalog,
+    VisualMaterialCatalog, VisualRenderConfig, build_visual_instance,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,9 +45,53 @@ pub struct World3D {
     index_by_collider_id: HashMap<String, usize>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorldBuilder {
+    world: World3D,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorldDiagnostics {
     pub errors: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldRuntime {
+    world: World3D,
+    hidden_entities: HashSet<String>,
+    disabled_entities: HashSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldControllerConfig {
+    pub body_size: Vec3,
+    pub ground_fallback: f32,
+    pub ground_clearance: f32,
+}
+
+impl Default for WorldControllerConfig {
+    fn default() -> Self {
+        Self {
+            body_size: Vec3::new(0.6, 1.65, 0.6),
+            ground_fallback: 0.0,
+            ground_clearance: 0.05,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorldRayHitKind {
+    Entity,
+    Collider,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldRayHit {
+    pub id: String,
+    pub kind: WorldRayHitKind,
+    pub distance: f32,
+    pub point: Vec3,
+    pub bounds: Aabb,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -127,7 +171,60 @@ impl WorldDiagnostics {
     }
 }
 
+impl WorldBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn entity(
+        mut self,
+        id: impl Into<String>,
+        visual: impl Into<String>,
+        transform: Transform3D,
+    ) -> Self {
+        self.world.add_entity(WorldEntity {
+            id: id.into(),
+            visual: visual.into(),
+            transform,
+        });
+        self
+    }
+
+    pub fn spawn(mut self, id: impl Into<String>, position: Vec3, yaw: f32) -> Self {
+        self.world.add_spawn(WorldSpawn {
+            id: id.into(),
+            position,
+            yaw,
+        });
+        self
+    }
+
+    pub fn light(mut self, id: impl Into<String>, light: PointLight) -> Self {
+        self.world.add_light(WorldLight {
+            id: id.into(),
+            light,
+        });
+        self
+    }
+
+    pub fn collider(mut self, id: impl Into<String>, bounds: Aabb) -> Self {
+        self.world.add_collider(WorldCollider {
+            id: id.into(),
+            bounds,
+        });
+        self
+    }
+
+    pub fn build(self) -> World3D {
+        self.world
+    }
+}
+
 impl World3D {
+    pub fn builder() -> WorldBuilder {
+        WorldBuilder::new()
+    }
+
     pub fn load(path: &str) -> Result<Self, String> {
         let text = read_to_string(path).map_err(|err| err.to_string())?;
         Self::parse(&text)
@@ -285,6 +382,12 @@ impl World3D {
             .and_then(|&index| self.entities.get(index))
     }
 
+    pub fn entity_mut(&mut self, id: &str) -> Option<&mut WorldEntity> {
+        self.index_by_entity_id
+            .get(id)
+            .and_then(|&index| self.entities.get_mut(index))
+    }
+
     pub fn spawn(&self, id: &str) -> Option<&WorldSpawn> {
         self.index_by_spawn_id
             .get(id)
@@ -405,6 +508,216 @@ impl World3D {
     }
 }
 
+impl WorldRuntime {
+    pub fn new(world: World3D) -> Self {
+        Self {
+            world,
+            hidden_entities: HashSet::new(),
+            disabled_entities: HashSet::new(),
+        }
+    }
+
+    pub fn world(&self) -> &World3D {
+        &self.world
+    }
+
+    pub fn world_mut(&mut self) -> &mut World3D {
+        &mut self.world
+    }
+
+    pub fn entity(&self, id: &str) -> Option<&WorldEntity> {
+        self.world.entity(id)
+    }
+
+    pub fn entity_mut(&mut self, id: &str) -> Option<&mut WorldEntity> {
+        self.world.entity_mut(id)
+    }
+
+    pub fn update_entity_transform(
+        &mut self,
+        id: &str,
+        transform: Transform3D,
+    ) -> Result<(), String> {
+        let entity = self
+            .world
+            .entity_mut(id)
+            .ok_or_else(|| format!("world entity '{id}' does not exist"))?;
+        entity.transform = transform;
+        Ok(())
+    }
+
+    pub fn set_entity_visible(&mut self, id: &str, visible: bool) -> bool {
+        if self.world.entity(id).is_none() {
+            return false;
+        }
+        if visible {
+            self.hidden_entities.remove(id);
+        } else {
+            self.hidden_entities.insert(id.to_string());
+        }
+        true
+    }
+
+    pub fn entity_visible(&self, id: &str) -> bool {
+        self.world.entity(id).is_some() && !self.hidden_entities.contains(id)
+    }
+
+    pub fn set_entity_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        if self.world.entity(id).is_none() {
+            return false;
+        }
+        if enabled {
+            self.disabled_entities.remove(id);
+        } else {
+            self.disabled_entities.insert(id.to_string());
+        }
+        true
+    }
+
+    pub fn entity_enabled(&self, id: &str) -> bool {
+        self.world.entity(id).is_some() && !self.disabled_entities.contains(id)
+    }
+
+    pub fn entity_active(&self, id: &str) -> bool {
+        self.entity_visible(id) && self.entity_enabled(id)
+    }
+
+    pub fn active_entities(&self) -> impl Iterator<Item = &WorldEntity> {
+        self.world
+            .entities
+            .iter()
+            .filter(|entity| self.entity_active(&entity.id))
+    }
+
+    pub fn nearby_entities(&self, position: Vec3, radius: f32) -> Vec<&WorldEntity> {
+        let radius_sq = radius.max(0.0) * radius.max(0.0);
+        self.active_entities()
+            .filter(|entity| {
+                let delta = entity.transform.position - position;
+                delta.dot(delta) <= radius_sq
+            })
+            .collect()
+    }
+
+    pub fn build_scene<'a>(
+        &'a self,
+        visuals: &'a VisualAssetCatalog,
+        materials: &VisualMaterialCatalog,
+        textures: &'a AssetRegistry,
+        config: VisualRenderConfig<'a>,
+    ) -> Result<Scene3D<'a>, String> {
+        let mut scene = Scene3D::new();
+        for entity in self.active_entities() {
+            scene.add(
+                self.world
+                    .build_entity_instance(entity, visuals, materials, textures, config)?,
+            );
+        }
+        Ok(scene)
+    }
+
+    pub fn raycast_entities(
+        &self,
+        visuals: &VisualAssetCatalog,
+        ray: Ray3,
+        max_dist: f32,
+    ) -> Result<Option<WorldRayHit>, String> {
+        raycast_entities(self.active_entities(), visuals, ray, max_dist)
+    }
+
+    pub fn raycast(
+        &self,
+        visuals: &VisualAssetCatalog,
+        ray: Ray3,
+        max_dist: f32,
+    ) -> Result<Option<WorldRayHit>, String> {
+        let collider_hit = raycast_world_colliders(&self.world, ray, max_dist);
+        let entity_hit = self.raycast_entities(visuals, ray, max_dist)?;
+        Ok(nearest_hit(collider_hit, entity_hit))
+    }
+}
+
+pub fn player_world_bounds(position: Vec3, config: WorldControllerConfig) -> Aabb {
+    let half_width = config.body_size.x.max(0.0) * 0.5;
+    let half_depth = config.body_size.z.max(0.0) * 0.5;
+    Aabb::new(
+        Vec3::new(
+            position.x - half_width,
+            position.y - config.body_size.y.max(0.0) + config.ground_clearance.max(0.0),
+            position.z - half_depth,
+        ),
+        Vec3::new(position.x + half_width, position.y, position.z + half_depth),
+    )
+}
+
+pub fn world_position_blocked(
+    world: &World3D,
+    position: Vec3,
+    config: WorldControllerConfig,
+) -> bool {
+    world.collides(player_world_bounds(position, config))
+}
+
+pub fn update_first_person_in_world(
+    controller: &mut FirstPersonController,
+    input: &Input,
+    camera: &mut Camera3D,
+    world: &World3D,
+    dt: f32,
+    config: WorldControllerConfig,
+) {
+    controller.update(
+        input,
+        camera,
+        dt,
+        |position| world.ground_height_at(position.x, position.z, config.ground_fallback),
+        |position| world_position_blocked(world, position, config),
+    );
+}
+
+pub fn camera_center_ray(camera: Camera3D) -> Ray3 {
+    Ray3::new(camera.pos, camera.forward())
+}
+
+pub fn raycast_world_colliders(world: &World3D, ray: Ray3, max_dist: f32) -> Option<WorldRayHit> {
+    let mut best = None;
+    for collider in world.colliders() {
+        if let Some(distance) = collider.bounds.ray_intersection(ray, max_dist) {
+            best = nearest_hit(
+                best,
+                Some(WorldRayHit {
+                    id: collider.id.clone(),
+                    kind: WorldRayHitKind::Collider,
+                    distance,
+                    point: ray.point_at(distance),
+                    bounds: collider.bounds,
+                }),
+            );
+        }
+    }
+    best
+}
+
+pub fn raycast_world_entities(
+    world: &World3D,
+    visuals: &VisualAssetCatalog,
+    ray: Ray3,
+    max_dist: f32,
+) -> Result<Option<WorldRayHit>, String> {
+    raycast_entities(world.entities(), visuals, ray, max_dist)
+}
+
+pub fn raycast_world(
+    world: &World3D,
+    visuals: &VisualAssetCatalog,
+    ray: Ray3,
+    max_dist: f32,
+) -> Result<Option<WorldRayHit>, String> {
+    let collider_hit = raycast_world_colliders(world, ray, max_dist);
+    let entity_hit = raycast_world_entities(world, visuals, ray, max_dist)?;
+    Ok(nearest_hit(collider_hit, entity_hit))
+}
+
 pub fn scatter_world_entities(
     prefix: &str,
     visual: &str,
@@ -509,16 +822,60 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t.clamp(0.0, 1.0)
 }
 
+fn raycast_entities<'a>(
+    entities: impl IntoIterator<Item = &'a WorldEntity>,
+    visuals: &VisualAssetCatalog,
+    ray: Ray3,
+    max_dist: f32,
+) -> Result<Option<WorldRayHit>, String> {
+    let mut best = None;
+    for entity in entities {
+        let asset = visuals.find(&entity.visual).ok_or_else(|| {
+            format!(
+                "entity '{}' references missing visual '{}'",
+                entity.id, entity.visual
+            )
+        })?;
+        let bounds = collider_for_entity(entity, asset).bounds;
+        if let Some(distance) = bounds.ray_intersection(ray, max_dist) {
+            best = nearest_hit(
+                best,
+                Some(WorldRayHit {
+                    id: entity.id.clone(),
+                    kind: WorldRayHitKind::Entity,
+                    distance,
+                    point: ray.point_at(distance),
+                    bounds,
+                }),
+            );
+        }
+    }
+    Ok(best)
+}
+
+fn nearest_hit(a: Option<WorldRayHit>, b: Option<WorldRayHit>) -> Option<WorldRayHit> {
+    match (a, b) {
+        (Some(a), Some(b)) if a.distance <= b.distance => Some(a),
+        (Some(_), Some(b)) => Some(b),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         BobAnimation, FlickerAnimation, ScatterArea, ScatterConfig, SpinAnimation, World3D,
-        WorldEntity, bob_transform, collider_for_entity, flicker_light, scatter_world_entities,
-        spin_transform,
+        WorldBuilder, WorldCollider, WorldControllerConfig, WorldEntity, WorldRayHitKind,
+        WorldRuntime, bob_transform, camera_center_ray, collider_for_entity, flicker_light,
+        raycast_world, raycast_world_colliders, scatter_world_entities, spin_transform,
+        update_first_person_in_world,
     };
     use crate::{
-        AssetRegistry, Color, PointLight, TextureAsset, Transform3D, Vec3, VisualAssetCatalog,
-        VisualManifest, VisualMaterialCatalog, VisualRenderConfig,
+        Aabb, AssetRegistry, Camera3D, Color, FirstPersonController, Input, Key, PointLight, Ray3,
+        TextureAsset, Transform3D, Vec3, VisualAssetCatalog, VisualManifest, VisualMaterialCatalog,
+        VisualRenderConfig,
     };
 
     #[test]
@@ -554,6 +911,37 @@ collider wall -4 0 -6 4 3 -5.5
     }
 
     #[test]
+    fn world_builder_creates_records() {
+        let world = WorldBuilder::new()
+            .entity(
+                "crate",
+                "crate_visual",
+                Transform3D::from_position(Vec3::new(1.0, 2.0, 3.0)),
+            )
+            .spawn("player", Vec3::new(0.0, 1.65, 4.0), 0.25)
+            .light(
+                "lamp",
+                PointLight {
+                    position: Vec3::new(2.0, 3.0, 4.0),
+                    color: Color::WHITE,
+                    intensity: 2.0,
+                    radius: 8.0,
+                },
+            )
+            .collider(
+                "floor",
+                Aabb::new(Vec3::new(-2.0, -0.1, -2.0), Vec3::new(2.0, 0.0, 2.0)),
+            )
+            .build();
+
+        assert_eq!(world.entities().len(), 1);
+        assert_eq!(world.spawns().len(), 1);
+        assert_eq!(world.lights().len(), 1);
+        assert_eq!(world.colliders().len(), 1);
+        assert_eq!(World3D::builder().build().entities().len(), 0);
+    }
+
+    #[test]
     fn world_builds_scene_from_visual_catalogs() {
         let visuals = VisualAssetCatalog::from_manifest(
             &VisualManifest::parse("crate cube crate_tex 255 255 255 1 1 1\n").unwrap(),
@@ -579,6 +967,49 @@ collider wall -4 0 -6 4 3 -5.5
     }
 
     #[test]
+    fn runtime_filters_and_updates_entities() {
+        let visuals = VisualAssetCatalog::from_manifest(
+            &VisualManifest::parse("crate cube crate_tex 255 255 255 1 1 1\n").unwrap(),
+            "",
+        )
+        .unwrap();
+        let materials =
+            VisualMaterialCatalog::parse("crate crate_tex 255 255 255 0.24 0 0 0 0 0\n").unwrap();
+        let mut textures = AssetRegistry::default();
+        textures.insert_texture("crate_tex", TextureAsset::solid(2, 2, Color::WHITE));
+        let world = WorldBuilder::new()
+            .entity("near", "crate", Transform3D::from_position(Vec3::ZERO))
+            .entity(
+                "far",
+                "crate",
+                Transform3D::from_position(Vec3::new(10.0, 0.0, 0.0)),
+            )
+            .build();
+        let mut runtime = WorldRuntime::new(world);
+
+        runtime
+            .update_entity_transform("far", Transform3D::from_position(Vec3::new(2.0, 0.0, 0.0)))
+            .unwrap();
+        assert_eq!(runtime.nearby_entities(Vec3::ZERO, 3.0).len(), 2);
+
+        assert!(runtime.set_entity_visible("near", false));
+        assert!(!runtime.entity_active("near"));
+        let scene = runtime
+            .build_scene(
+                &visuals,
+                &materials,
+                &textures,
+                VisualRenderConfig::default(),
+            )
+            .unwrap();
+        assert_eq!(scene.instances().len(), 1);
+
+        assert!(runtime.set_entity_enabled("far", false));
+        assert_eq!(runtime.active_entities().count(), 0);
+        assert!(!runtime.set_entity_enabled("missing", false));
+    }
+
+    #[test]
     fn world_reports_missing_visuals() {
         let visuals = VisualAssetCatalog::default();
         let world = World3D::parse("entity box missing 0 0 0 0 0 0 1 1 1\n").unwrap();
@@ -601,6 +1032,87 @@ collider platform -1 0 -1 1 2 1
 
         assert_eq!(world.ground_height_at(0.0, 0.0, -10.0), 2.0);
         assert_eq!(world.ground_height_at(4.0, 4.0, -10.0), 0.0);
+    }
+
+    #[test]
+    fn world_controller_uses_floor_and_wall_colliders() {
+        let mut world = World3D::default();
+        world.add_collider(WorldCollider {
+            id: "floor".to_string(),
+            bounds: Aabb::new(Vec3::new(-4.0, -0.2, -4.0), Vec3::new(4.0, 0.0, 4.0)),
+        });
+        world.add_collider(WorldCollider {
+            id: "wall".to_string(),
+            bounds: Aabb::new(Vec3::new(-1.0, 0.0, -0.8), Vec3::new(1.0, 2.0, -0.2)),
+        });
+        let mut input = Input::default();
+        input.set_key_down(Key::W, true);
+        let mut camera = Camera3D {
+            pos: Vec3::new(0.0, 1.65, 0.0),
+            ..Camera3D::default()
+        };
+        let mut controller = FirstPersonController::default();
+
+        update_first_person_in_world(
+            &mut controller,
+            &input,
+            &mut camera,
+            &world,
+            0.1,
+            WorldControllerConfig::default(),
+        );
+
+        assert_eq!(camera.pos.z, 0.0);
+        assert_eq!(camera.pos.y, controller.eye_height);
+    }
+
+    #[test]
+    fn raycast_picks_nearest_world_target() {
+        let visuals = VisualAssetCatalog::from_manifest(
+            &VisualManifest::parse("crate cube - 255 255 255 1 1 1\n").unwrap(),
+            "",
+        )
+        .unwrap();
+        let mut world = WorldBuilder::new()
+            .entity(
+                "crate",
+                "crate",
+                Transform3D::from_position(Vec3::new(0.0, 0.0, -3.0)),
+            )
+            .collider(
+                "wall",
+                Aabb::new(Vec3::new(-1.0, -1.0, -6.0), Vec3::new(1.0, 1.0, -5.0)),
+            )
+            .build();
+        let ray = Ray3::new(Vec3::ZERO, Vec3::new(0.0, 0.0, -1.0));
+
+        let hit = raycast_world(&world, &visuals, ray, 10.0).unwrap().unwrap();
+        assert_eq!(hit.kind, WorldRayHitKind::Entity);
+        assert_eq!(hit.id, "crate");
+        assert!((hit.distance - 2.5).abs() < 0.01);
+
+        world.add_collider(WorldCollider {
+            id: "near_wall".to_string(),
+            bounds: Aabb::new(Vec3::new(-1.0, -1.0, -2.0), Vec3::new(1.0, 1.0, -1.0)),
+        });
+        let hit = raycast_world_colliders(&world, ray, 10.0).unwrap();
+        assert_eq!(hit.kind, WorldRayHitKind::Collider);
+        assert_eq!(hit.id, "near_wall");
+        assert!((hit.point.z + 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn camera_center_ray_uses_camera_forward() {
+        let camera = Camera3D {
+            pos: Vec3::new(1.0, 2.0, 3.0),
+            yaw: std::f32::consts::FRAC_PI_2,
+            ..Camera3D::default()
+        };
+
+        let ray = camera_center_ray(camera);
+
+        assert_eq!(ray.origin, camera.pos);
+        assert!(ray.dir.x > 0.99);
     }
 
     #[test]

@@ -25,8 +25,9 @@ Texture manifests can reference `.ppm` or `.png` files.
 
 Lantern also includes a small manifest-driven 3D world layer. It supports
 `entity`, `spawn`, `light`, and `collider` records, plus helpers for scatter
-placement, generated colliders, world-to-scene rendering, and simple bob/spin
-and light flicker animation.
+placement, generated colliders, world-to-scene rendering, runtime entity
+visibility/enabled state, first-person controller collision, raycast picking,
+builder-based authoring, and simple bob/spin and light flicker animation.
 
 
 TODO:
