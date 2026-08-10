@@ -2,5 +2,8 @@
 include world_entities.txt
 spawn player 0 1.65 5 0
 spawn crate_home 0 0.65 0 0
+camera player_cam player -0.16 70 0.05 500
+controller player 0.6 1.65 0.6 0 0.05 4 6.5 5 14 0.003 1.65
+transition spawn_to_play fade 0.35
 light warm 0 1.8 1.4 255 190 120 1.4 5
 trigger entry -0.6 0 3.5 0.6 2.2 5.2 once play_sound wake

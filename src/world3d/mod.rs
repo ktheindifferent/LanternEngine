@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    Aabb, AssetRegistry, MeshInstance, PointLight, Scene3D, Transform3D, Vec3, VisualAssetCatalog,
-    VisualMaterialCatalog, VisualRenderConfig, build_visual_instance,
+    Aabb, AssetRegistry, Camera3D, FirstPersonController, MeshInstance, PointLight, Scene3D,
+    Transform3D, Vec3, VisualAssetCatalog, VisualMaterialCatalog, VisualRenderConfig,
+    build_visual_instance,
 };
 
 mod animation;
@@ -47,6 +48,40 @@ pub struct WorldSpawn {
     pub id: String,
     pub position: Vec3,
     pub yaw: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldCameraProfile {
+    pub id: String,
+    pub spawn: String,
+    pub pitch: f32,
+    pub fov_y: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldControllerProfile {
+    pub id: String,
+    pub config: WorldControllerConfig,
+    pub walk_speed: f32,
+    pub sprint_speed: f32,
+    pub jump_speed: f32,
+    pub gravity: f32,
+    pub mouse_sensitivity: f32,
+    pub eye_height: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldTransition {
+    pub id: String,
+    pub kind: WorldTransitionKind,
+    pub duration: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorldTransitionKind {
+    Fade,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -166,16 +201,49 @@ impl WorldTrigger {
     }
 }
 
+impl WorldCameraProfile {
+    pub fn camera_for_spawn(&self, spawn: &WorldSpawn) -> Camera3D {
+        Camera3D {
+            pos: spawn.position,
+            yaw: spawn.yaw,
+            pitch: self.pitch,
+            fov_y: self.fov_y,
+            near: self.near,
+            far: self.far,
+        }
+    }
+}
+
+impl WorldControllerProfile {
+    pub fn first_person_controller(&self) -> FirstPersonController {
+        FirstPersonController {
+            walk_speed: self.walk_speed,
+            sprint_speed: self.sprint_speed,
+            jump_speed: self.jump_speed,
+            gravity: self.gravity,
+            mouse_sensitivity: self.mouse_sensitivity,
+            eye_height: self.eye_height,
+            ..FirstPersonController::default()
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct World3D {
     entities: Vec<WorldEntity>,
     spawns: Vec<WorldSpawn>,
+    camera_profiles: Vec<WorldCameraProfile>,
+    controller_profiles: Vec<WorldControllerProfile>,
+    transitions: Vec<WorldTransition>,
     lights: Vec<WorldLight>,
     colliders: Vec<WorldCollider>,
     interactables: Vec<WorldInteractable>,
     triggers: Vec<WorldTrigger>,
     index_by_entity_id: HashMap<String, usize>,
     index_by_spawn_id: HashMap<String, usize>,
+    index_by_camera_profile_id: HashMap<String, usize>,
+    index_by_controller_profile_id: HashMap<String, usize>,
+    index_by_transition_id: HashMap<String, usize>,
     index_by_light_id: HashMap<String, usize>,
     index_by_collider_id: HashMap<String, usize>,
     index_by_interactable_id: HashMap<String, usize>,
@@ -335,6 +403,36 @@ impl World3D {
         }
     }
 
+    pub fn add_camera_profile(&mut self, profile: WorldCameraProfile) {
+        if let Some(&index) = self.index_by_camera_profile_id.get(&profile.id) {
+            self.camera_profiles[index] = profile;
+        } else {
+            self.index_by_camera_profile_id
+                .insert(profile.id.clone(), self.camera_profiles.len());
+            self.camera_profiles.push(profile);
+        }
+    }
+
+    pub fn add_controller_profile(&mut self, profile: WorldControllerProfile) {
+        if let Some(&index) = self.index_by_controller_profile_id.get(&profile.id) {
+            self.controller_profiles[index] = profile;
+        } else {
+            self.index_by_controller_profile_id
+                .insert(profile.id.clone(), self.controller_profiles.len());
+            self.controller_profiles.push(profile);
+        }
+    }
+
+    pub fn add_transition(&mut self, transition: WorldTransition) {
+        if let Some(&index) = self.index_by_transition_id.get(&transition.id) {
+            self.transitions[index] = transition;
+        } else {
+            self.index_by_transition_id
+                .insert(transition.id.clone(), self.transitions.len());
+            self.transitions.push(transition);
+        }
+    }
+
     pub fn add_light(&mut self, light: WorldLight) {
         if let Some(&index) = self.index_by_light_id.get(&light.id) {
             self.lights[index] = light;
@@ -388,6 +486,15 @@ impl World3D {
         for spawn in other.spawns {
             self.add_spawn(spawn);
         }
+        for profile in other.camera_profiles {
+            self.add_camera_profile(profile);
+        }
+        for profile in other.controller_profiles {
+            self.add_controller_profile(profile);
+        }
+        for transition in other.transitions {
+            self.add_transition(transition);
+        }
         for light in other.lights {
             self.add_light(light);
         }
@@ -408,6 +515,18 @@ impl World3D {
 
     pub fn spawns(&self) -> &[WorldSpawn] {
         &self.spawns
+    }
+
+    pub fn camera_profiles(&self) -> &[WorldCameraProfile] {
+        &self.camera_profiles
+    }
+
+    pub fn controller_profiles(&self) -> &[WorldControllerProfile] {
+        &self.controller_profiles
+    }
+
+    pub fn transitions(&self) -> &[WorldTransition] {
+        &self.transitions
     }
 
     pub fn lights(&self) -> &[WorldLight] {
@@ -467,6 +586,37 @@ impl World3D {
         self.index_by_spawn_id
             .get(id)
             .and_then(|&index| self.spawns.get_mut(index))
+    }
+
+    pub fn camera_profile(&self, id: &str) -> Option<&WorldCameraProfile> {
+        self.index_by_camera_profile_id
+            .get(id)
+            .and_then(|&index| self.camera_profiles.get(index))
+    }
+
+    pub fn controller_profile(&self, id: &str) -> Option<&WorldControllerProfile> {
+        self.index_by_controller_profile_id
+            .get(id)
+            .and_then(|&index| self.controller_profiles.get(index))
+    }
+
+    pub fn transition(&self, id: &str) -> Option<&WorldTransition> {
+        self.index_by_transition_id
+            .get(id)
+            .and_then(|&index| self.transitions.get(index))
+    }
+
+    pub fn camera_for_profile(&self, id: &str) -> Result<Camera3D, String> {
+        let profile = self
+            .camera_profile(id)
+            .ok_or_else(|| format!("missing camera profile '{id}'"))?;
+        let spawn = self.spawn(&profile.spawn).ok_or_else(|| {
+            format!(
+                "camera profile '{}' references missing spawn '{}'",
+                profile.id, profile.spawn
+            )
+        })?;
+        Ok(profile.camera_for_spawn(spawn))
     }
 
     pub fn light(&self, id: &str) -> Option<&WorldLight> {

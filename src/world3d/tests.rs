@@ -1,10 +1,10 @@
 use super::{
     BobAnimation, FlickerAnimation, ScatterArea, ScatterConfig, SpinAnimation, World3D,
     WorldBuilder, WorldCollider, WorldCommand, WorldControllerConfig, WorldEntity, WorldEventKind,
-    WorldInteractable, WorldPrefabCatalog, WorldRayHitKind, WorldRuntime, WorldTrigger,
-    bob_transform, build_world_selection_marker, camera_center_ray, collider_for_entity,
-    draw_world_debug_overlay, flicker_light, raycast_world, raycast_world_colliders,
-    scatter_world_entities, selection_marker_transform, spin_transform,
+    WorldInteractable, WorldPrefabCatalog, WorldRayHitKind, WorldRuntime, WorldTransitionKind,
+    WorldTrigger, bob_transform, build_world_selection_marker, camera_center_ray,
+    collider_for_entity, draw_world_debug_overlay, flicker_light, raycast_world,
+    raycast_world_colliders, scatter_world_entities, selection_marker_transform, spin_transform,
     update_first_person_in_world,
 };
 use crate::{
@@ -92,6 +92,88 @@ tags crate prop pickup
     assert_eq!(world.entities_with_tag("prop").count(), 1);
     assert!(world.spawn("player").is_some());
     remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn world_manifest_parses_camera_controller_and_transition_profiles() {
+    let world = World3D::parse(
+        "\
+spawn player 0 1.65 5 0.25
+camera player_cam player -0.16 70 0.05 500
+controller player 0.6 1.65 0.6 0 0.05 4 6.5 5 14 0.003 1.65
+transition spawn_to_play fade 0.35
+",
+    )
+    .unwrap();
+
+    let camera = world.camera_for_profile("player_cam").unwrap();
+    let controller = world.controller_profile("player").unwrap();
+    let transition = world.transition("spawn_to_play").unwrap();
+
+    assert_eq!(camera.pos, Vec3::new(0.0, 1.65, 5.0));
+    assert_eq!(camera.yaw, 0.25);
+    assert_eq!(camera.pitch, -0.16);
+    assert_eq!(camera.fov_y, 70.0_f32.to_radians());
+    assert_eq!(controller.config.body_size, Vec3::new(0.6, 1.65, 0.6));
+    assert_eq!(controller.walk_speed, 4.0);
+    assert_eq!(controller.sprint_speed, 6.5);
+    assert_eq!(
+        controller.first_person_controller().mouse_sensitivity,
+        0.003
+    );
+    assert_eq!(transition.kind, WorldTransitionKind::Fade);
+    assert_eq!(transition.duration, 0.35);
+}
+
+#[test]
+fn world_validation_reports_bad_profiles() {
+    let world = World3D::parse(
+        "\
+camera player_cam missing_spawn -0.16 0 0.05 500
+controller player 0 1.65 0.6 0 -0.05 0 6.5 5 14 0.003 1.65
+transition spawn_to_play fade -0.35
+",
+    )
+    .unwrap();
+
+    let diagnostics = world.validate(&VisualAssetCatalog::default());
+
+    assert!(
+        diagnostics
+            .errors
+            .iter()
+            .any(|err| err.contains("missing spawn"))
+    );
+    assert!(
+        diagnostics
+            .errors
+            .iter()
+            .any(|err| err.contains("invalid fov"))
+    );
+    assert!(
+        diagnostics
+            .errors
+            .iter()
+            .any(|err| err.contains("non-positive body size"))
+    );
+    assert!(
+        diagnostics
+            .errors
+            .iter()
+            .any(|err| err.contains("negative ground clearance"))
+    );
+    assert!(
+        diagnostics
+            .errors
+            .iter()
+            .any(|err| err.contains("negative duration"))
+    );
+    assert!(
+        diagnostics
+            .errors
+            .iter()
+            .any(|err| err.contains("invalid movement settings"))
+    );
 }
 
 #[test]

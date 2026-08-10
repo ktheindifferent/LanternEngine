@@ -13,6 +13,8 @@ const ENVIRONMENT_PATH: &str = concat!(
     "/examples/assets/environment.txt"
 );
 const LEVEL_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/level.txt");
+const CAMERA_PROFILE: &str = "player_cam";
+const CONTROLLER_PROFILE: &str = "player";
 
 #[derive(Clone, Copy, PartialEq)]
 enum DemoAction {
@@ -30,6 +32,7 @@ struct Demo {
     world: WorldRuntime,
     camera: Camera3D,
     controller: FirstPersonController,
+    controller_config: WorldControllerConfig,
     actions: ActionMap<DemoAction>,
     picked: Option<WorldRayHit>,
     debug_overlay: bool,
@@ -43,9 +46,9 @@ struct Demo {
 impl Demo {
     fn new(width: usize, height: usize) -> Self {
         let bundle = load_bundle().unwrap();
-        let spawn = bundle.world.spawn("player").unwrap();
-        let spawn_position = spawn.position;
-        let spawn_yaw = spawn.yaw;
+        let camera = bundle.world.camera_for_profile(CAMERA_PROFILE).unwrap();
+        let controller_config = controller_config(&bundle);
+        let controller = first_person_controller(&bundle);
         let mut console = DeveloperConsole::new(12);
         console.push("asset bundle loaded");
         let mut world = WorldRuntime::new(bundle.world.clone());
@@ -58,13 +61,9 @@ impl Demo {
             static_meshes,
             bundle,
             world,
-            camera: Camera3D {
-                pos: spawn_position,
-                yaw: spawn_yaw,
-                pitch: -0.16,
-                ..Camera3D::default()
-            },
-            controller: FirstPersonController::default(),
+            camera,
+            controller,
+            controller_config,
             actions: ActionMap::new_buttons([
                 ButtonBinding::key(DemoAction::Interact, Key::E),
                 ButtonBinding::mouse(DemoAction::Interact, MouseButton::Left),
@@ -88,6 +87,7 @@ impl Demo {
                 self.world = WorldRuntime::new(self.bundle.world.clone());
                 let _ = self.world.sync_entity_colliders(&self.bundle.visuals);
                 (self.terrain, self.static_meshes) = build_level_render_assets(&self.bundle);
+                self.apply_play_profiles();
                 self.validation_errors.clear();
                 self.console
                     .push(format!("asset bundle reloaded: {reason}"));
@@ -131,6 +131,7 @@ impl Game for Demo {
                     self.world = WorldRuntime::new(self.bundle.world.clone());
                     let _ = self.world.sync_entity_colliders(&self.bundle.visuals);
                     (self.terrain, self.static_meshes) = build_level_render_assets(&self.bundle);
+                    self.apply_play_profiles();
                     self.validation_errors.clear();
                     self.console.push("asset bundle reloaded: file changed");
                 }
@@ -172,7 +173,7 @@ impl Game for Demo {
             input,
             &mut self.camera,
             dt,
-            WorldControllerConfig::default(),
+            self.controller_config,
         );
 
         let ray = camera_center_ray(self.camera);
@@ -401,6 +402,14 @@ impl Demo {
             .and_then(|level| level.terrain.map(|terrain| terrain.color))
             .unwrap_or(self.bundle.environment.terrain_albedo)
     }
+
+    fn apply_play_profiles(&mut self) {
+        if let Ok(camera) = self.bundle.world.camera_for_profile(CAMERA_PROFILE) {
+            self.camera = camera;
+        }
+        self.controller_config = controller_config(&self.bundle);
+        self.controller = first_person_controller(&self.bundle);
+    }
 }
 
 fn load_bundle() -> Result<WorldAssetBundle, String> {
@@ -417,6 +426,22 @@ fn build_level_render_assets(bundle: &WorldAssetBundle) -> (Option<Mesh>, Vec<Wo
         || (None, Vec::new()),
         |level| (level.build_terrain_mesh(), level.static_meshes()),
     )
+}
+
+fn controller_config(bundle: &WorldAssetBundle) -> WorldControllerConfig {
+    bundle
+        .world
+        .controller_profile(CONTROLLER_PROFILE)
+        .map_or(WorldControllerConfig::default(), |profile| profile.config)
+}
+
+fn first_person_controller(bundle: &WorldAssetBundle) -> FirstPersonController {
+    bundle
+        .world
+        .controller_profile(CONTROLLER_PROFILE)
+        .map_or(FirstPersonController::default(), |profile| {
+            profile.first_person_controller()
+        })
 }
 
 fn format_world_event(event: &WorldEvent) -> String {

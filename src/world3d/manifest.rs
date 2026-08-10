@@ -2,7 +2,7 @@ use std::fs::read_to_string;
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::{Color, FileWatcher, PointLight, VisualAssetCatalog};
+use crate::{Color, FileWatcher, FirstPersonController, PointLight, VisualAssetCatalog};
 
 impl World3D {
     pub fn load(path: &str) -> Result<Self, String> {
@@ -166,6 +166,94 @@ impl World3D {
                         yaw: parse_f32("spawn", yaw, line_number)?,
                     });
                 }
+                ["camera", id, spawn, pitch, fov_y_degrees, near, far] => {
+                    world.add_camera_profile(WorldCameraProfile {
+                        id: (*id).to_string(),
+                        spawn: (*spawn).to_string(),
+                        pitch: parse_f32("camera", pitch, line_number)?,
+                        fov_y: parse_f32("camera", fov_y_degrees, line_number)?.to_radians(),
+                        near: parse_f32("camera", near, line_number)?,
+                        far: parse_f32("camera", far, line_number)?,
+                    });
+                }
+                [
+                    "controller",
+                    id,
+                    body_x,
+                    body_y,
+                    body_z,
+                    ground_fallback,
+                    ground_clearance,
+                ] => {
+                    let controller = FirstPersonController::default();
+                    world.add_controller_profile(WorldControllerProfile {
+                        id: (*id).to_string(),
+                        config: WorldControllerConfig {
+                            body_size: Vec3::new(
+                                parse_f32("controller", body_x, line_number)?,
+                                parse_f32("controller", body_y, line_number)?,
+                                parse_f32("controller", body_z, line_number)?,
+                            ),
+                            ground_fallback: parse_f32("controller", ground_fallback, line_number)?,
+                            ground_clearance: parse_f32(
+                                "controller",
+                                ground_clearance,
+                                line_number,
+                            )?,
+                        },
+                        walk_speed: controller.walk_speed,
+                        sprint_speed: controller.sprint_speed,
+                        jump_speed: controller.jump_speed,
+                        gravity: controller.gravity,
+                        mouse_sensitivity: controller.mouse_sensitivity,
+                        eye_height: controller.eye_height,
+                    });
+                }
+                [
+                    "controller",
+                    id,
+                    body_x,
+                    body_y,
+                    body_z,
+                    ground_fallback,
+                    ground_clearance,
+                    walk_speed,
+                    sprint_speed,
+                    jump_speed,
+                    gravity,
+                    mouse_sensitivity,
+                    eye_height,
+                ] => {
+                    world.add_controller_profile(WorldControllerProfile {
+                        id: (*id).to_string(),
+                        config: WorldControllerConfig {
+                            body_size: Vec3::new(
+                                parse_f32("controller", body_x, line_number)?,
+                                parse_f32("controller", body_y, line_number)?,
+                                parse_f32("controller", body_z, line_number)?,
+                            ),
+                            ground_fallback: parse_f32("controller", ground_fallback, line_number)?,
+                            ground_clearance: parse_f32(
+                                "controller",
+                                ground_clearance,
+                                line_number,
+                            )?,
+                        },
+                        walk_speed: parse_f32("controller", walk_speed, line_number)?,
+                        sprint_speed: parse_f32("controller", sprint_speed, line_number)?,
+                        jump_speed: parse_f32("controller", jump_speed, line_number)?,
+                        gravity: parse_f32("controller", gravity, line_number)?,
+                        mouse_sensitivity: parse_f32("controller", mouse_sensitivity, line_number)?,
+                        eye_height: parse_f32("controller", eye_height, line_number)?,
+                    });
+                }
+                ["transition", id, kind, duration] => {
+                    world.add_transition(WorldTransition {
+                        id: (*id).to_string(),
+                        kind: parse_transition_kind(kind, line_number)?,
+                        duration: parse_f32("transition", duration, line_number)?,
+                    });
+                }
                 ["light", id, x, y, z, r, g, b, intensity, radius] => {
                     world.add_light(WorldLight {
                         id: (*id).to_string(),
@@ -316,6 +404,62 @@ impl World3D {
                     .push(format!("collider '{}' has inverted bounds", collider.id));
             }
         }
+        for profile in &self.camera_profiles {
+            if self.spawn(&profile.spawn).is_none() {
+                diagnostics.errors.push(format!(
+                    "camera profile '{}' references missing spawn '{}'",
+                    profile.id, profile.spawn
+                ));
+            }
+            if profile.fov_y <= 0.0 || profile.fov_y >= std::f32::consts::PI {
+                diagnostics
+                    .errors
+                    .push(format!("camera profile '{}' has invalid fov", profile.id));
+            }
+            if profile.near <= 0.0 || profile.far <= profile.near {
+                diagnostics.errors.push(format!(
+                    "camera profile '{}' has invalid clipping range",
+                    profile.id
+                ));
+            }
+        }
+        for profile in &self.controller_profiles {
+            if profile.config.body_size.x <= 0.0
+                || profile.config.body_size.y <= 0.0
+                || profile.config.body_size.z <= 0.0
+            {
+                diagnostics.errors.push(format!(
+                    "controller profile '{}' has non-positive body size",
+                    profile.id
+                ));
+            }
+            if profile.config.ground_clearance < 0.0 {
+                diagnostics.errors.push(format!(
+                    "controller profile '{}' has negative ground clearance",
+                    profile.id
+                ));
+            }
+            if profile.walk_speed <= 0.0
+                || profile.sprint_speed <= 0.0
+                || profile.jump_speed < 0.0
+                || profile.gravity < 0.0
+                || profile.mouse_sensitivity < 0.0
+                || profile.eye_height <= 0.0
+            {
+                diagnostics.errors.push(format!(
+                    "controller profile '{}' has invalid movement settings",
+                    profile.id
+                ));
+            }
+        }
+        for transition in &self.transitions {
+            if transition.duration < 0.0 {
+                diagnostics.errors.push(format!(
+                    "transition '{}' has negative duration",
+                    transition.id
+                ));
+            }
+        }
         for interactable in &self.interactables {
             if self.entity(&interactable.target).is_none() {
                 diagnostics.errors.push(format!(
@@ -400,6 +544,16 @@ fn parse_trigger_once(value: &str, line_number: usize) -> Result<bool, String> {
         "repeat" | "repeating" => Ok(false),
         _ => Err(format!(
             "world line {} 'trigger' record has invalid trigger mode",
+            line_number + 1
+        )),
+    }
+}
+
+fn parse_transition_kind(value: &str, line_number: usize) -> Result<WorldTransitionKind, String> {
+    match value {
+        "fade" => Ok(WorldTransitionKind::Fade),
+        _ => Err(format!(
+            "world line {} 'transition' record has invalid transition kind",
             line_number + 1
         )),
     }

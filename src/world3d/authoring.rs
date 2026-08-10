@@ -30,6 +30,21 @@ impl WorldBuilder {
         self
     }
 
+    pub fn camera_profile(mut self, profile: WorldCameraProfile) -> Self {
+        self.world.add_camera_profile(profile);
+        self
+    }
+
+    pub fn controller_profile(mut self, profile: WorldControllerProfile) -> Self {
+        self.world.add_controller_profile(profile);
+        self
+    }
+
+    pub fn transition(mut self, transition: WorldTransition) -> Self {
+        self.world.add_transition(transition);
+        self
+    }
+
     pub fn light(mut self, id: impl Into<String>, light: PointLight) -> Self {
         self.world.add_light(WorldLight {
             id: id.into(),
