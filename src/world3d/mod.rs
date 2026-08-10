@@ -17,6 +17,7 @@ mod overlay;
 mod picking;
 mod prefab;
 mod runtime;
+mod state;
 #[cfg(test)]
 mod tests;
 
@@ -36,6 +37,7 @@ pub use picking::{
 };
 pub use prefab::{WorldPrefab, WorldPrefabCatalog, WorldPrefabCollider, WorldPrefabInteractable};
 pub use runtime::{player_world_bounds, update_first_person_in_world, world_position_blocked};
+pub use state::{WorldState, WorldStateValue};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorldEntity {
@@ -161,6 +163,31 @@ pub enum WorldCommand {
     },
     MovePlayerToSpawn {
         spawn: String,
+    },
+    SetFlag {
+        key: String,
+        value: bool,
+    },
+    ToggleFlag {
+        key: String,
+    },
+    SetCounter {
+        key: String,
+        value: i32,
+    },
+    AddCounter {
+        key: String,
+        delta: i32,
+    },
+    IfFlag {
+        key: String,
+        value: bool,
+        command: Box<WorldCommand>,
+    },
+    IfCounterAtLeast {
+        key: String,
+        value: i32,
+        command: Box<WorldCommand>,
     },
     EmitSignal {
         signal: String,
@@ -295,6 +322,7 @@ pub struct WorldDiagnostics {
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorldRuntime {
     world: World3D,
+    state: WorldState,
     hidden_entities: HashSet<String>,
     disabled_entities: HashSet<String>,
     fired_triggers: HashSet<String>,

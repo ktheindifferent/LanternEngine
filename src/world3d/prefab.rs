@@ -278,6 +278,39 @@ fn instantiate_command(command: &WorldCommand, instance_id: &str) -> WorldComman
         WorldCommand::MovePlayerToSpawn { spawn } => WorldCommand::MovePlayerToSpawn {
             spawn: spawn.clone(),
         },
+        WorldCommand::SetFlag { key, value } => WorldCommand::SetFlag {
+            key: instance_token(key, instance_id),
+            value: *value,
+        },
+        WorldCommand::ToggleFlag { key } => WorldCommand::ToggleFlag {
+            key: instance_token(key, instance_id),
+        },
+        WorldCommand::SetCounter { key, value } => WorldCommand::SetCounter {
+            key: instance_token(key, instance_id),
+            value: *value,
+        },
+        WorldCommand::AddCounter { key, delta } => WorldCommand::AddCounter {
+            key: instance_token(key, instance_id),
+            delta: *delta,
+        },
+        WorldCommand::IfFlag {
+            key,
+            value,
+            command,
+        } => WorldCommand::IfFlag {
+            key: instance_token(key, instance_id),
+            value: *value,
+            command: Box::new(instantiate_command(command, instance_id)),
+        },
+        WorldCommand::IfCounterAtLeast {
+            key,
+            value,
+            command,
+        } => WorldCommand::IfCounterAtLeast {
+            key: instance_token(key, instance_id),
+            value: *value,
+            command: Box::new(instantiate_command(command, instance_id)),
+        },
         WorldCommand::EmitSignal { signal } => WorldCommand::EmitSignal {
             signal: instance_token(signal, instance_id),
         },

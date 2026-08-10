@@ -6,4 +6,6 @@ prefab switch_panel switch 1 1 1
 prefab_tags switch_panel interactable debug
 prefab_interactable switch_panel toggles_crate 3.0 toggle_visible crate
 prefab_interactable switch_panel toggles_crate 3.0 set_light_intensity warm 2.0
+prefab_interactable switch_panel toggles_crate 3.0 set_flag switch_used true
+prefab_interactable switch_panel toggles_crate 3.0 add_counter switches 1
 prefab_interactable switch_panel toggles_crate 3.0 emit_signal switch_used

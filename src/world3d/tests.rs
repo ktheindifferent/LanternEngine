@@ -1,11 +1,11 @@
 use super::{
     BobAnimation, FlickerAnimation, ScatterArea, ScatterConfig, SpinAnimation, World3D,
     WorldBuilder, WorldCollider, WorldCommand, WorldControllerConfig, WorldEntity, WorldEventKind,
-    WorldFlow, WorldInteractable, WorldPrefabCatalog, WorldRayHitKind, WorldRuntime,
-    WorldTransitionKind, WorldTrigger, bob_transform, build_world_selection_marker,
-    camera_center_ray, collider_for_entity, draw_world_debug_overlay, flicker_light, raycast_world,
-    raycast_world_colliders, scatter_world_entities, selection_marker_transform, spin_transform,
-    update_first_person_in_world,
+    WorldFlow, WorldInteractable, WorldPrefabCatalog, WorldRayHitKind, WorldRuntime, WorldState,
+    WorldStateValue, WorldTransitionKind, WorldTrigger, bob_transform,
+    build_world_selection_marker, camera_center_ray, collider_for_entity, draw_world_debug_overlay,
+    flicker_light, raycast_world, raycast_world_colliders, scatter_world_entities,
+    selection_marker_transform, spin_transform, update_first_person_in_world,
 };
 use crate::{
     Aabb, AssetRegistry, Camera3D, Color, FileWatcher, FirstPersonController, Frame, Input, Key,
@@ -103,7 +103,9 @@ camera player_cam player -0.16 70 0.05 500
 controller player 0.6 1.65 0.6 0 0.05 4 6.5 5 14 0.003 1.65
 transition spawn_to_play fade 0.35
 sequence entry_reset 0 start_transition spawn_to_play
+sequence entry_reset 0 set_flag entry_reset_used true
 sequence entry_reset 0.17 move_player_to_spawn player
+sequence entry_reset 0.17 add_counter resets 1
 ",
     )
     .unwrap();
@@ -126,11 +128,15 @@ sequence entry_reset 0.17 move_player_to_spawn player
     );
     assert_eq!(transition.kind, WorldTransitionKind::Fade);
     assert_eq!(transition.duration, 0.35);
-    assert_eq!(sequence.steps.len(), 2);
-    assert_eq!(sequence.steps[1].time, 0.17);
+    assert_eq!(sequence.steps.len(), 4);
+    assert_eq!(sequence.steps[2].time, 0.17);
     assert!(matches!(
-        sequence.steps[1].command,
+        sequence.steps[2].command,
         WorldCommand::MovePlayerToSpawn { .. }
+    ));
+    assert!(matches!(
+        sequence.steps[3].command,
+        WorldCommand::AddCounter { .. }
     ));
 }
 
@@ -147,6 +153,7 @@ trigger bad -1 0 -1 1 2 1 once set_controller_profile missing_controller
 trigger bad -1 0 -1 1 2 1 once start_transition missing_transition
 trigger bad -1 0 -1 1 2 1 once run_sequence missing_sequence
 trigger bad -1 0 -1 1 2 1 once move_player_to_spawn missing_spawn
+trigger bad -1 0 -1 1 2 1 once if_flag ready true run_sequence missing_nested_sequence
 ",
     )
     .unwrap();
@@ -219,6 +226,89 @@ trigger bad -1 0 -1 1 2 1 once move_player_to_spawn missing_spawn
             .iter()
             .any(|err| err.contains("missing sequence"))
     );
+}
+
+#[test]
+fn world_state_stores_typed_values() {
+    let mut state = WorldState::new();
+
+    state.set_flag("ready", true);
+    assert!(state.flag("ready"));
+    assert!(!state.flag("missing"));
+    assert!(!state.toggle_flag("ready"));
+    assert!(!state.flag("ready"));
+
+    state.set_counter("switches", 1);
+    assert_eq!(state.add_counter("switches", 2), 3);
+    assert_eq!(state.counter("switches"), 3);
+    assert_eq!(state.counter("missing"), 0);
+
+    state.set_float("volume", 0.75);
+    state.set_text("level", "entry");
+    assert_eq!(state.float("volume"), Some(0.75));
+    assert_eq!(state.text("level"), Some("entry"));
+    assert_eq!(
+        state.get("level"),
+        Some(&WorldStateValue::Text("entry".to_string()))
+    );
+}
+
+#[test]
+fn runtime_state_conditions_gate_commands() {
+    let world = WorldBuilder::new()
+        .entity("crate", "crate", Transform3D::default())
+        .trigger(WorldTrigger::new(
+            "entry",
+            Aabb::new(Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 2.0, 1.0)),
+            [
+                WorldCommand::IfFlag {
+                    key: "switch_used".to_string(),
+                    value: true,
+                    command: Box::new(WorldCommand::SetEntityEnabled {
+                        id: "crate".to_string(),
+                        enabled: false,
+                    }),
+                },
+                WorldCommand::SetFlag {
+                    key: "switch_used".to_string(),
+                    value: true,
+                },
+                WorldCommand::IfFlag {
+                    key: "switch_used".to_string(),
+                    value: true,
+                    command: Box::new(WorldCommand::SetEntityEnabled {
+                        id: "crate".to_string(),
+                        enabled: false,
+                    }),
+                },
+                WorldCommand::AddCounter {
+                    key: "switches".to_string(),
+                    delta: 1,
+                },
+                WorldCommand::IfCounterAtLeast {
+                    key: "switches".to_string(),
+                    value: 1,
+                    command: Box::new(WorldCommand::ToggleFlag {
+                        key: "door_open".to_string(),
+                    }),
+                },
+            ],
+        ))
+        .build();
+    let mut runtime = WorldRuntime::new(world);
+
+    let events = runtime.triggers_at(Vec3::ZERO).unwrap();
+
+    assert_eq!(events.len(), 4);
+    assert!(runtime.state().flag("switch_used"));
+    assert!(runtime.state().flag("door_open"));
+    assert_eq!(runtime.state().counter("switches"), 1);
+    assert!(!runtime.entity_enabled("crate"));
+    assert!(matches!(events[0].command, WorldCommand::SetFlag { .. }));
+    assert!(matches!(
+        events[1].command,
+        WorldCommand::SetEntityEnabled { .. }
+    ));
 }
 
 #[test]

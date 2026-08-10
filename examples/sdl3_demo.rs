@@ -410,6 +410,12 @@ impl Demo {
                 self.flow.active_camera_profile().unwrap_or("-"),
                 self.flow.active_controller_profile().unwrap_or("-")
             ),
+            format!(
+                "state switch_used {} reset_used {} switches {}",
+                self.world.state().flag("switch_used"),
+                self.world.state().flag("entry_reset_used"),
+                self.world.state().counter("switches")
+            ),
             format!("picked {picked}"),
         ];
         if let Some(transition) = self.flow.transition() {
@@ -492,7 +498,12 @@ impl Demo {
         let mut applied = Vec::new();
         for event in events {
             match self.world.apply_command(&event.command) {
-                Ok(_) => applied.push(event),
+                Ok(Some(mut applied_event)) => {
+                    applied_event.kind = event.kind;
+                    applied_event.source = event.source;
+                    applied.push(applied_event);
+                }
+                Ok(None) => {}
                 Err(err) => self.console.push(format!("sequence error: {err}")),
             }
         }
@@ -547,6 +558,14 @@ fn format_world_event(event: &WorldEvent) -> String {
         WorldCommand::StartTransition { id } => format!("{source}: transition {id}"),
         WorldCommand::RunSequence { id } => format!("{source}: sequence {id}"),
         WorldCommand::MovePlayerToSpawn { spawn } => format!("{source}: player spawn {spawn}"),
+        WorldCommand::SetFlag { key, value } => format!("{source}: flag {key} {value}"),
+        WorldCommand::ToggleFlag { key } => format!("{source}: toggle flag {key}"),
+        WorldCommand::SetCounter { key, value } => format!("{source}: counter {key} {value}"),
+        WorldCommand::AddCounter { key, delta } => format!("{source}: counter {key} +{delta}"),
+        WorldCommand::IfFlag { key, value, .. } => format!("{source}: if flag {key} {value}"),
+        WorldCommand::IfCounterAtLeast { key, value, .. } => {
+            format!("{source}: if counter {key} >= {value}")
+        }
     }
 }
 

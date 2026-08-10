@@ -555,6 +555,15 @@ fn parse_u8(record: &str, value: &str, line_number: usize) -> Result<u8, String>
     })
 }
 
+fn parse_i32(record: &str, value: &str, line_number: usize) -> Result<i32, String> {
+    value.parse().map_err(|_| {
+        format!(
+            "world line {} '{record}' record has invalid integer",
+            line_number + 1
+        )
+    })
+}
+
 fn parse_bool(record: &str, value: &str, line_number: usize) -> Result<bool, String> {
     match value {
         "true" | "1" | "yes" | "on" => Ok(true),
@@ -668,6 +677,33 @@ pub(super) fn parse_world_command(
         ["move_player_to_spawn", spawn] => Ok(WorldCommand::MovePlayerToSpawn {
             spawn: (*spawn).to_string(),
         }),
+        ["set_flag", key, value] => Ok(WorldCommand::SetFlag {
+            key: (*key).to_string(),
+            value: parse_bool("set_flag", value, line_number)?,
+        }),
+        ["toggle_flag", key] => Ok(WorldCommand::ToggleFlag {
+            key: (*key).to_string(),
+        }),
+        ["set_counter", key, value] => Ok(WorldCommand::SetCounter {
+            key: (*key).to_string(),
+            value: parse_i32("set_counter", value, line_number)?,
+        }),
+        ["add_counter", key, delta] => Ok(WorldCommand::AddCounter {
+            key: (*key).to_string(),
+            delta: parse_i32("add_counter", delta, line_number)?,
+        }),
+        ["if_flag", key, value, command @ ..] if !command.is_empty() => Ok(WorldCommand::IfFlag {
+            key: (*key).to_string(),
+            value: parse_bool("if_flag", value, line_number)?,
+            command: Box::new(parse_world_command(command, line_number)?),
+        }),
+        ["if_counter_at_least", key, value, command @ ..] if !command.is_empty() => {
+            Ok(WorldCommand::IfCounterAtLeast {
+                key: (*key).to_string(),
+                value: parse_i32("if_counter_at_least", value, line_number)?,
+                command: Box::new(parse_world_command(command, line_number)?),
+            })
+        }
         ["emit_signal", signal] => Ok(WorldCommand::EmitSignal {
             signal: (*signal).to_string(),
         }),
@@ -762,6 +798,19 @@ fn validate_world_commands(
                     ));
                 }
             }
+            WorldCommand::IfFlag { command, .. }
+            | WorldCommand::IfCounterAtLeast { command, .. } => {
+                validate_world_commands(
+                    std::slice::from_ref(command.as_ref()),
+                    world,
+                    diagnostics,
+                    source,
+                );
+            }
+            WorldCommand::SetFlag { .. }
+            | WorldCommand::ToggleFlag { .. }
+            | WorldCommand::SetCounter { .. }
+            | WorldCommand::AddCounter { .. } => {}
             WorldCommand::EmitSignal { .. } | WorldCommand::PlaySound { .. } => {}
         }
     }

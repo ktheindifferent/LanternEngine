@@ -8,6 +8,7 @@ impl WorldRuntime {
     pub fn new(world: World3D) -> Self {
         Self {
             world,
+            state: WorldState::default(),
             hidden_entities: HashSet::new(),
             disabled_entities: HashSet::new(),
             fired_triggers: HashSet::new(),
@@ -21,6 +22,14 @@ impl WorldRuntime {
 
     pub fn world_mut(&mut self) -> &mut World3D {
         &mut self.world
+    }
+
+    pub fn state(&self) -> &WorldState {
+        &self.state
+    }
+
+    pub fn state_mut(&mut self) -> &mut WorldState {
+        &mut self.state
     }
 
     pub fn entity(&self, id: &str) -> Option<&WorldEntity> {
@@ -80,7 +89,7 @@ impl WorldRuntime {
         self.entity_visible(id) && self.entity_enabled(id)
     }
 
-    pub fn apply_command(&mut self, command: &WorldCommand) -> Result<WorldEvent, String> {
+    pub fn apply_command(&mut self, command: &WorldCommand) -> Result<Option<WorldEvent>, String> {
         match command {
             WorldCommand::SetEntityVisible { id, visible } => {
                 if !self.set_entity_visible(id, *visible) {
@@ -141,6 +150,40 @@ impl WorldRuntime {
                 spawn.position = *position;
                 spawn.yaw = *yaw;
             }
+            WorldCommand::SetFlag { key, value } => {
+                self.state.set_flag(key, *value);
+            }
+            WorldCommand::ToggleFlag { key } => {
+                self.state.toggle_flag(key);
+            }
+            WorldCommand::SetCounter { key, value } => {
+                self.state.set_counter(key, *value);
+            }
+            WorldCommand::AddCounter { key, delta } => {
+                self.state.add_counter(key, *delta);
+            }
+            WorldCommand::IfFlag {
+                key,
+                value,
+                command,
+            } => {
+                return if self.state.flag(key) == *value {
+                    self.apply_command(command)
+                } else {
+                    Ok(None)
+                };
+            }
+            WorldCommand::IfCounterAtLeast {
+                key,
+                value,
+                command,
+            } => {
+                return if self.state.counter(key) >= *value {
+                    self.apply_command(command)
+                } else {
+                    Ok(None)
+                };
+            }
             WorldCommand::SetCameraProfile { .. }
             | WorldCommand::SetControllerProfile { .. }
             | WorldCommand::StartTransition { .. }
@@ -150,11 +193,11 @@ impl WorldRuntime {
             | WorldCommand::PlaySound { .. } => {}
         }
 
-        Ok(WorldEvent {
+        Ok(Some(WorldEvent {
             kind: WorldEventKind::CommandApplied,
             source: String::new(),
             command: command.clone(),
-        })
+        }))
     }
 
     pub fn interact(&mut self, interactable_id: &str) -> Result<Vec<WorldEvent>, String> {
@@ -345,10 +388,11 @@ impl WorldRuntime {
     ) -> Result<Vec<WorldEvent>, String> {
         let mut events = Vec::with_capacity(commands.len());
         for command in commands {
-            let mut event = self.apply_command(command)?;
-            event.kind = kind.clone();
-            event.source = source.to_string();
-            events.push(event);
+            if let Some(mut event) = self.apply_command(command)? {
+                event.kind = kind.clone();
+                event.source = source.to_string();
+                events.push(event);
+            }
         }
         Ok(events)
     }
