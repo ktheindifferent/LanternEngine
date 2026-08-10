@@ -40,6 +40,7 @@ impl WorldRuntime {
         let mut fired_triggers: Vec<_> = self.fired_triggers.iter().cloned().collect();
         fired_triggers.sort();
         WorldRuntimeSnapshot {
+            version: WORLD_RUNTIME_SNAPSHOT_VERSION,
             state: self.state.clone(),
             hidden_entities,
             disabled_entities,

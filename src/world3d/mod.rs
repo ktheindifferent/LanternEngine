@@ -25,7 +25,7 @@ mod tests;
 
 pub use animation::{bob_transform, flicker_light, spin_transform};
 pub use authoring::{collider_for_entity, default_world_render_config, scatter_world_entities};
-pub use bundle::{WorldAssetBundle, WorldAssetBundlePaths};
+pub use bundle::{WorldAssetBundle, WorldAssetBundlePaths, WorldAssetDependencyReport};
 pub use environment::WorldEnvironment;
 pub use flow::{WorldFlow, WorldFlowEvent, WorldTransitionState};
 pub use level::{
@@ -41,8 +41,9 @@ pub use prefab::{WorldPrefab, WorldPrefabCatalog, WorldPrefabCollider, WorldPref
 pub use runtime::{player_world_bounds, update_first_person_in_world, world_position_blocked};
 pub use save::{SaveSlot, StoragePaths, WorldSaveStore};
 pub use snapshot::{
-    WorldRuntimeSnapshot, WorldSnapshotEntity, WorldSnapshotLight, WorldSnapshotRestoreReport,
-    WorldSnapshotSpawn,
+    WORLD_RUNTIME_SNAPSHOT_VERSION, WorldRuntimeSnapshot, WorldSnapshotEntity, WorldSnapshotLight,
+    WorldSnapshotMigrationReport, WorldSnapshotMigrationStep, WorldSnapshotMigrator,
+    WorldSnapshotRestoreReport, WorldSnapshotSpawn,
 };
 pub use state::{WorldState, WorldStateValue};
 

@@ -96,8 +96,8 @@ impl Demo {
     }
 
     fn reload_world(&mut self, reason: &str) {
-        match self.bundle.reload() {
-            Ok(()) => {
+        match self.bundle.reload_with_report() {
+            Ok(asset_report) => {
                 let report = self
                     .world
                     .reload_world_preserving_snapshot(self.bundle.world.clone());
@@ -106,6 +106,7 @@ impl Demo {
                 self.validation_errors.clear();
                 self.console
                     .push(format!("asset bundle reloaded: {reason}"));
+                self.record_asset_report("asset reload", &asset_report);
                 self.record_restore_report("reload restore", &report);
             }
             Err(err) => {
@@ -160,8 +161,8 @@ impl Game for Demo {
         } else if self.actions.pressed(input, DemoAction::LoadSnapshot) {
             self.load_snapshot();
         } else {
-            match self.bundle.reload_if_changed() {
-                Ok(true) => {
+            match self.bundle.reload_if_changed_with_report() {
+                Ok(asset_report) if asset_report.changed() => {
                     let report = self
                         .world
                         .reload_world_preserving_snapshot(self.bundle.world.clone());
@@ -169,9 +170,10 @@ impl Game for Demo {
                     (self.terrain, self.static_meshes) = build_level_render_assets(&self.bundle);
                     self.validation_errors.clear();
                     self.console.push("asset bundle reloaded: file changed");
+                    self.record_asset_report("asset reload", &asset_report);
                     self.record_restore_report("reload restore", &report);
                 }
-                Ok(false) => {}
+                Ok(_) => {}
                 Err(err) => {
                     self.validation_errors = err.lines().map(str::to_string).collect();
                     if self.validation_errors.is_empty() {
@@ -522,12 +524,13 @@ impl Demo {
     }
 
     fn load_snapshot(&mut self) {
-        match self
-            .saves
-            .load_slot(SAVE_SLOT)
-            .and_then(|slot| slot.snapshot())
-        {
-            Ok(snapshot) => {
+        let migrator = WorldSnapshotMigrator::new().sanitize_numbers();
+        match self.saves.load_slot(SAVE_SLOT).and_then(|slot| {
+            slot.migrated_snapshot(&migrator)
+                .map_err(|err| format!("snapshot migration failed: {err}"))
+        }) {
+            Ok((snapshot, migration)) => {
+                self.record_migration_report("slot migration", &migration);
                 let report = self.world.restore_snapshot_tolerant(snapshot);
                 let _ = self.world.sync_entity_colliders(&self.bundle.visuals);
                 self.console.push(format!("slot {SAVE_SLOT} loaded"));
@@ -545,6 +548,47 @@ impl Demo {
         ));
         for warning in report.warnings().into_iter().take(4) {
             self.console.push(format!("{label}: {warning}"));
+        }
+    }
+
+    fn record_migration_report(&mut self, label: &str, report: &WorldSnapshotMigrationReport) {
+        if report.is_empty() {
+            return;
+        }
+        self.console.push(format!(
+            "{label}: version {} -> {} steps {}",
+            report.source_version,
+            report.target_version,
+            report.applied_steps.len()
+        ));
+        for note in report
+            .notes
+            .iter()
+            .chain(report.applied_steps.iter())
+            .take(4)
+        {
+            self.console.push(format!("{label}: {note}"));
+        }
+    }
+
+    fn record_asset_report(&mut self, label: &str, report: &WorldAssetDependencyReport) {
+        if report.changed() {
+            self.console.push(format!(
+                "{label}: changed files {}",
+                report.changed_files.len()
+            ));
+            for path in report.changed_files.iter().take(3) {
+                self.console.push(format!("{label}: {}", path.display()));
+            }
+        }
+        if !report.is_ok() {
+            self.console.push(format!(
+                "{label}: dependency errors {}",
+                report.error_count()
+            ));
+            for error in report.errors().into_iter().take(4) {
+                self.console.push(format!("{label}: {error}"));
+            }
         }
     }
 }

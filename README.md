@@ -48,6 +48,7 @@ animation.
 Runtime snapshots can persist alpha-stage game progress in a small text format:
 
 ```txt
+snapshot_version 1
 flag switch_used true
 counter switches 1
 hidden crate
@@ -67,6 +68,7 @@ label Quick Save
 created_at 1786400000
 updated_at 1786400000
 snapshot
+snapshot_version 1
 flag switch_used true
 ```
 
@@ -75,11 +77,17 @@ records that no longer match the loaded world and returns a
 `WorldSnapshotRestoreReport`; `WorldRuntime::reload_world_preserving_snapshot`
 uses that path for hot reload.
 
+Snapshot text without a `snapshot_version` header parses as legacy version `0`.
+Games can run `WorldSnapshotMigrator` before restore to rename world ids, rewrite
+state keys, clamp state/light values, or sanitize non-finite numeric records.
+
 Lantern's developer tooling includes a timestamp `FileWatcher`, validated world
 reload helpers, prefab catalogs, environment manifests, data-driven level
 terrain/static geometry, `WorldAssetBundle` for all-or-nothing scene asset
-reloads, a bounded `DeveloperConsole`, and an overlay renderer for frame time,
-camera state, picked targets, validation errors, and recent events.
+reloads, `WorldAssetDependencyReport` for categorized texture, visual, material,
+prefab, level, world, and environment diagnostics, a bounded `DeveloperConsole`,
+and an overlay renderer for frame time, camera state, picked targets, validation
+errors, and recent events.
 
 World files support flat interaction records:
 

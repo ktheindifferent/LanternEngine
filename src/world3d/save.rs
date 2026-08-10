@@ -3,7 +3,7 @@ use std::fs::{create_dir_all, read_dir, read_to_string, remove_file, write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::WorldRuntimeSnapshot;
+use super::{WorldRuntimeSnapshot, WorldSnapshotMigrationReport, WorldSnapshotMigrator};
 
 const SAVE_SLOT_VERSION: &str = "lantern_save_slot 1";
 
@@ -62,6 +62,13 @@ impl StoragePaths {
 impl SaveSlot {
     pub fn snapshot(&self) -> Result<WorldRuntimeSnapshot, String> {
         WorldRuntimeSnapshot::from_text(&self.snapshot_text)
+    }
+
+    pub fn migrated_snapshot(
+        &self,
+        migrator: &WorldSnapshotMigrator,
+    ) -> Result<(WorldRuntimeSnapshot, WorldSnapshotMigrationReport), String> {
+        Ok(migrator.migrate(self.snapshot()?))
     }
 }
 

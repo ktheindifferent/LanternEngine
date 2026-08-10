@@ -30,6 +30,18 @@ impl WorldState {
         self.values.insert(key.into(), value);
     }
 
+    pub fn remove(&mut self, key: &str) -> Option<WorldStateValue> {
+        self.values.remove(key)
+    }
+
+    pub fn rename(&mut self, old: &str, new: impl Into<String>) -> bool {
+        let Some(value) = self.values.remove(old) else {
+            return false;
+        };
+        self.values.insert(new.into(), value);
+        true
+    }
+
     pub fn flag(&self, key: &str) -> bool {
         matches!(self.values.get(key), Some(WorldStateValue::Bool(true)))
     }

@@ -1,11 +1,12 @@
 use super::{
     BobAnimation, FlickerAnimation, ScatterArea, ScatterConfig, SpinAnimation, StoragePaths,
-    World3D, WorldBuilder, WorldCollider, WorldCommand, WorldControllerConfig, WorldEntity,
-    WorldEventKind, WorldFlow, WorldInteractable, WorldPrefabCatalog, WorldRayHitKind,
-    WorldRuntime, WorldRuntimeSnapshot, WorldSaveStore, WorldState, WorldStateValue,
-    WorldTransitionKind, WorldTrigger, bob_transform, build_world_selection_marker,
-    camera_center_ray, collider_for_entity, draw_world_debug_overlay, flicker_light, raycast_world,
-    raycast_world_colliders, scatter_world_entities, selection_marker_transform, spin_transform,
+    WORLD_RUNTIME_SNAPSHOT_VERSION, World3D, WorldBuilder, WorldCollider, WorldCommand,
+    WorldControllerConfig, WorldEntity, WorldEventKind, WorldFlow, WorldInteractable,
+    WorldPrefabCatalog, WorldRayHitKind, WorldRuntime, WorldRuntimeSnapshot, WorldSaveStore,
+    WorldSnapshotMigrator, WorldState, WorldStateValue, WorldTransitionKind, WorldTrigger,
+    bob_transform, build_world_selection_marker, camera_center_ray, collider_for_entity,
+    draw_world_debug_overlay, flicker_light, raycast_world, raycast_world_colliders,
+    scatter_world_entities, selection_marker_transform, spin_transform,
     update_first_person_in_world,
 };
 use crate::{
@@ -405,6 +406,95 @@ fn runtime_snapshot_round_trips_world_state() {
 }
 
 #[test]
+fn runtime_snapshot_text_writes_version_and_reads_legacy_as_version_zero() {
+    let current = WorldRuntimeSnapshot::default().to_text();
+    let current = WorldRuntimeSnapshot::from_text(&current).unwrap();
+    let legacy = WorldRuntimeSnapshot::from_text("flag switch_used true\n").unwrap();
+
+    assert_eq!(current.version, WORLD_RUNTIME_SNAPSHOT_VERSION);
+    assert_eq!(legacy.version, 0);
+    assert!(legacy.state.flag("switch_used"));
+}
+
+#[test]
+fn runtime_snapshot_migrator_rewrites_ids_and_state_keys() {
+    let snapshot = WorldRuntimeSnapshot::from_text(
+        "\
+flag old_flag true
+counter debug_counter 1
+counter score 99
+hidden old_crate
+disabled old_crate
+fired_trigger old_entry
+entity_transform old_crate 1 2 3 0 0 0 1 1 1
+spawn old_player 4 5 6 0.5
+light old_lamp 3
+",
+    )
+    .unwrap();
+    let migrator = WorldSnapshotMigrator::new()
+        .with_target_version(7)
+        .rename_entity_id("old_crate", "crate")
+        .rename_spawn_id("old_player", "player")
+        .rename_light_id("old_lamp", "lamp")
+        .rename_trigger_id("old_entry", "entry")
+        .rename_state_key("old_flag", "switch_used")
+        .delete_state_key("debug_counter")
+        .clamp_counter_state("score", 0, 10);
+
+    let (snapshot, report) = migrator.migrate(snapshot);
+
+    assert_eq!(snapshot.version, 7);
+    assert!(snapshot.state.flag("switch_used"));
+    assert!(snapshot.state.get("old_flag").is_none());
+    assert!(snapshot.state.get("debug_counter").is_none());
+    assert_eq!(snapshot.state.counter("score"), 10);
+    assert_eq!(snapshot.hidden_entities, vec!["crate"]);
+    assert_eq!(snapshot.disabled_entities, vec!["crate"]);
+    assert_eq!(snapshot.fired_triggers, vec!["entry"]);
+    assert_eq!(snapshot.entities[0].id, "crate");
+    assert_eq!(snapshot.spawns[0].id, "player");
+    assert_eq!(snapshot.lights[0].id, "lamp");
+    assert_eq!(report.source_version, 0);
+    assert_eq!(report.target_version, 7);
+    assert!(report.applied_steps.len() >= 7);
+}
+
+#[test]
+fn runtime_snapshot_migrator_sanitizes_and_clamps_numbers() {
+    let snapshot = WorldRuntimeSnapshot::from_text(
+        "\
+float volume NaN
+entity_transform crate NaN 2 3 0 0 0 inf 1 1
+spawn player 4 NaN 6 inf
+light warm -4
+light broken NaN
+",
+    )
+    .unwrap();
+    let migrator = WorldSnapshotMigrator::new()
+        .sanitize_numbers()
+        .clamp_float_state("volume", 0.0, 1.0, 0.5)
+        .clamp_all_light_intensities(0.0, 2.0, 1.0);
+
+    let (snapshot, report) = migrator.migrate(snapshot);
+
+    assert_eq!(snapshot.state.float("volume"), Some(0.5));
+    assert_eq!(snapshot.entities[0].transform.position.x, 0.0);
+    assert_eq!(snapshot.entities[0].transform.scale.x, 1.0);
+    assert_eq!(snapshot.spawns[0].position.y, 0.0);
+    assert_eq!(snapshot.spawns[0].yaw, 0.0);
+    assert_eq!(snapshot.lights[0].intensity, 0.0);
+    assert_eq!(snapshot.lights[1].intensity, 0.0);
+    assert!(
+        report
+            .applied_steps
+            .iter()
+            .any(|step| step.contains("sanitized"))
+    );
+}
+
+#[test]
 fn runtime_snapshot_restore_reports_missing_world_records() {
     let world = WorldBuilder::new().build();
     let snapshot = WorldRuntimeSnapshot::from_text("hidden crate\n").unwrap();
@@ -551,6 +641,11 @@ fn world_save_store_persists_slots() {
     assert_eq!(loaded.label, "Quick Save");
     assert!(loaded.snapshot().unwrap().state.flag("switch_used"));
     assert_eq!(loaded.snapshot().unwrap().state.counter("switches"), 2);
+    let (migrated, migration) = loaded
+        .migrated_snapshot(&WorldSnapshotMigrator::new().with_target_version(2))
+        .unwrap();
+    assert_eq!(migrated.version, 2);
+    assert_eq!(migration.source_version, WORLD_RUNTIME_SNAPSHOT_VERSION);
     assert_eq!(slots.len(), 1);
     assert_eq!(slots[0].id, "quick");
     assert!(store.delete_slot("quick").unwrap());

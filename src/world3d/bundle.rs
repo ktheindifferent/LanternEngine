@@ -63,6 +63,65 @@ pub struct WorldAssetBundle {
     watchers: Vec<FileWatcher>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorldAssetDependencyReport {
+    pub changed_files: Vec<PathBuf>,
+    pub texture_errors: Vec<String>,
+    pub visual_errors: Vec<String>,
+    pub material_errors: Vec<String>,
+    pub prefab_errors: Vec<String>,
+    pub level_errors: Vec<String>,
+    pub world_errors: Vec<String>,
+    pub environment_errors: Vec<String>,
+}
+
+impl WorldAssetDependencyReport {
+    pub fn is_ok(&self) -> bool {
+        self.error_count() == 0
+    }
+
+    pub fn changed(&self) -> bool {
+        !self.changed_files.is_empty()
+    }
+
+    pub fn error_count(&self) -> usize {
+        self.texture_errors.len()
+            + self.visual_errors.len()
+            + self.material_errors.len()
+            + self.prefab_errors.len()
+            + self.level_errors.len()
+            + self.world_errors.len()
+            + self.environment_errors.len()
+    }
+
+    pub fn errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        append_report_errors(&mut errors, "texture", &self.texture_errors);
+        append_report_errors(&mut errors, "visual", &self.visual_errors);
+        append_report_errors(&mut errors, "material", &self.material_errors);
+        append_report_errors(&mut errors, "prefab", &self.prefab_errors);
+        append_report_errors(&mut errors, "level", &self.level_errors);
+        append_report_errors(&mut errors, "world", &self.world_errors);
+        append_report_errors(&mut errors, "environment", &self.environment_errors);
+        errors
+    }
+
+    pub fn require_ok(&self) -> Result<(), String> {
+        if self.is_ok() {
+            Ok(())
+        } else {
+            let mut lines = Vec::new();
+            if self.changed() {
+                for path in &self.changed_files {
+                    lines.push(format!("changed: {}", path.display()));
+                }
+            }
+            lines.extend(self.errors());
+            Err(lines.join("\n"))
+        }
+    }
+}
+
 impl WorldAssetBundle {
     pub fn load(paths: WorldAssetBundlePaths) -> Result<Self, String> {
         let loaded = load_bundle_data(&paths)?;
@@ -82,6 +141,12 @@ impl WorldAssetBundle {
     }
 
     pub fn reload(&mut self) -> Result<(), String> {
+        self.reload_with_report().map(|_| ())
+    }
+
+    pub fn reload_with_report(&mut self) -> Result<WorldAssetDependencyReport, String> {
+        let report = diagnose_bundle_dependencies(&self.paths, Vec::new());
+        report.require_ok()?;
         let loaded = load_bundle_data(&self.paths)?;
         self.world = loaded.world;
         self.visual_manifest = loaded.visual_manifest;
@@ -92,18 +157,42 @@ impl WorldAssetBundle {
         self.environment = loaded.environment;
         self.level = loaded.level;
         self.watchers = bundle_watchers(&self.paths)?;
-        Ok(())
+        Ok(report)
     }
 
     pub fn reload_if_changed(&mut self) -> Result<bool, String> {
-        let mut changed = false;
-        for watcher in &mut self.watchers {
-            changed |= watcher.check_changed()?;
+        self.reload_if_changed_with_report()
+            .map(|report| report.changed())
+    }
+
+    pub fn reload_if_changed_with_report(&mut self) -> Result<WorldAssetDependencyReport, String> {
+        let changed_files = check_changed_files(&mut self.watchers)?;
+        if changed_files.is_empty() {
+            return Ok(WorldAssetDependencyReport::default());
         }
-        if changed {
-            self.reload()?;
-        }
-        Ok(changed)
+        let report = diagnose_bundle_dependencies(&self.paths, changed_files);
+        report.require_ok()?;
+        let loaded = load_bundle_data(&self.paths)?;
+        self.world = loaded.world;
+        self.visual_manifest = loaded.visual_manifest;
+        self.visuals = loaded.visuals;
+        self.materials = loaded.materials;
+        self.textures = loaded.textures;
+        self.prefabs = loaded.prefabs;
+        self.environment = loaded.environment;
+        self.level = loaded.level;
+        self.watchers = bundle_watchers(&self.paths)?;
+        Ok(report)
+    }
+
+    pub fn dependency_report(&self) -> WorldAssetDependencyReport {
+        diagnose_bundle_dependencies(&self.paths, Vec::new())
+    }
+
+    pub fn dependency_report_for_paths(
+        paths: &WorldAssetBundlePaths,
+    ) -> WorldAssetDependencyReport {
+        diagnose_bundle_dependencies(paths, Vec::new())
     }
 }
 
@@ -205,6 +294,139 @@ fn bundle_watchers(paths: &WorldAssetBundlePaths) -> Result<Vec<FileWatcher>, St
     Ok(watchers)
 }
 
+fn check_changed_files(watchers: &mut [FileWatcher]) -> Result<Vec<PathBuf>, String> {
+    let mut changed_files = Vec::new();
+    for watcher in watchers {
+        if watcher.check_changed()? {
+            changed_files.push(watcher.path().to_path_buf());
+        }
+    }
+    Ok(changed_files)
+}
+
+fn diagnose_bundle_dependencies(
+    paths: &WorldAssetBundlePaths,
+    changed_files: Vec<PathBuf>,
+) -> WorldAssetDependencyReport {
+    let mut report = WorldAssetDependencyReport {
+        changed_files,
+        ..WorldAssetDependencyReport::default()
+    };
+
+    let texture_manifest = match AssetManifest::load(path_str_or_display(&paths.textures)) {
+        Ok(manifest) => manifest,
+        Err(err) => {
+            report.texture_errors.push(err);
+            AssetManifest::default()
+        }
+    };
+    let texture_base = paths.textures.parent().unwrap_or_else(|| Path::new(""));
+    let (textures, texture_diagnostics) =
+        AssetRegistry::load_textures_with_base_and_diagnostics(&texture_manifest, texture_base);
+    report.texture_errors.extend(texture_diagnostics.errors);
+
+    let visual_manifest = match VisualManifest::load(path_str_or_display(&paths.visuals)) {
+        Ok(manifest) => manifest,
+        Err(err) => {
+            report.visual_errors.push(err);
+            VisualManifest::default()
+        }
+    };
+    let visual_base = paths.visuals.parent().unwrap_or_else(|| Path::new(""));
+    let visuals = match VisualAssetCatalog::from_manifest(&visual_manifest, visual_base) {
+        Ok(visuals) => visuals,
+        Err(err) => {
+            report.visual_errors.push(err);
+            VisualAssetCatalog::default()
+        }
+    };
+
+    let materials = match VisualMaterialCatalog::load(path_str_or_display(&paths.materials)) {
+        Ok(materials) => materials,
+        Err(err) => {
+            report.material_errors.push(err);
+            VisualMaterialCatalog::default()
+        }
+    };
+    let texture_ids: Vec<_> = textures.texture_ids().collect();
+    for error in validate_visual_catalogs(&visual_manifest, &materials, &texture_ids).errors {
+        if error.starts_with("material ") {
+            report.material_errors.push(error);
+        } else {
+            report.visual_errors.push(error);
+        }
+    }
+
+    let prefabs = match paths
+        .prefabs
+        .as_deref()
+        .map(|path| WorldPrefabCatalog::load(path_str_or_display(path)))
+        .transpose()
+    {
+        Ok(prefabs) => prefabs,
+        Err(err) => {
+            report.prefab_errors.push(err);
+            None
+        }
+    };
+    if let Some(prefabs) = &prefabs {
+        report
+            .prefab_errors
+            .extend(prefabs.validate(&visuals).errors);
+    }
+
+    let level = match paths
+        .level
+        .as_deref()
+        .map(|path| WorldLevel::load(path_str_or_display(path)))
+        .transpose()
+    {
+        Ok(level) => level,
+        Err(err) => {
+            report.level_errors.push(err);
+            None
+        }
+    };
+    if let Some(level) = &level {
+        report.level_errors.extend(
+            level
+                .validate_assets(&visuals, &materials, &textures)
+                .errors,
+        );
+    }
+
+    let world = if let Some(prefabs) = &prefabs {
+        World3D::load_with_prefabs(path_str_or_display(&paths.world), prefabs, &visuals)
+    } else {
+        World3D::load(path_str_or_display(&paths.world))
+    };
+    match world {
+        Ok(mut world) => {
+            if let Some(level) = &level {
+                if let Err(err) = level.add_colliders_to_world_with_visuals(&mut world, &visuals) {
+                    report.level_errors.push(err);
+                }
+            }
+            report.world_errors.extend(world.validate(&visuals).errors);
+        }
+        Err(err) => report.world_errors.push(err),
+    }
+
+    if let Some(environment) = paths.environment.as_deref() {
+        if let Err(err) = WorldEnvironment::load(path_str_or_display(environment)) {
+            report.environment_errors.push(err);
+        }
+    }
+
+    report
+}
+
+fn append_report_errors(errors: &mut Vec<String>, label: &str, values: &[String]) {
+    for value in values {
+        errors.push(format!("{label}: {value}"));
+    }
+}
+
 fn world_include_paths(path: &Path, depth: usize) -> Result<Vec<PathBuf>, String> {
     if depth > 16 {
         return Err(format!(
@@ -248,6 +470,10 @@ fn path_str(path: &Path) -> Result<&str, String> {
         .ok_or_else(|| format!("path '{}' is not valid utf-8", path.display()))
 }
 
+fn path_str_or_display(path: &Path) -> &str {
+    path.to_str().unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs::{create_dir_all, remove_dir_all, write};
@@ -266,6 +492,66 @@ mod tests {
         assert!(bundle.visuals.find("crate").is_some());
         assert!(bundle.materials.find("crate").is_some());
         assert_eq!(bundle.textures.len(), 1);
+        remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_dependency_report_categorizes_asset_errors() {
+        let (dir, paths) =
+            write_bundle_files("bundle_dependency_report", "crate_tex=textures/crate.ppm\n");
+        write(
+            &paths.materials,
+            "crate missing_tex 255 255 255 0.24 0 0 0 0 0\n",
+        )
+        .unwrap();
+        write(
+            &paths.world,
+            "entity missing_entity missing_visual 0 0 0 0 0 0 1 1 1\n",
+        )
+        .unwrap();
+
+        let report = WorldAssetBundle::dependency_report_for_paths(&paths);
+
+        assert!(!report.is_ok());
+        assert!(
+            report
+                .material_errors
+                .iter()
+                .any(|err| err.contains("missing texture"))
+        );
+        assert!(
+            report
+                .world_errors
+                .iter()
+                .any(|err| err.contains("missing visual"))
+        );
+        assert!(
+            report
+                .errors()
+                .iter()
+                .any(|err| err.starts_with("material:"))
+        );
+        remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_reload_report_lists_changed_files_on_failure() {
+        let (dir, paths) =
+            write_bundle_files("bundle_reload_report", "crate_tex=textures/crate.ppm\n");
+        let mut bundle = WorldAssetBundle::load(paths.clone()).unwrap();
+
+        sleep(Duration::from_millis(20));
+        write(
+            &paths.materials,
+            "crate missing_tex 255 255 255 0.24 0 0 0 0 0\n",
+        )
+        .unwrap();
+        let err = bundle.reload_if_changed_with_report().unwrap_err();
+
+        assert!(err.contains("changed:"));
+        assert!(err.contains("materials.txt"));
+        assert!(err.contains("material:"));
+        assert!(err.contains("missing texture"));
         remove_dir_all(dir).unwrap();
     }
 
