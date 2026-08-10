@@ -1,5 +1,5 @@
 mod native {
-    use std::ffi::{CString, c_char, c_float, c_int, c_void};
+    use std::ffi::{CString, c_char, c_int, c_void};
     use std::ptr::null;
 
     use crate::{Frame, Input, KEY_COUNT};
@@ -43,10 +43,87 @@ mod native {
         _private: [u8; 0],
     }
 
+    type SdlWindowId = u32;
+    type SdlKeyboardId = u32;
+    type SdlMouseId = u32;
+    type SdlMouseButtonFlags = u32;
+    type SdlKeycode = u32;
+    type SdlKeymod = u16;
+    type SdlScancode = c_int;
+    type SdlMouseWheelDirection = c_int;
+
+    #[repr(C)]
+    union SDL_Event {
+        type_: u32,
+        key: SDL_KeyboardEvent,
+        motion: SDL_MouseMotionEvent,
+        button: SDL_MouseButtonEvent,
+        wheel: SDL_MouseWheelEvent,
+        padding: [u8; 128],
+    }
+
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct SDL_Event {
-        data: [u8; 128],
+    struct SDL_KeyboardEvent {
+        type_: u32,
+        reserved: u32,
+        timestamp: u64,
+        window_id: SdlWindowId,
+        which: SdlKeyboardId,
+        scancode: SdlScancode,
+        key: SdlKeycode,
+        keymod: SdlKeymod,
+        raw: u16,
+        down: bool,
+        repeat: bool,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SDL_MouseMotionEvent {
+        type_: u32,
+        reserved: u32,
+        timestamp: u64,
+        window_id: SdlWindowId,
+        which: SdlMouseId,
+        state: SdlMouseButtonFlags,
+        x: f32,
+        y: f32,
+        xrel: f32,
+        yrel: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SDL_MouseButtonEvent {
+        type_: u32,
+        reserved: u32,
+        timestamp: u64,
+        window_id: SdlWindowId,
+        which: SdlMouseId,
+        button: u8,
+        down: bool,
+        clicks: u8,
+        padding: u8,
+        x: f32,
+        y: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SDL_MouseWheelEvent {
+        type_: u32,
+        reserved: u32,
+        timestamp: u64,
+        window_id: SdlWindowId,
+        which: SdlMouseId,
+        x: f32,
+        y: f32,
+        direction: SdlMouseWheelDirection,
+        mouse_x: f32,
+        mouse_y: f32,
+        integer_x: i32,
+        integer_y: i32,
     }
 
     #[repr(C)]
@@ -259,13 +336,14 @@ mod native {
 
         pub fn poll(&mut self, input: &mut Input) {
             unsafe {
-                let mut event = SDL_Event { data: [0; 128] };
+                let mut event = SDL_Event { padding: [0; 128] };
                 while SDL_PollEvent(&mut event) {
-                    let kind = u32_at(&event, 0);
+                    let kind = event.type_;
                     match kind {
                         SDL_EVENT_QUIT => input.quit = true,
                         SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => {
-                            let scancode = i32_at(&event, 24) as usize;
+                            let key = event.key;
+                            let scancode = key.scancode as usize;
                             if scancode < KEY_COUNT {
                                 let down = kind == SDL_EVENT_KEY_DOWN;
                                 input.pressed[scancode] |= down && !input.keys[scancode];
@@ -273,28 +351,30 @@ mod native {
                             }
                         }
                         SDL_EVENT_MOUSE_MOTION => {
-                            input.mouse_x = f32_at(&event, 28) as i32;
-                            input.mouse_y = f32_at(&event, 32) as i32;
-                            input.mouse_dx += f32_at(&event, 36) as i32;
-                            input.mouse_dy += f32_at(&event, 40) as i32;
+                            let motion = event.motion;
+                            input.mouse_x = motion.x as i32;
+                            input.mouse_y = motion.y as i32;
+                            input.mouse_dx += motion.xrel as i32;
+                            input.mouse_dy += motion.yrel as i32;
                             input.update_drag_state(input.mouse_x, input.mouse_y);
                         }
                         SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
-                            let x = f32_at(&event, 28) as i32;
-                            let y = f32_at(&event, 32) as i32;
+                            let button_event = event.button;
+                            let x = button_event.x as i32;
+                            let y = button_event.y as i32;
                             input.mouse_x = x;
                             input.mouse_y = y;
-                            let button = event.data[24];
                             input.set_mouse_button(
-                                button,
+                                button_event.button,
                                 kind == SDL_EVENT_MOUSE_BUTTON_DOWN,
                                 x,
                                 y,
                             );
                         }
                         SDL_EVENT_MOUSE_WHEEL => {
-                            input.mouse_wheel_x += f32_at(&event, 24).round() as i32;
-                            input.mouse_wheel_y += f32_at(&event, 28).round() as i32;
+                            let wheel = event.wheel;
+                            input.mouse_wheel_x += wheel.integer_x;
+                            input.mouse_wheel_y += wheel.integer_y;
                         }
                         _ => {}
                     }
@@ -365,23 +445,41 @@ mod native {
             .to_string_lossy()
             .into_owned()
     }
+    #[cfg(test)]
+    mod tests {
+        use super::{
+            SDL_Event, SDL_KeyboardEvent, SDL_MouseButtonEvent, SDL_MouseMotionEvent,
+            SDL_MouseWheelEvent,
+        };
 
-    fn u32_at(event: &SDL_Event, offset: usize) -> u32 {
-        let mut bytes = [0; 4];
-        bytes.copy_from_slice(&event.data[offset..offset + 4]);
-        u32::from_ne_bytes(bytes)
-    }
+        #[test]
+        fn sdl3_event_layout_matches_headers() {
+            assert_eq!(std::mem::size_of::<SDL_Event>(), 128);
+            assert_eq!(std::mem::size_of::<SDL_KeyboardEvent>(), 40);
+            assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, scancode), 24);
+            assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, key), 28);
+            assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, keymod), 32);
+            assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, raw), 34);
+            assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, down), 36);
+            assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, repeat), 37);
 
-    fn i32_at(event: &SDL_Event, offset: usize) -> i32 {
-        let mut bytes = [0; 4];
-        bytes.copy_from_slice(&event.data[offset..offset + 4]);
-        i32::from_ne_bytes(bytes)
-    }
+            assert_eq!(std::mem::size_of::<SDL_MouseMotionEvent>(), 48);
+            assert_eq!(std::mem::offset_of!(SDL_MouseMotionEvent, x), 28);
+            assert_eq!(std::mem::offset_of!(SDL_MouseMotionEvent, y), 32);
+            assert_eq!(std::mem::offset_of!(SDL_MouseMotionEvent, xrel), 36);
+            assert_eq!(std::mem::offset_of!(SDL_MouseMotionEvent, yrel), 40);
 
-    fn f32_at(event: &SDL_Event, offset: usize) -> c_float {
-        let mut bytes = [0; 4];
-        bytes.copy_from_slice(&event.data[offset..offset + 4]);
-        c_float::from_ne_bytes(bytes)
+            assert_eq!(std::mem::size_of::<SDL_MouseButtonEvent>(), 40);
+            assert_eq!(std::mem::offset_of!(SDL_MouseButtonEvent, button), 24);
+            assert_eq!(std::mem::offset_of!(SDL_MouseButtonEvent, x), 28);
+            assert_eq!(std::mem::offset_of!(SDL_MouseButtonEvent, y), 32);
+
+            assert_eq!(std::mem::size_of::<SDL_MouseWheelEvent>(), 56);
+            assert_eq!(std::mem::offset_of!(SDL_MouseWheelEvent, x), 24);
+            assert_eq!(std::mem::offset_of!(SDL_MouseWheelEvent, y), 28);
+            assert_eq!(std::mem::offset_of!(SDL_MouseWheelEvent, integer_x), 44);
+            assert_eq!(std::mem::offset_of!(SDL_MouseWheelEvent, integer_y), 48);
+        }
     }
 }
 

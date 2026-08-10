@@ -7,3 +7,4 @@ authors = ["Mr. Wane project owner"]
 build = "build.rs"
 
 [dependencies]
+png = "0.18.1"

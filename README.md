@@ -15,6 +15,14 @@ Run the desktop demo with:
 cargo run --example sdl3_demo
 ```
 
+Run the one-frame SDL3 smoke test with:
+
+```sh
+scripts/sdl3_smoke.sh
+```
+
+Texture manifests can reference `.ppm` or `.png` files.
+
 
 TODO:
 - Rebrand to OpenLanternEngine

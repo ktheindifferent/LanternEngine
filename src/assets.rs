@@ -1,3 +1,7 @@
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+
 use crate::Color;
 
 #[derive(Clone)]
@@ -8,6 +12,20 @@ pub struct TextureAsset {
 }
 
 impl TextureAsset {
+    pub fn load(path: &str) -> Result<Self, String> {
+        match Path::new(path)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("png") => Self::load_png(path),
+            Some("ppm") => Self::load_ppm(path),
+            Some(extension) => Err(format!("unsupported texture format '.{extension}'")),
+            None => Err("texture path has no extension".to_string()),
+        }
+    }
+
     pub fn load_ppm(path: &str) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
         let mut cursor = 0;
@@ -44,6 +62,26 @@ impl TextureAsset {
         Ok(Self {
             width,
             height,
+            pixels,
+        })
+    }
+
+    pub fn load_png(path: &str) -> Result<Self, String> {
+        let file = File::open(path).map_err(|err| err.to_string())?;
+        let mut decoder = png::Decoder::new(BufReader::new(file));
+        decoder.set_transformations(png::Transformations::normalize_to_color8());
+        let mut reader = decoder.read_info().map_err(|err| err.to_string())?;
+        let buffer_size = reader
+            .output_buffer_size()
+            .ok_or_else(|| "png output buffer is too large".to_string())?;
+        let mut bytes = vec![0; buffer_size];
+        let info = reader
+            .next_frame(&mut bytes)
+            .map_err(|err| err.to_string())?;
+        let pixels = png_pixels_to_colors(&bytes[..info.buffer_size()], info.color_type)?;
+        Ok(Self {
+            width: info.width as usize,
+            height: info.height as usize,
             pixels,
         })
     }
@@ -107,6 +145,37 @@ impl TextureAsset {
     }
 }
 
+fn png_pixels_to_colors(bytes: &[u8], color_type: png::ColorType) -> Result<Vec<Color>, String> {
+    let channels = color_type.samples();
+    if channels == 0 || bytes.len() % channels != 0 {
+        return Err("png data has an invalid channel count".to_string());
+    }
+    let mut pixels = Vec::with_capacity(bytes.len() / channels);
+    for pixel in bytes.chunks_exact(channels) {
+        pixels.push(match color_type {
+            png::ColorType::Grayscale => Color::rgb(pixel[0], pixel[0], pixel[0]),
+            png::ColorType::GrayscaleAlpha => {
+                let gray = apply_alpha(pixel[0], pixel[1]);
+                Color::rgb(gray, gray, gray)
+            }
+            png::ColorType::Rgb => Color::rgb(pixel[0], pixel[1], pixel[2]),
+            png::ColorType::Rgba => Color::rgb(
+                apply_alpha(pixel[0], pixel[3]),
+                apply_alpha(pixel[1], pixel[3]),
+                apply_alpha(pixel[2], pixel[3]),
+            ),
+            png::ColorType::Indexed => {
+                return Err("indexed png data was not expanded".to_string());
+            }
+        });
+    }
+    Ok(pixels)
+}
+
+fn apply_alpha(value: u8, alpha: u8) -> u8 {
+    ((value as u16 * alpha as u16) / 255) as u8
+}
+
 fn next_ppm_token(bytes: &[u8], cursor: &mut usize) -> Option<String> {
     loop {
         while *cursor < bytes.len() && bytes[*cursor].is_ascii_whitespace() {
@@ -151,5 +220,26 @@ mod tests {
         let sample = texture.sample_linear(0.5, 0.5);
 
         assert!(sample.r() > 100 && sample.r() < 200);
+    }
+
+    #[test]
+    fn png_loader_decodes_rgba_pixels() {
+        let path = "/tmp/lantern_texture_test.png";
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = png::Encoder::new(file, 2, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[255, 0, 0, 255, 0, 255, 0, 128])
+            .unwrap();
+        writer.finish().unwrap();
+
+        let texture = TextureAsset::load(path).unwrap();
+
+        assert_eq!(texture.width, 2);
+        assert_eq!(texture.height, 1);
+        assert_eq!(texture.pixels[0], Color::rgb(255, 0, 0));
+        assert_eq!(texture.pixels[1], Color::rgb(0, 128, 0));
     }
 }

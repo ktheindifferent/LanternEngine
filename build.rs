@@ -13,17 +13,31 @@ fn main() {
 
     if let Ok(output) = Command::new("sdl3-config").arg("--libs").output() {
         if output.status.success() {
-            let libs = String::from_utf8_lossy(&output.stdout);
-            for part in libs.split_whitespace() {
-                if let Some(path) = part.strip_prefix("-L") {
-                    println!("cargo:rustc-link-search=native={path}");
-                } else if let Some(lib) = part.strip_prefix("-l") {
-                    println!("cargo:rustc-link-lib={lib}");
-                }
-            }
+            emit_link_flags(&String::from_utf8_lossy(&output.stdout));
+            return;
+        }
+    }
+
+    if let Ok(output) = Command::new("pkg-config").args(["--libs", "sdl3"]).output() {
+        if output.status.success() {
+            emit_link_flags(&String::from_utf8_lossy(&output.stdout));
             return;
         }
     }
 
     println!("cargo:rustc-link-lib=SDL3");
+}
+
+fn emit_link_flags(flags: &str) {
+    for part in flags.split_whitespace() {
+        if let Some(path) = part.strip_prefix("-L") {
+            println!("cargo:rustc-link-search=native={path}");
+        } else if let Some(lib) = part.strip_prefix("-l") {
+            println!("cargo:rustc-link-lib={lib}");
+        } else if let Some(arg) = part.strip_prefix("-Wl,") {
+            for linker_arg in arg.split(',') {
+                println!("cargo:rustc-link-arg={linker_arg}");
+            }
+        }
+    }
 }

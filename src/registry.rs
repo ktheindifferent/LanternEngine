@@ -37,7 +37,7 @@ impl AssetRegistry {
         let mut registry = Self::default();
         let mut diagnostics = AssetLoadDiagnostics::default();
         for entry in manifest.entries() {
-            match TextureAsset::load_ppm(&entry.path) {
+            match TextureAsset::load(&entry.path) {
                 Ok(texture) => {
                     registry.textures.insert(entry.id.clone(), texture);
                 }

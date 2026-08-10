@@ -2,9 +2,10 @@ use lantern_engine::prelude::*;
 
 struct Demo {
     renderer: Renderer3D,
-    cube: Mesh,
     terrain: Mesh,
-    texture: TextureAsset,
+    visuals: VisualAssetCatalog,
+    materials: VisualMaterialCatalog,
+    textures: AssetRegistry,
     time: f32,
 }
 
@@ -12,19 +13,32 @@ impl Demo {
     fn new(width: usize, height: usize) -> Self {
         Self {
             renderer: Renderer3D::new(width, height),
-            cube: Mesh::cube(1.0, Color::WHITE),
             terrain: build_terrain_patch(
                 TerrainPatchConfig::square(-8, -8, 16, 0.5),
                 |x, z| ((x as f32 * 0.45).sin() + (z as f32 * 0.35).cos()) * 0.12,
                 |_, _| Color::rgb(80, 110, 72),
             ),
-            texture: TextureAsset::checkerboard(
-                16,
-                16,
-                4,
-                Color::rgb(190, 80, 52),
-                Color::rgb(235, 170, 90),
-            ),
+            visuals: VisualAssetCatalog::from_manifest(
+                &VisualManifest::parse("crate cube crate_tex 255 255 255 1 1 1\n").unwrap(),
+                "",
+            )
+            .unwrap(),
+            materials: VisualMaterialCatalog::parse("crate crate_tex 255 255 255 0.24 0 0 0 0 0\n")
+                .unwrap(),
+            textures: {
+                let mut registry = AssetRegistry::default();
+                registry.insert_texture(
+                    "crate_tex",
+                    TextureAsset::checkerboard(
+                        16,
+                        16,
+                        4,
+                        Color::rgb(190, 80, 52),
+                        Color::rgb(235, 170, 90),
+                    ),
+                );
+                registry
+            },
             time: 0.0,
         }
     }
@@ -85,22 +99,28 @@ impl Game for Demo {
                 ..Material::default()
             },
         );
-        self.renderer.draw_mesh_material(
-            frame,
-            &self.cube,
-            Mat4::translation(Vec3::new(0.0, 1.15, 0.0))
-                * Mat4::rotation_y(self.time)
-                * Mat4::rotation_x(self.time * 0.4),
-            vp,
-            &Material {
-                texture: Some(&self.texture),
+        let crate_asset = self.visuals.find("crate").unwrap();
+        let crate_instance = build_visual_instance(
+            crate_asset,
+            Transform3D {
+                position: Vec3::new(0.0, 1.15, 0.0),
+                rotation: Vec3::new(self.time * 0.4, self.time, 0.0),
+                ..Transform3D::default()
+            },
+            &self.materials,
+            &self.textures,
+            VisualRenderConfig {
                 texture_filter: TextureFilter::Nearest,
                 light,
                 point_light: Some(point),
                 fog: Some(atmosphere.fog),
-                ..Material::default()
+                ..VisualRenderConfig::default()
             },
-        );
+        )
+        .unwrap();
+        let mut scene = Scene3D::new();
+        scene.add(crate_instance);
+        self.renderer.draw_scene(frame, &scene, vp);
 
         draw_text(frame, 6, 6, "Lantern SDL3 demo - Esc quits", Color::WHITE);
     }
