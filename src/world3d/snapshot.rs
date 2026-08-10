@@ -11,6 +11,84 @@ pub struct WorldRuntimeSnapshot {
     pub lights: Vec<WorldSnapshotLight>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorldSnapshotRestoreReport {
+    pub restored_state_values: usize,
+    pub restored_hidden_entities: usize,
+    pub restored_disabled_entities: usize,
+    pub restored_fired_triggers: usize,
+    pub restored_entity_transforms: usize,
+    pub restored_spawns: usize,
+    pub restored_lights: usize,
+    pub missing_hidden_entities: Vec<String>,
+    pub missing_disabled_entities: Vec<String>,
+    pub missing_fired_triggers: Vec<String>,
+    pub missing_entity_transforms: Vec<String>,
+    pub missing_spawns: Vec<String>,
+    pub missing_lights: Vec<String>,
+    pub invalid_records: Vec<String>,
+}
+
+impl WorldSnapshotRestoreReport {
+    pub fn is_ok(&self) -> bool {
+        self.missing_hidden_entities.is_empty()
+            && self.missing_disabled_entities.is_empty()
+            && self.missing_fired_triggers.is_empty()
+            && self.missing_entity_transforms.is_empty()
+            && self.missing_spawns.is_empty()
+            && self.missing_lights.is_empty()
+            && self.invalid_records.is_empty()
+    }
+
+    pub fn restored_records(&self) -> usize {
+        self.restored_state_values
+            + self.restored_hidden_entities
+            + self.restored_disabled_entities
+            + self.restored_fired_triggers
+            + self.restored_entity_transforms
+            + self.restored_spawns
+            + self.restored_lights
+    }
+
+    pub fn warning_count(&self) -> usize {
+        self.missing_hidden_entities.len()
+            + self.missing_disabled_entities.len()
+            + self.missing_fired_triggers.len()
+            + self.missing_entity_transforms.len()
+            + self.missing_spawns.len()
+            + self.missing_lights.len()
+            + self.invalid_records.len()
+    }
+
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        append_missing_warnings(
+            &mut warnings,
+            "missing hidden entity",
+            &self.missing_hidden_entities,
+        );
+        append_missing_warnings(
+            &mut warnings,
+            "missing disabled entity",
+            &self.missing_disabled_entities,
+        );
+        append_missing_warnings(
+            &mut warnings,
+            "missing fired trigger",
+            &self.missing_fired_triggers,
+        );
+        append_missing_warnings(
+            &mut warnings,
+            "missing entity transform",
+            &self.missing_entity_transforms,
+        );
+        append_missing_warnings(&mut warnings, "missing spawn", &self.missing_spawns);
+        append_missing_warnings(&mut warnings, "missing light", &self.missing_lights);
+        warnings.extend(self.invalid_records.iter().cloned());
+        warnings
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorldSnapshotEntity {
     pub id: String,
@@ -165,6 +243,12 @@ fn append_ids(lines: &mut Vec<String>, record: &str, ids: &[String]) {
     ids.dedup();
     for id in ids {
         lines.push(format!("{record} {id}"));
+    }
+}
+
+fn append_missing_warnings(warnings: &mut Vec<String>, label: &str, ids: &[String]) {
+    for id in ids {
+        warnings.push(format!("{label} '{id}'"));
     }
 }
 

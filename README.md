@@ -70,6 +70,11 @@ snapshot
 flag switch_used true
 ```
 
+Strict snapshot restore fails on missing world records. Tolerant restore skips
+records that no longer match the loaded world and returns a
+`WorldSnapshotRestoreReport`; `WorldRuntime::reload_world_preserving_snapshot`
+uses that path for hot reload.
+
 Lantern's developer tooling includes a timestamp `FileWatcher`, validated world
 reload helpers, prefab catalogs, environment manifests, data-driven level
 terrain/static geometry, `WorldAssetBundle` for all-or-nothing scene asset

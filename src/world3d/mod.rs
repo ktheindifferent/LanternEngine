@@ -41,7 +41,8 @@ pub use prefab::{WorldPrefab, WorldPrefabCatalog, WorldPrefabCollider, WorldPref
 pub use runtime::{player_world_bounds, update_first_person_in_world, world_position_blocked};
 pub use save::{SaveSlot, StoragePaths, WorldSaveStore};
 pub use snapshot::{
-    WorldRuntimeSnapshot, WorldSnapshotEntity, WorldSnapshotLight, WorldSnapshotSpawn,
+    WorldRuntimeSnapshot, WorldSnapshotEntity, WorldSnapshotLight, WorldSnapshotRestoreReport,
+    WorldSnapshotSpawn,
 };
 pub use state::{WorldState, WorldStateValue};
 

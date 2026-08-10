@@ -414,6 +414,127 @@ fn runtime_snapshot_restore_reports_missing_world_records() {
 }
 
 #[test]
+fn runtime_tolerant_snapshot_restore_reports_skipped_records() {
+    let world = WorldBuilder::new()
+        .entity("crate", "crate", Transform3D::default())
+        .spawn("player", Vec3::ZERO, 0.0)
+        .light(
+            "warm",
+            PointLight {
+                position: Vec3::ZERO,
+                color: Color::WHITE,
+                intensity: 1.0,
+                radius: 4.0,
+            },
+        )
+        .build();
+    let snapshot = WorldRuntimeSnapshot::from_text(
+        "\
+flag switch_used true
+hidden crate
+hidden missing_crate
+disabled crate
+disabled missing_disabled
+fired_trigger missing_trigger
+entity_transform crate 1 2 3 0 0 0 1 1 1
+entity_transform missing_entity 0 0 0 0 0 0 1 1 1
+spawn player 4 5 6 0.5
+spawn missing_spawn 0 0 0 0
+light warm 2
+light warm NaN
+light missing_light 1
+",
+    )
+    .unwrap();
+    let mut runtime = WorldRuntime::new(world);
+
+    let report = runtime.restore_snapshot_tolerant(snapshot);
+
+    assert!(!report.is_ok());
+    assert_eq!(report.restored_state_values, 1);
+    assert_eq!(report.restored_hidden_entities, 1);
+    assert_eq!(report.restored_disabled_entities, 1);
+    assert_eq!(report.restored_entity_transforms, 1);
+    assert_eq!(report.restored_spawns, 1);
+    assert_eq!(report.restored_lights, 1);
+    assert_eq!(report.missing_hidden_entities, vec!["missing_crate"]);
+    assert_eq!(report.missing_disabled_entities, vec!["missing_disabled"]);
+    assert_eq!(report.missing_fired_triggers, vec!["missing_trigger"]);
+    assert_eq!(report.missing_entity_transforms, vec!["missing_entity"]);
+    assert_eq!(report.missing_spawns, vec!["missing_spawn"]);
+    assert_eq!(report.missing_lights, vec!["missing_light"]);
+    assert_eq!(report.invalid_records.len(), 1);
+    assert!(report.invalid_records[0].contains("non-finite intensity"));
+    assert!(runtime.state().flag("switch_used"));
+    assert!(!runtime.entity_visible("crate"));
+    assert!(!runtime.entity_enabled("crate"));
+    assert_eq!(
+        runtime.entity("crate").unwrap().transform.position,
+        Vec3::new(1.0, 2.0, 3.0)
+    );
+    assert_eq!(
+        runtime.world().spawn("player").unwrap().position,
+        Vec3::new(4.0, 5.0, 6.0)
+    );
+    assert_eq!(runtime.world().light("warm").unwrap().light.intensity, 2.0);
+    assert!(report.warning_count() >= 6);
+    assert!(report.warnings()[0].contains("missing"));
+}
+
+#[test]
+fn runtime_reload_world_preserves_compatible_snapshot_records() {
+    let old_world = WorldBuilder::new()
+        .entity("crate", "crate", Transform3D::default())
+        .entity("removed", "crate", Transform3D::default())
+        .trigger(WorldTrigger {
+            once: true,
+            ..WorldTrigger::new(
+                "entry",
+                Aabb::new(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)),
+                [WorldCommand::EmitSignal {
+                    signal: "entered".to_string(),
+                }],
+            )
+        })
+        .build();
+    let new_world = WorldBuilder::new()
+        .entity("crate", "crate", Transform3D::default())
+        .build();
+    let mut runtime = WorldRuntime::new(old_world);
+    runtime.state_mut().set_counter("switches", 3);
+    runtime
+        .apply_command(&WorldCommand::SetEntityVisible {
+            id: "crate".to_string(),
+            visible: false,
+        })
+        .unwrap();
+    runtime
+        .update_entity_transform(
+            "crate",
+            Transform3D::from_position(Vec3::new(2.0, 0.0, 0.0)),
+        )
+        .unwrap();
+    runtime
+        .update_entity_transform(
+            "removed",
+            Transform3D::from_position(Vec3::new(3.0, 0.0, 0.0)),
+        )
+        .unwrap();
+    let _ = runtime.triggers_at(Vec3::new(0.5, 0.5, 0.5)).unwrap();
+
+    let report = runtime.reload_world_preserving_snapshot(new_world);
+
+    assert_eq!(runtime.state().counter("switches"), 3);
+    assert!(!runtime.entity_visible("crate"));
+    assert_eq!(
+        runtime.entity("crate").unwrap().transform.position,
+        Vec3::new(2.0, 0.0, 0.0)
+    );
+    assert_eq!(report.missing_entity_transforms, vec!["removed"]);
+    assert_eq!(report.missing_fired_triggers, vec!["entry"]);
+}
+
+#[test]
 fn world_save_store_persists_slots() {
     let root = std::env::temp_dir().join(format!("lantern_save_store_{}", std::process::id()));
     let _ = remove_dir_all(&root);

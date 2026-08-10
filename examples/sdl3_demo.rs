@@ -98,14 +98,15 @@ impl Demo {
     fn reload_world(&mut self, reason: &str) {
         match self.bundle.reload() {
             Ok(()) => {
-                self.world = WorldRuntime::new(self.bundle.world.clone());
+                let report = self
+                    .world
+                    .reload_world_preserving_snapshot(self.bundle.world.clone());
                 let _ = self.world.sync_entity_colliders(&self.bundle.visuals);
                 (self.terrain, self.static_meshes) = build_level_render_assets(&self.bundle);
-                self.flow = WorldFlow::with_profiles(CAMERA_PROFILE, CONTROLLER_PROFILE);
-                self.apply_play_profiles();
                 self.validation_errors.clear();
                 self.console
                     .push(format!("asset bundle reloaded: {reason}"));
+                self.record_restore_report("reload restore", &report);
             }
             Err(err) => {
                 self.validation_errors = err.lines().map(str::to_string).collect();
@@ -161,13 +162,14 @@ impl Game for Demo {
         } else {
             match self.bundle.reload_if_changed() {
                 Ok(true) => {
-                    self.world = WorldRuntime::new(self.bundle.world.clone());
+                    let report = self
+                        .world
+                        .reload_world_preserving_snapshot(self.bundle.world.clone());
                     let _ = self.world.sync_entity_colliders(&self.bundle.visuals);
                     (self.terrain, self.static_meshes) = build_level_render_assets(&self.bundle);
-                    self.flow = WorldFlow::with_profiles(CAMERA_PROFILE, CONTROLLER_PROFILE);
-                    self.apply_play_profiles();
                     self.validation_errors.clear();
                     self.console.push("asset bundle reloaded: file changed");
+                    self.record_restore_report("reload restore", &report);
                 }
                 Ok(false) => {}
                 Err(err) => {
@@ -460,20 +462,6 @@ impl Demo {
             .unwrap_or(self.bundle.environment.terrain_albedo)
     }
 
-    fn apply_play_profiles(&mut self) {
-        if let Ok(Some(camera)) = self.flow.camera(&self.bundle.world) {
-            self.camera = camera;
-        }
-        self.controller_config = self
-            .flow
-            .controller_config(&self.bundle.world)
-            .unwrap_or_default();
-        self.controller = self
-            .flow
-            .first_person_controller(&self.bundle.world)
-            .unwrap_or_default();
-    }
-
     fn apply_flow_events(&mut self, flow_events: &[WorldFlowEvent]) {
         for event in flow_events {
             match &event.command {
@@ -538,13 +526,25 @@ impl Demo {
             .saves
             .load_slot(SAVE_SLOT)
             .and_then(|slot| slot.snapshot())
-            .and_then(|snapshot| self.world.restore_snapshot(snapshot))
         {
-            Ok(()) => {
+            Ok(snapshot) => {
+                let report = self.world.restore_snapshot_tolerant(snapshot);
                 let _ = self.world.sync_entity_colliders(&self.bundle.visuals);
                 self.console.push(format!("slot {SAVE_SLOT} loaded"));
+                self.record_restore_report("slot restore", &report);
             }
             Err(err) => self.console.push(format!("snapshot load failed: {err}")),
+        }
+    }
+
+    fn record_restore_report(&mut self, label: &str, report: &WorldSnapshotRestoreReport) {
+        self.console.push(format!(
+            "{label}: restored {} warnings {}",
+            report.restored_records(),
+            report.warning_count()
+        ));
+        for warning in report.warnings().into_iter().take(4) {
+            self.console.push(format!("{label}: {warning}"));
         }
     }
 }

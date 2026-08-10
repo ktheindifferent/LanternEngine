@@ -137,6 +137,97 @@ impl WorldRuntime {
         Ok(())
     }
 
+    pub fn restore_snapshot_tolerant(
+        &mut self,
+        snapshot: WorldRuntimeSnapshot,
+    ) -> WorldSnapshotRestoreReport {
+        let mut report = WorldSnapshotRestoreReport {
+            restored_state_values: snapshot.state.values().len(),
+            ..WorldSnapshotRestoreReport::default()
+        };
+        self.state = snapshot.state;
+        self.hidden_entities.clear();
+        self.disabled_entities.clear();
+        self.fired_triggers.clear();
+
+        for id in snapshot.hidden_entities {
+            if self.world.entity(&id).is_some() {
+                self.hidden_entities.insert(id);
+                report.restored_hidden_entities += 1;
+            } else {
+                report.missing_hidden_entities.push(id);
+            }
+        }
+        for id in snapshot.disabled_entities {
+            if self.world.entity(&id).is_some() {
+                self.disabled_entities.insert(id);
+                report.restored_disabled_entities += 1;
+            } else {
+                report.missing_disabled_entities.push(id);
+            }
+        }
+        for id in snapshot.fired_triggers {
+            if self.world.trigger(&id).is_some() {
+                self.fired_triggers.insert(id);
+                report.restored_fired_triggers += 1;
+            } else {
+                report.missing_fired_triggers.push(id);
+            }
+        }
+        for entity in snapshot.entities {
+            if self.world.entity(&entity.id).is_none() {
+                report.missing_entity_transforms.push(entity.id);
+            } else if !transform_finite(entity.transform) {
+                report.invalid_records.push(format!(
+                    "entity transform '{}' contains non-finite values",
+                    entity.id
+                ));
+            } else if self
+                .update_entity_transform(&entity.id, entity.transform)
+                .is_ok()
+            {
+                report.restored_entity_transforms += 1;
+            }
+        }
+        for spawn in snapshot.spawns {
+            if self.world.spawn(&spawn.id).is_none() {
+                report.missing_spawns.push(spawn.id);
+            } else if !vec3_finite(spawn.position) || !spawn.yaw.is_finite() {
+                report
+                    .invalid_records
+                    .push(format!("spawn '{}' contains non-finite values", spawn.id));
+            } else if let Some(target) = self.world.spawn_mut(&spawn.id) {
+                target.position = spawn.position;
+                target.yaw = spawn.yaw;
+                report.restored_spawns += 1;
+            }
+        }
+        for light in snapshot.lights {
+            if self.world.light(&light.id).is_none() {
+                report.missing_lights.push(light.id);
+            } else if !light.intensity.is_finite() {
+                report.invalid_records.push(format!(
+                    "light '{}' contains non-finite intensity",
+                    light.id
+                ));
+            } else if let Some(target) = self.world.light_mut(&light.id) {
+                target.light.intensity = light.intensity.max(0.0);
+                report.restored_lights += 1;
+            }
+        }
+        report
+    }
+
+    pub fn reload_world_preserving_snapshot(
+        &mut self,
+        new_world: World3D,
+    ) -> WorldSnapshotRestoreReport {
+        let snapshot = self.snapshot();
+        self.world = new_world;
+        self.entity_colliders.clear();
+        self.restore_snapshot_tolerant(snapshot)
+    }
+
     pub fn from_snapshot(world: World3D, snapshot: WorldRuntimeSnapshot) -> Result<Self, String> {
         let mut runtime = Self::new(world);
         runtime.restore_snapshot(snapshot)?;
@@ -507,6 +598,16 @@ impl WorldRuntime {
         }
         Ok(events)
     }
+}
+
+fn vec3_finite(value: Vec3) -> bool {
+    value.x.is_finite() && value.y.is_finite() && value.z.is_finite()
+}
+
+fn transform_finite(transform: Transform3D) -> bool {
+    vec3_finite(transform.position)
+        && vec3_finite(transform.rotation)
+        && vec3_finite(transform.scale)
 }
 
 pub fn player_world_bounds(position: Vec3, config: WorldControllerConfig) -> Aabb {
