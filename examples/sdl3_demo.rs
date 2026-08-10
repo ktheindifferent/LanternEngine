@@ -1,5 +1,10 @@
 use lantern_engine::prelude::*;
 
+const WORLD_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/examples/assets/world_demo.txt"
+);
+
 #[derive(Clone, Copy, PartialEq)]
 enum DemoAction {
     Interact,
@@ -26,6 +31,7 @@ impl Demo {
                 "\
 crate cube crate_tex 255 255 255 1 1 1
 switch cube switch_tex 255 255 255 0.45 0.45 0.45
+marker cube marker_tex 255 255 255 0.18 0.18 0.18
 ",
             )
             .unwrap(),
@@ -36,6 +42,7 @@ switch cube switch_tex 255 255 255 0.45 0.45 0.45
             "\
 crate crate_tex 255 255 255 0.24 0 0 0 0 0
 switch switch_tex 180 230 255 0.35 60 120 255 0.25 0
+marker marker_tex 255 245 120 0.45 255 220 90 0.8 0
 ",
         )
         .unwrap();
@@ -60,57 +67,15 @@ switch switch_tex 180 230 255 0.35 60 120 255 0.25 0
                 Color::rgb(120, 220, 250),
             ),
         );
-        let world = World3D::builder()
-            .entity(
-                "crate",
-                "crate",
-                Transform3D::from_position(Vec3::new(0.0, 0.65, 0.0)),
-            )
-            .entity(
-                "switch",
-                "switch",
-                Transform3D::from_position(Vec3::new(1.35, 0.35, -1.2)),
-            )
-            .spawn("player", Vec3::new(0.0, 1.65, 5.0), 0.0)
-            .light(
-                "warm",
-                PointLight {
-                    position: Vec3::new(0.0, 1.8, 1.4),
-                    color: Color::rgb(255, 190, 120),
-                    intensity: 1.4,
-                    radius: 5.0,
-                },
-            )
-            .collider(
-                "floor",
-                Aabb::new(Vec3::new(-4.0, -0.2, -4.0), Vec3::new(4.0, 0.0, 4.0)),
-            )
-            .collider(
-                "back_wall",
-                Aabb::new(Vec3::new(-4.0, 0.0, -4.2), Vec3::new(4.0, 2.4, -4.0)),
-            )
-            .interactable(WorldInteractable::new(
-                "switch_toggles_crate",
-                "switch",
-                [WorldCommand::ToggleEntityVisible {
-                    id: "crate".to_string(),
-                }],
-            ))
-            .trigger(WorldTrigger {
-                once: true,
-                ..WorldTrigger::new(
-                    "entry",
-                    Aabb::new(Vec3::new(-0.6, 0.0, 3.5), Vec3::new(0.6, 2.2, 5.2)),
-                    [WorldCommand::SetEntityEnabled {
-                        id: "switch".to_string(),
-                        enabled: true,
-                    }],
-                )
-            })
-            .build();
+        textures.insert_texture(
+            "marker_tex",
+            TextureAsset::solid(4, 4, Color::rgb(255, 245, 120)),
+        );
+        let world = World3D::load(WORLD_PATH).unwrap();
         let spawn = world.spawn("player").unwrap();
         let spawn_position = spawn.position;
         let spawn_yaw = spawn.yaw;
+        world.validate(&visuals).require_ok().unwrap();
 
         Self {
             renderer: Renderer3D::new(width, height),
@@ -146,14 +111,6 @@ impl Game for Demo {
         if input.pressed(Key::Escape) {
             control.quit();
         }
-        update_first_person_in_world(
-            &mut self.controller,
-            input,
-            &mut self.camera,
-            self.world.world(),
-            dt,
-            WorldControllerConfig::default(),
-        );
 
         let base = Transform3D::from_position(Vec3::new(0.0, 0.65, 0.0));
         let mut crate_transform = spin_transform(
@@ -174,6 +131,15 @@ impl Game for Demo {
             },
         );
         let _ = self.world.update_entity_transform("crate", crate_transform);
+        let _ = self.world.sync_entity_colliders(&self.visuals);
+
+        self.world.update_first_person(
+            &mut self.controller,
+            input,
+            &mut self.camera,
+            dt,
+            WorldControllerConfig::default(),
+        );
 
         let ray = camera_center_ray(self.camera);
         self.picked = self.world.raycast(&self.visuals, ray, 6.0).unwrap_or(None);
@@ -256,6 +222,28 @@ impl Game for Demo {
             depth_clipping: true,
         });
         self.renderer.draw_scene(frame, &scene, vp);
+
+        if let Some(hit) = &self.picked {
+            let marker = build_world_selection_marker(
+                hit,
+                "marker",
+                &self.visuals,
+                &self.materials,
+                &self.textures,
+                VisualRenderConfig {
+                    texture_filter: TextureFilter::Nearest,
+                    light,
+                    point_lights: &point_lights,
+                    fog: Some(atmosphere.fog),
+                    ..VisualRenderConfig::default()
+                },
+                0.7,
+            )
+            .unwrap();
+            let mut marker_scene = Scene3D::new();
+            marker_scene.add(marker);
+            self.renderer.draw_scene(frame, &marker_scene, vp);
+        }
 
         let cx = frame.width() as i32 / 2;
         let cy = frame.height() as i32 / 2;

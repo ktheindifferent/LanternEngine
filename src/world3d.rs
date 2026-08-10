@@ -35,12 +35,47 @@ pub struct WorldCollider {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorldCommand {
-    SetEntityVisible { id: String, visible: bool },
-    ToggleEntityVisible { id: String },
-    SetEntityEnabled { id: String, enabled: bool },
-    ToggleEntityEnabled { id: String },
-    SetEntityTransform { id: String, transform: Transform3D },
-    TranslateEntity { id: String, delta: Vec3 },
+    SetEntityVisible {
+        id: String,
+        visible: bool,
+    },
+    ToggleEntityVisible {
+        id: String,
+    },
+    SetEntityEnabled {
+        id: String,
+        enabled: bool,
+    },
+    ToggleEntityEnabled {
+        id: String,
+    },
+    SetEntityTransform {
+        id: String,
+        transform: Transform3D,
+    },
+    TranslateEntity {
+        id: String,
+        delta: Vec3,
+    },
+    MoveEntityToSpawn {
+        id: String,
+        spawn: String,
+    },
+    SetLightIntensity {
+        id: String,
+        intensity: f32,
+    },
+    SetSpawn {
+        id: String,
+        position: Vec3,
+        yaw: f32,
+    },
+    EmitSignal {
+        signal: String,
+    },
+    PlaySound {
+        id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -135,6 +170,7 @@ pub struct WorldRuntime {
     hidden_entities: HashSet<String>,
     disabled_entities: HashSet<String>,
     fired_triggers: HashSet<String>,
+    entity_colliders: HashMap<String, Aabb>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -394,6 +430,44 @@ impl World3D {
                         ),
                     });
                 }
+                ["interactable", id, target, max_distance, command @ ..] if !command.is_empty() => {
+                    world.add_interactable(WorldInteractable {
+                        id: (*id).to_string(),
+                        target: (*target).to_string(),
+                        max_distance: parse_f32(max_distance, line_number)?,
+                        commands: vec![parse_world_command(command, line_number)?],
+                    });
+                }
+                [
+                    "trigger",
+                    id,
+                    min_x,
+                    min_y,
+                    min_z,
+                    max_x,
+                    max_y,
+                    max_z,
+                    mode,
+                    command @ ..,
+                ] if !command.is_empty() => {
+                    world.add_trigger(WorldTrigger {
+                        id: (*id).to_string(),
+                        bounds: Aabb::new(
+                            Vec3::new(
+                                parse_f32(min_x, line_number)?,
+                                parse_f32(min_y, line_number)?,
+                                parse_f32(min_z, line_number)?,
+                            ),
+                            Vec3::new(
+                                parse_f32(max_x, line_number)?,
+                                parse_f32(max_y, line_number)?,
+                                parse_f32(max_z, line_number)?,
+                            ),
+                        ),
+                        once: parse_trigger_once(mode, line_number)?,
+                        commands: vec![parse_world_command(command, line_number)?],
+                    });
+                }
                 _ => {
                     return Err(format!(
                         "world line {} has unknown record or wrong field count",
@@ -447,7 +521,11 @@ impl World3D {
 
     pub fn add_interactable(&mut self, interactable: WorldInteractable) {
         if let Some(&index) = self.index_by_interactable_id.get(&interactable.id) {
-            self.interactables[index] = interactable;
+            self.interactables[index].target = interactable.target;
+            self.interactables[index].max_distance = interactable.max_distance;
+            self.interactables[index]
+                .commands
+                .extend(interactable.commands);
         } else {
             self.index_by_interactable_id
                 .insert(interactable.id.clone(), self.interactables.len());
@@ -457,7 +535,9 @@ impl World3D {
 
     pub fn add_trigger(&mut self, trigger: WorldTrigger) {
         if let Some(&index) = self.index_by_trigger_id.get(&trigger.id) {
-            self.triggers[index] = trigger;
+            self.triggers[index].bounds = trigger.bounds;
+            self.triggers[index].once = trigger.once;
+            self.triggers[index].commands.extend(trigger.commands);
         } else {
             self.index_by_trigger_id
                 .insert(trigger.id.clone(), self.triggers.len());
@@ -507,10 +587,22 @@ impl World3D {
             .and_then(|&index| self.spawns.get(index))
     }
 
+    pub fn spawn_mut(&mut self, id: &str) -> Option<&mut WorldSpawn> {
+        self.index_by_spawn_id
+            .get(id)
+            .and_then(|&index| self.spawns.get_mut(index))
+    }
+
     pub fn light(&self, id: &str) -> Option<&WorldLight> {
         self.index_by_light_id
             .get(id)
             .and_then(|&index| self.lights.get(index))
+    }
+
+    pub fn light_mut(&mut self, id: &str) -> Option<&mut WorldLight> {
+        self.index_by_light_id
+            .get(id)
+            .and_then(|&index| self.lights.get_mut(index))
     }
 
     pub fn collider(&self, id: &str) -> Option<&WorldCollider> {
@@ -604,6 +696,42 @@ impl World3D {
                     .push(format!("collider '{}' has inverted bounds", collider.id));
             }
         }
+        for interactable in &self.interactables {
+            if self.entity(&interactable.target).is_none() {
+                diagnostics.errors.push(format!(
+                    "interactable '{}' targets missing entity '{}'",
+                    interactable.id, interactable.target
+                ));
+            }
+            if interactable.max_distance <= 0.0 {
+                diagnostics.errors.push(format!(
+                    "interactable '{}' has non-positive max distance",
+                    interactable.id
+                ));
+            }
+            validate_world_commands(
+                &interactable.commands,
+                self,
+                &mut diagnostics,
+                &format!("interactable '{}'", interactable.id),
+            );
+        }
+        for trigger in &self.triggers {
+            if trigger.bounds.max.x < trigger.bounds.min.x
+                || trigger.bounds.max.y < trigger.bounds.min.y
+                || trigger.bounds.max.z < trigger.bounds.min.z
+            {
+                diagnostics
+                    .errors
+                    .push(format!("trigger '{}' has inverted bounds", trigger.id));
+            }
+            validate_world_commands(
+                &trigger.commands,
+                self,
+                &mut diagnostics,
+                &format!("trigger '{}'", trigger.id),
+            );
+        }
         diagnostics
     }
 
@@ -646,6 +774,7 @@ impl WorldRuntime {
             hidden_entities: HashSet::new(),
             disabled_entities: HashSet::new(),
             fired_triggers: HashSet::new(),
+            entity_colliders: HashMap::new(),
         }
     }
 
@@ -748,6 +877,34 @@ impl WorldRuntime {
                     .ok_or_else(|| format!("world entity '{id}' does not exist"))?;
                 entity.transform.position += *delta;
             }
+            WorldCommand::MoveEntityToSpawn { id, spawn } => {
+                let spawn_position = self
+                    .world
+                    .spawn(spawn)
+                    .ok_or_else(|| format!("world spawn '{spawn}' does not exist"))?
+                    .position;
+                let entity = self
+                    .world
+                    .entity_mut(id)
+                    .ok_or_else(|| format!("world entity '{id}' does not exist"))?;
+                entity.transform.position = spawn_position;
+            }
+            WorldCommand::SetLightIntensity { id, intensity } => {
+                let light = self
+                    .world
+                    .light_mut(id)
+                    .ok_or_else(|| format!("world light '{id}' does not exist"))?;
+                light.light.intensity = intensity.max(0.0);
+            }
+            WorldCommand::SetSpawn { id, position, yaw } => {
+                let spawn = self
+                    .world
+                    .spawn_mut(id)
+                    .ok_or_else(|| format!("world spawn '{id}' does not exist"))?;
+                spawn.position = *position;
+                spawn.yaw = *yaw;
+            }
+            WorldCommand::EmitSignal { .. } | WorldCommand::PlaySound { .. } => {}
         }
 
         Ok(WorldEvent {
@@ -824,6 +981,70 @@ impl WorldRuntime {
             .entities
             .iter()
             .filter(|entity| self.entity_active(&entity.id))
+    }
+
+    pub fn sync_entity_colliders(&mut self, visuals: &VisualAssetCatalog) -> Result<(), String> {
+        self.entity_colliders.clear();
+        for entity in self.world.entities() {
+            let asset = visuals.find(&entity.visual).ok_or_else(|| {
+                format!(
+                    "entity '{}' references missing visual '{}'",
+                    entity.id, entity.visual
+                )
+            })?;
+            self.entity_colliders
+                .insert(entity.id.clone(), collider_for_entity(entity, asset).bounds);
+        }
+        Ok(())
+    }
+
+    pub fn entity_collider_bounds(&self, id: &str) -> Option<Aabb> {
+        self.entity_colliders.get(id).copied()
+    }
+
+    pub fn collider_bounds(&self) -> Vec<Aabb> {
+        let mut bounds: Vec<Aabb> = self.world.collider_bounds().collect();
+        bounds.extend(self.entity_colliders.iter().filter_map(|(id, bounds)| {
+            if self.entity_active(id) {
+                Some(*bounds)
+            } else {
+                None
+            }
+        }));
+        bounds
+    }
+
+    pub fn collides(&self, bounds: Aabb) -> bool {
+        self.collider_bounds()
+            .into_iter()
+            .any(|collider| collider.intersects(bounds))
+    }
+
+    pub fn ground_height_at(&self, x: f32, z: f32, fallback: f32) -> f32 {
+        self.collider_bounds()
+            .into_iter()
+            .filter(|bounds| {
+                x >= bounds.min.x && x <= bounds.max.x && z >= bounds.min.z && z <= bounds.max.z
+            })
+            .map(|bounds| bounds.max.y)
+            .fold(fallback, f32::max)
+    }
+
+    pub fn update_first_person(
+        &self,
+        controller: &mut FirstPersonController,
+        input: &Input,
+        camera: &mut Camera3D,
+        dt: f32,
+        config: WorldControllerConfig,
+    ) {
+        controller.update(
+            input,
+            camera,
+            dt,
+            |position| self.ground_height_at(position.x, position.z, config.ground_fallback),
+            |position| self.collides(player_world_bounds(position, config)),
+        );
     }
 
     pub fn nearby_entities(&self, position: Vec3, radius: f32) -> Vec<&WorldEntity> {
@@ -971,6 +1192,36 @@ pub fn raycast_world(
     Ok(nearest_hit(collider_hit, entity_hit))
 }
 
+pub fn selection_marker_transform(hit: &WorldRayHit, size: f32) -> Transform3D {
+    let size = size.max(0.001);
+    Transform3D {
+        position: hit.point,
+        rotation: Vec3::ZERO,
+        scale: Vec3::new(size, size, size),
+    }
+}
+
+pub fn build_world_selection_marker<'a>(
+    hit: &WorldRayHit,
+    marker_visual: &str,
+    visuals: &'a VisualAssetCatalog,
+    materials: &VisualMaterialCatalog,
+    textures: &'a AssetRegistry,
+    config: VisualRenderConfig<'a>,
+    size: f32,
+) -> Result<MeshInstance<'a>, String> {
+    let asset = visuals
+        .find(marker_visual)
+        .ok_or_else(|| format!("selection marker references missing visual '{marker_visual}'"))?;
+    build_visual_instance(
+        asset,
+        selection_marker_transform(hit, size),
+        materials,
+        textures,
+        config,
+    )
+}
+
 pub fn scatter_world_entities(
     prefix: &str,
     visual: &str,
@@ -1064,6 +1315,155 @@ fn parse_u8(value: &str, line_number: usize) -> Result<u8, String> {
         .map_err(|_| format!("world line {} has invalid color", line_number + 1))
 }
 
+fn parse_bool(value: &str, line_number: usize) -> Result<bool, String> {
+    match value {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(format!(
+            "world line {} has invalid boolean",
+            line_number + 1
+        )),
+    }
+}
+
+fn parse_trigger_once(value: &str, line_number: usize) -> Result<bool, String> {
+    match value {
+        "once" => Ok(true),
+        "repeat" | "repeating" => Ok(false),
+        _ => Err(format!(
+            "world line {} has invalid trigger mode",
+            line_number + 1
+        )),
+    }
+}
+
+fn parse_world_command(parts: &[&str], line_number: usize) -> Result<WorldCommand, String> {
+    match parts {
+        ["set_visible", id, visible] => Ok(WorldCommand::SetEntityVisible {
+            id: (*id).to_string(),
+            visible: parse_bool(visible, line_number)?,
+        }),
+        ["toggle_visible", id] => Ok(WorldCommand::ToggleEntityVisible {
+            id: (*id).to_string(),
+        }),
+        ["set_enabled", id, enabled] => Ok(WorldCommand::SetEntityEnabled {
+            id: (*id).to_string(),
+            enabled: parse_bool(enabled, line_number)?,
+        }),
+        ["toggle_enabled", id] => Ok(WorldCommand::ToggleEntityEnabled {
+            id: (*id).to_string(),
+        }),
+        ["set_transform", id, px, py, pz, rx, ry, rz, sx, sy, sz] => {
+            Ok(WorldCommand::SetEntityTransform {
+                id: (*id).to_string(),
+                transform: Transform3D {
+                    position: Vec3::new(
+                        parse_f32(px, line_number)?,
+                        parse_f32(py, line_number)?,
+                        parse_f32(pz, line_number)?,
+                    ),
+                    rotation: Vec3::new(
+                        parse_f32(rx, line_number)?,
+                        parse_f32(ry, line_number)?,
+                        parse_f32(rz, line_number)?,
+                    ),
+                    scale: Vec3::new(
+                        parse_f32(sx, line_number)?,
+                        parse_f32(sy, line_number)?,
+                        parse_f32(sz, line_number)?,
+                    ),
+                },
+            })
+        }
+        ["translate", id, x, y, z] => Ok(WorldCommand::TranslateEntity {
+            id: (*id).to_string(),
+            delta: Vec3::new(
+                parse_f32(x, line_number)?,
+                parse_f32(y, line_number)?,
+                parse_f32(z, line_number)?,
+            ),
+        }),
+        ["move_to_spawn", id, spawn] => Ok(WorldCommand::MoveEntityToSpawn {
+            id: (*id).to_string(),
+            spawn: (*spawn).to_string(),
+        }),
+        ["set_light_intensity", id, intensity] => Ok(WorldCommand::SetLightIntensity {
+            id: (*id).to_string(),
+            intensity: parse_f32(intensity, line_number)?,
+        }),
+        ["set_spawn", id, x, y, z, yaw] => Ok(WorldCommand::SetSpawn {
+            id: (*id).to_string(),
+            position: Vec3::new(
+                parse_f32(x, line_number)?,
+                parse_f32(y, line_number)?,
+                parse_f32(z, line_number)?,
+            ),
+            yaw: parse_f32(yaw, line_number)?,
+        }),
+        ["emit_signal", signal] => Ok(WorldCommand::EmitSignal {
+            signal: (*signal).to_string(),
+        }),
+        ["play_sound", id] => Ok(WorldCommand::PlaySound {
+            id: (*id).to_string(),
+        }),
+        _ => Err(format!(
+            "world line {} has unknown command or wrong field count",
+            line_number + 1
+        )),
+    }
+}
+
+fn validate_world_commands(
+    commands: &[WorldCommand],
+    world: &World3D,
+    diagnostics: &mut WorldDiagnostics,
+    source: &str,
+) {
+    for command in commands {
+        match command {
+            WorldCommand::SetEntityVisible { id, .. }
+            | WorldCommand::ToggleEntityVisible { id }
+            | WorldCommand::SetEntityEnabled { id, .. }
+            | WorldCommand::ToggleEntityEnabled { id }
+            | WorldCommand::SetEntityTransform { id, .. }
+            | WorldCommand::TranslateEntity { id, .. } => {
+                if world.entity(id).is_none() {
+                    diagnostics
+                        .errors
+                        .push(format!("{source} command references missing entity '{id}'"));
+                }
+            }
+            WorldCommand::MoveEntityToSpawn { id, spawn } => {
+                if world.entity(id).is_none() {
+                    diagnostics
+                        .errors
+                        .push(format!("{source} command references missing entity '{id}'"));
+                }
+                if world.spawn(spawn).is_none() {
+                    diagnostics.errors.push(format!(
+                        "{source} command references missing spawn '{spawn}'"
+                    ));
+                }
+            }
+            WorldCommand::SetLightIntensity { id, .. } => {
+                if world.light(id).is_none() {
+                    diagnostics
+                        .errors
+                        .push(format!("{source} command references missing light '{id}'"));
+                }
+            }
+            WorldCommand::SetSpawn { id, .. } => {
+                if world.spawn(id).is_none() {
+                    diagnostics
+                        .errors
+                        .push(format!("{source} command references missing spawn '{id}'"));
+                }
+            }
+            WorldCommand::EmitSignal { .. } | WorldCommand::PlaySound { .. } => {}
+        }
+    }
+}
+
 fn next_unit(seed: &mut u32) -> f32 {
     *seed ^= *seed << 13;
     *seed ^= *seed >> 17;
@@ -1122,9 +1522,9 @@ mod tests {
         BobAnimation, FlickerAnimation, ScatterArea, ScatterConfig, SpinAnimation, World3D,
         WorldBuilder, WorldCollider, WorldCommand, WorldControllerConfig, WorldEntity,
         WorldEventKind, WorldInteractable, WorldRayHitKind, WorldRuntime, WorldTrigger,
-        bob_transform, camera_center_ray, collider_for_entity, flicker_light, raycast_world,
-        raycast_world_colliders, scatter_world_entities, spin_transform,
-        update_first_person_in_world,
+        bob_transform, build_world_selection_marker, camera_center_ray, collider_for_entity,
+        flicker_light, raycast_world, raycast_world_colliders, scatter_world_entities,
+        selection_marker_transform, spin_transform, update_first_person_in_world,
     };
     use crate::{
         Aabb, AssetRegistry, Camera3D, Color, FirstPersonController, Input, Key, PointLight, Ray3,
@@ -1140,6 +1540,8 @@ entity crate crate_visual 0 1 2 0 0.5 0 1 2 1
 spawn player 0 1.65 5 0.25
 light warm 0 3 2 255 190 120 1.4 6
 collider wall -4 0 -6 4 3 -5.5
+interactable switch_use switch 3 toggle_visible crate
+trigger entry -1 0 -1 1 2 1 once set_light_intensity warm 2
 ",
         )
         .unwrap();
@@ -1148,7 +1550,33 @@ collider wall -4 0 -6 4 3 -5.5
         assert_eq!(world.spawns().len(), 1);
         assert_eq!(world.lights().len(), 1);
         assert_eq!(world.colliders().len(), 1);
+        assert_eq!(world.interactables().len(), 1);
+        assert_eq!(world.triggers().len(), 1);
         assert_eq!(world.spawn("player").unwrap().position.y, 1.65);
+    }
+
+    #[test]
+    fn world_manifest_merges_interaction_commands() {
+        let world = World3D::parse(
+            "\
+entity switch crate 0 0 0 0 0 0 1 1 1
+entity crate crate 0 0 0 0 0 0 1 1 1
+spawn home 1 2 3 0.5
+light warm 0 3 2 255 190 120 1.4 6
+interactable switch_use switch 3 toggle_visible crate
+interactable switch_use switch 3 move_to_spawn crate home
+trigger entry -1 0 -1 1 2 1 once emit_signal entered
+trigger entry -1 0 -1 1 2 1 once play_sound wake
+",
+        )
+        .unwrap();
+
+        assert_eq!(world.interactable("switch_use").unwrap().commands.len(), 2);
+        assert_eq!(world.trigger("entry").unwrap().commands.len(), 2);
+        assert!(matches!(
+            world.interactable("switch_use").unwrap().commands[1],
+            WorldCommand::MoveEntityToSpawn { .. }
+        ));
     }
 
     #[test]
@@ -1301,6 +1729,16 @@ collider wall -4 0 -6 4 3 -5.5
         let world = WorldBuilder::new()
             .entity("switch", "crate", Transform3D::default())
             .entity("crate", "crate", Transform3D::default())
+            .spawn("home", Vec3::new(3.0, 0.0, 0.0), 0.25)
+            .light(
+                "warm",
+                PointLight {
+                    position: Vec3::ZERO,
+                    color: Color::WHITE,
+                    intensity: 1.0,
+                    radius: 4.0,
+                },
+            )
             .interactable(WorldInteractable::new(
                 "switch_use",
                 "switch",
@@ -1311,6 +1749,17 @@ collider wall -4 0 -6 4 3 -5.5
                     WorldCommand::TranslateEntity {
                         id: "switch".to_string(),
                         delta: Vec3::new(1.0, 0.0, 0.0),
+                    },
+                    WorldCommand::MoveEntityToSpawn {
+                        id: "crate".to_string(),
+                        spawn: "home".to_string(),
+                    },
+                    WorldCommand::SetLightIntensity {
+                        id: "warm".to_string(),
+                        intensity: 2.0,
+                    },
+                    WorldCommand::EmitSignal {
+                        signal: "used".to_string(),
                     },
                 ],
             ))
@@ -1331,19 +1780,45 @@ collider wall -4 0 -6 4 3 -5.5
         let events = runtime
             .interact_with_target("switch", Vec3::new(0.0, 0.0, 0.5))
             .unwrap();
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 5);
         assert_eq!(events[0].kind, WorldEventKind::InteractionFired);
         assert!(!runtime.entity_visible("crate"));
         assert_eq!(
             runtime.entity("switch").unwrap().transform.position,
             Vec3::new(1.0, 0.0, 0.0)
         );
+        assert_eq!(
+            runtime.entity("crate").unwrap().transform.position,
+            Vec3::new(3.0, 0.0, 0.0)
+        );
+        assert_eq!(runtime.world().light("warm").unwrap().light.intensity, 2.0);
 
         let events = runtime.triggers_at(Vec3::ZERO).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, WorldEventKind::TriggerFired);
         assert!(!runtime.entity_enabled("crate"));
         assert!(runtime.triggers_at(Vec3::ZERO).unwrap().is_empty());
+    }
+
+    #[test]
+    fn runtime_entity_colliders_follow_active_entities() {
+        let visuals = VisualAssetCatalog::from_manifest(
+            &VisualManifest::parse("crate cube - 255 255 255 1 1 1\n").unwrap(),
+            "",
+        )
+        .unwrap();
+        let world = WorldBuilder::new()
+            .entity("crate", "crate", Transform3D::from_position(Vec3::ZERO))
+            .build();
+        let mut runtime = WorldRuntime::new(world);
+
+        runtime.sync_entity_colliders(&visuals).unwrap();
+        let bounds = Aabb::from_center_size(Vec3::ZERO, Vec3::new(0.5, 0.5, 0.5));
+        assert!(runtime.collides(bounds));
+        assert!(runtime.entity_collider_bounds("crate").is_some());
+
+        runtime.set_entity_visible("crate", false);
+        assert!(!runtime.collides(bounds));
     }
 
     #[test]
@@ -1355,6 +1830,34 @@ collider wall -4 0 -6 4 3 -5.5
 
         assert!(!diagnostics.is_ok());
         assert!(diagnostics.errors[0].contains("missing visual"));
+    }
+
+    #[test]
+    fn world_reports_bad_interaction_references() {
+        let visuals = VisualAssetCatalog::default();
+        let world = World3D::parse(
+            "\
+interactable use_missing missing 3 toggle_visible also_missing
+trigger entry -1 0 -1 1 1 1 once set_light_intensity missing_light 1
+",
+        )
+        .unwrap();
+
+        let diagnostics = world.validate(&visuals);
+
+        assert!(!diagnostics.is_ok());
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("targets missing entity"))
+        );
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("missing light"))
+        );
     }
 
     #[test]
@@ -1436,6 +1939,43 @@ collider platform -1 0 -1 1 2 1
         assert_eq!(hit.kind, WorldRayHitKind::Collider);
         assert_eq!(hit.id, "near_wall");
         assert!((hit.point.z + 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn selection_marker_uses_hit_point() {
+        let visuals = VisualAssetCatalog::from_manifest(
+            &VisualManifest::parse("marker cube marker_tex 255 255 255 1 1 1\n").unwrap(),
+            "",
+        )
+        .unwrap();
+        let materials =
+            VisualMaterialCatalog::parse("marker marker_tex 255 245 120 0.4 255 220 80 0.5 0\n")
+                .unwrap();
+        let mut textures = AssetRegistry::default();
+        textures.insert_texture("marker_tex", TextureAsset::solid(2, 2, Color::WHITE));
+        let hit = super::WorldRayHit {
+            id: "crate".to_string(),
+            kind: WorldRayHitKind::Entity,
+            distance: 2.0,
+            point: Vec3::new(1.0, 2.0, 3.0),
+            bounds: Aabb::from_center_size(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)),
+        };
+
+        let transform = selection_marker_transform(&hit, 0.25);
+        let marker = build_world_selection_marker(
+            &hit,
+            "marker",
+            &visuals,
+            &materials,
+            &textures,
+            VisualRenderConfig::default(),
+            0.25,
+        )
+        .unwrap();
+
+        assert_eq!(transform.position, hit.point);
+        assert_eq!(marker.transform.position, hit.point);
+        assert_eq!(marker.transform.scale, Vec3::new(0.25, 0.25, 0.25));
     }
 
     #[test]
