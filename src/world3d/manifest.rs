@@ -254,6 +254,15 @@ impl World3D {
                         duration: parse_f32("transition", duration, line_number)?,
                     });
                 }
+                ["sequence", id, time, command @ ..] if !command.is_empty() => {
+                    world.add_sequence_step(
+                        *id,
+                        WorldSequenceStep {
+                            time: parse_f32("sequence", time, line_number)?,
+                            command: parse_world_command(command, line_number)?,
+                        },
+                    );
+                }
                 ["light", id, x, y, z, r, g, b, intensity, radius] => {
                     world.add_light(WorldLight {
                         id: (*id).to_string(),
@@ -460,6 +469,25 @@ impl World3D {
                 ));
             }
         }
+        for sequence in &self.sequences {
+            for step in &sequence.steps {
+                if step.time < 0.0 {
+                    diagnostics
+                        .errors
+                        .push(format!("sequence '{}' has negative step time", sequence.id));
+                }
+            }
+            validate_world_commands(
+                &sequence
+                    .steps
+                    .iter()
+                    .map(|step| step.command.clone())
+                    .collect::<Vec<_>>(),
+                self,
+                &mut diagnostics,
+                &format!("sequence '{}'", sequence.id),
+            );
+        }
         for interactable in &self.interactables {
             if self.entity(&interactable.target).is_none() {
                 diagnostics.errors.push(format!(
@@ -634,6 +662,9 @@ pub(super) fn parse_world_command(
         ["start_transition", id] => Ok(WorldCommand::StartTransition {
             id: (*id).to_string(),
         }),
+        ["run_sequence", id] => Ok(WorldCommand::RunSequence {
+            id: (*id).to_string(),
+        }),
         ["move_player_to_spawn", spawn] => Ok(WorldCommand::MovePlayerToSpawn {
             spawn: (*spawn).to_string(),
         }),
@@ -714,6 +745,13 @@ fn validate_world_commands(
                 if world.transition(id).is_none() {
                     diagnostics.errors.push(format!(
                         "{source} command references missing transition '{id}'"
+                    ));
+                }
+            }
+            WorldCommand::RunSequence { id } => {
+                if world.sequence(id).is_none() {
+                    diagnostics.errors.push(format!(
+                        "{source} command references missing sequence '{id}'"
                     ));
                 }
             }

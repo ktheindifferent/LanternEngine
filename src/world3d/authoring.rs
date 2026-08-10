@@ -45,6 +45,16 @@ impl WorldBuilder {
         self
     }
 
+    pub fn sequence(mut self, sequence: WorldSequence) -> Self {
+        self.world.add_sequence(sequence);
+        self
+    }
+
+    pub fn sequence_step(mut self, id: impl Into<String>, step: WorldSequenceStep) -> Self {
+        self.world.add_sequence_step(id, step);
+        self
+    }
+
     pub fn light(mut self, id: impl Into<String>, light: PointLight) -> Self {
         self.world.add_light(WorldLight {
             id: id.into(),

@@ -102,6 +102,8 @@ spawn player 0 1.65 5 0.25
 camera player_cam player -0.16 70 0.05 500
 controller player 0.6 1.65 0.6 0 0.05 4 6.5 5 14 0.003 1.65
 transition spawn_to_play fade 0.35
+sequence entry_reset 0 start_transition spawn_to_play
+sequence entry_reset 0.17 move_player_to_spawn player
 ",
     )
     .unwrap();
@@ -109,6 +111,7 @@ transition spawn_to_play fade 0.35
     let camera = world.camera_for_profile("player_cam").unwrap();
     let controller = world.controller_profile("player").unwrap();
     let transition = world.transition("spawn_to_play").unwrap();
+    let sequence = world.sequence("entry_reset").unwrap();
 
     assert_eq!(camera.pos, Vec3::new(0.0, 1.65, 5.0));
     assert_eq!(camera.yaw, 0.25);
@@ -123,6 +126,12 @@ transition spawn_to_play fade 0.35
     );
     assert_eq!(transition.kind, WorldTransitionKind::Fade);
     assert_eq!(transition.duration, 0.35);
+    assert_eq!(sequence.steps.len(), 2);
+    assert_eq!(sequence.steps[1].time, 0.17);
+    assert!(matches!(
+        sequence.steps[1].command,
+        WorldCommand::MovePlayerToSpawn { .. }
+    ));
 }
 
 #[test]
@@ -132,9 +141,11 @@ fn world_validation_reports_bad_profiles() {
 camera player_cam missing_spawn -0.16 0 0.05 500
 controller player 0 1.65 0.6 0 -0.05 0 6.5 5 14 0.003 1.65
 transition spawn_to_play fade -0.35
+sequence bad_sequence -0.1 start_transition spawn_to_play
 trigger bad -1 0 -1 1 2 1 once set_camera_profile missing_camera
 trigger bad -1 0 -1 1 2 1 once set_controller_profile missing_controller
 trigger bad -1 0 -1 1 2 1 once start_transition missing_transition
+trigger bad -1 0 -1 1 2 1 once run_sequence missing_sequence
 trigger bad -1 0 -1 1 2 1 once move_player_to_spawn missing_spawn
 ",
     )
@@ -176,6 +187,12 @@ trigger bad -1 0 -1 1 2 1 once move_player_to_spawn missing_spawn
         diagnostics
             .errors
             .iter()
+            .any(|err| err.contains("negative step time"))
+    );
+    assert!(
+        diagnostics
+            .errors
+            .iter()
             .any(|err| err.contains("invalid movement settings"))
     );
     assert!(
@@ -196,6 +213,12 @@ trigger bad -1 0 -1 1 2 1 once move_player_to_spawn missing_spawn
             .iter()
             .any(|err| err.contains("missing transition"))
     );
+    assert!(
+        diagnostics
+            .errors
+            .iter()
+            .any(|err| err.contains("missing sequence"))
+    );
 }
 
 #[test]
@@ -206,10 +229,11 @@ spawn player 0 1.65 5 0.25
 camera player_cam player -0.16 70 0.05 500
 controller player 0.6 1.65 0.6 0 0.05 4 6.5 5 14 0.003 1.65
 transition spawn_to_play fade 0.4
-trigger entry -1 0 -1 1 2 1 once set_camera_profile player_cam
-trigger entry -1 0 -1 1 2 1 once set_controller_profile player
-trigger entry -1 0 -1 1 2 1 once start_transition spawn_to_play
-trigger entry -1 0 -1 1 2 1 once move_player_to_spawn player
+sequence entry_reset 0 start_transition spawn_to_play
+sequence entry_reset 0.2 set_camera_profile player_cam
+sequence entry_reset 0.2 set_controller_profile player
+sequence entry_reset 0.2 move_player_to_spawn player
+trigger entry -1 0 -1 1 2 1 once run_sequence entry_reset
 ",
     )
     .unwrap();
@@ -218,7 +242,29 @@ trigger entry -1 0 -1 1 2 1 once move_player_to_spawn player
     let mut flow = WorldFlow::new();
     let flow_events = flow.apply_events(runtime.world(), &events).unwrap();
 
-    assert_eq!(flow_events.len(), 4);
+    assert_eq!(flow_events.len(), 1);
+    assert_eq!(
+        flow.active_sequences().collect::<Vec<_>>(),
+        vec!["entry_reset"]
+    );
+    let sequence_events = flow.update_sequences(runtime.world(), 0.0).unwrap();
+    assert_eq!(sequence_events.len(), 1);
+    assert_eq!(sequence_events[0].kind, WorldEventKind::SequenceFired);
+    let flow_events = flow
+        .apply_events(runtime.world(), &sequence_events)
+        .unwrap();
+    assert_eq!(flow_events.len(), 1);
+    assert_eq!(flow.transition().unwrap().id, "spawn_to_play");
+    assert_eq!(flow.transition_alpha(), 0.0);
+
+    let sequence_events = flow.update_sequences(runtime.world(), 0.19).unwrap();
+    assert!(sequence_events.is_empty());
+    let sequence_events = flow.update_sequences(runtime.world(), 0.01).unwrap();
+    assert_eq!(sequence_events.len(), 3);
+    let flow_events = flow
+        .apply_events(runtime.world(), &sequence_events)
+        .unwrap();
+    assert_eq!(flow_events.len(), 3);
     assert_eq!(flow.active_camera_profile(), Some("player_cam"));
     assert_eq!(flow.active_controller_profile(), Some("player"));
     assert_eq!(
@@ -229,8 +275,6 @@ trigger entry -1 0 -1 1 2 1 once move_player_to_spawn player
         flow.controller_config(runtime.world()).unwrap().body_size,
         Vec3::new(0.6, 1.65, 0.6)
     );
-    assert_eq!(flow.transition().unwrap().id, "spawn_to_play");
-    assert_eq!(flow.transition_alpha(), 0.0);
     flow.update_transition(0.2);
     assert_eq!(flow.transition().unwrap().progress(), 0.5);
     assert_eq!(flow.transition_alpha(), 1.0);
@@ -238,7 +282,8 @@ trigger entry -1 0 -1 1 2 1 once move_player_to_spawn player
     assert!(flow.transition().unwrap().finished());
     assert_eq!(flow.transition_alpha(), 0.0);
     assert_eq!(flow.take_player_spawn().as_deref(), Some("player"));
-    assert_eq!(flow.recent_events().len(), 4);
+    assert!(flow.active_sequences().next().is_none());
+    assert_eq!(flow.recent_events().len(), 5);
 }
 
 #[test]

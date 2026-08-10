@@ -129,6 +129,10 @@ impl Game for Demo {
         self.last_dt = dt;
         self.time += dt;
         self.flow.update_transition(dt);
+        match self.flow.update_sequences(self.world.world(), dt) {
+            Ok(events) => self.apply_sequence_events(events),
+            Err(err) => self.console.push(format!("sequence error: {err}")),
+        }
         self.flow.clear_finished_transition();
         if input.pressed(Key::Escape) {
             control.quit();
@@ -478,9 +482,21 @@ impl Demo {
                     }
                 }
                 WorldCommand::StartTransition { .. } => {}
+                WorldCommand::RunSequence { .. } => {}
                 _ => {}
             }
         }
+    }
+
+    fn apply_sequence_events(&mut self, events: Vec<WorldEvent>) {
+        let mut applied = Vec::new();
+        for event in events {
+            match self.world.apply_command(&event.command) {
+                Ok(_) => applied.push(event),
+                Err(err) => self.console.push(format!("sequence error: {err}")),
+            }
+        }
+        self.record_events(applied);
     }
 }
 
@@ -529,6 +545,7 @@ fn format_world_event(event: &WorldEvent) -> String {
         WorldCommand::SetCameraProfile { id } => format!("{source}: camera profile {id}"),
         WorldCommand::SetControllerProfile { id } => format!("{source}: controller profile {id}"),
         WorldCommand::StartTransition { id } => format!("{source}: transition {id}"),
+        WorldCommand::RunSequence { id } => format!("{source}: sequence {id}"),
         WorldCommand::MovePlayerToSpawn { spawn } => format!("{source}: player spawn {spawn}"),
     }
 }

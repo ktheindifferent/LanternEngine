@@ -144,6 +144,7 @@ impl WorldRuntime {
             WorldCommand::SetCameraProfile { .. }
             | WorldCommand::SetControllerProfile { .. }
             | WorldCommand::StartTransition { .. }
+            | WorldCommand::RunSequence { .. }
             | WorldCommand::MovePlayerToSpawn { .. }
             | WorldCommand::EmitSignal { .. }
             | WorldCommand::PlaySound { .. } => {}

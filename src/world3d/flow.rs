@@ -54,11 +54,19 @@ pub struct WorldFlowEvent {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+struct ActiveWorldSequence {
+    id: String,
+    elapsed: f32,
+    next_step: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct WorldFlow {
     active_camera_profile: Option<String>,
     active_controller_profile: Option<String>,
     pending_player_spawn: Option<String>,
     transition: Option<WorldTransitionState>,
+    active_sequences: Vec<ActiveWorldSequence>,
     recent_events: Vec<WorldEvent>,
     recent_event_limit: usize,
 }
@@ -70,6 +78,7 @@ impl Default for WorldFlow {
             active_controller_profile: None,
             pending_player_spawn: None,
             transition: None,
+            active_sequences: Vec::new(),
             recent_events: Vec::new(),
             recent_event_limit: DEFAULT_RECENT_EVENT_LIMIT,
         }
@@ -101,6 +110,12 @@ impl WorldFlow {
 
     pub fn transition(&self) -> Option<&WorldTransitionState> {
         self.transition.as_ref()
+    }
+
+    pub fn active_sequences(&self) -> impl Iterator<Item = &str> {
+        self.active_sequences
+            .iter()
+            .map(|sequence| sequence.id.as_str())
     }
 
     pub fn recent_events(&self) -> &[WorldEvent] {
@@ -193,6 +208,51 @@ impl WorldFlow {
         }
     }
 
+    pub fn run_sequence(&mut self, world: &World3D, id: impl Into<String>) -> Result<(), String> {
+        let id = id.into();
+        if world.sequence(&id).is_none() {
+            return Err(format!("missing sequence '{id}'"));
+        }
+        self.active_sequences.retain(|sequence| sequence.id != id);
+        self.active_sequences.push(ActiveWorldSequence {
+            id,
+            elapsed: 0.0,
+            next_step: 0,
+        });
+        Ok(())
+    }
+
+    pub fn update_sequences(
+        &mut self,
+        world: &World3D,
+        dt: f32,
+    ) -> Result<Vec<WorldEvent>, String> {
+        let mut events = Vec::new();
+        for active in &mut self.active_sequences {
+            active.elapsed += dt.max(0.0);
+            let sequence = world
+                .sequence(&active.id)
+                .ok_or_else(|| format!("missing sequence '{}'", active.id))?;
+            while let Some(step) = sequence.steps.get(active.next_step) {
+                if step.time > active.elapsed {
+                    break;
+                }
+                events.push(WorldEvent {
+                    kind: WorldEventKind::SequenceFired,
+                    source: sequence.id.clone(),
+                    command: step.command.clone(),
+                });
+                active.next_step += 1;
+            }
+        }
+        self.active_sequences.retain(|active| {
+            world
+                .sequence(&active.id)
+                .is_some_and(|sequence| active.next_step < sequence.steps.len())
+        });
+        Ok(events)
+    }
+
     pub fn move_player_to_spawn(
         &mut self,
         world: &World3D,
@@ -227,6 +287,10 @@ impl WorldFlow {
             }
             WorldCommand::StartTransition { id } => {
                 self.start_transition(world, id.clone())?;
+                true
+            }
+            WorldCommand::RunSequence { id } => {
+                self.run_sequence(world, id.clone())?;
                 true
             }
             WorldCommand::MovePlayerToSpawn { spawn } => {

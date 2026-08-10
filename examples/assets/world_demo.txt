@@ -5,9 +5,10 @@ spawn crate_home 0 0.65 0 0
 camera player_cam player -0.16 70 0.05 500
 controller player 0.6 1.65 0.6 0 0.05 4 6.5 5 14 0.003 1.65
 transition spawn_to_play fade 0.35
+sequence entry_reset 0.00 start_transition spawn_to_play
+sequence entry_reset 0.17 move_player_to_spawn player
+sequence entry_reset 0.17 set_camera_profile player_cam
+sequence entry_reset 0.17 set_controller_profile player
 light warm 0 1.8 1.4 255 190 120 1.4 5
 trigger entry -0.6 0 3.5 0.6 2.2 5.2 once play_sound wake
-trigger entry -0.6 0 3.5 0.6 2.2 5.2 once start_transition spawn_to_play
-trigger entry -0.6 0 3.5 0.6 2.2 5.2 once set_camera_profile player_cam
-trigger entry -0.6 0 3.5 0.6 2.2 5.2 once set_controller_profile player
-trigger entry -0.6 0 3.5 0.6 2.2 5.2 once move_player_to_spawn player
+trigger entry -0.6 0 3.5 0.6 2.2 5.2 once run_sequence entry_reset

@@ -87,6 +87,18 @@ pub enum WorldTransitionKind {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct WorldSequence {
+    pub id: String,
+    pub steps: Vec<WorldSequenceStep>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldSequenceStep {
+    pub time: f32,
+    pub command: WorldCommand,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct WorldLight {
     pub id: String,
     pub light: PointLight,
@@ -144,6 +156,9 @@ pub enum WorldCommand {
     StartTransition {
         id: String,
     },
+    RunSequence {
+        id: String,
+    },
     MovePlayerToSpawn {
         spawn: String,
     },
@@ -176,6 +191,7 @@ pub enum WorldEventKind {
     CommandApplied,
     InteractionFired,
     TriggerFired,
+    SequenceFired,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -249,6 +265,7 @@ pub struct World3D {
     camera_profiles: Vec<WorldCameraProfile>,
     controller_profiles: Vec<WorldControllerProfile>,
     transitions: Vec<WorldTransition>,
+    sequences: Vec<WorldSequence>,
     lights: Vec<WorldLight>,
     colliders: Vec<WorldCollider>,
     interactables: Vec<WorldInteractable>,
@@ -258,6 +275,7 @@ pub struct World3D {
     index_by_camera_profile_id: HashMap<String, usize>,
     index_by_controller_profile_id: HashMap<String, usize>,
     index_by_transition_id: HashMap<String, usize>,
+    index_by_sequence_id: HashMap<String, usize>,
     index_by_light_id: HashMap<String, usize>,
     index_by_collider_id: HashMap<String, usize>,
     index_by_interactable_id: HashMap<String, usize>,
@@ -447,6 +465,34 @@ impl World3D {
         }
     }
 
+    pub fn add_sequence(&mut self, mut sequence: WorldSequence) {
+        sequence.steps.sort_by(|a, b| a.time.total_cmp(&b.time));
+        if let Some(&index) = self.index_by_sequence_id.get(&sequence.id) {
+            self.sequences[index] = sequence;
+        } else {
+            self.index_by_sequence_id
+                .insert(sequence.id.clone(), self.sequences.len());
+            self.sequences.push(sequence);
+        }
+    }
+
+    pub fn add_sequence_step(&mut self, id: impl Into<String>, step: WorldSequenceStep) {
+        let id = id.into();
+        if let Some(&index) = self.index_by_sequence_id.get(&id) {
+            self.sequences[index].steps.push(step);
+            self.sequences[index]
+                .steps
+                .sort_by(|a, b| a.time.total_cmp(&b.time));
+        } else {
+            self.index_by_sequence_id
+                .insert(id.clone(), self.sequences.len());
+            self.sequences.push(WorldSequence {
+                id,
+                steps: vec![step],
+            });
+        }
+    }
+
     pub fn add_light(&mut self, light: WorldLight) {
         if let Some(&index) = self.index_by_light_id.get(&light.id) {
             self.lights[index] = light;
@@ -509,6 +555,9 @@ impl World3D {
         for transition in other.transitions {
             self.add_transition(transition);
         }
+        for sequence in other.sequences {
+            self.add_sequence(sequence);
+        }
         for light in other.lights {
             self.add_light(light);
         }
@@ -541,6 +590,10 @@ impl World3D {
 
     pub fn transitions(&self) -> &[WorldTransition] {
         &self.transitions
+    }
+
+    pub fn sequences(&self) -> &[WorldSequence] {
+        &self.sequences
     }
 
     pub fn lights(&self) -> &[WorldLight] {
@@ -618,6 +671,12 @@ impl World3D {
         self.index_by_transition_id
             .get(id)
             .and_then(|&index| self.transitions.get(index))
+    }
+
+    pub fn sequence(&self, id: &str) -> Option<&WorldSequence> {
+        self.index_by_sequence_id
+            .get(id)
+            .and_then(|&index| self.sequences.get(index))
     }
 
     pub fn camera_for_profile(&self, id: &str) -> Result<Camera3D, String> {

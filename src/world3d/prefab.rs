@@ -274,6 +274,7 @@ fn instantiate_command(command: &WorldCommand, instance_id: &str) -> WorldComman
             WorldCommand::SetControllerProfile { id: id.clone() }
         }
         WorldCommand::StartTransition { id } => WorldCommand::StartTransition { id: id.clone() },
+        WorldCommand::RunSequence { id } => WorldCommand::RunSequence { id: id.clone() },
         WorldCommand::MovePlayerToSpawn { spawn } => WorldCommand::MovePlayerToSpawn {
             spawn: spawn.clone(),
         },

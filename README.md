@@ -39,8 +39,8 @@ for scatter placement, generated colliders, world-to-scene rendering, runtime
 entity visibility/enabled state, first-person controller collision, raycast
 picking, interactables, trigger volumes, reusable world commands/events,
 authored camera/controller/transition profiles, reusable world flow state,
-builder-based authoring, debug overlay drawing, and simple bob/spin and light
-flicker animation.
+timed world sequences, builder-based authoring, debug overlay drawing, and
+simple bob/spin and light flicker animation.
 
 Lantern's developer tooling includes a timestamp `FileWatcher`, validated world
 reload helpers, prefab catalogs, environment manifests, data-driven level
@@ -55,10 +55,13 @@ include world_entities.txt
 camera player_cam player -0.16 70 0.05 500
 controller player 0.6 1.65 0.6 0 0.05 4 6.5 5 14 0.003 1.65
 transition spawn_to_play fade 0.35
+sequence entry_reset 0.00 start_transition spawn_to_play
+sequence entry_reset 0.17 move_player_to_spawn player
+sequence entry_reset 0.17 set_camera_profile player_cam
+sequence entry_reset 0.17 set_controller_profile player
 use_prefab switch_panel switch 1.35 0.35 -1.2 0 0.65 0 1 1 1
 trigger entry -1 0 3 1 2 5 once set_light_intensity warm 2.0
-trigger entry -1 0 3 1 2 5 once start_transition spawn_to_play
-trigger entry -1 0 3 1 2 5 once move_player_to_spawn player
+trigger entry -1 0 3 1 2 5 once run_sequence entry_reset
 ```
 
 Prefab files support reusable authoring records:
