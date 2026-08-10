@@ -145,13 +145,18 @@ fn load_bundle_data(paths: &WorldAssetBundlePaths) -> Result<LoadedWorldBundle, 
         .as_deref()
         .map(|path| WorldLevel::load(path_str(path)?))
         .transpose()?;
+    if let Some(level) = &level {
+        level
+            .validate_assets(&visuals, &materials, &textures)
+            .require_ok()?;
+    }
     let mut world = if let Some(prefabs) = &prefabs {
         World3D::load_with_prefabs(path_str(&paths.world)?, prefabs, &visuals)?
     } else {
         World3D::load(path_str(&paths.world)?)?
     };
     if let Some(level) = &level {
-        level.add_colliders_to_world(&mut world);
+        level.add_colliders_to_world_with_visuals(&mut world, &visuals)?;
     }
     world.validate(&visuals).require_ok()?;
     let environment = paths
@@ -472,6 +477,113 @@ solid_box wall 0 1 -2 4 2 0.25 90 100 110 true
     }
 
     #[test]
+    fn bundle_loads_level_static_visuals_and_merges_colliders() {
+        let (dir, paths) = write_bundle_files(
+            "bundle_level_static_visuals",
+            "crate_tex=textures/crate.ppm\nfloor_tex=textures/floor.ppm\n",
+        );
+        write(
+            dir.join("textures/floor.ppm"),
+            "P3\n2 2\n255\n80 100 70 100 120 90\n80 100 70 100 120 90\n",
+        )
+        .unwrap();
+        write(
+            &paths.visuals,
+            "\
+crate cube crate_tex 255 255 255 1 1 1
+floor_tile cube floor_tex 255 255 255 1 1 1
+",
+        )
+        .unwrap();
+        write(
+            &paths.materials,
+            "\
+crate crate_tex 255 255 255 0.24 0 0 0 0 0
+floor_tile floor_tex 255 255 255 0.24 0 0 0 0 0
+",
+        )
+        .unwrap();
+        let level = dir.join("level.txt");
+        write(
+            &level,
+            "static_visual floor floor_tile 0 0 0 0 0 0 4 0.2 4 true\n",
+        )
+        .unwrap();
+
+        let bundle = WorldAssetBundle::load(paths.with_level(&level)).unwrap();
+
+        assert!(bundle.world.collider("floor").is_some());
+        assert_eq!(bundle.level.as_ref().unwrap().static_visuals.len(), 1);
+        remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_reload_detects_level_static_visual_manifest_changes() {
+        let (dir, paths) = write_bundle_files(
+            "bundle_level_static_visual_reload",
+            "crate_tex=textures/crate.ppm\nfloor_tex=textures/floor.ppm\n",
+        );
+        write(
+            dir.join("textures/floor.ppm"),
+            "P3\n2 2\n255\n80 100 70 100 120 90\n80 100 70 100 120 90\n",
+        )
+        .unwrap();
+        write_level_static_visual_assets(&paths, 1.0);
+        let level = dir.join("level.txt");
+        write(
+            &level,
+            "static_visual floor floor_tile 0 0 0 0 0 0 4 0.2 4 true\n",
+        )
+        .unwrap();
+        let mut bundle = WorldAssetBundle::load(paths.clone().with_level(&level)).unwrap();
+
+        sleep(Duration::from_millis(20));
+        write_level_static_visual_assets(&paths, 2.0);
+        assert!(bundle.reload_if_changed().unwrap());
+
+        let collider = bundle.world.collider("floor").unwrap();
+        assert_eq!(collider.bounds.min.x, -4.0);
+        assert_eq!(collider.bounds.max.x, 4.0);
+        remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_reload_keeps_last_valid_static_visual_material_on_failure() {
+        let (dir, paths) = write_bundle_files(
+            "bundle_bad_level_static_visual_material",
+            "crate_tex=textures/crate.ppm\nfloor_tex=textures/floor.ppm\n",
+        );
+        write(
+            dir.join("textures/floor.ppm"),
+            "P3\n2 2\n255\n80 100 70 100 120 90\n80 100 70 100 120 90\n",
+        )
+        .unwrap();
+        write_level_static_visual_assets(&paths, 1.0);
+        let level = dir.join("level.txt");
+        write(
+            &level,
+            "static_visual floor floor_tile 0 0 0 0 0 0 4 0.2 4 true\n",
+        )
+        .unwrap();
+        let mut bundle = WorldAssetBundle::load(paths.clone().with_level(&level)).unwrap();
+
+        sleep(Duration::from_millis(20));
+        write(
+            &paths.materials,
+            "\
+crate crate_tex 255 255 255 0.24 0 0 0 0 0
+floor_tile missing_tex 255 255 255 0.24 0 0 0 0 0
+",
+        )
+        .unwrap();
+        let err = bundle.reload_if_changed().unwrap_err();
+
+        assert!(err.contains("missing texture"));
+        assert!(bundle.world.collider("floor").is_some());
+        remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn bundle_reload_keeps_last_valid_environment_on_failure() {
         let (dir, paths) =
             write_bundle_files("bundle_bad_environment", "crate_tex=textures/crate.ppm\n");
@@ -530,6 +642,27 @@ solid_box wall 0 1 -2 4 2 0.25 90 100 110 true
             dir.join("textures.txt"),
         );
         (dir, paths)
+    }
+
+    fn write_level_static_visual_assets(paths: &WorldAssetBundlePaths, floor_visual_scale: f32) {
+        write(
+            &paths.visuals,
+            format!(
+                "\
+crate cube crate_tex 255 255 255 1 1 1
+floor_tile cube floor_tex 255 255 255 {floor_visual_scale} 1 1
+"
+            ),
+        )
+        .unwrap();
+        write(
+            &paths.materials,
+            "\
+crate crate_tex 255 255 255 0.24 0 0 0 0 0
+floor_tile floor_tex 255 255 255 0.24 0 0 0 0 0
+",
+        )
+        .unwrap();
     }
 
     fn unique_suffix() -> u128 {

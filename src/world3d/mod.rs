@@ -23,8 +23,8 @@ pub use authoring::{collider_for_entity, default_world_render_config, scatter_wo
 pub use bundle::{WorldAssetBundle, WorldAssetBundlePaths};
 pub use environment::WorldEnvironment;
 pub use level::{
-    WorldLevel, WorldStaticGeometry, WorldStaticGeometryKind, WorldStaticMesh, WorldTerrain,
-    WorldTerrainHeight,
+    WorldLevel, WorldStaticGeometry, WorldStaticGeometryKind, WorldStaticMesh, WorldStaticVisual,
+    WorldTerrain, WorldTerrainHeight,
 };
 pub use overlay::{WorldDebugOverlayConfig, WorldDebugOverlayStats, draw_world_debug_overlay};
 pub use picking::{

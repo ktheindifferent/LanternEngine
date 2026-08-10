@@ -247,6 +247,20 @@ impl Game for Demo {
                 },
             );
         }
+        if let Some(level) = &self.bundle.level {
+            let static_visual_scene = level
+                .build_static_visual_scene(
+                    &self.bundle.visuals,
+                    &self.bundle.materials,
+                    &self.bundle.textures,
+                    VisualRenderConfig {
+                        light,
+                        ..default_world_render_config(&point_lights, Some(atmosphere.fog))
+                    },
+                )
+                .unwrap();
+            self.renderer.draw_scene(frame, &static_visual_scene, vp);
+        }
 
         let scene = self
             .world

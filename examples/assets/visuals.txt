@@ -1,3 +1,5 @@
 crate cube crate_tex 255 255 255 1 1 1
 switch cube switch_tex 255 255 255 0.45 0.45 0.45
 marker cube marker_tex 255 255 255 0.18 0.18 0.18
+floor_tile cube floor_tex 255 255 255 1 1 1
+wall_panel cube wall_tex 255 255 255 1 1 1

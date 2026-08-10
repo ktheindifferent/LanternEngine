@@ -73,12 +73,15 @@ light -0.4 -1.0 -0.2 255 255 255 0.9
 terrain_albedo 125 150 105
 ```
 
-Level files can define terrain and static renderable colliders:
+Level files can define terrain plus static geometry. Use `static_visual` for
+catalog-backed level meshes and `solid_box` for quick inline-color debug shapes:
 
 ```txt
 terrain -8 -8 16 16 0.5 0.08 wave 0.12 0.45 0.35
 terrain_color 80 110 72
-solid_box back_wall 0 1.2 -4.1 8 2.4 0.2 78 86 92 true
+static_visual floor floor_tile 0 -0.1 0.75 0 0 0 8 0.2 9.5 true
+static_visual back_wall wall_panel 0 1.2 -4.1 0 0 0 8 2.4 0.2 true
+solid_box debug_block 2 0.5 0 1 1 1 200 80 60 false
 ```
 
 

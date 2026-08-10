@@ -1,12 +1,16 @@
 use std::fs::read_to_string;
 
 use super::*;
-use crate::{Color, Mesh, TerrainPatchConfig, Vertex, build_terrain_patch};
+use crate::{
+    AssetRegistry, Color, Mesh, Scene3D, TerrainPatchConfig, Vertex, VisualAssetCatalog,
+    VisualMaterialCatalog, VisualRenderConfig, build_terrain_patch, build_visual_instance,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorldLevel {
     pub terrain: Option<WorldTerrain>,
     pub static_geometry: Vec<WorldStaticGeometry>,
+    pub static_visuals: Vec<WorldStaticVisual>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,6 +39,14 @@ pub struct WorldStaticGeometry {
     pub collider: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldStaticVisual {
+    pub id: String,
+    pub visual: String,
+    pub transform: Transform3D,
+    pub collider: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorldStaticGeometryKind {
     SolidBox,
@@ -53,6 +65,7 @@ impl Default for WorldLevel {
                 color: Color::rgb(80, 110, 72),
             }),
             static_geometry: Vec::new(),
+            static_visuals: Vec::new(),
         }
     }
 }
@@ -68,6 +81,7 @@ impl WorldLevel {
         let mut level = Self {
             terrain: None,
             static_geometry: Vec::new(),
+            static_visuals: Vec::new(),
         };
         for (line_number, line) in text.lines().enumerate() {
             let line = line.trim();
@@ -165,6 +179,44 @@ impl WorldLevel {
                         collider: parse_level_bool("solid_box", collider, line_number)?,
                     });
                 }
+                [
+                    "static_visual",
+                    id,
+                    visual,
+                    px,
+                    py,
+                    pz,
+                    rx,
+                    ry,
+                    rz,
+                    sx,
+                    sy,
+                    sz,
+                    collider,
+                ] => {
+                    level.static_visuals.push(WorldStaticVisual {
+                        id: (*id).to_string(),
+                        visual: (*visual).to_string(),
+                        transform: Transform3D {
+                            position: Vec3::new(
+                                parse_level_f32("static_visual", px, line_number)?,
+                                parse_level_f32("static_visual", py, line_number)?,
+                                parse_level_f32("static_visual", pz, line_number)?,
+                            ),
+                            rotation: Vec3::new(
+                                parse_level_f32("static_visual", rx, line_number)?,
+                                parse_level_f32("static_visual", ry, line_number)?,
+                                parse_level_f32("static_visual", rz, line_number)?,
+                            ),
+                            scale: Vec3::new(
+                                parse_level_f32("static_visual", sx, line_number)?,
+                                parse_level_f32("static_visual", sy, line_number)?,
+                                parse_level_f32("static_visual", sz, line_number)?,
+                            ),
+                        },
+                        collider: parse_level_bool("static_visual", collider, line_number)?,
+                    });
+                }
                 _ => {
                     let record = parts.first().copied().unwrap_or("empty");
                     return Err(format!(
@@ -199,7 +251,55 @@ impl WorldLevel {
                 ));
             }
         }
+        for visual in &self.static_visuals {
+            if visual.transform.scale.x <= 0.0
+                || visual.transform.scale.y <= 0.0
+                || visual.transform.scale.z <= 0.0
+            {
+                return Err(format!(
+                    "level static visual '{}' has non-positive scale",
+                    visual.id
+                ));
+            }
+        }
         Ok(())
+    }
+
+    pub fn validate_assets(
+        &self,
+        visuals: &VisualAssetCatalog,
+        materials: &VisualMaterialCatalog,
+        textures: &AssetRegistry,
+    ) -> WorldDiagnostics {
+        let mut diagnostics = WorldDiagnostics::default();
+        for visual in &self.static_visuals {
+            let Some(asset) = visuals.find(&visual.visual) else {
+                diagnostics.errors.push(format!(
+                    "level static visual '{}' references missing visual '{}'",
+                    visual.id, visual.visual
+                ));
+                continue;
+            };
+            let material = materials.find(&asset.id);
+            if material.is_none() {
+                diagnostics.errors.push(format!(
+                    "level static visual '{}' references visual '{}' without a material",
+                    visual.id, asset.id
+                ));
+            }
+            let texture_id = material
+                .and_then(|material| material.texture.as_deref())
+                .or(asset.texture.as_deref());
+            if let Some(texture_id) = texture_id {
+                if textures.texture(texture_id).is_none() {
+                    diagnostics.errors.push(format!(
+                        "level static visual '{}' references missing texture '{}'",
+                        visual.id, texture_id
+                    ));
+                }
+            }
+        }
+        diagnostics
     }
 
     pub fn build_terrain_mesh(&self) -> Option<Mesh> {
@@ -211,6 +311,20 @@ impl WorldLevel {
             .iter()
             .map(WorldStaticGeometry::build_mesh)
             .collect()
+    }
+
+    pub fn build_static_visual_scene<'a>(
+        &'a self,
+        visuals: &'a VisualAssetCatalog,
+        materials: &VisualMaterialCatalog,
+        textures: &'a AssetRegistry,
+        config: VisualRenderConfig<'a>,
+    ) -> Result<Scene3D<'a>, String> {
+        let mut scene = Scene3D::new();
+        for visual in &self.static_visuals {
+            scene.add(visual.build_instance(visuals, materials, textures, config)?);
+        }
+        Ok(scene)
     }
 
     pub fn colliders(&self) -> Vec<WorldCollider> {
@@ -225,6 +339,29 @@ impl WorldLevel {
         for collider in self.colliders() {
             world.add_collider(collider);
         }
+    }
+
+    pub fn add_colliders_to_world_with_visuals(
+        &self,
+        world: &mut World3D,
+        visuals: &VisualAssetCatalog,
+    ) -> Result<(), String> {
+        self.add_colliders_to_world(world);
+        for collider in self.static_visual_colliders(visuals)? {
+            world.add_collider(collider);
+        }
+        Ok(())
+    }
+
+    pub fn static_visual_colliders(
+        &self,
+        visuals: &VisualAssetCatalog,
+    ) -> Result<Vec<WorldCollider>, String> {
+        self.static_visuals
+            .iter()
+            .filter(|visual| visual.collider)
+            .map(|visual| visual.collider(visuals))
+            .collect()
     }
 }
 
@@ -274,6 +411,42 @@ impl WorldStaticGeometry {
                 self.transform.position + self.transform.scale * 0.5,
             ),
         }
+    }
+}
+
+impl WorldStaticVisual {
+    pub fn build_instance<'a>(
+        &'a self,
+        visuals: &'a VisualAssetCatalog,
+        materials: &VisualMaterialCatalog,
+        textures: &'a AssetRegistry,
+        config: VisualRenderConfig<'a>,
+    ) -> Result<MeshInstance<'a>, String> {
+        let asset = visuals.find(&self.visual).ok_or_else(|| {
+            format!(
+                "level static visual '{}' references missing visual '{}'",
+                self.id, self.visual
+            )
+        })?;
+        build_visual_instance(asset, self.transform, materials, textures, config)
+    }
+
+    pub fn collider(&self, visuals: &VisualAssetCatalog) -> Result<WorldCollider, String> {
+        let asset = visuals.find(&self.visual).ok_or_else(|| {
+            format!(
+                "level static visual '{}' references missing visual '{}'",
+                self.id, self.visual
+            )
+        })?;
+        Ok(collider_for_entity(
+            &WorldEntity {
+                id: self.id.clone(),
+                visual: self.visual.clone(),
+                transform: self.transform,
+                tags: Vec::new(),
+            },
+            asset,
+        ))
     }
 }
 
@@ -371,7 +544,10 @@ fn parse_level_bool(record: &str, value: &str, line_number: usize) -> Result<boo
 #[cfg(test)]
 mod tests {
     use super::{WorldLevel, WorldTerrainHeight};
-    use crate::{Color, Vec3};
+    use crate::{
+        AssetRegistry, Color, Vec3, VisualAssetCatalog, VisualManifest, VisualMaterialCatalog,
+        VisualRenderConfig,
+    };
 
     #[test]
     fn level_manifest_parses_terrain_and_static_geometry() {
@@ -380,6 +556,7 @@ mod tests {
 terrain -8 -8 16 16 0.5 0.08 wave 0.12 0.45 0.35
 terrain_color 80 110 72
 solid_box back_wall 0 1.2 -4.1 8 2.4 0.2 85 95 100 true
+static_visual floor floor_tile 0 0 0 0 0 0 4 0.2 4 true
 ",
         )
         .unwrap();
@@ -397,6 +574,7 @@ solid_box back_wall 0 1.2 -4.1 8 2.4 0.2 85 95 100 true
             }
         );
         assert_eq!(level.static_geometry.len(), 1);
+        assert_eq!(level.static_visuals.len(), 1);
     }
 
     #[test]
@@ -421,5 +599,71 @@ solid_box wall 0 1 -2 4 2 0.25 90 100 110 true
     fn level_manifest_validates_static_scale() {
         let err = WorldLevel::parse("solid_box wall 0 0 0 0 1 1 1 2 3 true\n").unwrap_err();
         assert!(err.contains("non-positive scale"));
+    }
+
+    #[test]
+    fn level_builds_static_visual_scene_and_colliders() {
+        let level =
+            WorldLevel::parse("static_visual floor floor_tile 0 0 0 0 0 0 4 0.2 4 true\n").unwrap();
+        let visuals = VisualAssetCatalog::from_manifest(
+            &VisualManifest::parse("floor_tile cube floor_tex 255 255 255 1 1 1\n").unwrap(),
+            "",
+        )
+        .unwrap();
+        let mut textures = AssetRegistry::default();
+        textures.insert_texture("floor_tex", crate::TextureAsset::solid(1, 1, Color::WHITE));
+        let materials =
+            VisualMaterialCatalog::parse("floor_tile floor_tex 255 255 255 0.24 0 0 0 0 0\n")
+                .unwrap();
+
+        let scene = level
+            .build_static_visual_scene(
+                &visuals,
+                &materials,
+                &textures,
+                VisualRenderConfig::default(),
+            )
+            .unwrap();
+        let collider = level
+            .static_visual_colliders(&visuals)
+            .unwrap()
+            .pop()
+            .unwrap();
+
+        assert_eq!(scene.instances().len(), 1);
+        assert_eq!(collider.id, "floor");
+        assert_eq!(collider.bounds.min, Vec3::new(-2.0, -0.1, -2.0));
+        assert_eq!(collider.bounds.max, Vec3::new(2.0, 0.1, 2.0));
+    }
+
+    #[test]
+    fn level_validates_static_visual_assets() {
+        let level =
+            WorldLevel::parse("static_visual floor floor_tile 0 0 0 0 0 0 4 0.2 4 true\n").unwrap();
+        let visuals = VisualAssetCatalog::from_manifest(
+            &VisualManifest::parse("floor_tile cube floor_tex 255 255 255 1 1 1\n").unwrap(),
+            "",
+        )
+        .unwrap();
+        let materials =
+            VisualMaterialCatalog::parse("floor_tile missing_tex 255 255 255 0.24 0 0 0 0 0\n")
+                .unwrap();
+        let textures = AssetRegistry::default();
+
+        let diagnostics = level.validate_assets(&visuals, &materials, &textures);
+
+        assert!(!diagnostics.is_ok());
+        assert!(diagnostics.errors[0].contains("missing texture"));
+    }
+
+    #[test]
+    fn level_static_visual_reports_missing_visual() {
+        let level =
+            WorldLevel::parse("static_visual floor missing 0 0 0 0 0 0 4 0.2 4 true\n").unwrap();
+        let err = level
+            .static_visual_colliders(&VisualAssetCatalog::default())
+            .unwrap_err();
+
+        assert!(err.contains("missing visual"));
     }
 }
