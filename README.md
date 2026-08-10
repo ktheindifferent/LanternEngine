@@ -19,11 +19,11 @@ The demo is a small playable 3D loop: first-person movement, world collision,
 center-screen picking, and an authored switch interaction driven by Lantern's
 world runtime APIs. Its sample assets live under `examples/assets/`:
 `world_demo.txt`, `world_entities.txt`, `prefabs.txt`, `environment.txt`,
-`visuals.txt`, `materials.txt`, `textures.txt`, and small PPM textures. `F`
-toggles the world debug overlay, `R` reloads the asset bundle, and `Tab` toggles
-the developer console. The demo also reloads the bundle automatically when the
-world, included world files, prefab/environment manifests, visual/material
-manifests, texture manifest, or texture files change.
+`level.txt`, `visuals.txt`, `materials.txt`, `textures.txt`, and small PPM
+textures. `F` toggles the world debug overlay, `R` reloads the asset bundle, and
+`Tab` toggles the developer console. The demo also reloads the bundle
+automatically when the world, included world files, prefab/environment/level
+manifests, visual/material manifests, texture manifest, or texture files change.
 
 Run the one-frame SDL3 smoke test with:
 
@@ -42,10 +42,10 @@ builder-based authoring, debug overlay drawing, and simple bob/spin and light
 flicker animation.
 
 Lantern's developer tooling includes a timestamp `FileWatcher`, validated world
-reload helpers, prefab catalogs, environment manifests, `WorldAssetBundle` for
-all-or-nothing scene asset reloads, a bounded `DeveloperConsole`, and an overlay
-renderer for frame time, camera state, picked targets, validation errors, and
-recent events.
+reload helpers, prefab catalogs, environment manifests, data-driven level
+terrain/static geometry, `WorldAssetBundle` for all-or-nothing scene asset
+reloads, a bounded `DeveloperConsole`, and an overlay renderer for frame time,
+camera state, picked targets, validation errors, and recent events.
 
 World files support flat interaction records:
 
@@ -71,6 +71,14 @@ sky_top 60 85 135
 fog 125 145 150 5 18
 light -0.4 -1.0 -0.2 255 255 255 0.9
 terrain_albedo 125 150 105
+```
+
+Level files can define terrain and static renderable colliders:
+
+```txt
+terrain -8 -8 16 16 0.5 0.08 wave 0.12 0.45 0.35
+terrain_color 80 110 72
+solid_box back_wall 0 1.2 -4.1 8 2.4 0.2 78 86 92 true
 ```
 
 

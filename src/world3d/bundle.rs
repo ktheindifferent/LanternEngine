@@ -12,6 +12,7 @@ pub struct WorldAssetBundlePaths {
     pub textures: PathBuf,
     pub prefabs: Option<PathBuf>,
     pub environment: Option<PathBuf>,
+    pub level: Option<PathBuf>,
 }
 
 impl WorldAssetBundlePaths {
@@ -28,6 +29,7 @@ impl WorldAssetBundlePaths {
             textures: textures.into(),
             prefabs: None,
             environment: None,
+            level: None,
         }
     }
 
@@ -38,6 +40,11 @@ impl WorldAssetBundlePaths {
 
     pub fn with_environment(mut self, environment: impl Into<PathBuf>) -> Self {
         self.environment = Some(environment.into());
+        self
+    }
+
+    pub fn with_level(mut self, level: impl Into<PathBuf>) -> Self {
+        self.level = Some(level.into());
         self
     }
 }
@@ -52,6 +59,7 @@ pub struct WorldAssetBundle {
     pub textures: AssetRegistry,
     pub prefabs: Option<WorldPrefabCatalog>,
     pub environment: WorldEnvironment,
+    pub level: Option<WorldLevel>,
     watchers: Vec<FileWatcher>,
 }
 
@@ -68,6 +76,7 @@ impl WorldAssetBundle {
             textures: loaded.textures,
             prefabs: loaded.prefabs,
             environment: loaded.environment,
+            level: loaded.level,
             watchers,
         })
     }
@@ -81,6 +90,7 @@ impl WorldAssetBundle {
         self.textures = loaded.textures;
         self.prefabs = loaded.prefabs;
         self.environment = loaded.environment;
+        self.level = loaded.level;
         self.watchers = bundle_watchers(&self.paths)?;
         Ok(())
     }
@@ -105,6 +115,7 @@ struct LoadedWorldBundle {
     textures: AssetRegistry,
     prefabs: Option<WorldPrefabCatalog>,
     environment: WorldEnvironment,
+    level: Option<WorldLevel>,
 }
 
 fn load_bundle_data(paths: &WorldAssetBundlePaths) -> Result<LoadedWorldBundle, String> {
@@ -129,11 +140,20 @@ fn load_bundle_data(paths: &WorldAssetBundlePaths) -> Result<LoadedWorldBundle, 
     if let Some(prefabs) = &prefabs {
         prefabs.validate(&visuals).require_ok()?;
     }
-    let world = if let Some(prefabs) = &prefabs {
-        World3D::load_with_prefabs_validated(path_str(&paths.world)?, prefabs, &visuals)?
+    let level = paths
+        .level
+        .as_deref()
+        .map(|path| WorldLevel::load(path_str(path)?))
+        .transpose()?;
+    let mut world = if let Some(prefabs) = &prefabs {
+        World3D::load_with_prefabs(path_str(&paths.world)?, prefabs, &visuals)?
     } else {
-        World3D::load_validated(path_str(&paths.world)?, &visuals)?
+        World3D::load(path_str(&paths.world)?)?
     };
+    if let Some(level) = &level {
+        level.add_colliders_to_world(&mut world);
+    }
+    world.validate(&visuals).require_ok()?;
     let environment = paths
         .environment
         .as_deref()
@@ -149,6 +169,7 @@ fn load_bundle_data(paths: &WorldAssetBundlePaths) -> Result<LoadedWorldBundle, 
         textures,
         prefabs,
         environment,
+        level,
     })
 }
 
@@ -164,6 +185,9 @@ fn bundle_watchers(paths: &WorldAssetBundlePaths) -> Result<Vec<FileWatcher>, St
     }
     if let Some(environment) = &paths.environment {
         watchers.push(FileWatcher::new(environment)?);
+    }
+    if let Some(level) = &paths.level {
+        watchers.push(FileWatcher::new(level)?);
     }
     for include in world_include_paths(&paths.world, 0)? {
         watchers.push(FileWatcher::new(include)?);
@@ -378,6 +402,72 @@ prefab_tags crate_box prop pickup
             bundle.environment.terrain_albedo,
             crate::Color::rgb(20, 30, 40)
         );
+        remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_loads_level_and_merges_static_colliders() {
+        let (dir, paths) = write_bundle_files("bundle_level", "crate_tex=textures/crate.ppm\n");
+        let level = dir.join("level.txt");
+        write(
+            &level,
+            "\
+terrain 0 0 2 2 1 0.1 flat 0
+solid_box wall 0 1 -2 4 2 0.25 90 100 110 true
+",
+        )
+        .unwrap();
+
+        let bundle = WorldAssetBundle::load(paths.with_level(&level)).unwrap();
+
+        assert!(
+            bundle
+                .level
+                .as_ref()
+                .unwrap()
+                .build_terrain_mesh()
+                .is_some()
+        );
+        assert!(bundle.world.collider("wall").is_some());
+        remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_reload_detects_level_changes() {
+        let (dir, paths) =
+            write_bundle_files("bundle_level_reload", "crate_tex=textures/crate.ppm\n");
+        let level = dir.join("level.txt");
+        write(&level, "terrain 0 0 2 2 1 0.1 flat 0\n").unwrap();
+        let mut bundle = WorldAssetBundle::load(paths.with_level(&level)).unwrap();
+
+        sleep(Duration::from_millis(20));
+        write(
+            &level,
+            "\
+terrain 0 0 2 2 1 0.1 flat 0
+solid_box wall 0 1 -2 4 2 0.25 90 100 110 true
+",
+        )
+        .unwrap();
+        assert!(bundle.reload_if_changed().unwrap());
+
+        assert!(bundle.world.collider("wall").is_some());
+        remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_reload_keeps_last_valid_level_on_failure() {
+        let (dir, paths) = write_bundle_files("bundle_bad_level", "crate_tex=textures/crate.ppm\n");
+        let level = dir.join("level.txt");
+        write(&level, "solid_box wall 0 1 -2 4 2 0.25 90 100 110 true\n").unwrap();
+        let mut bundle = WorldAssetBundle::load(paths.with_level(&level)).unwrap();
+
+        sleep(Duration::from_millis(20));
+        write(&level, "solid_box wall 0 1 -2 0 2 0.25 90 100 110 true\n").unwrap();
+        let err = bundle.reload_if_changed().unwrap_err();
+
+        assert!(err.contains("non-positive scale"));
+        assert!(bundle.world.collider("wall").is_some());
         remove_dir_all(dir).unwrap();
     }
 

@@ -12,6 +12,7 @@ const ENVIRONMENT_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/examples/assets/environment.txt"
 );
+const LEVEL_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/level.txt");
 
 #[derive(Clone, Copy, PartialEq)]
 enum DemoAction {
@@ -23,7 +24,8 @@ enum DemoAction {
 
 struct Demo {
     renderer: Renderer3D,
-    terrain: Mesh,
+    terrain: Option<Mesh>,
+    static_meshes: Vec<WorldStaticMesh>,
     bundle: WorldAssetBundle,
     world: WorldRuntime,
     camera: Camera3D,
@@ -48,14 +50,12 @@ impl Demo {
         console.push("asset bundle loaded");
         let mut world = WorldRuntime::new(bundle.world.clone());
         let _ = world.sync_entity_colliders(&bundle.visuals);
+        let (terrain, static_meshes) = build_level_render_assets(&bundle);
 
         Self {
             renderer: Renderer3D::new(width, height),
-            terrain: build_terrain_patch(
-                TerrainPatchConfig::square(-8, -8, 16, 0.5),
-                |x, z| ((x as f32 * 0.45).sin() + (z as f32 * 0.35).cos()) * 0.12,
-                |_, _| Color::rgb(80, 110, 72),
-            ),
+            terrain,
+            static_meshes,
             bundle,
             world,
             camera: Camera3D {
@@ -87,6 +87,7 @@ impl Demo {
             Ok(()) => {
                 self.world = WorldRuntime::new(self.bundle.world.clone());
                 let _ = self.world.sync_entity_colliders(&self.bundle.visuals);
+                (self.terrain, self.static_meshes) = build_level_render_assets(&self.bundle);
                 self.validation_errors.clear();
                 self.console
                     .push(format!("asset bundle reloaded: {reason}"));
@@ -129,6 +130,7 @@ impl Game for Demo {
                 Ok(true) => {
                     self.world = WorldRuntime::new(self.bundle.world.clone());
                     let _ = self.world.sync_entity_colliders(&self.bundle.visuals);
+                    (self.terrain, self.static_meshes) = build_level_render_assets(&self.bundle);
                     self.validation_errors.clear();
                     self.console.push("asset bundle reloaded: file changed");
                 }
@@ -215,19 +217,36 @@ impl Game for Demo {
             );
         }
 
-        self.renderer.draw_mesh_material(
-            frame,
-            &self.terrain,
-            Mat4::IDENTITY,
-            vp,
-            &Material {
-                albedo: self.bundle.environment.terrain_albedo,
-                light,
-                point_lights: &point_lights,
-                fog: Some(atmosphere.fog),
-                ..Material::default()
-            },
-        );
+        if let Some(terrain) = &self.terrain {
+            self.renderer.draw_mesh_material(
+                frame,
+                terrain,
+                Mat4::IDENTITY,
+                vp,
+                &Material {
+                    albedo: self.terrain_albedo(),
+                    light,
+                    point_lights: &point_lights,
+                    fog: Some(atmosphere.fog),
+                    ..Material::default()
+                },
+            );
+        }
+        for static_mesh in &self.static_meshes {
+            self.renderer.draw_mesh_material(
+                frame,
+                &static_mesh.mesh,
+                static_mesh.transform.matrix(),
+                vp,
+                &Material {
+                    albedo: static_mesh.color,
+                    light,
+                    point_lights: &point_lights,
+                    fog: Some(atmosphere.fog),
+                    ..Material::default()
+                },
+            );
+        }
 
         let scene = self
             .world
@@ -360,13 +379,29 @@ impl Demo {
         lines.extend(self.console.lines().rev().take(6).map(str::to_string));
         lines
     }
+
+    fn terrain_albedo(&self) -> Color {
+        self.bundle
+            .level
+            .as_ref()
+            .and_then(|level| level.terrain.map(|terrain| terrain.color))
+            .unwrap_or(self.bundle.environment.terrain_albedo)
+    }
 }
 
 fn load_bundle() -> Result<WorldAssetBundle, String> {
     WorldAssetBundle::load(
         WorldAssetBundlePaths::new(WORLD_PATH, VISUALS_PATH, MATERIALS_PATH, TEXTURES_PATH)
             .with_prefabs(PREFABS_PATH)
-            .with_environment(ENVIRONMENT_PATH),
+            .with_environment(ENVIRONMENT_PATH)
+            .with_level(LEVEL_PATH),
+    )
+}
+
+fn build_level_render_assets(bundle: &WorldAssetBundle) -> (Option<Mesh>, Vec<WorldStaticMesh>) {
+    bundle.level.as_ref().map_or_else(
+        || (None, Vec::new()),
+        |level| (level.build_terrain_mesh(), level.static_meshes()),
     )
 }
 

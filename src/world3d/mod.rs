@@ -9,6 +9,7 @@ mod animation;
 mod authoring;
 mod bundle;
 mod environment;
+mod level;
 mod manifest;
 mod overlay;
 mod picking;
@@ -21,6 +22,10 @@ pub use animation::{bob_transform, flicker_light, spin_transform};
 pub use authoring::{collider_for_entity, default_world_render_config, scatter_world_entities};
 pub use bundle::{WorldAssetBundle, WorldAssetBundlePaths};
 pub use environment::WorldEnvironment;
+pub use level::{
+    WorldLevel, WorldStaticGeometry, WorldStaticGeometryKind, WorldStaticMesh, WorldTerrain,
+    WorldTerrainHeight,
+};
 pub use overlay::{WorldDebugOverlayConfig, WorldDebugOverlayStats, draw_world_debug_overlay};
 pub use picking::{
     build_world_selection_marker, camera_center_ray, raycast_world, raycast_world_colliders,

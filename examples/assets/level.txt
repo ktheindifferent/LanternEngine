@@ -1,0 +1,5 @@
+# Lantern SDL3 demo terrain and static level geometry.
+terrain -8 -8 16 16 0.5 0.08 wave 0.12 0.45 0.35
+terrain_color 80 110 72
+solid_box floor 0 -0.1 0.75 8 0.2 9.5 75 92 70 true
+solid_box back_wall 0 1.2 -4.1 8 2.4 0.2 78 86 92 true

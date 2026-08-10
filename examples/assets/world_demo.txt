@@ -3,6 +3,4 @@ include world_entities.txt
 spawn player 0 1.65 5 0
 spawn crate_home 0 0.65 0 0
 light warm 0 1.8 1.4 255 190 120 1.4 5
-collider floor -4 -0.2 -4 4 0 5.5
-collider back_wall -4 0 -4.2 4 2.4 -4
 trigger entry -0.6 0 3.5 0.6 2.2 5.2 once play_sound wake
