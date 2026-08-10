@@ -1,11 +1,12 @@
 use super::{
     BobAnimation, FlickerAnimation, ScatterArea, ScatterConfig, SpinAnimation, World3D,
     WorldBuilder, WorldCollider, WorldCommand, WorldControllerConfig, WorldEntity, WorldEventKind,
-    WorldFlow, WorldInteractable, WorldPrefabCatalog, WorldRayHitKind, WorldRuntime, WorldState,
-    WorldStateValue, WorldTransitionKind, WorldTrigger, bob_transform,
-    build_world_selection_marker, camera_center_ray, collider_for_entity, draw_world_debug_overlay,
-    flicker_light, raycast_world, raycast_world_colliders, scatter_world_entities,
-    selection_marker_transform, spin_transform, update_first_person_in_world,
+    WorldFlow, WorldInteractable, WorldPrefabCatalog, WorldRayHitKind, WorldRuntime,
+    WorldRuntimeSnapshot, WorldState, WorldStateValue, WorldTransitionKind, WorldTrigger,
+    bob_transform, build_world_selection_marker, camera_center_ray, collider_for_entity,
+    draw_world_debug_overlay, flicker_light, raycast_world, raycast_world_colliders,
+    scatter_world_entities, selection_marker_transform, spin_transform,
+    update_first_person_in_world,
 };
 use crate::{
     Aabb, AssetRegistry, Camera3D, Color, FileWatcher, FirstPersonController, Frame, Input, Key,
@@ -309,6 +310,107 @@ fn runtime_state_conditions_gate_commands() {
         events[1].command,
         WorldCommand::SetEntityEnabled { .. }
     ));
+}
+
+#[test]
+fn runtime_snapshot_round_trips_world_state() {
+    let world = WorldBuilder::new()
+        .entity("crate", "crate", Transform3D::default())
+        .spawn("player", Vec3::new(0.0, 1.0, 2.0), 0.25)
+        .light(
+            "warm",
+            PointLight {
+                position: Vec3::ZERO,
+                color: Color::WHITE,
+                intensity: 1.0,
+                radius: 4.0,
+            },
+        )
+        .trigger(WorldTrigger {
+            once: true,
+            ..WorldTrigger::new(
+                "entry",
+                Aabb::new(Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 2.0, 1.0)),
+                [WorldCommand::SetFlag {
+                    key: "entered".to_string(),
+                    value: true,
+                }],
+            )
+        })
+        .build();
+    let mut runtime = WorldRuntime::new(world.clone());
+
+    runtime
+        .apply_command(&WorldCommand::SetEntityVisible {
+            id: "crate".to_string(),
+            visible: false,
+        })
+        .unwrap();
+    runtime
+        .apply_command(&WorldCommand::SetEntityEnabled {
+            id: "crate".to_string(),
+            enabled: false,
+        })
+        .unwrap();
+    runtime
+        .update_entity_transform(
+            "crate",
+            Transform3D {
+                position: Vec3::new(1.0, 2.0, 3.0),
+                rotation: Vec3::new(0.1, 0.2, 0.3),
+                scale: Vec3::new(1.5, 1.0, 0.75),
+            },
+        )
+        .unwrap();
+    runtime
+        .apply_command(&WorldCommand::SetSpawn {
+            id: "player".to_string(),
+            position: Vec3::new(4.0, 5.0, 6.0),
+            yaw: 0.75,
+        })
+        .unwrap();
+    runtime
+        .apply_command(&WorldCommand::SetLightIntensity {
+            id: "warm".to_string(),
+            intensity: 2.5,
+        })
+        .unwrap();
+    runtime.state_mut().set_flag("switch_used", true);
+    runtime.state_mut().set_counter("switches", 2);
+    runtime.state_mut().set_float("volume", 0.75);
+    runtime.state_mut().set_text("level", "entry");
+    assert_eq!(runtime.triggers_at(Vec3::ZERO).unwrap().len(), 1);
+
+    let text = runtime.snapshot().to_text();
+    let snapshot = WorldRuntimeSnapshot::from_text(&text).unwrap();
+    let mut restored = WorldRuntime::from_snapshot(world, snapshot).unwrap();
+
+    assert!(restored.state().flag("switch_used"));
+    assert_eq!(restored.state().counter("switches"), 2);
+    assert_eq!(restored.state().float("volume"), Some(0.75));
+    assert_eq!(restored.state().text("level"), Some("entry"));
+    assert!(!restored.entity_visible("crate"));
+    assert!(!restored.entity_enabled("crate"));
+    assert!(restored.triggers_at(Vec3::ZERO).unwrap().is_empty());
+    assert_eq!(
+        restored.entity("crate").unwrap().transform.position,
+        Vec3::new(1.0, 2.0, 3.0)
+    );
+    assert_eq!(
+        restored.world().spawn("player").unwrap().position,
+        Vec3::new(4.0, 5.0, 6.0)
+    );
+    assert_eq!(restored.world().spawn("player").unwrap().yaw, 0.75);
+    assert_eq!(restored.world().light("warm").unwrap().light.intensity, 2.5);
+}
+
+#[test]
+fn runtime_snapshot_restore_reports_missing_world_records() {
+    let world = WorldBuilder::new().build();
+    let snapshot = WorldRuntimeSnapshot::from_text("hidden crate\n").unwrap();
+    let err = WorldRuntime::from_snapshot(world, snapshot).unwrap_err();
+
+    assert!(err.contains("missing hidden entity"));
 }
 
 #[test]

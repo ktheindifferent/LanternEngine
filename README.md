@@ -20,8 +20,9 @@ center-screen picking, and an authored switch interaction driven by Lantern's
 world runtime APIs. Its sample assets live under `examples/assets/`:
 `world_demo.txt`, `world_entities.txt`, `prefabs.txt`, `environment.txt`,
 `level.txt`, `visuals.txt`, `materials.txt`, `textures.txt`, and small PPM
-textures. `F` toggles the world debug overlay, `R` reloads the asset bundle, and
-`Tab` toggles the developer console. The demo also reloads the bundle
+textures. `F` toggles the world debug overlay, `R` reloads the asset bundle,
+`K` saves a world runtime snapshot to `/tmp/lantern_world_snapshot.txt`, `L`
+loads it, and `Tab` toggles the developer console. The demo also reloads the bundle
 automatically when the world, included world files, prefab/environment/level
 manifests, visual/material manifests, texture manifest, or texture files change.
 
@@ -42,6 +43,19 @@ authored camera/controller/transition profiles, reusable world flow state,
 timed world sequences, state variables, conditional commands, builder-based
 authoring, debug overlay drawing, and simple bob/spin and light flicker
 animation.
+
+Runtime snapshots can persist alpha-stage game progress in a small text format:
+
+```txt
+flag switch_used true
+counter switches 1
+hidden crate
+disabled door
+fired_trigger entry
+entity_transform crate 1 2 3 0 0 0 1 1 1
+spawn player 0 1.65 5 0
+light warm 2.0
+```
 
 Lantern's developer tooling includes a timestamp `FileWatcher`, validated world
 reload helpers, prefab catalogs, environment manifests, data-driven level

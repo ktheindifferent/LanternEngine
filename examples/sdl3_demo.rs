@@ -1,4 +1,5 @@
 use lantern_engine::prelude::*;
+use std::fs::{read_to_string, write};
 
 const WORLD_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -13,6 +14,7 @@ const ENVIRONMENT_PATH: &str = concat!(
     "/examples/assets/environment.txt"
 );
 const LEVEL_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/level.txt");
+const SNAPSHOT_PATH: &str = "/tmp/lantern_world_snapshot.txt";
 const CAMERA_PROFILE: &str = "player_cam";
 const CONTROLLER_PROFILE: &str = "player";
 
@@ -22,6 +24,8 @@ enum DemoAction {
     DebugOverlay,
     ReloadWorld,
     Console,
+    SaveSnapshot,
+    LoadSnapshot,
 }
 
 struct Demo {
@@ -75,6 +79,8 @@ impl Demo {
                 ButtonBinding::key(DemoAction::DebugOverlay, Key::F),
                 ButtonBinding::key(DemoAction::ReloadWorld, Key::R),
                 ButtonBinding::key(DemoAction::Console, Key::Tab),
+                ButtonBinding::key(DemoAction::SaveSnapshot, Key::K),
+                ButtonBinding::key(DemoAction::LoadSnapshot, Key::L),
             ]),
             picked: None,
             debug_overlay: false,
@@ -145,6 +151,10 @@ impl Game for Demo {
         }
         if self.actions.pressed(input, DemoAction::ReloadWorld) {
             self.reload_world("manual");
+        } else if self.actions.pressed(input, DemoAction::SaveSnapshot) {
+            self.save_snapshot();
+        } else if self.actions.pressed(input, DemoAction::LoadSnapshot) {
+            self.load_snapshot();
         } else {
             match self.bundle.reload_if_changed() {
                 Ok(true) => {
@@ -508,6 +518,31 @@ impl Demo {
             }
         }
         self.record_events(applied);
+    }
+
+    fn save_snapshot(&mut self) {
+        let snapshot = self.world.snapshot();
+        match write(SNAPSHOT_PATH, snapshot.to_text()) {
+            Ok(()) => self
+                .console
+                .push(format!("snapshot saved: {SNAPSHOT_PATH}")),
+            Err(err) => self.console.push(format!("snapshot save failed: {err}")),
+        }
+    }
+
+    fn load_snapshot(&mut self) {
+        match read_to_string(SNAPSHOT_PATH)
+            .map_err(|err| err.to_string())
+            .and_then(|text| WorldRuntimeSnapshot::from_text(&text))
+            .and_then(|snapshot| self.world.restore_snapshot(snapshot))
+        {
+            Ok(()) => {
+                let _ = self.world.sync_entity_colliders(&self.bundle.visuals);
+                self.console
+                    .push(format!("snapshot loaded: {SNAPSHOT_PATH}"));
+            }
+            Err(err) => self.console.push(format!("snapshot load failed: {err}")),
+        }
     }
 }
 

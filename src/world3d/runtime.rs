@@ -32,6 +32,117 @@ impl WorldRuntime {
         &mut self.state
     }
 
+    pub fn snapshot(&self) -> WorldRuntimeSnapshot {
+        let mut hidden_entities: Vec<_> = self.hidden_entities.iter().cloned().collect();
+        hidden_entities.sort();
+        let mut disabled_entities: Vec<_> = self.disabled_entities.iter().cloned().collect();
+        disabled_entities.sort();
+        let mut fired_triggers: Vec<_> = self.fired_triggers.iter().cloned().collect();
+        fired_triggers.sort();
+        WorldRuntimeSnapshot {
+            state: self.state.clone(),
+            hidden_entities,
+            disabled_entities,
+            fired_triggers,
+            entities: self
+                .world
+                .entities()
+                .iter()
+                .map(|entity| WorldSnapshotEntity {
+                    id: entity.id.clone(),
+                    transform: entity.transform,
+                })
+                .collect(),
+            spawns: self
+                .world
+                .spawns()
+                .iter()
+                .map(|spawn| WorldSnapshotSpawn {
+                    id: spawn.id.clone(),
+                    position: spawn.position,
+                    yaw: spawn.yaw,
+                })
+                .collect(),
+            lights: self
+                .world
+                .lights()
+                .iter()
+                .map(|light| WorldSnapshotLight {
+                    id: light.id.clone(),
+                    intensity: light.light.intensity,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn restore_snapshot(&mut self, snapshot: WorldRuntimeSnapshot) -> Result<(), String> {
+        for id in &snapshot.hidden_entities {
+            if self.world.entity(id).is_none() {
+                return Err(format!("snapshot references missing hidden entity '{id}'"));
+            }
+        }
+        for id in &snapshot.disabled_entities {
+            if self.world.entity(id).is_none() {
+                return Err(format!(
+                    "snapshot references missing disabled entity '{id}'"
+                ));
+            }
+        }
+        for id in &snapshot.fired_triggers {
+            if self.world.trigger(id).is_none() {
+                return Err(format!("snapshot references missing fired trigger '{id}'"));
+            }
+        }
+        for entity in &snapshot.entities {
+            if self.world.entity(&entity.id).is_none() {
+                return Err(format!(
+                    "snapshot references missing entity transform '{}'",
+                    entity.id
+                ));
+            }
+        }
+        for spawn in &snapshot.spawns {
+            if self.world.spawn(&spawn.id).is_none() {
+                return Err(format!("snapshot references missing spawn '{}'", spawn.id));
+            }
+        }
+        for light in &snapshot.lights {
+            if self.world.light(&light.id).is_none() {
+                return Err(format!("snapshot references missing light '{}'", light.id));
+            }
+        }
+
+        self.state = snapshot.state;
+        self.hidden_entities = snapshot.hidden_entities.into_iter().collect();
+        self.disabled_entities = snapshot.disabled_entities.into_iter().collect();
+        self.fired_triggers = snapshot.fired_triggers.into_iter().collect();
+        for entity in snapshot.entities {
+            self.update_entity_transform(&entity.id, entity.transform)?;
+        }
+        for spawn in snapshot.spawns {
+            let target = self
+                .world
+                .spawn_mut(&spawn.id)
+                .ok_or_else(|| format!("snapshot references missing spawn '{}'", spawn.id))?;
+            target.position = spawn.position;
+            target.yaw = spawn.yaw;
+        }
+        for light in snapshot.lights {
+            let target = self
+                .world
+                .light_mut(&light.id)
+                .ok_or_else(|| format!("snapshot references missing light '{}'", light.id))?;
+            target.light.intensity = light.intensity.max(0.0);
+        }
+        Ok(())
+    }
+
+    pub fn from_snapshot(world: World3D, snapshot: WorldRuntimeSnapshot) -> Result<Self, String> {
+        let mut runtime = Self::new(world);
+        runtime.restore_snapshot(snapshot)?;
+        Ok(runtime)
+    }
+
     pub fn entity(&self, id: &str) -> Option<&WorldEntity> {
         self.world.entity(id)
     }
