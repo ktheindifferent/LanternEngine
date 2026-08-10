@@ -7,6 +7,19 @@ It includes SDL-backed window/audio/input plumbing, a software framebuffer,
 depth clipping, fog, directional lights, point lights, collision helpers,
 and first-person controller utilities.
 
+Lantern builds headless by default so engine tests can run without native
+windowing libraries. Native desktop games should enable the SDL3 backend:
+
+```toml
+lantern_engine = { path = "../LanternEngine", features = ["sdl3"] }
+```
+
+Run the desktop demo with:
+
+```sh
+cargo run --features sdl3 --example sdl3_demo
+```
+
 
 TODO:
 - Rebrand to OpenLanternEngine

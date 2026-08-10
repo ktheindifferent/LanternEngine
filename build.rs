@@ -2,6 +2,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_SDL3");
 
     if std::env::var("TARGET")
         .ok()
@@ -11,21 +12,11 @@ fn main() {
         return;
     }
 
-    if let Ok(output) = Command::new("sdl3-config").arg("--libs").output() {
-        if output.status.success() {
-            let libs = String::from_utf8_lossy(&output.stdout);
-            for part in libs.split_whitespace() {
-                if let Some(path) = part.strip_prefix("-L") {
-                    println!("cargo:rustc-link-search=native={path}");
-                } else if let Some(lib) = part.strip_prefix("-l") {
-                    println!("cargo:rustc-link-lib={lib}");
-                }
-            }
-            return;
-        }
+    if std::env::var_os("CARGO_FEATURE_SDL3").is_none() {
+        return;
     }
 
-    if let Ok(output) = Command::new("sdl2-config").arg("--libs").output() {
+    if let Ok(output) = Command::new("sdl3-config").arg("--libs").output() {
         if output.status.success() {
             let libs = String::from_utf8_lossy(&output.stdout);
             for part in libs.split_whitespace() {

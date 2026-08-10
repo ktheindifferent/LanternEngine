@@ -1,6 +1,8 @@
 #[cfg(target_os = "emscripten")]
 use std::ffi::c_void;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "emscripten")]
+use std::time::Instant;
 
 use crate::{Audio, EngineConfig, Frame, Input, Log, sdl};
 
@@ -300,17 +302,14 @@ impl Engine {
 
         #[cfg(not(target_os = "emscripten"))]
         {
-        if let Some(target_frame) = self.target_frame {
-            let elapsed_ticks = self.sdl.now_ticks().saturating_sub(frame_start);
-            let perf_freq = self.sdl.performance_frequency().max(1.0);
-            let _target_ticks = (target_frame.as_secs_f64() * perf_freq)
-                .round()
-                .max(0.0) as u64;
-            let elapsed = Duration::from_secs_f64(elapsed_ticks as f64 / perf_freq);
-            if elapsed < target_frame {
-                std::thread::sleep(target_frame - elapsed);
+            if let Some(target_frame) = self.target_frame {
+                let elapsed_ticks = self.sdl.now_ticks().saturating_sub(frame_start);
+                let perf_freq = self.sdl.performance_frequency().max(1.0);
+                let elapsed = Duration::from_secs_f64(elapsed_ticks as f64 / perf_freq);
+                if elapsed < target_frame {
+                    std::thread::sleep(target_frame - elapsed);
+                }
             }
-        }
         }
 
         Ok(())

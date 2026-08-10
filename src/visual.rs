@@ -2,7 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs::read_to_string;
 use std::path::{Path, PathBuf};
 
-use crate::{Aabb, Color, Fog, Frame, Mesh, Vec2, Vec3, Vertex};
+use crate::{
+    Aabb, AssetRegistry, Color, DirectionalLight, Fog, Frame, Material, Mesh, MeshBatch,
+    MeshInstance, PointLight, TextureFilter, Transform3D, Vec2, Vec3, Vertex,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct SceneAtmosphere {
@@ -273,6 +276,94 @@ impl VisualMaterialCatalog {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct VisualRenderConfig<'a> {
+    pub texture_filter: TextureFilter,
+    pub light: DirectionalLight,
+    pub point_light: Option<PointLight>,
+    pub point_lights: &'a [PointLight],
+    pub fog: Option<Fog>,
+}
+
+impl Default for VisualRenderConfig<'_> {
+    fn default() -> Self {
+        Self {
+            texture_filter: TextureFilter::Nearest,
+            light: DirectionalLight::default(),
+            point_light: None,
+            point_lights: &[],
+            fog: None,
+        }
+    }
+}
+
+pub fn build_visual_material<'a>(
+    asset: &VisualAsset,
+    materials: &VisualMaterialCatalog,
+    textures: &'a AssetRegistry,
+    config: VisualRenderConfig<'a>,
+) -> Result<Material<'a>, String> {
+    let material = materials.find(&asset.id);
+    let texture_id = material
+        .and_then(|material| material.texture.as_deref())
+        .or(asset.texture.as_deref());
+    let texture = texture_id
+        .map(|id| {
+            textures
+                .texture(id)
+                .ok_or_else(|| format!("visual '{}' references missing texture '{}'", asset.id, id))
+        })
+        .transpose()?;
+
+    Ok(Material {
+        albedo: material.map_or(asset.albedo, |material| material.albedo),
+        texture,
+        texture_filter: config.texture_filter,
+        ambient: material.map_or(Material::default().ambient, |material| material.ambient),
+        emissive: material.map_or(Material::default().emissive, |material| material.emissive),
+        emissive_intensity: material.map_or(Material::default().emissive_intensity, |material| {
+            material.emissive_intensity
+        }),
+        alpha_cutoff: material.map_or(Material::default().alpha_cutoff, |material| {
+            material.alpha_cutoff
+        }),
+        light: config.light,
+        point_light: config.point_light,
+        point_lights: config.point_lights,
+        fog: config.fog,
+    })
+}
+
+pub fn build_visual_instance<'a>(
+    asset: &'a VisualAsset,
+    transform: Transform3D,
+    materials: &VisualMaterialCatalog,
+    textures: &'a AssetRegistry,
+    config: VisualRenderConfig<'a>,
+) -> Result<MeshInstance<'a>, String> {
+    let material = build_visual_material(asset, materials, textures, config)?;
+    Ok(MeshInstance::new(
+        &asset.mesh,
+        scaled_visual_transform(asset, transform),
+        material,
+    ))
+}
+
+pub fn build_visual_batch<'a>(
+    asset: &'a VisualAsset,
+    transforms: impl IntoIterator<Item = Transform3D>,
+    materials: &VisualMaterialCatalog,
+    textures: &'a AssetRegistry,
+    config: VisualRenderConfig<'a>,
+) -> Result<MeshBatch<'a>, String> {
+    let material = build_visual_material(asset, materials, textures, config)?;
+    let mut batch = MeshBatch::new(&asset.mesh, material);
+    for transform in transforms {
+        batch.push(scaled_visual_transform(asset, transform).matrix());
+    }
+    Ok(batch)
+}
+
 pub fn validate_visual_catalogs(
     visuals: &VisualManifest,
     materials: &VisualMaterialCatalog,
@@ -401,7 +492,18 @@ pub fn build_terrain_patch(
             indices.extend_from_slice(&[a, c, b, b, c, d]);
         }
     }
-    Mesh::new(vertices, indices)
+    let mut mesh = Mesh::new(vertices, indices);
+    mesh.recalculate_normals();
+    mesh
+}
+
+fn scaled_visual_transform(asset: &VisualAsset, mut transform: Transform3D) -> Transform3D {
+    transform.scale = Vec3::new(
+        transform.scale.x * asset.scale.x,
+        transform.scale.y * asset.scale.y,
+        transform.scale.z * asset.scale.z,
+    );
+    transform
 }
 
 fn load_visual_mesh(mesh: &str, color: Color, base_dir: impl AsRef<Path>) -> Result<Mesh, String> {
@@ -450,9 +552,10 @@ fn parse_f32(value: &str, line_number: usize) -> Result<f32, String> {
 mod tests {
     use super::{
         TerrainPatchConfig, VisualAssetCatalog, VisualManifest, VisualMaterialCatalog,
-        build_terrain_patch, validate_visual_catalogs,
+        VisualRenderConfig, build_terrain_patch, build_visual_batch, build_visual_instance,
+        build_visual_material, validate_visual_catalogs,
     };
-    use crate::Color;
+    use crate::{AssetRegistry, Color, TextureAsset, TextureFilter, Transform3D, Vec3};
 
     #[test]
     fn visual_manifest_parses_entries() {
@@ -536,6 +639,105 @@ mod tests {
         assert_eq!(mesh.vertices().len(), 9);
         assert_eq!(mesh.indices().len(), 24);
         assert!(mesh.bounds().max.y > mesh.bounds().min.y);
+    }
+
+    #[test]
+    fn terrain_patch_recalculates_slope_normals() {
+        let mesh = build_terrain_patch(
+            TerrainPatchConfig::square(0, 0, 2, 1.0),
+            |x, z| (x + z) as f32 * 0.2,
+            |_, _| Color::rgb(50, 80, 50),
+        );
+
+        assert!(
+            mesh.vertices()
+                .iter()
+                .any(|vertex| vertex.normal.dot(Vec3::Y) < 0.999)
+        );
+    }
+
+    #[test]
+    fn visual_material_builder_resolves_catalog_texture_and_lighting() {
+        let manifest = VisualManifest::parse("lamp cube fallback_tex 80 82 76 1 1.5 1\n").unwrap();
+        let catalog = VisualAssetCatalog::from_manifest(&manifest, "").unwrap();
+        let asset = catalog.find("lamp").unwrap();
+        let materials =
+            VisualMaterialCatalog::parse("lamp glow_tex 220 160 80 0.5 255 180 90 0.8 0.1\n")
+                .unwrap();
+        let mut textures = AssetRegistry::default();
+        textures.insert_texture("glow_tex", TextureAsset::solid(2, 2, Color::WHITE));
+
+        let material = build_visual_material(
+            asset,
+            &materials,
+            &textures,
+            VisualRenderConfig {
+                texture_filter: TextureFilter::Linear,
+                ..VisualRenderConfig::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(material.albedo, Color::rgb(220, 160, 80));
+        assert_eq!(material.texture.unwrap().width, 2);
+        assert_eq!(material.texture_filter, TextureFilter::Linear);
+        assert_eq!(material.emissive, Color::rgb(255, 180, 90));
+        assert_eq!(material.emissive_intensity, 0.8);
+        assert_eq!(material.alpha_cutoff, 0.1);
+    }
+
+    #[test]
+    fn visual_material_builder_reports_missing_textures() {
+        let manifest =
+            VisualManifest::parse("grass crossed_quad grass_tex 44 83 39 1 1 1\n").unwrap();
+        let catalog = VisualAssetCatalog::from_manifest(&manifest, "").unwrap();
+        let asset = catalog.find("grass").unwrap();
+        let materials = VisualMaterialCatalog::parse("").unwrap();
+
+        let err = match build_visual_material(
+            asset,
+            &materials,
+            &AssetRegistry::default(),
+            VisualRenderConfig::default(),
+        ) {
+            Ok(_) => panic!("missing texture should fail"),
+            Err(err) => err,
+        };
+
+        assert!(err.contains("missing texture"));
+    }
+
+    #[test]
+    fn visual_instance_and_batch_apply_asset_scale() {
+        let manifest = VisualManifest::parse("post cube - 80 60 40 0.25 2 0.25\n").unwrap();
+        let catalog = VisualAssetCatalog::from_manifest(&manifest, "").unwrap();
+        let asset = catalog.find("post").unwrap();
+        let materials = VisualMaterialCatalog::parse("").unwrap();
+        let textures = AssetRegistry::default();
+        let transform = Transform3D {
+            scale: Vec3::new(2.0, 3.0, 4.0),
+            ..Transform3D::default()
+        };
+
+        let instance = build_visual_instance(
+            asset,
+            transform,
+            &materials,
+            &textures,
+            VisualRenderConfig::default(),
+        )
+        .unwrap();
+        let batch = build_visual_batch(
+            asset,
+            [transform],
+            &materials,
+            &textures,
+            VisualRenderConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(instance.transform.scale, Vec3::new(0.5, 6.0, 1.0));
+        assert_eq!(batch.transforms().len(), 1);
     }
 
     #[test]

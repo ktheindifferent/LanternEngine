@@ -42,7 +42,7 @@ pub use log::Log;
 pub use manifest::{AssetEntry, AssetManifest};
 pub use math::{Color, Mat4, Vec2, Vec3};
 pub use mesh::{Mesh, Vertex};
-pub use registry::AssetRegistry;
+pub use registry::{AssetLoadDiagnostics, AssetRegistry};
 pub use render3d::{
     DepthBuffer, DirectionalLight, Fog, Material, MeshBatch, PointLight, RenderOptions,
     RenderStats, Renderer3D, TextureFilter,
@@ -51,10 +51,13 @@ pub use replay::{InputFrame, InputReplay};
 pub use scene::{Scene, SceneSignal, SceneStack};
 pub use scene3d::{MeshInstance, Scene3D, Transform3D};
 pub use settings::Settings;
-pub use text::{draw_text, draw_text_scaled, draw_text_styled, draw_text_wrapped, measure_text,
-    measure_text_styled, measure_text_wrapped, TextAlign, TextMetrics, TextStyle};
+pub use text::{
+    TextAlign, TextMetrics, TextStyle, draw_text, draw_text_scaled, draw_text_styled,
+    draw_text_wrapped, measure_text, measure_text_styled, measure_text_wrapped,
+};
 pub use visual::{
     SceneAtmosphere, TerrainPatchConfig, VisualAsset, VisualAssetCatalog, VisualCatalogDiagnostics,
     VisualManifest, VisualMaterialCatalog, VisualMaterialDef, VisualMaterialEntry,
-    build_terrain_patch, validate_visual_catalogs,
+    VisualRenderConfig, build_terrain_patch, build_visual_batch, build_visual_instance,
+    build_visual_material, validate_visual_catalogs,
 };

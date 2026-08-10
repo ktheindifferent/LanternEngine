@@ -45,22 +45,8 @@ pub fn draw_text(frame: &mut Frame, x: i32, y: i32, text: &str, color: Color) {
     let _ = draw_text_styled(frame, x, y, text, color, TextStyle::default());
 }
 
-pub fn draw_text_scaled(
-    frame: &mut Frame,
-    x: i32,
-    y: i32,
-    scale: i32,
-    text: &str,
-    color: Color,
-) {
-    let _ = draw_text_styled(
-        frame,
-        x,
-        y,
-        text,
-        color,
-        TextStyle::with_scale(scale),
-    );
+pub fn draw_text_scaled(frame: &mut Frame, x: i32, y: i32, scale: i32, text: &str, color: Color) {
+    let _ = draw_text_styled(frame, x, y, text, color, TextStyle::with_scale(scale));
 }
 
 pub fn measure_text(text: &str, scale: i32) -> (i32, i32) {
@@ -84,10 +70,7 @@ pub fn measure_text_styled(text: &str, style: TextStyle) -> (i32, i32) {
         lines += 1;
     }
 
-    (
-        max_width,
-        (lines.max(1)) * line_height,
-    )
+    (max_width, (lines.max(1)) * line_height)
 }
 
 pub fn measure_text_wrapped(text: &str, max_width: i32, style: TextStyle) -> TextMetrics {
@@ -196,14 +179,7 @@ pub fn draw_text_styled(
                 style.scale,
             );
         }
-        draw_glyph(
-            frame,
-            cursor_x,
-            cursor_y,
-            ch,
-            color,
-            style.scale,
-        );
+        draw_glyph(frame, cursor_x, cursor_y, ch, color, style.scale);
         cursor_x += char_advance;
         max_x = max_x.max(cursor_x);
     }
@@ -343,11 +319,7 @@ fn draw_glyph(frame: &mut Frame, x: i32, y: i32, ch: char, color: Color, scale: 
             if row & (1 << (4 - xx)) != 0 {
                 for oy in 0..scale {
                     for ox in 0..scale {
-                        frame.set(
-                            x + xx * scale + ox,
-                            y + yy as i32 * scale + oy,
-                            color,
-                        );
+                        frame.set(x + xx * scale + ox, y + yy as i32 * scale + oy, color);
                     }
                 }
             }
