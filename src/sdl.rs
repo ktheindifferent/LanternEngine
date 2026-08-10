@@ -1,4 +1,3 @@
-#[cfg(feature = "sdl3")]
 mod native {
     use std::ffi::{CString, c_char, c_float, c_int, c_void};
     use std::ptr::null;
@@ -386,79 +385,4 @@ mod native {
     }
 }
 
-#[cfg(not(feature = "sdl3"))]
-mod headless {
-    use std::time::Instant;
-
-    use crate::{Frame, Input};
-
-    pub struct SdlApp {
-        start: Instant,
-        sample_rate: i32,
-        fullscreen: bool,
-        mouse_captured: bool,
-    }
-
-    impl SdlApp {
-        pub fn new(
-            _title: &str,
-            _width: i32,
-            _height: i32,
-            _scale: i32,
-            fullscreen: bool,
-            capture_mouse: bool,
-        ) -> Result<Self, String> {
-            Ok(Self {
-                start: Instant::now(),
-                sample_rate: 44_100,
-                fullscreen,
-                mouse_captured: capture_mouse,
-            })
-        }
-
-        pub fn fullscreen(&self) -> bool {
-            self.fullscreen
-        }
-
-        pub fn now_ticks(&self) -> u64 {
-            self.start.elapsed().as_nanos() as u64
-        }
-
-        pub fn performance_frequency(&self) -> f64 {
-            1_000_000_000.0
-        }
-
-        pub fn set_fullscreen(&mut self, fullscreen: bool) -> Result<(), String> {
-            self.fullscreen = fullscreen;
-            Ok(())
-        }
-
-        pub fn mouse_captured(&self) -> bool {
-            self.mouse_captured
-        }
-
-        pub fn set_mouse_capture(&mut self, captured: bool) -> Result<(), String> {
-            self.mouse_captured = captured;
-            Ok(())
-        }
-
-        pub fn audio_sample_rate(&self) -> i32 {
-            self.sample_rate
-        }
-
-        pub fn poll(&mut self, _input: &mut Input) {}
-
-        pub fn present(&mut self, _frame: &Frame) -> Result<(), String> {
-            Ok(())
-        }
-
-        pub fn queue_audio(&mut self, _samples: &[f32]) -> Result<(), String> {
-            Ok(())
-        }
-    }
-}
-
-#[cfg(not(feature = "sdl3"))]
-pub use headless::SdlApp;
-#[cfg(feature = "sdl3")]
 pub use native::SdlApp;

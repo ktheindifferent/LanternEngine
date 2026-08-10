@@ -1,7 +1,5 @@
-#[cfg(feature = "sdl3")]
 use lantern_engine::prelude::*;
 
-#[cfg(feature = "sdl3")]
 struct Demo {
     renderer: Renderer3D,
     cube: Mesh,
@@ -10,7 +8,6 @@ struct Demo {
     time: f32,
 }
 
-#[cfg(feature = "sdl3")]
 impl Demo {
     fn new(width: usize, height: usize) -> Self {
         Self {
@@ -33,7 +30,6 @@ impl Demo {
     }
 }
 
-#[cfg(feature = "sdl3")]
 impl Game for Demo {
     fn update(&mut self, input: &Input, _audio: &mut Audio, control: &mut EngineControl, dt: f32) {
         self.time += dt;
@@ -110,7 +106,6 @@ impl Game for Demo {
     }
 }
 
-#[cfg(feature = "sdl3")]
 fn main() -> Result<(), String> {
     let mut config = EngineConfig::new("Lantern SDL3 Demo", 320, 180);
     config.scale = 4;
@@ -120,9 +115,4 @@ fn main() -> Result<(), String> {
     let mut engine = Engine::from_config(config)?;
     let mut demo = Demo::new(320, 180);
     engine.run(&mut demo)
-}
-
-#[cfg(not(feature = "sdl3"))]
-fn main() -> Result<(), String> {
-    Err("run this example with --features sdl3".to_string())
 }

@@ -2,17 +2,12 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_SDL3");
 
     if std::env::var("TARGET")
         .ok()
         .is_some_and(|target| target.contains("emscripten"))
     {
         println!("cargo:rustc-link-arg=-sUSE_SDL=2");
-        return;
-    }
-
-    if std::env::var_os("CARGO_FEATURE_SDL3").is_none() {
         return;
     }
 

@@ -233,7 +233,6 @@ impl Input {
         }
     }
 
-    #[cfg_attr(not(feature = "sdl3"), allow(dead_code))]
     pub(crate) fn set_mouse_button(&mut self, button: u8, down: bool, x: i32, y: i32) {
         let index = button as usize;
         if index < MOUSE_BUTTON_COUNT {
@@ -253,7 +252,6 @@ impl Input {
         }
     }
 
-    #[cfg_attr(not(feature = "sdl3"), allow(dead_code))]
     pub(crate) fn update_drag_state(&mut self, x: i32, y: i32) {
         for i in 0..MOUSE_BUTTON_COUNT {
             if self.mouse_buttons[i] && !self.mouse_dragged[i] {
