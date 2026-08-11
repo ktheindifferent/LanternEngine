@@ -1,6 +1,6 @@
 use lantern_engine::{
-    STORAGE_NS_NOTES, STORAGE_NS_SAVES, StorageBackend, StorageNamespace, StorageProvider,
-    StorageScope,
+    STORAGE_NS_NOTES, STORAGE_NS_SAVES, StorageBackend, StorageDocument, StorageNamespace,
+    StorageProvider, StorageScope,
 };
 
 fn main() -> Result<(), String> {
@@ -10,6 +10,10 @@ fn main() -> Result<(), String> {
 
     storage.write_string(&saves.key("quick.txt")?, "snapshot_version 1\n")?;
     storage.write_string(&notes.key("journal.txt")?, "check the storage backend\n")?;
+    let mut settings = StorageDocument::default();
+    settings.set("fullscreen", true);
+    settings.set("scale", 4);
+    settings.save(&storage, &StorageNamespace::settings().key("demo.cfg")?)?;
 
     println!("{}:", STORAGE_NS_SAVES);
     for key in storage.list_keys(STORAGE_NS_SAVES)? {

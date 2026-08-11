@@ -88,6 +88,18 @@ pub struct BlockingHttpLanternApiClient {
     timeout: Duration,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StorageDocument {
+    entries: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageMigration {
+    Existing,
+    Migrated,
+    Missing,
+}
+
 pub trait StorageBackend {
     fn write_bytes(&self, key: &str, bytes: &[u8]) -> Result<(), String>;
     fn read_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
@@ -149,6 +161,90 @@ impl StorageNamespace {
     fn unchecked(prefix: &str) -> Self {
         Self {
             prefix: prefix.to_string(),
+        }
+    }
+}
+
+impl StorageDocument {
+    pub fn load(storage: &impl StorageBackend, key: &str) -> Result<Option<Self>, String> {
+        storage
+            .read_string(key)?
+            .map(|text| Self::parse(&text))
+            .transpose()
+    }
+
+    pub fn load_or_migrate(
+        storage: &impl StorageBackend,
+        key: &str,
+        legacy_text: Option<String>,
+    ) -> Result<(Self, StorageMigration), String> {
+        if let Some(document) = Self::load(storage, key)? {
+            return Ok((document, StorageMigration::Existing));
+        }
+        if let Some(text) = legacy_text {
+            let document = Self::parse(&text)?;
+            document.save(storage, key)?;
+            return Ok((document, StorageMigration::Migrated));
+        }
+        Ok((Self::default(), StorageMigration::Missing))
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut document = Self::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            document.set(key.trim(), value.trim());
+        }
+        Ok(document)
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut text = String::new();
+        for (key, value) in &self.entries {
+            text.push_str(key);
+            text.push('=');
+            text.push_str(value);
+            text.push('\n');
+        }
+        text
+    }
+
+    pub fn save(&self, storage: &impl StorageBackend, key: &str) -> Result<(), String> {
+        storage.write_string(key, &self.to_text())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|(entry, _)| entry == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub fn parse_value<T: std::str::FromStr>(&self, key: &str, fallback: T) -> T {
+        self.get(key)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(fallback)
+    }
+
+    pub fn set(&mut self, key: &str, value: impl ToString) {
+        let key = key.trim();
+        if key.is_empty() || key.contains('=') || key.chars().any(char::is_whitespace) {
+            return;
+        }
+        if let Some((_, slot)) = self.entries.iter_mut().find(|(entry, _)| entry == key) {
+            *slot = value.to_string();
+        } else {
+            self.entries.push((key.to_string(), value.to_string()));
         }
     }
 }
@@ -1079,6 +1175,45 @@ mod tests {
         );
         assert!(backend.delete("app/state.txt").unwrap());
         assert!(backend.read_string("app/state.txt").unwrap().is_none());
+    }
+
+    #[test]
+    fn storage_document_parses_typed_values_and_writes_text() {
+        let mut document =
+            StorageDocument::parse("# comment\nfullscreen=true\nscale=4\nbad line\n").unwrap();
+
+        assert_eq!(document.get("fullscreen"), Some("true"));
+        assert_eq!(document.parse_value("scale", 1), 4);
+        assert_eq!(document.parse_value("missing", 7), 7);
+        document.set("scale", 5);
+        document.set("volume", format!("{:.2}", 0.75));
+
+        assert_eq!(
+            document.to_text(),
+            "fullscreen=true\nscale=5\nvolume=0.75\n"
+        );
+    }
+
+    #[test]
+    fn storage_document_load_or_migrate_writes_canonical_key() {
+        let storage = MemoryStorage::new();
+        let (document, migration) = StorageDocument::load_or_migrate(
+            &storage,
+            "settings/game.cfg",
+            Some("fullscreen=true\nscale=3\n".to_string()),
+        )
+        .unwrap();
+
+        assert_eq!(migration, StorageMigration::Migrated);
+        assert_eq!(document.parse_value("scale", 1), 3);
+        assert_eq!(
+            storage.read_string("settings/game.cfg").unwrap().as_deref(),
+            Some("fullscreen=true\nscale=3\n")
+        );
+
+        let (_, migration) =
+            StorageDocument::load_or_migrate(&storage, "settings/game.cfg", None).unwrap();
+        assert_eq!(migration, StorageMigration::Existing);
     }
 
     #[derive(Clone, Debug, Default)]
