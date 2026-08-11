@@ -4,6 +4,11 @@ use std::fs::{create_dir_all, read, read_dir, remove_file, write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+pub const STORAGE_NS_SAVES: &str = "saves";
+pub const STORAGE_NS_NOTES: &str = "notes";
+pub const STORAGE_NS_APP_STATE: &str = "app_state";
+pub const STORAGE_NS_SETTINGS: &str = "settings";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageScope {
     UserData,
@@ -26,6 +31,45 @@ pub struct FileStorage {
     root: PathBuf,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageNamespace {
+    prefix: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalStorageBackend {
+    prefix: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LanternApiMethod {
+    Get,
+    Put,
+    Delete,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanternApiRequest {
+    pub method: LanternApiMethod,
+    pub url: String,
+    pub bearer_token: Option<String>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanternApiResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LanternApiStorage<C> {
+    base_url: String,
+    app_id: String,
+    bearer_token: Option<String>,
+    client: C,
+}
+
 pub trait StorageBackend {
     fn write_bytes(&self, key: &str, bytes: &[u8]) -> Result<(), String>;
     fn read_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
@@ -43,9 +87,52 @@ pub trait StorageBackend {
     }
 }
 
+pub trait LanternApiClient {
+    fn send(&self, request: LanternApiRequest) -> Result<LanternApiResponse, String>;
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MemoryStorage {
     entries: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+}
+
+impl StorageNamespace {
+    pub fn saves() -> Self {
+        Self::unchecked(STORAGE_NS_SAVES)
+    }
+
+    pub fn notes() -> Self {
+        Self::unchecked(STORAGE_NS_NOTES)
+    }
+
+    pub fn app_state() -> Self {
+        Self::unchecked(STORAGE_NS_APP_STATE)
+    }
+
+    pub fn settings() -> Self {
+        Self::unchecked(STORAGE_NS_SETTINGS)
+    }
+
+    pub fn custom(prefix: impl AsRef<Path>) -> Result<Self, String> {
+        Ok(Self {
+            prefix: storage_key_string(prefix.as_ref().to_string_lossy().as_ref())?,
+        })
+    }
+
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    pub fn key(&self, name: impl AsRef<Path>) -> Result<String, String> {
+        let name = storage_key_string(name.as_ref().to_string_lossy().as_ref())?;
+        Ok(format!("{}/{name}", self.prefix))
+    }
+
+    fn unchecked(prefix: &str) -> Self {
+        Self {
+            prefix: prefix.to_string(),
+        }
+    }
 }
 
 impl StoragePaths {
@@ -285,6 +372,196 @@ impl StorageBackend for MemoryStorage {
     }
 }
 
+impl LocalStorageBackend {
+    pub fn for_app(app_id: impl AsRef<str>) -> Result<Self, String> {
+        validate_app_id(app_id.as_ref())?;
+        Ok(Self {
+            prefix: format!("lantern:{}:", app_id.as_ref()),
+        })
+    }
+
+    pub fn with_prefix(prefix: impl Into<String>) -> Self {
+        Self {
+            prefix: prefix.into(),
+        }
+    }
+
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl StorageBackend for LocalStorageBackend {
+    fn write_bytes(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
+        let key = storage_key_string(key)?;
+        web_local_storage()?
+            .set_item(&format!("{}{}", self.prefix, key), &encode_hex(bytes))
+            .map_err(|err| format!("{err:?}"))
+    }
+
+    fn read_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let key = storage_key_string(key)?;
+        web_local_storage()?
+            .get_item(&format!("{}{}", self.prefix, key))
+            .map_err(|err| format!("{err:?}"))?
+            .map(|value| decode_hex(&value))
+            .transpose()
+    }
+
+    fn delete(&self, key: &str) -> Result<bool, String> {
+        let key = storage_key_string(key)?;
+        let storage = web_local_storage()?;
+        let key = format!("{}{}", self.prefix, key);
+        let existed = storage
+            .get_item(&key)
+            .map_err(|err| format!("{err:?}"))?
+            .is_some();
+        storage
+            .remove_item(&key)
+            .map_err(|err| format!("{err:?}"))?;
+        Ok(existed)
+    }
+
+    fn list_keys(&self, prefix: &str) -> Result<Vec<String>, String> {
+        let prefix = storage_prefix_string(prefix)?;
+        let storage = web_local_storage()?;
+        let storage_prefix = format!("{}{}", self.prefix, prefix);
+        let mut keys = Vec::new();
+        for index in 0..storage.length().map_err(|err| format!("{err:?}"))? {
+            let Some(key) = storage.key(index).map_err(|err| format!("{err:?}"))? else {
+                continue;
+            };
+            if let Some(stripped) = key.strip_prefix(&storage_prefix) {
+                keys.push(format!("{prefix}{stripped}"));
+            }
+        }
+        keys.sort();
+        Ok(keys)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StorageBackend for LocalStorageBackend {
+    fn write_bytes(&self, _key: &str, _bytes: &[u8]) -> Result<(), String> {
+        Err("localStorage is only available on wasm32 web targets".to_string())
+    }
+
+    fn read_bytes(&self, _key: &str) -> Result<Option<Vec<u8>>, String> {
+        Err("localStorage is only available on wasm32 web targets".to_string())
+    }
+
+    fn delete(&self, _key: &str) -> Result<bool, String> {
+        Err("localStorage is only available on wasm32 web targets".to_string())
+    }
+
+    fn list_keys(&self, _prefix: &str) -> Result<Vec<String>, String> {
+        Err("localStorage is only available on wasm32 web targets".to_string())
+    }
+}
+
+impl<C> LanternApiStorage<C> {
+    pub fn new(base_url: impl Into<String>, app_id: impl Into<String>, client: C) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            app_id: app_id.into(),
+            bearer_token: None,
+            client,
+        }
+    }
+
+    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
+        self.bearer_token = Some(token.into());
+        self
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn app_id(&self) -> &str {
+        &self.app_id
+    }
+
+    fn key_url(&self, key: &str) -> Result<String, String> {
+        Ok(format!(
+            "{}/storage/{}/{}",
+            self.base_url,
+            url_encode(&self.app_id),
+            url_encode(&storage_key_string(key)?)
+        ))
+    }
+
+    fn list_url(&self, prefix: &str) -> Result<String, String> {
+        Ok(format!(
+            "{}/storage/{}?prefix={}",
+            self.base_url,
+            url_encode(&self.app_id),
+            url_encode(&storage_prefix_string(prefix)?)
+        ))
+    }
+
+    fn request(&self, method: LanternApiMethod, url: String, body: Vec<u8>) -> LanternApiRequest {
+        LanternApiRequest {
+            method,
+            url,
+            bearer_token: self.bearer_token.clone(),
+            body,
+        }
+    }
+}
+
+impl<C: LanternApiClient> StorageBackend for LanternApiStorage<C> {
+    fn write_bytes(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
+        let request = self.request(LanternApiMethod::Put, self.key_url(key)?, bytes.to_vec());
+        let response = self.client.send(request)?;
+        match response.status {
+            200 | 201 | 204 => Ok(()),
+            status => Err(format!("lantern-api write failed with status {status}")),
+        }
+    }
+
+    fn read_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let request = self.request(LanternApiMethod::Get, self.key_url(key)?, Vec::new());
+        let response = self.client.send(request)?;
+        match response.status {
+            200 => Ok(Some(response.body)),
+            404 => Ok(None),
+            status => Err(format!("lantern-api read failed with status {status}")),
+        }
+    }
+
+    fn delete(&self, key: &str) -> Result<bool, String> {
+        let request = self.request(LanternApiMethod::Delete, self.key_url(key)?, Vec::new());
+        let response = self.client.send(request)?;
+        match response.status {
+            200 | 204 => Ok(true),
+            404 => Ok(false),
+            status => Err(format!("lantern-api delete failed with status {status}")),
+        }
+    }
+
+    fn list_keys(&self, prefix: &str) -> Result<Vec<String>, String> {
+        let request = self.request(LanternApiMethod::Get, self.list_url(prefix)?, Vec::new());
+        let response = self.client.send(request)?;
+        match response.status {
+            200 => {
+                let text = String::from_utf8(response.body).map_err(|err| err.to_string())?;
+                let mut keys = text
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(str::trim)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                keys.sort();
+                Ok(keys)
+            }
+            404 => Ok(Vec::new()),
+            status => Err(format!("lantern-api list failed with status {status}")),
+        }
+    }
+}
+
 fn validate_app_id(app_id: &str) -> Result<(), String> {
     if app_id.is_empty() {
         return Err("storage app id cannot be empty".to_string());
@@ -337,6 +614,63 @@ fn storage_key_string(key: &str) -> Result<String, String> {
 
 fn storage_prefix_string(prefix: &str) -> Result<String, String> {
     storage_prefix(prefix).map(|prefix| prefix.to_string_lossy().replace('\\', "/"))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
+
+#[cfg(target_arch = "wasm32")]
+fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
+    if !value.len().is_multiple_of(2) {
+        return Err("storage hex payload has odd length".to_string());
+    }
+    let mut bytes = Vec::with_capacity(value.len() / 2);
+    let mut chars = value.bytes();
+    while let Some(high) = chars.next() {
+        let low = chars.next().unwrap_or_default();
+        bytes.push((hex_value(high)? << 4) | hex_value(low)?);
+    }
+    Ok(bytes)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn hex_value(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err("storage hex payload contains invalid digits".to_string()),
+    }
+}
+
+fn url_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push_str(&format!("{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_local_storage() -> Result<web_sys::Storage, String> {
+    web_sys::window()
+        .ok_or_else(|| "web window is unavailable".to_string())?
+        .local_storage()
+        .map_err(|err| format!("{err:?}"))?
+        .ok_or_else(|| "web localStorage is unavailable".to_string())
 }
 
 fn collect_keys(root: &Path, base: &Path, keys: &mut Vec<String>) -> Result<(), String> {
@@ -448,6 +782,19 @@ mod tests {
     }
 
     #[test]
+    fn storage_namespace_builds_conventional_keys() {
+        let saves = StorageNamespace::saves();
+        let notes = StorageNamespace::notes();
+
+        assert_eq!(saves.key("slot1.sav").unwrap(), "saves/slot1.sav");
+        assert_eq!(
+            notes.key("journal/day1.txt").unwrap(),
+            "notes/journal/day1.txt"
+        );
+        assert!(StorageNamespace::custom("../bad").is_err());
+    }
+
+    #[test]
     fn file_storage_writes_lists_reads_and_deletes_keys() {
         let root = env::temp_dir().join(format!("lantern_file_storage_{}", std::process::id()));
         let store = FileStorage::new(&root);
@@ -513,5 +860,73 @@ mod tests {
         );
         assert!(backend.delete("app/state.txt").unwrap());
         assert!(backend.read_string("app/state.txt").unwrap().is_none());
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct FakeApiClient {
+        requests: Arc<Mutex<Vec<LanternApiRequest>>>,
+    }
+
+    impl LanternApiClient for FakeApiClient {
+        fn send(&self, request: LanternApiRequest) -> Result<LanternApiResponse, String> {
+            let status = match request.method {
+                LanternApiMethod::Put | LanternApiMethod::Delete => 204,
+                LanternApiMethod::Get => 200,
+            };
+            let body = if request.url.contains("?prefix=") {
+                b"saves/quick.sav\nsettings/video.txt\n".to_vec()
+            } else {
+                b"payload".to_vec()
+            };
+            self.requests.lock().unwrap().push(request);
+            Ok(LanternApiResponse { status, body })
+        }
+    }
+
+    #[test]
+    fn lantern_api_storage_builds_transport_requests() {
+        let client = FakeApiClient::default();
+        let storage =
+            LanternApiStorage::new("https://api.example.test/", "Lantern.Test", client.clone())
+                .with_bearer_token("secret");
+
+        storage.write_string("saves/quick.sav", "payload").unwrap();
+        assert_eq!(
+            storage.read_string("saves/quick.sav").unwrap().as_deref(),
+            Some("payload")
+        );
+        assert_eq!(
+            storage.list_keys("saves").unwrap(),
+            vec![
+                "saves/quick.sav".to_string(),
+                "settings/video.txt".to_string()
+            ]
+        );
+        assert!(storage.delete("saves/quick.sav").unwrap());
+
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[0].method, LanternApiMethod::Put);
+        assert_eq!(
+            requests[0].url,
+            "https://api.example.test/storage/Lantern.Test/saves%2Fquick.sav"
+        );
+        assert_eq!(requests[0].bearer_token.as_deref(), Some("secret"));
+        assert_eq!(
+            requests[2].url,
+            "https://api.example.test/storage/Lantern.Test?prefix=saves"
+        );
+    }
+
+    #[test]
+    fn local_storage_backend_reports_platform_on_native() {
+        let storage = LocalStorageBackend::for_app("LanternTest").unwrap();
+
+        assert!(
+            storage
+                .write_string("saves/slot.sav", "x")
+                .unwrap_err()
+                .contains("wasm32")
+        );
     }
 }

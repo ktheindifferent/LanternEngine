@@ -58,7 +58,12 @@ pub use replay::{InputFrame, InputReplay};
 pub use scene::{Scene, SceneSignal, SceneStack};
 pub use scene3d::{MeshInstance, Scene3D, Transform3D};
 pub use settings::Settings;
-pub use storage::{FileStorage, MemoryStorage, StorageBackend, StoragePaths, StorageScope};
+pub use storage::{
+    FileStorage, LanternApiClient, LanternApiMethod, LanternApiRequest, LanternApiResponse,
+    LanternApiStorage, LocalStorageBackend, MemoryStorage, STORAGE_NS_APP_STATE, STORAGE_NS_NOTES,
+    STORAGE_NS_SAVES, STORAGE_NS_SETTINGS, StorageBackend, StorageNamespace, StoragePaths,
+    StorageScope,
+};
 pub use text::{
     TextAlign, TextMetrics, TextStyle, draw_text, draw_text_scaled, draw_text_styled,
     draw_text_wrapped, measure_text, measure_text_styled, measure_text_wrapped,
