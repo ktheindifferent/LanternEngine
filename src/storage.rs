@@ -1,8 +1,11 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs::{create_dir_all, read, read_dir, remove_file, write};
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub const STORAGE_NS_SAVES: &str = "saves";
 pub const STORAGE_NS_NOTES: &str = "notes";
@@ -68,6 +71,21 @@ pub struct LanternApiStorage<C> {
     app_id: String,
     bearer_token: Option<String>,
     client: C,
+}
+
+#[derive(Clone, Debug)]
+pub enum StorageProvider<C> {
+    File(FileStorage),
+    LocalStorage(LocalStorageBackend),
+    LanternApi(LanternApiStorage<C>),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NoopLanternApiClient;
+
+#[derive(Clone, Debug)]
+pub struct BlockingHttpLanternApiClient {
+    timeout: Duration,
 }
 
 pub trait StorageBackend {
@@ -226,6 +244,73 @@ impl StoragePaths {
 
     pub fn world_save_dir(&self) -> PathBuf {
         self.data_dir.join("world_saves")
+    }
+}
+
+impl StorageProvider<NoopLanternApiClient> {
+    pub fn for_app(app_id: impl Into<String>, scope: StorageScope) -> Result<Self, String> {
+        let app_id = app_id.into();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = scope;
+            return Ok(Self::LocalStorage(LocalStorageBackend::for_app(app_id)?));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Ok(Self::File(FileStorage::for_app(app_id, scope)?))
+        }
+    }
+
+    pub fn file_for_app(app_id: impl Into<String>, scope: StorageScope) -> Result<Self, String> {
+        Ok(Self::File(FileStorage::for_app(app_id, scope)?))
+    }
+}
+
+impl<C> StorageProvider<C> {
+    pub fn file(root: impl Into<PathBuf>) -> Self {
+        Self::File(FileStorage::new(root))
+    }
+
+    pub fn local_storage(app_id: impl AsRef<str>) -> Result<Self, String> {
+        Ok(Self::LocalStorage(LocalStorageBackend::for_app(app_id)?))
+    }
+
+    pub fn lantern_api(base_url: impl Into<String>, app_id: impl Into<String>, client: C) -> Self {
+        Self::LanternApi(LanternApiStorage::new(base_url, app_id, client))
+    }
+}
+
+impl<C: LanternApiClient> StorageBackend for StorageProvider<C> {
+    fn write_bytes(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
+        match self {
+            Self::File(storage) => storage.write_bytes(key, bytes),
+            Self::LocalStorage(storage) => storage.write_bytes(key, bytes),
+            Self::LanternApi(storage) => storage.write_bytes(key, bytes),
+        }
+    }
+
+    fn read_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            Self::File(storage) => storage.read_bytes(key),
+            Self::LocalStorage(storage) => storage.read_bytes(key),
+            Self::LanternApi(storage) => storage.read_bytes(key),
+        }
+    }
+
+    fn delete(&self, key: &str) -> Result<bool, String> {
+        match self {
+            Self::File(storage) => storage.delete(key),
+            Self::LocalStorage(storage) => storage.delete(key),
+            Self::LanternApi(storage) => storage.delete(key),
+        }
+    }
+
+    fn list_keys(&self, prefix: &str) -> Result<Vec<String>, String> {
+        match self {
+            Self::File(storage) => storage.list_keys(prefix),
+            Self::LocalStorage(storage) => storage.list_keys(prefix),
+            Self::LanternApi(storage) => storage.list_keys(prefix),
+        }
     }
 }
 
@@ -562,6 +647,76 @@ impl<C: LanternApiClient> StorageBackend for LanternApiStorage<C> {
     }
 }
 
+impl LanternApiClient for NoopLanternApiClient {
+    fn send(&self, _request: LanternApiRequest) -> Result<LanternApiResponse, String> {
+        Err("lantern-api storage provider has no HTTP client".to_string())
+    }
+}
+
+impl Default for BlockingHttpLanternApiClient {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+impl BlockingHttpLanternApiClient {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_timeout(timeout: Duration) -> Self {
+        Self { timeout }
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+}
+
+impl LanternApiClient for BlockingHttpLanternApiClient {
+    fn send(&self, request: LanternApiRequest) -> Result<LanternApiResponse, String> {
+        let url = parse_http_url(&request.url)?;
+        let mut stream = TcpStream::connect((&*url.host, url.port))
+            .map_err(|err| format!("failed to connect to lantern-api '{}': {err}", url.host))?;
+        stream
+            .set_read_timeout(Some(self.timeout))
+            .map_err(|err| err.to_string())?;
+        stream
+            .set_write_timeout(Some(self.timeout))
+            .map_err(|err| err.to_string())?;
+
+        let method = match request.method {
+            LanternApiMethod::Get => "GET",
+            LanternApiMethod::Put => "PUT",
+            LanternApiMethod::Delete => "DELETE",
+        };
+        let auth = request
+            .bearer_token
+            .as_deref()
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let http = format!(
+            "{method} {} HTTP/1.1\r\nHost: {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            url.path,
+            url.host_header(),
+            auth,
+            request.body.len()
+        );
+        stream
+            .write_all(http.as_bytes())
+            .and_then(|_| stream.write_all(&request.body))
+            .map_err(|err| format!("failed to write lantern-api request: {err}"))?;
+
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .map_err(|err| format!("failed to read lantern-api response: {err}"))?;
+        parse_http_response(&response)
+    }
+}
+
 fn validate_app_id(app_id: &str) -> Result<(), String> {
     if app_id.is_empty() {
         return Err("storage app id cannot be empty".to_string());
@@ -662,6 +817,70 @@ fn url_encode(value: &str) -> String {
         }
     }
     encoded
+}
+
+struct ParsedHttpUrl {
+    host: String,
+    port: u16,
+    path: String,
+}
+
+impl ParsedHttpUrl {
+    fn host_header(&self) -> String {
+        if self.port == 80 {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+fn parse_http_url(url: &str) -> Result<ParsedHttpUrl, String> {
+    if url.starts_with("https://") {
+        return Err("blocking lantern-api client only supports plain http:// URLs".to_string());
+    }
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "lantern-api URL must start with http://".to_string())?;
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority.is_empty() {
+        return Err("lantern-api URL is missing host".to_string());
+    }
+    let (host, port) = if let Some((host, port)) = authority.rsplit_once(':') {
+        let port = port
+            .parse()
+            .map_err(|_| "lantern-api URL has invalid port".to_string())?;
+        (host.to_string(), port)
+    } else {
+        (authority.to_string(), 80)
+    };
+    if host.is_empty() {
+        return Err("lantern-api URL is missing host".to_string());
+    }
+    Ok(ParsedHttpUrl {
+        host,
+        port,
+        path: format!("/{path}"),
+    })
+}
+
+fn parse_http_response(response: &[u8]) -> Result<LanternApiResponse, String> {
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| "lantern-api response is missing headers".to_string())?;
+    let header = std::str::from_utf8(&response[..split]).map_err(|err| err.to_string())?;
+    let status = header
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .ok_or_else(|| "lantern-api response is missing status".to_string())?
+        .parse()
+        .map_err(|_| "lantern-api response has invalid status".to_string())?;
+    Ok(LanternApiResponse {
+        status,
+        body: response[split + 4..].to_vec(),
+    })
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -928,5 +1147,69 @@ mod tests {
                 .unwrap_err()
                 .contains("wasm32")
         );
+    }
+
+    #[test]
+    fn storage_provider_uses_file_storage_on_native() {
+        let storage = StorageProvider::for_app("LanternProviderTest", StorageScope::UserData)
+            .expect("provider should resolve");
+
+        match storage {
+            StorageProvider::File(file) => {
+                assert!(file.root().ends_with("LanternProviderTest"));
+            }
+            _ => panic!("native default provider should use file storage"),
+        }
+    }
+
+    #[test]
+    fn blocking_http_lantern_api_client_sends_requests() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let read = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..read]).to_string();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            request
+        });
+
+        let client = BlockingHttpLanternApiClient::with_timeout(Duration::from_secs(2));
+        let response = client
+            .send(LanternApiRequest {
+                method: LanternApiMethod::Put,
+                url: format!("http://{addr}/storage/MrWane/saves%2Fquick.sav"),
+                bearer_token: Some("token".to_string()),
+                body: b"save".to_vec(),
+            })
+            .unwrap();
+        let request = server.join().unwrap();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"ok");
+        assert!(request.starts_with("PUT /storage/MrWane/saves%2Fquick.sav HTTP/1.1"));
+        assert!(request.contains("Authorization: Bearer token"));
+        assert!(request.ends_with("save"));
+    }
+
+    #[test]
+    fn blocking_http_lantern_api_client_rejects_https_without_tls() {
+        let client = BlockingHttpLanternApiClient::new();
+        let err = client
+            .send(LanternApiRequest {
+                method: LanternApiMethod::Get,
+                url: "https://api.example.test/storage/app/key".to_string(),
+                bearer_token: None,
+                body: Vec::new(),
+            })
+            .unwrap_err();
+
+        assert!(err.contains("plain http"));
     }
 }

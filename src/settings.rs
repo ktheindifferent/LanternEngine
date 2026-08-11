@@ -16,6 +16,7 @@ mod tests {
         assert_eq!(settings.parse_value("scale", 1), 4);
         settings.set("scale", 5);
         assert_eq!(settings.parse_value("scale", 1), 5);
+        assert_eq!(settings.to_text(), "fullscreen=true\nscale=5\n");
     }
 }
 
@@ -60,6 +61,10 @@ impl Settings {
     }
 
     pub fn save(&self, path: &str) -> Result<(), String> {
+        write(path, self.to_text()).map_err(|err| err.to_string())
+    }
+
+    pub fn to_text(&self) -> String {
         let mut text = String::new();
         for (key, value) in &self.entries {
             text.push_str(key);
@@ -67,6 +72,6 @@ impl Settings {
             text.push_str(value);
             text.push('\n');
         }
-        write(path, text).map_err(|err| err.to_string())
+        text
     }
 }

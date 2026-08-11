@@ -59,9 +59,10 @@ pub use scene::{Scene, SceneSignal, SceneStack};
 pub use scene3d::{MeshInstance, Scene3D, Transform3D};
 pub use settings::Settings;
 pub use storage::{
-    FileStorage, LanternApiClient, LanternApiMethod, LanternApiRequest, LanternApiResponse,
-    LanternApiStorage, LocalStorageBackend, MemoryStorage, STORAGE_NS_APP_STATE, STORAGE_NS_NOTES,
-    STORAGE_NS_SAVES, STORAGE_NS_SETTINGS, StorageBackend, StorageNamespace, StoragePaths,
+    BlockingHttpLanternApiClient, FileStorage, LanternApiClient, LanternApiMethod,
+    LanternApiRequest, LanternApiResponse, LanternApiStorage, LocalStorageBackend, MemoryStorage,
+    NoopLanternApiClient, STORAGE_NS_APP_STATE, STORAGE_NS_NOTES, STORAGE_NS_SAVES,
+    STORAGE_NS_SETTINGS, StorageBackend, StorageNamespace, StoragePaths, StorageProvider,
     StorageScope,
 };
 pub use text::{

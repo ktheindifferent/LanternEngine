@@ -83,7 +83,9 @@ resolves platform-appropriate user data, config, cache, and shared data roots;
 use conventional namespaces such as `saves/`, `notes/`, `app_state/`, and
 `settings/`; `StorageNamespace` builds those keys safely. `StorageBackend` lets
 games swap in non-filesystem stores such as browser `LocalStorageBackend` on
-wasm targets or an HTTP-backed `LanternApiStorage`.
+wasm targets or an HTTP-backed `LanternApiStorage`; `StorageProvider::for_app`
+selects the default platform backend. Run `cargo run --example storage_demo`
+for a tiny save/note storage example.
 
 Snapshot text without a `snapshot_version` header parses as legacy version `0`.
 Games can run `WorldSnapshotMigrator` before restore to rename world ids, rewrite
@@ -151,7 +153,7 @@ TODO:
 - Expand SDL features used
 - Use Decode crate for image/video/audio decoding
 - Move SDL into lantern engine
-- Build concrete hosted lantern-api service and client transport
+- Build concrete hosted lantern-api service
 - Build lantern-api to facilitate multi player games on openlantern.games
 - Develop a handful of pure rust games and apps on lantern (2048, MrWane, Lurkrift, FlappyKitty, Stash, Calculator)
 - Develop lantern-studio.....lantern studio will be a visual game designer for building lantern games. Studio itself should also be built in lantern..
