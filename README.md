@@ -86,8 +86,8 @@ games swap in non-filesystem stores such as browser `LocalStorageBackend` on
 wasm targets or an HTTP-backed `LanternApiStorage`; `StorageProvider::for_app`
 selects the default platform backend. Run `cargo run --example storage_demo`
 for a tiny save/note storage example. `StorageDocument` provides reusable
-`key=value` parsing, typed reads/writes, and legacy-to-canonical migration for
-small save, settings, and app-state documents stored through any backend.
+`key=value` parsing and typed reads/writes for small save, settings, and
+app-state documents stored through any backend.
 
 Snapshot text without a `snapshot_version` header parses as legacy version `0`.
 Games can run `WorldSnapshotMigrator` before restore to rename world ids, rewrite

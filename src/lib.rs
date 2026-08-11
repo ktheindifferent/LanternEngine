@@ -62,8 +62,8 @@ pub use storage::{
     BlockingHttpLanternApiClient, FileStorage, LanternApiClient, LanternApiMethod,
     LanternApiRequest, LanternApiResponse, LanternApiStorage, LocalStorageBackend, MemoryStorage,
     NoopLanternApiClient, STORAGE_NS_APP_STATE, STORAGE_NS_NOTES, STORAGE_NS_SAVES,
-    STORAGE_NS_SETTINGS, StorageBackend, StorageDocument, StorageMigration, StorageNamespace,
-    StoragePaths, StorageProvider, StorageScope,
+    STORAGE_NS_SETTINGS, StorageBackend, StorageDocument, StorageNamespace, StoragePaths,
+    StorageProvider, StorageScope,
 };
 pub use text::{
     TextAlign, TextMetrics, TextStyle, draw_text, draw_text_scaled, draw_text_styled,

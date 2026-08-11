@@ -93,13 +93,6 @@ pub struct StorageDocument {
     entries: Vec<(String, String)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StorageMigration {
-    Existing,
-    Migrated,
-    Missing,
-}
-
 pub trait StorageBackend {
     fn write_bytes(&self, key: &str, bytes: &[u8]) -> Result<(), String>;
     fn read_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
@@ -171,22 +164,6 @@ impl StorageDocument {
             .read_string(key)?
             .map(|text| Self::parse(&text))
             .transpose()
-    }
-
-    pub fn load_or_migrate(
-        storage: &impl StorageBackend,
-        key: &str,
-        legacy_text: Option<String>,
-    ) -> Result<(Self, StorageMigration), String> {
-        if let Some(document) = Self::load(storage, key)? {
-            return Ok((document, StorageMigration::Existing));
-        }
-        if let Some(text) = legacy_text {
-            let document = Self::parse(&text)?;
-            document.save(storage, key)?;
-            return Ok((document, StorageMigration::Migrated));
-        }
-        Ok((Self::default(), StorageMigration::Missing))
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
@@ -1195,25 +1172,19 @@ mod tests {
     }
 
     #[test]
-    fn storage_document_load_or_migrate_writes_canonical_key() {
+    fn storage_document_load_and_save_use_backend_key() {
         let storage = MemoryStorage::new();
-        let (document, migration) = StorageDocument::load_or_migrate(
-            &storage,
-            "settings/game.cfg",
-            Some("fullscreen=true\nscale=3\n".to_string()),
-        )
-        .unwrap();
+        let mut document = StorageDocument::default();
+        document.set("fullscreen", true);
+        document.set("scale", 3);
+        document.save(&storage, "settings/game.cfg").unwrap();
 
-        assert_eq!(migration, StorageMigration::Migrated);
-        assert_eq!(document.parse_value("scale", 1), 3);
-        assert_eq!(
-            storage.read_string("settings/game.cfg").unwrap().as_deref(),
-            Some("fullscreen=true\nscale=3\n")
-        );
+        let loaded = StorageDocument::load(&storage, "settings/game.cfg")
+            .unwrap()
+            .unwrap();
 
-        let (_, migration) =
-            StorageDocument::load_or_migrate(&storage, "settings/game.cfg", None).unwrap();
-        assert_eq!(migration, StorageMigration::Existing);
+        assert!(loaded.parse_value("fullscreen", false));
+        assert_eq!(loaded.parse_value("scale", 1), 3);
     }
 
     #[derive(Clone, Debug, Default)]
