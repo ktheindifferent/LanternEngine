@@ -77,6 +77,12 @@ records that no longer match the loaded world and returns a
 `WorldSnapshotRestoreReport`; `WorldRuntime::reload_world_preserving_snapshot`
 uses that path for hot reload.
 
+Lantern also exposes reusable app storage helpers. `StoragePaths::for_app`
+resolves platform-appropriate user data, config, cache, and shared data roots;
+`FileStorage` stores safe relative keys under those roots, and
+`StorageBackend` lets games swap in non-filesystem stores such as browser
+localStorage or a hosted Lantern API bridge.
+
 Snapshot text without a `snapshot_version` header parses as legacy version `0`.
 Games can run `WorldSnapshotMigrator` before restore to rename world ids, rewrite
 state keys, clamp state/light values, or sanitize non-finite numeric records.
@@ -143,7 +149,7 @@ TODO:
 - Expand SDL features used
 - Use Decode crate for image/video/audio decoding
 - Move SDL into lantern engine
-- Build storage API for storing saves, notes, appstates, etc. on every platform. For mac that would be ~/.library/, windows ProgramData, Linux xyz and for the web it gets tricky support localStorage and the lantern-api for now
+- Add browser localStorage and hosted lantern-api storage backends
 - Build lantern-api to facilitate multi player games on openlantern.games
 - Develop a handful of pure rust games and apps on lantern (2048, MrWane, Lurkrift, FlappyKitty, Stash, Calculator)
 - Develop lantern-studio.....lantern studio will be a visual game designer for building lantern games. Studio itself should also be built in lantern..

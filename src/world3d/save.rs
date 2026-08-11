@@ -1,17 +1,12 @@
-use std::env;
 use std::fs::{create_dir_all, read_dir, read_to_string, remove_file, write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::storage::StoragePaths;
+
 use super::{WorldRuntimeSnapshot, WorldSnapshotMigrationReport, WorldSnapshotMigrator};
 
 const SAVE_SLOT_VERSION: &str = "lantern_save_slot 1";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StoragePaths {
-    app_id: String,
-    data_dir: PathBuf,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SaveSlot {
@@ -25,38 +20,6 @@ pub struct SaveSlot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorldSaveStore {
     root: PathBuf,
-}
-
-impl StoragePaths {
-    pub fn for_app(app_id: impl Into<String>) -> Result<Self, String> {
-        let app_id = app_id.into();
-        if app_id.is_empty() {
-            return Err("storage app id cannot be empty".to_string());
-        }
-        Ok(Self {
-            data_dir: platform_data_dir(&app_id)?,
-            app_id,
-        })
-    }
-
-    pub fn with_data_dir(app_id: impl Into<String>, data_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            app_id: app_id.into(),
-            data_dir: data_dir.into(),
-        }
-    }
-
-    pub fn app_id(&self) -> &str {
-        &self.app_id
-    }
-
-    pub fn data_dir(&self) -> &Path {
-        &self.data_dir
-    }
-
-    pub fn world_save_dir(&self) -> PathBuf {
-        self.data_dir.join("world_saves")
-    }
 }
 
 impl SaveSlot {
@@ -234,36 +197,4 @@ fn unix_time() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
-}
-
-fn platform_data_dir(app_id: &str) -> Result<PathBuf, String> {
-    #[cfg(target_os = "macos")]
-    {
-        return home_dir().map(|home| {
-            home.join("Library")
-                .join("Application Support")
-                .join(app_id)
-        });
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(appdata) = env::var_os("APPDATA") {
-            return Ok(PathBuf::from(appdata).join(app_id));
-        }
-        return home_dir().map(|home| home.join("AppData").join("Roaming").join(app_id));
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        if let Some(xdg_data_home) = env::var_os("XDG_DATA_HOME") {
-            return Ok(PathBuf::from(xdg_data_home).join(app_id));
-        }
-        home_dir().map(|home| home.join(".local").join("share").join(app_id))
-    }
-}
-
-fn home_dir() -> Result<PathBuf, String> {
-    env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .ok_or_else(|| "could not resolve home directory".to_string())
 }

@@ -23,6 +23,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
+pub use crate::storage::StoragePaths;
 pub use animation::{bob_transform, flicker_light, spin_transform};
 pub use authoring::{collider_for_entity, default_world_render_config, scatter_world_entities};
 pub use bundle::{WorldAssetBundle, WorldAssetBundlePaths, WorldAssetDependencyReport};
@@ -39,7 +40,7 @@ pub use picking::{
 };
 pub use prefab::{WorldPrefab, WorldPrefabCatalog, WorldPrefabCollider, WorldPrefabInteractable};
 pub use runtime::{player_world_bounds, update_first_person_in_world, world_position_blocked};
-pub use save::{SaveSlot, StoragePaths, WorldSaveStore};
+pub use save::{SaveSlot, WorldSaveStore};
 pub use snapshot::{
     WORLD_RUNTIME_SNAPSHOT_VERSION, WorldRuntimeSnapshot, WorldSnapshotEntity, WorldSnapshotLight,
     WorldSnapshotMigrationReport, WorldSnapshotMigrationStep, WorldSnapshotMigrator,

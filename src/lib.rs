@@ -24,6 +24,7 @@ pub mod scene;
 pub mod scene3d;
 mod sdl;
 pub mod settings;
+pub mod storage;
 pub mod text;
 pub mod visual;
 pub mod world3d;
@@ -57,6 +58,7 @@ pub use replay::{InputFrame, InputReplay};
 pub use scene::{Scene, SceneSignal, SceneStack};
 pub use scene3d::{MeshInstance, Scene3D, Transform3D};
 pub use settings::Settings;
+pub use storage::{FileStorage, MemoryStorage, StorageBackend, StoragePaths, StorageScope};
 pub use text::{
     TextAlign, TextMetrics, TextStyle, draw_text, draw_text_scaled, draw_text_styled,
     draw_text_wrapped, measure_text, measure_text_styled, measure_text_wrapped,
@@ -69,7 +71,7 @@ pub use visual::{
 };
 pub use world3d::{
     BobAnimation, FlickerAnimation, SaveSlot, ScatterArea, ScatterConfig, SpinAnimation,
-    StoragePaths, WORLD_RUNTIME_SNAPSHOT_VERSION, World3D, WorldAssetBundle, WorldAssetBundlePaths,
+    WORLD_RUNTIME_SNAPSHOT_VERSION, World3D, WorldAssetBundle, WorldAssetBundlePaths,
     WorldAssetDependencyReport, WorldBuilder, WorldCameraProfile, WorldCollider, WorldCommand,
     WorldControllerConfig, WorldControllerProfile, WorldDebugOverlayConfig, WorldDebugOverlayStats,
     WorldDiagnostics, WorldEntity, WorldEnvironment, WorldEvent, WorldEventKind, WorldFlow,
