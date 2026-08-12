@@ -152,6 +152,9 @@ wet_stone stone 130 135 140 0.38 0 0 0 0 0 0.45 0.28 1.0
 Call `Renderer3D::begin_view` with the camera position to enable view-dependent
 surface highlights. `HemisphereLight` provides reusable sky/ground ambient fill,
 and mesh normals are transformed correctly under non-uniform instance scale.
+`PointLight::attenuation_at` and `PointLight::influence_at` expose the renderer's
+smooth radial falloff for gameplay, effects, and authoring previews; point lights
+ease to zero at their radius instead of producing a hard illumination boundary.
 Visual manifests can use the built-in `beveled_cube`/`beveled_box` primitive for
 box-shaped assets that need readable edge highlights without a custom mesh.
 After submitting 3D geometry, `Renderer3D::apply_ambient_occlusion` can add

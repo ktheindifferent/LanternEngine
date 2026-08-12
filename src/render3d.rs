@@ -107,6 +107,25 @@ pub struct PointLight {
     pub radius: f32,
 }
 
+impl PointLight {
+    /// Returns the light's smooth radial attenuation at a world-space point.
+    /// The curve is full strength at the origin and eases to zero with no
+    /// visible derivative discontinuity at the light radius.
+    pub fn attenuation_at(self, point: Vec3) -> f32 {
+        if self.radius <= 0.0 {
+            return 0.0;
+        }
+        let distance = (self.position - point).len();
+        1.0 - smoothstep(0.0, self.radius, distance)
+    }
+
+    /// Returns the scalar light strength reaching a world-space point before
+    /// surface orientation and light color are applied.
+    pub fn influence_at(self, point: Vec3) -> f32 {
+        self.intensity.max(0.0) * self.attenuation_at(point)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HemisphereLight {
     pub sky_color: Color,
@@ -975,12 +994,11 @@ fn apply_point_light(
     roughness: f32,
 ) -> Color {
     let to_light = point.position - world_pos;
-    let dist = to_light.len();
-    if dist >= point.radius {
+    let attenuation = point.attenuation_at(world_pos);
+    if attenuation <= 0.0 {
         return lit;
     }
     let light_dir = to_light.normalized();
-    let attenuation = 1.0 - dist / point.radius;
     let point_diffuse = normal.dot(light_dir).max(0.0) * point.intensity * attenuation;
     let mut lit = add_color(lit, color.shade(point_diffuse).multiply(point.color));
     if let Some(view_position) = view_position {
@@ -1415,6 +1433,44 @@ mod tests {
         let single_sum: u64 = single.pixels().iter().map(|p| (*p & 0xff) as u64).sum();
         let stacked_sum: u64 = stacked.pixels().iter().map(|p| (*p & 0xff) as u64).sum();
         assert!(stacked_sum > single_sum);
+    }
+
+    #[test]
+    fn point_light_attenuation_eases_to_radius_without_a_hard_edge() {
+        let light = PointLight {
+            position: Vec3::ZERO,
+            color: Color::WHITE,
+            intensity: 2.0,
+            radius: 10.0,
+        };
+
+        assert!((light.attenuation_at(Vec3::ZERO) - 1.0).abs() < 0.0001);
+        assert!((light.attenuation_at(Vec3::new(5.0, 0.0, 0.0)) - 0.5).abs() < 0.0001);
+        assert_eq!(light.attenuation_at(Vec3::new(10.0, 0.0, 0.0)), 0.0);
+        assert_eq!(light.attenuation_at(Vec3::new(12.0, 0.0, 0.0)), 0.0);
+
+        let near_edge = light.attenuation_at(Vec3::new(9.9, 0.0, 0.0));
+        let edge_step = near_edge - light.attenuation_at(Vec3::new(10.0, 0.0, 0.0));
+        let middle_step = light.attenuation_at(Vec3::new(5.0, 0.0, 0.0))
+            - light.attenuation_at(Vec3::new(5.1, 0.0, 0.0));
+        assert!(
+            edge_step < middle_step,
+            "attenuation should flatten at its radius"
+        );
+        assert!((light.influence_at(Vec3::new(5.0, 0.0, 0.0)) - 1.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn point_light_with_invalid_radius_or_intensity_has_no_influence() {
+        let light = PointLight {
+            position: Vec3::ZERO,
+            color: Color::WHITE,
+            intensity: -1.0,
+            radius: 0.0,
+        };
+
+        assert_eq!(light.attenuation_at(Vec3::ZERO), 0.0);
+        assert_eq!(light.influence_at(Vec3::ZERO), 0.0);
     }
 
     #[test]
