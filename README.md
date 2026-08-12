@@ -7,6 +7,8 @@ It includes SDL-backed window/audio/input plumbing, a software framebuffer,
 depth clipping, fog, directional lights, point lights, collision helpers,
 first-person controller utilities, and render capture/contact-sheet helpers
 for headless QA.
+It also includes small reusable diagnostics primitives such as fixed-size visit
+counters for route pressure and repeated-area telemetry.
 
 Lantern uses SDL3 for native window, audio, and input plumbing.
 

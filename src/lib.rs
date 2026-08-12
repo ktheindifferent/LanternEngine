@@ -27,6 +27,7 @@ mod sdl;
 pub mod settings;
 pub mod storage;
 pub mod text;
+pub mod visit;
 pub mod visual;
 pub mod world3d;
 
@@ -75,6 +76,7 @@ pub use text::{
     TextAlign, TextMetrics, TextStyle, draw_text, draw_text_scaled, draw_text_styled,
     draw_text_wrapped, measure_text, measure_text_styled, measure_text_wrapped,
 };
+pub use visit::VisitCounter;
 pub use visual::{
     SceneAtmosphere, TerrainPatchConfig, VisualAsset, VisualAssetCatalog, VisualCatalogDiagnostics,
     VisualManifest, VisualMaterialCatalog, VisualMaterialDef, VisualMaterialEntry,
