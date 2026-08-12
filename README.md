@@ -154,6 +154,9 @@ surface highlights. `HemisphereLight` provides reusable sky/ground ambient fill,
 and mesh normals are transformed correctly under non-uniform instance scale.
 Visual manifests can use the built-in `beveled_cube`/`beveled_box` primitive for
 box-shaped assets that need readable edge highlights without a custom mesh.
+After submitting 3D geometry, `Renderer3D::apply_ambient_occlusion` can add
+depth/normal-aware contact shading before HUD rendering. `AmbientOcclusion`
+controls its screen radius, view-space range, bias, strength, and distance fade.
 
 Level files can define terrain plus static geometry. Use `static_visual` for
 catalog-backed level meshes and `solid_box` for quick inline-color debug shapes:

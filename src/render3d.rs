@@ -132,6 +132,31 @@ pub struct Fog {
     pub end: f32,
 }
 
+/// Controls the renderer's depth/normal-aware screen-space ambient occlusion
+/// pass. Distances are measured in view-space world units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AmbientOcclusion {
+    pub radius_pixels: usize,
+    pub radius: f32,
+    pub bias: f32,
+    pub intensity: f32,
+    pub fade_start: f32,
+    pub fade_end: f32,
+}
+
+impl Default for AmbientOcclusion {
+    fn default() -> Self {
+        Self {
+            radius_pixels: 3,
+            radius: 1.0,
+            bias: 0.025,
+            intensity: 0.45,
+            fade_start: 18.0,
+            fade_end: 40.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DepthBuffer {
     width: usize,
@@ -190,6 +215,49 @@ impl DepthBuffer {
     }
 }
 
+#[derive(Clone, Debug)]
+struct SurfaceBuffer {
+    width: usize,
+    height: usize,
+    view_depth: Vec<f32>,
+    normals: Vec<Vec3>,
+}
+
+impl SurfaceBuffer {
+    fn new(width: usize, height: usize) -> Self {
+        Self {
+            width,
+            height,
+            view_depth: vec![f32::INFINITY; width * height],
+            normals: vec![Vec3::ZERO; width * height],
+        }
+    }
+
+    fn resize(&mut self, width: usize, height: usize) {
+        if self.width == width && self.height == height {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        self.view_depth.resize(width * height, f32::INFINITY);
+        self.normals.resize(width * height, Vec3::ZERO);
+    }
+
+    fn clear(&mut self) {
+        self.view_depth.fill(f32::INFINITY);
+        self.normals.fill(Vec3::ZERO);
+    }
+
+    fn write(&mut self, x: i32, y: i32, view_depth: f32, normal: Vec3) {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let index = y as usize * self.width + x as usize;
+        self.view_depth[index] = view_depth;
+        self.normals[index] = normal;
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ScreenVertex {
     x: f32,
@@ -213,6 +281,7 @@ struct ClipVertex {
 
 pub struct Renderer3D {
     depth: DepthBuffer,
+    surface: SurfaceBuffer,
     stats: RenderStats,
     options: RenderOptions,
     view_position: Option<Vec3>,
@@ -252,6 +321,7 @@ impl Renderer3D {
     pub fn new(width: usize, height: usize) -> Self {
         Self {
             depth: DepthBuffer::new(width, height),
+            surface: SurfaceBuffer::new(width, height),
             stats: RenderStats::default(),
             options: RenderOptions::default(),
             view_position: None,
@@ -287,8 +357,105 @@ impl Renderer3D {
     fn begin_internal(&mut self, frame: &Frame, view_position: Option<Vec3>) {
         self.depth.resize(frame.width(), frame.height());
         self.depth.clear();
+        self.surface.resize(frame.width(), frame.height());
+        self.surface.clear();
         self.stats = RenderStats::default();
         self.view_position = view_position;
+    }
+
+    /// Applies a lightweight screen-space contact-shadow pass to the completed
+    /// 3D frame. Call this after submitting opaque/cutout geometry and before
+    /// drawing HUD or other 2D overlays. Returns the number of shaded pixels.
+    pub fn apply_ambient_occlusion(&self, frame: &mut Frame, config: AmbientOcclusion) -> usize {
+        if config.intensity <= 0.0
+            || config.radius <= 0.0
+            || frame.width() != self.surface.width
+            || frame.height() != self.surface.height
+        {
+            return 0;
+        }
+        let outer = config.radius_pixels.clamp(2, 8) as i32;
+        let inner = (outer / 2).max(1);
+        let offsets = [
+            (-inner, 0),
+            (inner, 0),
+            (0, -inner),
+            (0, inner),
+            (-inner, -inner),
+            (inner, -inner),
+            (-inner, inner),
+            (inner, inner),
+            (-outer, 0),
+            (outer, 0),
+            (0, -outer),
+            (0, outer),
+            (-outer, -outer),
+            (outer, -outer),
+            (-outer, outer),
+            (outer, outer),
+        ];
+        let mut shaded = 0;
+        for y in 0..self.surface.height as i32 {
+            for x in 0..self.surface.width as i32 {
+                let index = y as usize * self.surface.width + x as usize;
+                let depth = self.surface.view_depth[index];
+                if !depth.is_finite() {
+                    continue;
+                }
+                let normal = self.surface.normals[index];
+                let bias = config.bias.max(0.0) + depth * 0.0015;
+                let mut occlusion = 0.0;
+                for (offset_x, offset_y) in offsets {
+                    let sample_x = x + offset_x;
+                    let sample_y = y + offset_y;
+                    if sample_x < 0
+                        || sample_y < 0
+                        || sample_x >= self.surface.width as i32
+                        || sample_y >= self.surface.height as i32
+                    {
+                        continue;
+                    }
+                    let sample_index = sample_y as usize * self.surface.width + sample_x as usize;
+                    let sample_depth = self.surface.view_depth[sample_index];
+                    if !sample_depth.is_finite() {
+                        continue;
+                    }
+                    let delta = depth - sample_depth;
+                    if delta <= bias || delta >= config.radius {
+                        continue;
+                    }
+                    let range_weight = 1.0 - delta / config.radius;
+                    let alignment = normal
+                        .dot(self.surface.normals[sample_index])
+                        .clamp(0.0, 1.0);
+                    let orientation_weight = 0.35 + (1.0 - alignment) * 0.65;
+                    occlusion += range_weight * orientation_weight;
+                }
+                if occlusion <= 0.0 {
+                    continue;
+                }
+                let distance_fade = if config.fade_end > config.fade_start {
+                    1.0 - smoothstep(config.fade_start, config.fade_end, depth)
+                } else {
+                    1.0
+                };
+                let amount =
+                    (occlusion / offsets.len() as f32 * config.intensity.max(0.0) * distance_fade)
+                        .clamp(0.0, 0.85);
+                if amount <= 0.0 {
+                    continue;
+                }
+                let pixel = frame.pixels()[index];
+                let color = Color::rgb(
+                    ((pixel >> 16) & 0xff) as u8,
+                    ((pixel >> 8) & 0xff) as u8,
+                    (pixel & 0xff) as u8,
+                );
+                frame.set(x, y, color.shade(1.0 - amount));
+                shaded += 1;
+            }
+        }
+        shaded
     }
 
     pub fn draw_scene(&mut self, frame: &mut Frame, scene: &Scene3D<'_>, view_projection: Mat4) {
@@ -594,6 +761,7 @@ impl Renderer3D {
                         if !opaque_depth {
                             self.depth.write(x, y, depth);
                         }
+                        self.surface.write(x, y, attrs.view_depth, attrs.normal);
                         frame.set(x, y, final_color);
                         self.stats.pixels_drawn += 1;
                     }
@@ -810,6 +978,11 @@ fn color_luma(color: Color) -> f32 {
     (color.r() as f32 * 0.2126 + color.g() as f32 * 0.7152 + color.b() as f32 * 0.0722) / 255.0
 }
 
+fn smoothstep(start: f32, end: f32, value: f32) -> f32 {
+    let t = ((value - start) / (end - start)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 fn transform_bounds(bounds: crate::Aabb, transform: Mat4) -> crate::Aabb {
     let mut corners = bounds.corners().into_iter();
     let first = corners.next().unwrap_or(Vec3::ZERO);
@@ -834,7 +1007,10 @@ fn mix3_weighted(a: Color, b: Color, c: Color, w0: f32, w1: f32, w2: f32) -> Col
 
 #[cfg(test)]
 mod tests {
-    use super::{HemisphereLight, Material, PointLight, RenderOptions, Renderer3D, TextureFilter};
+    use super::{
+        AmbientOcclusion, HemisphereLight, Material, PointLight, RenderOptions, Renderer3D,
+        TextureFilter,
+    };
     use crate::{
         Camera3D, Color, Frame, Mat4, Mesh, MeshBatch, MeshInstance, Scene3D, TextureAsset,
         Transform3D, Vec3, Vertex,
@@ -1171,6 +1347,53 @@ mod tests {
         );
 
         assert_ne!(neutral.pixels(), tinted.pixels());
+    }
+
+    #[test]
+    fn ambient_occlusion_darkens_recessed_surface_without_touching_background() {
+        let mut frame = Frame::new(7, 7);
+        frame.clear(Color::WHITE);
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        renderer.begin(&frame);
+        renderer.surface.write(3, 3, 2.0, Vec3::Z);
+        renderer.surface.write(2, 3, 1.5, Vec3::X);
+        let background_before = frame.pixels()[0];
+
+        let shaded = renderer.apply_ambient_occlusion(
+            &mut frame,
+            AmbientOcclusion {
+                radius_pixels: 2,
+                radius: 1.0,
+                bias: 0.01,
+                intensity: 1.0,
+                fade_start: 10.0,
+                fade_end: 20.0,
+            },
+        );
+
+        assert_eq!(shaded, 1);
+        assert!(frame.pixels()[3 * 7 + 3] < Color::WHITE.argb());
+        assert_eq!(frame.pixels()[0], background_before);
+    }
+
+    #[test]
+    fn ambient_occlusion_can_be_disabled_without_changing_frame() {
+        let mut frame = Frame::new(4, 4);
+        frame.clear(Color::rgb(120, 130, 140));
+        let before = frame.pixels().to_vec();
+        let renderer = Renderer3D::new(frame.width(), frame.height());
+
+        assert_eq!(
+            renderer.apply_ambient_occlusion(
+                &mut frame,
+                AmbientOcclusion {
+                    intensity: 0.0,
+                    ..AmbientOcclusion::default()
+                },
+            ),
+            0
+        );
+        assert_eq!(frame.pixels(), before.as_slice());
     }
 
     #[test]
