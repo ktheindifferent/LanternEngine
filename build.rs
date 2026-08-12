@@ -11,18 +11,18 @@ fn main() {
         return;
     }
 
-    if let Ok(output) = Command::new("sdl3-config").arg("--libs").output() {
-        if output.status.success() {
-            emit_link_flags(&String::from_utf8_lossy(&output.stdout));
-            return;
-        }
+    if let Ok(output) = Command::new("sdl3-config").arg("--libs").output()
+        && output.status.success()
+    {
+        emit_link_flags(&String::from_utf8_lossy(&output.stdout));
+        return;
     }
 
-    if let Ok(output) = Command::new("pkg-config").args(["--libs", "sdl3"]).output() {
-        if output.status.success() {
-            emit_link_flags(&String::from_utf8_lossy(&output.stdout));
-            return;
-        }
+    if let Ok(output) = Command::new("pkg-config").args(["--libs", "sdl3"]).output()
+        && output.status.success()
+    {
+        emit_link_flags(&String::from_utf8_lossy(&output.stdout));
+        return;
     }
 
     println!("cargo:rustc-link-lib=SDL3");
