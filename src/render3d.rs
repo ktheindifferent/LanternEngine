@@ -428,7 +428,7 @@ impl Renderer3D {
                     let alignment = normal
                         .dot(self.surface.normals[sample_index])
                         .clamp(0.0, 1.0);
-                    let orientation_weight = 0.35 + (1.0 - alignment) * 0.65;
+                    let orientation_weight = (1.0 - alignment).powf(0.75);
                     occlusion += range_weight * orientation_weight;
                 }
                 if occlusion <= 0.0 {
@@ -1393,6 +1393,30 @@ mod tests {
             ),
             0
         );
+        assert_eq!(frame.pixels(), before.as_slice());
+    }
+
+    #[test]
+    fn ambient_occlusion_ignores_depth_changes_on_continuous_surface() {
+        let mut frame = Frame::new(7, 7);
+        frame.clear(Color::WHITE);
+        let before = frame.pixels().to_vec();
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        renderer.begin(&frame);
+        renderer.surface.write(3, 3, 2.0, Vec3::Z);
+        renderer.surface.write(2, 3, 1.5, Vec3::Z);
+
+        let shaded = renderer.apply_ambient_occlusion(
+            &mut frame,
+            AmbientOcclusion {
+                intensity: 1.0,
+                fade_start: 10.0,
+                fade_end: 20.0,
+                ..AmbientOcclusion::default()
+            },
+        );
+
+        assert_eq!(shaded, 0);
         assert_eq!(frame.pixels(), before.as_slice());
     }
 
