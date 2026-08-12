@@ -15,10 +15,12 @@ mod flow;
 mod level;
 mod manifest;
 mod overlay;
+mod particles;
 mod picking;
 mod prefab;
 mod runtime;
 mod save;
+mod session;
 mod snapshot;
 mod state;
 #[cfg(test)]
@@ -36,6 +38,7 @@ pub use level::{
     WorldTerrain, WorldTerrainHeight,
 };
 pub use overlay::{WorldDebugOverlayConfig, WorldDebugOverlayStats, draw_world_debug_overlay};
+pub use particles::{Particle3D, ParticleEmitter3D, ParticleSystem3D, WindField3D};
 pub use picking::{
     build_world_selection_marker, camera_center_ray, raycast_world, raycast_world_colliders,
     raycast_world_entities, selection_marker_transform,
@@ -43,6 +46,12 @@ pub use picking::{
 pub use prefab::{WorldPrefab, WorldPrefabCatalog, WorldPrefabCollider, WorldPrefabInteractable};
 pub use runtime::{player_world_bounds, update_first_person_in_world, world_position_blocked};
 pub use save::{SaveSlot, WorldSaveStore};
+pub use session::{
+    LevelCatalog, LevelDescriptor, LevelId, LevelIdError, LevelLoadCommand, LevelSession,
+    LevelSessionCommand, LevelSessionError, LevelSwapCommand, LevelTransitionFade,
+    LevelTransitionFailure, LevelTransitionPhase, LevelTransitionState, LevelTransitionTicket,
+    LevelValidationIssue, PortalTransition, SpawnHandoff,
+};
 pub use snapshot::{
     WORLD_RUNTIME_SNAPSHOT_VERSION, WorldRuntimeSnapshot, WorldSnapshotEntity, WorldSnapshotLight,
     WorldSnapshotMigrationReport, WorldSnapshotMigrationStep, WorldSnapshotMigrator,

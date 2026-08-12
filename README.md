@@ -198,6 +198,19 @@ static_visual back_wall wall_panel 0 1.2 -4.1 0 0 0 8 2.4 0.2 true
 solid_box debug_block 2 0.5 0 1 1 1 200 80 60 false
 ```
 
+`LevelCatalog` and `LevelSession` provide the engine-side foundation for
+enterable buildings and other separately loaded worlds. Levels use stable
+`LevelId` values and opaque loader keys; portals name a destination spawn.
+The session emits ticketed `Load` then `Swap` commands while exposing fade and
+loading progress, leaving filesystem, procedural, or network loading to the
+host game.
+
+`ParticleSystem3D` is a deterministic, renderer-independent simulation for
+leaves, rain, ash, sparks, and similar effects. `ParticleEmitter3D` controls
+the bounded spawn volume and physics, while `WindField3D` supplies steady and
+gusting acceleration. Games can render the resulting `Particle3D` slice with
+their own mesh batching or effect renderer.
+
 
 TODO:
 - Rebrand to OpenLanternEngine
