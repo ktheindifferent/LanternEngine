@@ -671,7 +671,8 @@ impl Renderer3D {
             return;
         }
         let writes_depth = opacity >= 1.0;
-        let immediate_depth = writes_depth && material.alpha_cutoff <= 0.0;
+        let texture_has_alpha = material.texture.is_some_and(TextureAsset::has_alpha);
+        let immediate_depth = writes_depth && material.alpha_cutoff <= 0.0 && !texture_has_alpha;
         let light_dir = material.light.direction.normalized() * -1.0;
         let fog = material
             .fog
@@ -694,22 +695,35 @@ impl Renderer3D {
                     if visible {
                         let attrs = interpolate_attrs(a, b, c, w0, w1, w2, self.options);
                         let mut color = material.albedo.multiply(attrs.color);
+                        let mut texel_alpha = 1.0;
                         if let Some(texture) = material.texture {
-                            let texel = match material.texture_filter {
-                                TextureFilter::Nearest => {
-                                    texture.sample_nearest(attrs.uv.x, attrs.uv.y)
-                                }
-                                TextureFilter::Linear => {
-                                    texture.sample_linear(attrs.uv.x, attrs.uv.y)
-                                }
+                            let (texel, alpha) = match material.texture_filter {
+                                TextureFilter::Nearest => (
+                                    texture.sample_nearest(attrs.uv.x, attrs.uv.y),
+                                    texture.sample_alpha_nearest(attrs.uv.x, attrs.uv.y),
+                                ),
+                                TextureFilter::Linear => (
+                                    texture.sample_linear(attrs.uv.x, attrs.uv.y),
+                                    texture.sample_alpha_linear(attrs.uv.x, attrs.uv.y),
+                                ),
                             };
-                            if material.alpha_cutoff > 0.0
-                                && color_luma(texel) < material.alpha_cutoff
-                            {
+                            texel_alpha = f32::from(alpha) / 255.0;
+                            if material.alpha_cutoff > 0.0 {
+                                let cutout_sample = if texture.has_alpha() {
+                                    texel_alpha
+                                } else {
+                                    color_luma(texel)
+                                };
+                                if cutout_sample < material.alpha_cutoff {
+                                    continue;
+                                }
+                                texel_alpha = 1.0;
+                            } else if texel_alpha <= 0.0 {
                                 continue;
                             }
                             color = color.multiply(texel);
                         }
+                        let pixel_opacity = opacity * texel_alpha;
                         let diffuse =
                             attrs.normal.dot(light_dir).max(0.0) * material.light.intensity;
                         let ambient_color = material.ambient_light.map_or(Color::WHITE, |light| {
@@ -770,10 +784,11 @@ impl Renderer3D {
                         } else {
                             lit
                         };
-                        if writes_depth && !immediate_depth {
+                        let pixel_writes_depth = writes_depth && pixel_opacity >= 1.0;
+                        if pixel_writes_depth && !immediate_depth {
                             self.depth.write(x, y, depth);
                         }
-                        if writes_depth {
+                        if pixel_writes_depth {
                             self.surface.write(x, y, attrs.view_depth, attrs.normal);
                             frame.set(x, y, final_color);
                         } else {
@@ -784,7 +799,7 @@ impl Renderer3D {
                                 ((destination >> 8) & 0xff) as u8,
                                 (destination & 0xff) as u8,
                             );
-                            frame.set(x, y, destination.mix(final_color, opacity));
+                            frame.set(x, y, destination.mix(final_color, pixel_opacity));
                         }
                         self.stats.pixels_drawn += 1;
                     }
@@ -1118,7 +1133,6 @@ mod tests {
             alpha_cutoff: 0.1,
             ..Material::default()
         };
-
         renderer.begin(&frame);
         renderer.draw_mesh_material(
             &mut frame,
@@ -1142,6 +1156,85 @@ mod tests {
                 .iter()
                 .any(|pixel| *pixel != Color::BLACK.argb())
         );
+    }
+
+    #[test]
+    fn texture_alpha_drives_cutout_instead_of_color_luminance() {
+        let background = Color::rgb(24, 36, 48);
+        let mut frame = Frame::new(64, 48);
+        frame.clear(background);
+        let texture =
+            TextureAsset::with_alpha(2, 1, vec![Color::WHITE, Color::WHITE], vec![0, 255]).unwrap();
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let material = Material {
+            texture: Some(&texture),
+            texture_filter: TextureFilter::Nearest,
+            ambient: 1.0,
+            alpha_cutoff: 0.5,
+            light: super::DirectionalLight {
+                intensity: 0.0,
+                ..Default::default()
+            },
+            ..Material::default()
+        };
+        let view_projection = camera.view_projection(frame.width() as f32 / frame.height() as f32);
+
+        renderer.begin(&frame);
+        renderer.draw_mesh_material(
+            &mut frame,
+            &Mesh::upright_quad(2.4, 2.4, Color::WHITE),
+            Mat4::translation(Vec3::new(0.0, -1.2, 0.0)),
+            view_projection,
+            &material,
+        );
+
+        let row = frame.height() / 2;
+        let left = frame.pixels()[row * frame.width() + frame.width() / 2 - 5];
+        let right = frame.pixels()[row * frame.width() + frame.width() / 2 + 5];
+        assert_eq!(left, background.argb());
+        assert_ne!(right, background.argb());
+    }
+
+    #[test]
+    fn texture_alpha_blends_surface_without_writing_depth() {
+        let background = Color::rgb(20, 40, 60);
+        let mut frame = Frame::new(64, 48);
+        frame.clear(background);
+        let texture = TextureAsset::with_alpha(1, 1, vec![Color::WHITE], vec![128]).unwrap();
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let material = Material {
+            texture: Some(&texture),
+            ambient: 1.0,
+            light: super::DirectionalLight {
+                intensity: 0.0,
+                ..Default::default()
+            },
+            ..Material::default()
+        };
+        let view_projection = camera.view_projection(frame.width() as f32 / frame.height() as f32);
+
+        renderer.begin(&frame);
+        renderer.draw_mesh_material(
+            &mut frame,
+            &Mesh::upright_quad(2.0, 2.0, Color::WHITE),
+            Mat4::translation(Vec3::new(0.0, -1.0, 0.0)),
+            view_projection,
+            &material,
+        );
+
+        let index = frame.height() / 2 * frame.width() + frame.width() / 2;
+        assert!(renderer.depth.values[index].is_infinite());
+        assert!(renderer.surface.view_depth[index].is_infinite());
+        assert_ne!(frame.pixels()[index], background.argb());
+        assert_ne!(frame.pixels()[index], Color::WHITE.argb());
     }
 
     #[test]

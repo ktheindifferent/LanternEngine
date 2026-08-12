@@ -9,6 +9,9 @@ pub struct TextureAsset {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<Color>,
+    /// Optional unpremultiplied 8-bit alpha plane. An empty plane means the
+    /// texture is fully opaque and keeps procedural RGB textures compact.
+    pub alpha: Vec<u8>,
 }
 
 impl TextureAsset {
@@ -60,6 +63,7 @@ impl TextureAsset {
                 width,
                 height,
                 pixels,
+                alpha: Vec::new(),
             });
         }
         while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
@@ -77,6 +81,7 @@ impl TextureAsset {
             width,
             height,
             pixels,
+            alpha: Vec::new(),
         })
     }
 
@@ -92,11 +97,12 @@ impl TextureAsset {
         let info = reader
             .next_frame(&mut bytes)
             .map_err(|err| err.to_string())?;
-        let pixels = png_pixels_to_colors(&bytes[..info.buffer_size()], info.color_type)?;
+        let (pixels, alpha) = png_pixels_to_colors(&bytes[..info.buffer_size()], info.color_type)?;
         Ok(Self {
             width: info.width as usize,
             height: info.height as usize,
             pixels,
+            alpha,
         })
     }
 
@@ -128,10 +134,50 @@ impl TextureAsset {
         c00.mix(c10, tx).mix(c01.mix(c11, tx), ty)
     }
 
+    pub fn has_alpha(&self) -> bool {
+        self.alpha.len() == self.width * self.height && !self.alpha.is_empty()
+    }
+
+    pub fn sample_alpha_nearest(&self, u: f32, v: f32) -> u8 {
+        if !self.has_alpha() || self.width == 0 || self.height == 0 {
+            return 255;
+        }
+        let u = u.rem_euclid(1.0);
+        let v = v.rem_euclid(1.0);
+        let x = (u * self.width as f32) as usize % self.width;
+        let y = (v * self.height as f32) as usize % self.height;
+        self.alpha[y * self.width + x]
+    }
+
+    pub fn sample_alpha_linear(&self, u: f32, v: f32) -> u8 {
+        if !self.has_alpha() || self.width == 0 || self.height == 0 {
+            return 255;
+        }
+        let u = u.rem_euclid(1.0) * self.width as f32 - 0.5;
+        let v = v.rem_euclid(1.0) * self.height as f32 - 0.5;
+        let x0 = u.floor() as isize;
+        let y0 = v.floor() as isize;
+        let tx = u - x0 as f32;
+        let ty = v - y0 as f32;
+        let a00 = self.alpha_wrapped(x0, y0) as f32;
+        let a10 = self.alpha_wrapped(x0 + 1, y0) as f32;
+        let a01 = self.alpha_wrapped(x0, y0 + 1) as f32;
+        let a11 = self.alpha_wrapped(x0 + 1, y0 + 1) as f32;
+        let top = a00 + (a10 - a00) * tx;
+        let bottom = a01 + (a11 - a01) * tx;
+        (top + (bottom - top) * ty).clamp(0.0, 255.0) as u8
+    }
+
     fn pixel_wrapped(&self, x: isize, y: isize) -> Color {
         let x = x.rem_euclid(self.width as isize) as usize;
         let y = y.rem_euclid(self.height as isize) as usize;
         self.pixels[y * self.width + x]
+    }
+
+    fn alpha_wrapped(&self, x: isize, y: isize) -> u8 {
+        let x = x.rem_euclid(self.width as isize) as usize;
+        let y = y.rem_euclid(self.height as isize) as usize;
+        self.alpha[y * self.width + x]
     }
 
     pub fn solid(width: usize, height: usize, color: Color) -> Self {
@@ -139,7 +185,32 @@ impl TextureAsset {
             width,
             height,
             pixels: vec![color; width * height],
+            alpha: Vec::new(),
         }
+    }
+
+    pub fn with_alpha(
+        width: usize,
+        height: usize,
+        pixels: Vec<Color>,
+        alpha: Vec<u8>,
+    ) -> Result<Self, String> {
+        let expected = width
+            .checked_mul(height)
+            .ok_or_else(|| "texture dimensions overflow".to_string())?;
+        if pixels.len() != expected || alpha.len() != expected {
+            return Err("texture color and alpha planes must match its dimensions".to_string());
+        }
+        Ok(Self {
+            width,
+            height,
+            pixels,
+            alpha: if alpha.iter().all(|value| *value == 255) {
+                Vec::new()
+            } else {
+                alpha
+            },
+        })
     }
 
     pub fn checkerboard(width: usize, height: usize, cell_size: usize, a: Color, b: Color) -> Self {
@@ -155,39 +226,38 @@ impl TextureAsset {
             width,
             height,
             pixels,
+            alpha: Vec::new(),
         }
     }
 }
 
-fn png_pixels_to_colors(bytes: &[u8], color_type: png::ColorType) -> Result<Vec<Color>, String> {
+fn png_pixels_to_colors(
+    bytes: &[u8],
+    color_type: png::ColorType,
+) -> Result<(Vec<Color>, Vec<u8>), String> {
     let channels = color_type.samples();
     if channels == 0 || bytes.len() % channels != 0 {
         return Err("png data has an invalid channel count".to_string());
     }
     let mut pixels = Vec::with_capacity(bytes.len() / channels);
+    let mut alpha = Vec::with_capacity(bytes.len() / channels);
     for pixel in bytes.chunks_exact(channels) {
-        pixels.push(match color_type {
-            png::ColorType::Grayscale => Color::rgb(pixel[0], pixel[0], pixel[0]),
-            png::ColorType::GrayscaleAlpha => {
-                let gray = apply_alpha(pixel[0], pixel[1]);
-                Color::rgb(gray, gray, gray)
-            }
-            png::ColorType::Rgb => Color::rgb(pixel[0], pixel[1], pixel[2]),
-            png::ColorType::Rgba => Color::rgb(
-                apply_alpha(pixel[0], pixel[3]),
-                apply_alpha(pixel[1], pixel[3]),
-                apply_alpha(pixel[2], pixel[3]),
-            ),
+        let (color, opacity) = match color_type {
+            png::ColorType::Grayscale => (Color::rgb(pixel[0], pixel[0], pixel[0]), 255),
+            png::ColorType::GrayscaleAlpha => (Color::rgb(pixel[0], pixel[0], pixel[0]), pixel[1]),
+            png::ColorType::Rgb => (Color::rgb(pixel[0], pixel[1], pixel[2]), 255),
+            png::ColorType::Rgba => (Color::rgb(pixel[0], pixel[1], pixel[2]), pixel[3]),
             png::ColorType::Indexed => {
                 return Err("indexed png data was not expanded".to_string());
             }
-        });
+        };
+        pixels.push(color);
+        alpha.push(opacity);
     }
-    Ok(pixels)
-}
-
-fn apply_alpha(value: u8, alpha: u8) -> u8 {
-    ((value as u16 * alpha as u16) / 255) as u8
+    if alpha.iter().all(|value| *value == 255) {
+        alpha.clear();
+    }
+    Ok((pixels, alpha))
 }
 
 fn next_ppm_token(bytes: &[u8], cursor: &mut usize) -> Option<String> {
@@ -240,6 +310,7 @@ mod tests {
             width: 2,
             height: 1,
             pixels: vec![Color::BLACK, Color::WHITE],
+            alpha: Vec::new(),
         };
 
         let sample = texture.sample_linear(0.5, 0.5);
@@ -265,7 +336,10 @@ mod tests {
         assert_eq!(texture.width, 2);
         assert_eq!(texture.height, 1);
         assert_eq!(texture.pixels[0], Color::rgb(255, 0, 0));
-        assert_eq!(texture.pixels[1], Color::rgb(0, 128, 0));
+        assert_eq!(texture.pixels[1], Color::rgb(0, 255, 0));
+        assert_eq!(texture.sample_alpha_nearest(0.0, 0.0), 255);
+        assert_eq!(texture.sample_alpha_nearest(0.75, 0.0), 128);
+        assert!(texture.has_alpha());
     }
 
     #[test]
@@ -279,6 +353,16 @@ mod tests {
         assert_eq!(texture.height, 1);
         assert_eq!(texture.pixels[0], Color::rgb(255, 0, 0));
         assert_eq!(texture.pixels[1], Color::rgb(0, 255, 0));
+        assert!(!texture.has_alpha());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn linear_alpha_sampling_blends_neighbors() {
+        let texture = TextureAsset::with_alpha(2, 1, vec![Color::WHITE; 2], vec![0, 255]).unwrap();
+
+        let alpha = texture.sample_alpha_linear(0.5, 0.5);
+
+        assert!(alpha > 100 && alpha < 155);
     }
 }

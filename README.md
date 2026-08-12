@@ -164,6 +164,10 @@ a compact compatibility wrapper.
 Materials with opacity below one use source-over blending without writing to
 the depth buffer. `Mesh::disc` provides reusable horizontal geometry for
 decals, selection markers, and layered soft planar shadows.
+PNG grayscale-alpha and RGBA channels remain available through `TextureAsset`.
+The 3D renderer uses texture alpha for cutouts and combines partial texel alpha
+with material opacity; RGB-only textures retain the legacy luminance-cutout
+fallback for compatibility.
 
 Level files can define terrain plus static geometry. Use `static_visual` for
 catalog-backed level meshes and `solid_box` for quick inline-color debug shapes:
