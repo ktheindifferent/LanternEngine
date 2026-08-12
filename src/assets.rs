@@ -256,6 +256,138 @@ impl TextureAsset {
     }
 }
 
+/// Renderer-owned mip data derived from a texture on first trilinear use.
+#[derive(Clone, Debug)]
+pub(crate) struct TextureMipChain {
+    levels: Vec<TextureMipLevel>,
+}
+
+#[derive(Clone, Debug)]
+struct TextureMipLevel {
+    width: usize,
+    height: usize,
+    pixels: Vec<Color>,
+}
+
+impl TextureMipLevel {
+    fn sample_linear(&self, u: f32, v: f32) -> Color {
+        let u = u.rem_euclid(1.0) * self.width as f32 - 0.5;
+        let v = v.rem_euclid(1.0) * self.height as f32 - 0.5;
+        let x0 = u.floor() as isize;
+        let y0 = v.floor() as isize;
+        let tx = u - x0 as f32;
+        let ty = v - y0 as f32;
+        let index = |x: isize, y: isize| {
+            y.rem_euclid(self.height as isize) as usize * self.width
+                + x.rem_euclid(self.width as isize) as usize
+        };
+        let i00 = index(x0, y0);
+        let i10 = index(x0 + 1, y0);
+        let i01 = index(x0, y0 + 1);
+        let i11 = index(x0 + 1, y0 + 1);
+        self.pixels[i00]
+            .mix(self.pixels[i10], tx)
+            .mix(self.pixels[i01].mix(self.pixels[i11], tx), ty)
+    }
+}
+
+impl TextureMipChain {
+    pub(crate) fn build(texture: &TextureAsset) -> Option<Self> {
+        let expected = texture.width.checked_mul(texture.height)?;
+        if texture.width == 0 || texture.height == 0 || texture.pixels.len() != expected {
+            return None;
+        }
+        let mut levels = Vec::new();
+        let mut level = downsample_mip_level(texture.width, texture.height, &texture.pixels);
+        loop {
+            let complete = level.width == 1 && level.height == 1;
+            levels.push(level);
+            if complete {
+                break;
+            }
+            let source = levels.last().expect("mip chain is never empty");
+            level = downsample_mip_level(source.width, source.height, &source.pixels);
+        }
+        Some(Self { levels })
+    }
+
+    pub(crate) fn sample(&self, texture: &TextureAsset, u: f32, v: f32, lod: f32) -> Color {
+        let last = self.levels.len();
+        let lod = lod.clamp(0.0, last as f32);
+        let low = lod.floor() as usize;
+        let high = (low + 1).min(last);
+        let amount = lod - low as f32;
+        let sample = |level: usize| {
+            if level == 0 {
+                texture.sample_linear(u, v)
+            } else {
+                self.levels[level - 1].sample_linear(u, v)
+            }
+        };
+        let low_color = sample(low);
+        if low == high {
+            return low_color;
+        }
+        low_color.mix(sample(high), amount)
+    }
+}
+
+fn downsample_mip_level(
+    source_width: usize,
+    source_height: usize,
+    colors: &[Color],
+) -> TextureMipLevel {
+    let width = source_width.div_ceil(2).max(1);
+    let height = source_height.div_ceil(2).max(1);
+    let mut pixels = Vec::with_capacity(width * height);
+    for y in 0..height {
+        for x in 0..width {
+            let mut linear = [0.0; 3];
+            let mut samples = 0_u32;
+            for source_y in y * 2..(y * 2 + 2).min(source_height) {
+                for source_x in x * 2..(x * 2 + 2).min(source_width) {
+                    let index = source_y * source_width + source_x;
+                    let color = colors[index];
+                    linear[0] += srgb_to_linear(color.r());
+                    linear[1] += srgb_to_linear(color.g());
+                    linear[2] += srgb_to_linear(color.b());
+                    samples += 1;
+                }
+            }
+            let inverse_samples = 1.0 / samples as f32;
+            pixels.push(Color::rgb(
+                linear_to_srgb(linear[0] * inverse_samples),
+                linear_to_srgb(linear[1] * inverse_samples),
+                linear_to_srgb(linear[2] * inverse_samples),
+            ));
+        }
+    }
+    TextureMipLevel {
+        width,
+        height,
+        pixels,
+    }
+}
+
+fn srgb_to_linear(value: u8) -> f32 {
+    let value = f32::from(value) / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(value: f32) -> u8 {
+    let value = value.clamp(0.0, 1.0);
+    let encoded = if value <= 0.003_130_8 {
+        value * 12.92
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
 fn png_pixels_to_colors(
     bytes: &[u8],
     color_type: png::ColorType,
@@ -323,7 +455,7 @@ fn smoothstep(start: f32, end: f32, value: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::TextureAsset;
+    use super::{TextureAsset, TextureMipChain};
     use crate::Color;
 
     #[test]
@@ -346,6 +478,52 @@ mod tests {
         let sample = texture.sample_linear(0.5, 0.5);
 
         assert!(sample.r() > 100 && sample.r() < 200);
+    }
+
+    #[test]
+    fn mip_chain_builds_gamma_correct_color_levels() {
+        let texture = TextureAsset {
+            width: 4,
+            height: 4,
+            pixels: (0..16)
+                .map(|index| {
+                    if (index + index / 4) & 1 == 0 {
+                        Color::BLACK
+                    } else {
+                        Color::WHITE
+                    }
+                })
+                .collect(),
+            alpha: Vec::new(),
+        };
+
+        let chain = TextureMipChain::build(&texture).unwrap();
+        assert_eq!(chain.levels.len(), 2);
+        assert_eq!(
+            chain
+                .levels
+                .iter()
+                .map(|level| (level.width, level.height))
+                .collect::<Vec<_>>(),
+            [(2, 2), (1, 1)]
+        );
+        let color = chain.sample(&texture, 0.37, 0.61, 2.0);
+        assert!((186..=189).contains(&color.r()));
+    }
+
+    #[test]
+    fn mip_chain_preserves_non_power_of_two_edge_texels() {
+        let texture = TextureAsset {
+            width: 3,
+            height: 1,
+            pixels: vec![Color::BLACK, Color::BLACK, Color::WHITE],
+            alpha: Vec::new(),
+        };
+
+        let chain = TextureMipChain::build(&texture).unwrap();
+        assert_eq!(chain.levels[0].width, 2);
+        let color = chain.levels[0].sample_linear(0.75, 0.5);
+        assert_eq!(color.r(), 255);
     }
 
     #[test]

@@ -189,6 +189,16 @@ so 3D silhouettes are smoothed without softening interface elements. It cannot
 recover detail discarded by a low native render resolution; realistic projects
 should render near the presentation resolution rather than integer-upscaling a
 small pixel-art framebuffer.
+Use `TextureFilter::Trilinear` for detailed terrain, roads, walls, and other
+surfaces that recede through depth. The rasterizer computes a perspective-aware
+texture footprint per triangle, bilinearly samples the two surrounding mip levels,
+and blends between them. This keeps high-resolution textures crisp nearby while
+greatly reducing distant shimmer. Mip chains are generated on first use and
+cached by `Renderer3D`; derived levels use roughly one-third of the base
+texture's memory. Immutable loaded assets require no maintenance, while
+games that edit texture pixels in place should call
+`Renderer3D::clear_texture_mip_cache` afterward. Alpha textures intentionally
+retain linear sampling so foliage and decal cutout coverage stays stable.
 Materials with opacity below one use source-over blending without writing to
 the depth buffer. `Mesh::disc` provides reusable horizontal geometry for
 decals, selection markers, and layered soft planar shadows.

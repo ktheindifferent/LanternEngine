@@ -1,3 +1,7 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::assets::TextureMipChain;
 use crate::{Aabb, Color, Frame, Frustum, Mat4, Mesh, Scene3D, TextureAsset, Vec2, Vec3, Vertex};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -206,8 +210,55 @@ impl Default for HemisphereLight {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextureFilter {
+    /// Chooses the closest texel. Useful for deliberately pixelated artwork.
     Nearest,
+    /// Bilinearly blends the four nearest texels in the base texture.
     Linear,
+    /// Bilinearly samples the two nearest mip levels and blends between them.
+    ///
+    /// Lantern derives a perspective-correct texture footprint per triangle,
+    /// so distant and steeply angled surfaces select coarser levels instead of
+    /// shimmering. Mip chains are generated lazily and cached by [`Renderer3D`].
+    /// Alpha textures retain linear sampling so cutout coverage stays exact.
+    Trilinear,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct TextureCacheKey {
+    width: usize,
+    height: usize,
+    pixels: usize,
+    alpha: usize,
+    signature: u64,
+}
+
+impl TextureCacheKey {
+    fn new(texture: &TextureAsset) -> Self {
+        let pixel = |index: usize| {
+            texture
+                .pixels
+                .get(index.min(texture.pixels.len().saturating_sub(1)))
+                .map_or(0, |color| u64::from(color.argb()))
+        };
+        let alpha = |index: usize| {
+            texture
+                .alpha
+                .get(index.min(texture.alpha.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or(255)
+        };
+        Self {
+            width: texture.width,
+            height: texture.height,
+            pixels: texture.pixels.as_ptr() as usize,
+            alpha: texture.alpha.as_ptr() as usize,
+            signature: pixel(0)
+                ^ pixel(texture.pixels.len() / 2).rotate_left(17)
+                ^ pixel(texture.pixels.len().saturating_sub(1)).rotate_left(37)
+                ^ u64::from(alpha(0)).rotate_left(7)
+                ^ u64::from(alpha(texture.alpha.len().saturating_sub(1))).rotate_left(47),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -371,6 +422,7 @@ pub struct Renderer3D {
     options: RenderOptions,
     view_position: Option<Vec3>,
     spot_lights: Vec<SpotLight>,
+    texture_mip_cache: HashMap<TextureCacheKey, Arc<TextureMipChain>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -412,6 +464,7 @@ impl Renderer3D {
             options: RenderOptions::default(),
             view_position: None,
             spot_lights: Vec::new(),
+            texture_mip_cache: HashMap::new(),
         }
     }
 
@@ -447,6 +500,15 @@ impl Renderer3D {
 
     pub fn clear_spot_lights(&mut self) {
         self.spot_lights.clear();
+    }
+
+    /// Drops all lazily generated texture mip chains.
+    ///
+    /// Loaded textures are normally immutable and need no cache management.
+    /// Call this after changing a [`TextureAsset`]'s public pixel or alpha
+    /// planes in place, or after unloading a large group of streamed assets.
+    pub fn clear_texture_mip_cache(&mut self) {
+        self.texture_mip_cache.clear();
     }
 
     pub fn begin(&mut self, frame: &Frame) {
@@ -612,6 +674,26 @@ impl Renderer3D {
         view_projection: Mat4,
         material: &Material<'_>,
     ) {
+        let texture_mips = if material.texture_filter == TextureFilter::Trilinear {
+            material.texture.and_then(|texture| {
+                if texture.has_alpha() {
+                    return None;
+                }
+                let key = TextureCacheKey::new(texture);
+                match self.texture_mip_cache.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        Some(Arc::clone(entry.get()))
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let chain = Arc::new(TextureMipChain::build(texture)?);
+                        entry.insert(Arc::clone(&chain));
+                        Some(chain)
+                    }
+                }
+            })
+        } else {
+            None
+        };
         let mvp = view_projection * transform;
         let clipped_vertices: Vec<ClipVertex> = mesh
             .vertices()
@@ -644,7 +726,7 @@ impl Renderer3D {
                 let Some(c) = project_vertex(c, frame.width(), frame.height()) else {
                     continue;
                 };
-                self.draw_triangle(frame, a, b, c, material);
+                self.draw_triangle(frame, a, b, c, material, texture_mips.as_deref());
                 continue;
             }
 
@@ -664,7 +746,7 @@ impl Renderer3D {
                 let Some(c) = project_vertex(polygon[i + 1], frame.width(), frame.height()) else {
                     continue;
                 };
-                self.draw_triangle(frame, a, b, c, material);
+                self.draw_triangle(frame, a, b, c, material, texture_mips.as_deref());
             }
         }
     }
@@ -757,6 +839,7 @@ impl Renderer3D {
         b: ScreenVertex,
         c: ScreenVertex,
         material: &Material<'_>,
+        texture_mips: Option<&TextureMipChain>,
     ) {
         let area = edge(a.x, a.y, b.x, b.y, c.x, c.y);
         if area.abs() < 0.0001 {
@@ -788,6 +871,18 @@ impl Renderer3D {
         let fog = material
             .fog
             .map(|fog| (fog, 1.0 / (fog.end - fog.start).max(0.001)));
+        let texture_lod = material.texture.and_then(|texture| {
+            (material.texture_filter == TextureFilter::Trilinear).then(|| {
+                triangle_texture_lod(
+                    a,
+                    b,
+                    c,
+                    texture.width,
+                    texture.height,
+                    self.options.perspective_correct,
+                )
+            })
+        });
 
         for y in min_y..=max_y {
             for x in min_x..=max_x {
@@ -816,6 +911,25 @@ impl Renderer3D {
                                 TextureFilter::Linear => (
                                     texture.sample_linear(attrs.uv.x, attrs.uv.y),
                                     texture.sample_alpha_linear(attrs.uv.x, attrs.uv.y),
+                                ),
+                                TextureFilter::Trilinear => texture_mips.map_or_else(
+                                    || {
+                                        (
+                                            texture.sample_linear(attrs.uv.x, attrs.uv.y),
+                                            texture.sample_alpha_linear(attrs.uv.x, attrs.uv.y),
+                                        )
+                                    },
+                                    |mips| {
+                                        (
+                                            mips.sample(
+                                                texture,
+                                                attrs.uv.x,
+                                                attrs.uv.y,
+                                                texture_lod.unwrap_or(0.0),
+                                            ),
+                                            255,
+                                        )
+                                    },
                                 ),
                             };
                             texel_alpha = f32::from(alpha) / 255.0;
@@ -1033,6 +1147,43 @@ struct InterpolatedAttrs {
     view_depth: f32,
 }
 
+fn triangle_texture_lod(
+    a: ScreenVertex,
+    b: ScreenVertex,
+    c: ScreenVertex,
+    texture_width: usize,
+    texture_height: usize,
+    perspective_correct: bool,
+) -> f32 {
+    let area = edge(a.x, a.y, b.x, b.y, c.x, c.y);
+    if area.abs() < 0.0001 {
+        return 0.0;
+    }
+    let dw_dx = [(c.y - b.y) / area, (a.y - c.y) / area, (b.y - a.y) / area];
+    let dw_dy = [(b.x - c.x) / area, (c.x - a.x) / area, (a.x - b.x) / area];
+    let derivative = |values: [Vec2; 3], gradient: [f32; 3]| {
+        values[0] * gradient[0] + values[1] * gradient[1] + values[2] * gradient[2]
+    };
+    let (uv_dx, uv_dy) = if perspective_correct {
+        let inv_w = (a.inv_w + b.inv_w + c.inv_w) / 3.0;
+        let uv_over_w = (a.uv * a.inv_w + b.uv * b.inv_w + c.uv * c.inv_w) / 3.0;
+        let uv = uv_over_w / inv_w.max(0.000001);
+        let inv_w_dx = a.inv_w * dw_dx[0] + b.inv_w * dw_dx[1] + c.inv_w * dw_dx[2];
+        let inv_w_dy = a.inv_w * dw_dy[0] + b.inv_w * dw_dy[1] + c.inv_w * dw_dy[2];
+        let weighted_uv = [a.uv * a.inv_w, b.uv * b.inv_w, c.uv * c.inv_w];
+        (
+            (derivative(weighted_uv, dw_dx) - uv * inv_w_dx) / inv_w.max(0.000001),
+            (derivative(weighted_uv, dw_dy) - uv * inv_w_dy) / inv_w.max(0.000001),
+        )
+    } else {
+        let uv = [a.uv, b.uv, c.uv];
+        (derivative(uv, dw_dx), derivative(uv, dw_dy))
+    };
+    let footprint =
+        |uv: Vec2| Vec2::new(uv.x * texture_width as f32, uv.y * texture_height as f32).len();
+    footprint(uv_dx).max(footprint(uv_dy)).max(1.0).log2()
+}
+
 fn interpolate_attrs(
     a: ScreenVertex,
     b: ScreenVertex,
@@ -1067,12 +1218,13 @@ fn interpolate_attrs(
             view_depth: 1.0 / inv_w,
         }
     } else {
+        let inv_w = (a.inv_w * w0 + b.inv_w * w1 + c.inv_w * w2).max(0.000001);
         InterpolatedAttrs {
             uv: a.uv * w0 + b.uv * w1 + c.uv * w2,
             normal: (a.normal * w0 + b.normal * w1 + c.normal * w2).normalized(),
             world_pos: a.world_pos * w0 + b.world_pos * w1 + c.world_pos * w2,
             color: mix3_weighted(a.color, b.color, c.color, w0, w1, w2),
-            view_depth: 1.0 / (a.inv_w * w0 + b.inv_w * w1 + c.inv_w * w2).max(0.000001),
+            view_depth: 1.0 / inv_w,
         }
     }
 }
@@ -1206,11 +1358,11 @@ fn mix3_weighted(a: Color, b: Color, c: Color, w0: f32, w1: f32, w2: f32) -> Col
 mod tests {
     use super::{
         AmbientOcclusion, HemisphereLight, Material, PointLight, RenderOptions, Renderer3D,
-        SpotLight, TextureFilter,
+        ScreenVertex, SpotLight, TextureFilter,
     };
     use crate::{
         Camera3D, Color, Frame, Mat4, Mesh, MeshBatch, MeshInstance, Scene3D, TextureAsset,
-        Transform3D, Vec3, Vertex,
+        Transform3D, Vec2, Vec3, Vertex,
     };
 
     #[test]
@@ -1272,6 +1424,86 @@ mod tests {
                 .iter()
                 .any(|pixel| *pixel != Color::BLACK.argb())
         );
+    }
+
+    #[test]
+    fn perspective_texture_gradient_chooses_coarser_mips_in_triangle_distance() {
+        let vertex = |x, y, inv_w, uv| ScreenVertex {
+            x,
+            y,
+            z: 0.5,
+            inv_w,
+            uv,
+            normal: Vec3::Y,
+            world_pos: Vec3::ZERO,
+            color: Color::WHITE,
+        };
+        let a = vertex(0.0, 0.0, 1.0, Vec2::new(0.0, 0.0));
+        let b = vertex(100.0, 0.0, 1.0, Vec2::new(4.0, 0.0));
+        let c = vertex(0.0, 100.0, 1.0, Vec2::new(0.0, 4.0));
+        let near_lod = super::triangle_texture_lod(a, b, c, 512, 512, true);
+        let a = vertex(0.0, 0.0, 0.1, Vec2::new(0.0, 0.0));
+        let b = vertex(20.0, 0.0, 0.1, Vec2::new(4.0, 0.0));
+        let c = vertex(0.0, 20.0, 0.1, Vec2::new(0.0, 4.0));
+        let far_lod = super::triangle_texture_lod(a, b, c, 512, 512, true);
+
+        assert!(near_lod > 1.0);
+        assert!(far_lod > near_lod + 1.0);
+    }
+
+    #[test]
+    fn renderer_lazily_caches_and_clears_trilinear_mips() {
+        let mut frame = Frame::new(64, 48);
+        frame.clear(Color::BLACK);
+        let texture = TextureAsset::checkerboard(8, 8, 1, Color::BLACK, Color::WHITE);
+        let material = Material {
+            texture: Some(&texture),
+            texture_filter: TextureFilter::Trilinear,
+            ..Material::default()
+        };
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        let view_projection = camera.view_projection(frame.width() as f32 / frame.height() as f32);
+
+        renderer.begin(&frame);
+        renderer.draw_mesh_material(
+            &mut frame,
+            &Mesh::cube(1.0, Color::WHITE),
+            Mat4::IDENTITY,
+            view_projection,
+            &material,
+        );
+        assert_eq!(renderer.texture_mip_cache.len(), 1);
+
+        renderer.draw_mesh_material(
+            &mut frame,
+            &Mesh::cube(1.0, Color::WHITE),
+            Mat4::translation(Vec3::new(2.0, 0.0, 0.0)),
+            view_projection,
+            &material,
+        );
+        assert_eq!(renderer.texture_mip_cache.len(), 1);
+
+        renderer.clear_texture_mip_cache();
+        assert!(renderer.texture_mip_cache.is_empty());
+
+        let alpha_texture =
+            TextureAsset::with_alpha(2, 1, vec![Color::WHITE; 2], vec![0, 255]).unwrap();
+        renderer.draw_mesh_material(
+            &mut frame,
+            &Mesh::cube(1.0, Color::WHITE),
+            Mat4::IDENTITY,
+            view_projection,
+            &Material {
+                texture: Some(&alpha_texture),
+                texture_filter: TextureFilter::Trilinear,
+                ..Material::default()
+            },
+        );
+        assert!(renderer.texture_mip_cache.is_empty());
     }
 
     #[test]
