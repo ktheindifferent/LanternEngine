@@ -126,6 +126,67 @@ impl PointLight {
     }
 }
 
+/// A positional light constrained to a soft cone.
+///
+/// `direction` points away from the light into the illuminated volume.
+/// `inner_angle` and `outer_angle` are cone half-angles in radians; light is
+/// full strength inside the inner cone and smoothly fades to zero at the
+/// outer cone. The renderer owns a copy of configured spotlights so callers
+/// can update camera-mounted lights once per frame without changing every
+/// material.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpotLight {
+    pub position: Vec3,
+    pub direction: Vec3,
+    pub color: Color,
+    pub intensity: f32,
+    pub radius: f32,
+    pub inner_angle: f32,
+    pub outer_angle: f32,
+}
+
+impl SpotLight {
+    /// Returns radial attenuation without applying the cone mask.
+    pub fn radial_attenuation_at(self, point: Vec3) -> f32 {
+        if self.radius <= 0.0 {
+            return 0.0;
+        }
+        let distance = (point - self.position).len();
+        1.0 - smoothstep(0.0, self.radius, distance)
+    }
+
+    /// Returns the smooth angular mask at a world-space point.
+    pub fn cone_attenuation_at(self, point: Vec3) -> f32 {
+        let direction = self.direction.normalized();
+        if direction.len() <= 0.0001 {
+            return 0.0;
+        }
+        let to_point = point - self.position;
+        if to_point.len() <= 0.0001 {
+            return 1.0;
+        }
+        let outer_angle = self.outer_angle.abs().clamp(0.0001, std::f32::consts::PI);
+        let inner_angle = self.inner_angle.abs().min(outer_angle);
+        let alignment = direction.dot(to_point.normalized());
+        let outer_cos = outer_angle.cos();
+        let inner_cos = inner_angle.cos();
+        if (inner_cos - outer_cos).abs() <= 0.000001 {
+            return if alignment >= outer_cos { 1.0 } else { 0.0 };
+        }
+        smoothstep(outer_cos, inner_cos, alignment)
+    }
+
+    /// Returns combined radial and cone attenuation in the `0..=1` range.
+    pub fn attenuation_at(self, point: Vec3) -> f32 {
+        self.radial_attenuation_at(point) * self.cone_attenuation_at(point)
+    }
+
+    /// Returns scalar light strength before surface orientation and color.
+    pub fn influence_at(self, point: Vec3) -> f32 {
+        self.intensity.max(0.0) * self.attenuation_at(point)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HemisphereLight {
     pub sky_color: Color,
@@ -309,6 +370,7 @@ pub struct Renderer3D {
     stats: RenderStats,
     options: RenderOptions,
     view_position: Option<Vec3>,
+    spot_lights: Vec<SpotLight>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -349,6 +411,7 @@ impl Renderer3D {
             stats: RenderStats::default(),
             options: RenderOptions::default(),
             view_position: None,
+            spot_lights: Vec::new(),
         }
     }
 
@@ -366,6 +429,24 @@ impl Renderer3D {
 
     pub fn set_options(&mut self, options: RenderOptions) {
         self.options = options;
+    }
+
+    /// Replaces the renderer-wide spotlights used for subsequent mesh draws.
+    ///
+    /// Lights persist across [`Self::begin`] calls until replaced or cleared.
+    /// Keeping them on the renderer avoids copying the same camera-mounted
+    /// flashlight into every material submitted during a scene pass.
+    pub fn set_spot_lights(&mut self, lights: &[SpotLight]) {
+        self.spot_lights.clear();
+        self.spot_lights.extend_from_slice(lights);
+    }
+
+    pub fn spot_lights(&self) -> &[SpotLight] {
+        &self.spot_lights
+    }
+
+    pub fn clear_spot_lights(&mut self) {
+        self.spot_lights.clear();
     }
 
     pub fn begin(&mut self, frame: &Frame) {
@@ -549,15 +630,26 @@ impl Renderer3D {
             let Some(c) = clipped_vertices.get(triangle[2]).copied() else {
                 continue;
             };
-            let polygon = if self.options.depth_clipping {
-                let clipped = clip_depth_polygon([a, b, c].as_slice());
-                if clipped.len() != 3 {
-                    self.stats.triangles_clipped += 1;
-                }
-                clipped
-            } else {
-                vec![a, b, c]
-            };
+
+            // Almost every submitted triangle is wholly within the near/far
+            // clip planes. Keep that hot path allocation-free; only build a
+            // temporary polygon when a triangle actually crosses a plane.
+            if !self.options.depth_clipping || triangle_inside_depth(a, b, c) {
+                let Some(a) = project_vertex(a, frame.width(), frame.height()) else {
+                    continue;
+                };
+                let Some(b) = project_vertex(b, frame.width(), frame.height()) else {
+                    continue;
+                };
+                let Some(c) = project_vertex(c, frame.width(), frame.height()) else {
+                    continue;
+                };
+                self.draw_triangle(frame, a, b, c, material);
+                continue;
+            }
+
+            let polygon = clip_depth_polygon([a, b, c].as_slice());
+            self.stats.triangles_clipped += 1;
             if polygon.len() < 3 {
                 self.stats.triangles_culled += 1;
                 continue;
@@ -790,6 +882,18 @@ impl Renderer3D {
                                 material.roughness,
                             );
                         }
+                        for &spot in &self.spot_lights {
+                            lit = apply_spot_light(
+                                lit,
+                                color,
+                                attrs.normal,
+                                attrs.world_pos,
+                                spot,
+                                self.view_position,
+                                material.specular,
+                                material.roughness,
+                            );
+                        }
                         if material.emissive_intensity > 0.0 {
                             lit = add_color(
                                 lit,
@@ -865,6 +969,12 @@ fn project_vertex(vertex: ClipVertex, width: usize, height: usize) -> Option<Scr
 fn clip_depth_polygon(vertices: &[ClipVertex]) -> Vec<ClipVertex> {
     let near = clip_against_plane(vertices, |v| v.clip[2] + v.clip[3]);
     clip_against_plane(&near, |v| v.clip[3] - v.clip[2])
+}
+
+fn triangle_inside_depth(a: ClipVertex, b: ClipVertex, c: ClipVertex) -> bool {
+    [a, b, c].into_iter().all(|vertex| {
+        vertex.clip[2] + vertex.clip[3] >= 0.0 && vertex.clip[3] - vertex.clip[2] >= 0.0
+    })
 }
 
 fn clip_against_plane(
@@ -1015,6 +1125,37 @@ fn apply_point_light(
     lit
 }
 
+fn apply_spot_light(
+    lit: Color,
+    color: Color,
+    normal: Vec3,
+    world_pos: Vec3,
+    spot: SpotLight,
+    view_position: Option<Vec3>,
+    specular: f32,
+    roughness: f32,
+) -> Color {
+    let attenuation = spot.attenuation_at(world_pos);
+    if attenuation <= 0.0 || spot.intensity <= 0.0 {
+        return lit;
+    }
+    let light_dir = (spot.position - world_pos).normalized();
+    let diffuse = normal.dot(light_dir).max(0.0) * spot.intensity * attenuation;
+    let mut lit = add_color(lit, color.shade(diffuse).multiply(spot.color));
+    if let Some(view_position) = view_position {
+        let highlight = specular_factor(
+            normal,
+            light_dir,
+            view_position - world_pos,
+            specular,
+            roughness,
+        ) * spot.intensity
+            * attenuation;
+        lit = add_color(lit, spot.color.shade(highlight));
+    }
+    lit
+}
+
 fn specular_factor(
     normal: Vec3,
     light_dir: Vec3,
@@ -1065,7 +1206,7 @@ fn mix3_weighted(a: Color, b: Color, c: Color, w0: f32, w1: f32, w2: f32) -> Col
 mod tests {
     use super::{
         AmbientOcclusion, HemisphereLight, Material, PointLight, RenderOptions, Renderer3D,
-        TextureFilter,
+        SpotLight, TextureFilter,
     };
     use crate::{
         Camera3D, Color, Frame, Mat4, Mesh, MeshBatch, MeshInstance, Scene3D, TextureAsset,
@@ -1370,6 +1511,105 @@ mod tests {
         let unlit_sum: u64 = unlit.pixels().iter().map(|p| (*p & 0xff) as u64).sum();
         let lit_sum: u64 = lit.pixels().iter().map(|p| (*p & 0xff) as u64).sum();
         assert!(lit_sum > unlit_sum);
+    }
+
+    #[test]
+    fn spotlight_has_smooth_radial_and_angular_falloff() {
+        let light = SpotLight {
+            position: Vec3::ZERO,
+            direction: Vec3::new(0.0, 0.0, -1.0),
+            color: Color::WHITE,
+            intensity: 2.0,
+            radius: 10.0,
+            inner_angle: 10.0_f32.to_radians(),
+            outer_angle: 25.0_f32.to_radians(),
+        };
+
+        let center = light.attenuation_at(Vec3::new(0.0, 0.0, -4.0));
+        let feather = light.attenuation_at(Vec3::new(1.4, 0.0, -4.0));
+        let outside = light.attenuation_at(Vec3::new(4.0, 0.0, -4.0));
+        let beyond_radius = light.attenuation_at(Vec3::new(0.0, 0.0, -11.0));
+
+        assert!(center > feather && feather > 0.0);
+        assert_eq!(outside, 0.0);
+        assert_eq!(beyond_radius, 0.0);
+        assert!((light.influence_at(Vec3::new(0.0, 0.0, -4.0)) - center * 2.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn spotlight_supports_hard_cones_and_rejects_zero_direction() {
+        let hard = SpotLight {
+            position: Vec3::ZERO,
+            direction: Vec3::new(0.0, 0.0, -1.0),
+            color: Color::WHITE,
+            intensity: 1.0,
+            radius: 10.0,
+            inner_angle: 20.0_f32.to_radians(),
+            outer_angle: 20.0_f32.to_radians(),
+        };
+        assert!(hard.cone_attenuation_at(Vec3::new(0.0, 0.0, -2.0)) > 0.99);
+        assert_eq!(hard.cone_attenuation_at(Vec3::new(2.0, 0.0, -2.0)), 0.0);
+
+        let invalid = SpotLight {
+            direction: Vec3::ZERO,
+            ..hard
+        };
+        assert_eq!(invalid.cone_attenuation_at(Vec3::new(0.0, 0.0, -2.0)), 0.0);
+        assert_eq!(invalid.cone_attenuation_at(Vec3::ZERO), 0.0);
+    }
+
+    #[test]
+    fn renderer_spotlight_illuminates_inside_cone_but_not_outside() {
+        let mut frame = Frame::new(96, 64);
+        frame.clear(Color::BLACK);
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 5.0),
+            ..Camera3D::default()
+        };
+        let aspect = frame.width() as f32 / frame.height() as f32;
+        let view_projection = camera.view_projection(aspect);
+        let material = Material {
+            ambient: 0.0,
+            light: super::DirectionalLight {
+                intensity: 0.0,
+                ..Default::default()
+            },
+            ..Material::default()
+        };
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        renderer.set_spot_lights(&[SpotLight {
+            position: Vec3::new(0.0, 0.0, 4.0),
+            direction: Vec3::new(0.0, 0.0, -1.0),
+            color: Color::WHITE,
+            intensity: 2.0,
+            radius: 8.0,
+            inner_angle: 8.0_f32.to_radians(),
+            outer_angle: 14.0_f32.to_radians(),
+        }]);
+
+        renderer.begin_view(&frame, camera.pos);
+        renderer.draw_mesh_material(
+            &mut frame,
+            &Mesh::cube(1.0, Color::rgb(80, 80, 80)),
+            Mat4::IDENTITY,
+            view_projection,
+            &material,
+        );
+        renderer.draw_mesh_material(
+            &mut frame,
+            &Mesh::cube(0.7, Color::rgb(80, 80, 80)),
+            Mat4::translation(Vec3::new(2.0, 0.0, 0.0)),
+            view_projection,
+            &material,
+        );
+
+        let center = frame.pixels()[frame.height() / 2 * frame.width() + frame.width() / 2] & 0xff;
+        let outside = frame.pixels()[frame.height() / 2 * frame.width() + 70] & 0xff;
+        assert!(center > 40, "spotlight center should be visibly lit");
+        assert_eq!(outside, 0, "surface outside the cone should remain dark");
+
+        renderer.clear_spot_lights();
+        assert!(renderer.spot_lights().is_empty());
     }
 
     #[test]

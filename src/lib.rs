@@ -52,7 +52,7 @@ pub use devtools::{
     draw_developer_console_overlay,
 };
 pub use engine::{Diagnostics, Engine, EngineControl, Game};
-pub use frame::{Bloom, ColorGrade, Frame};
+pub use frame::{Bloom, ColorGrade, Frame, Fxaa};
 pub use frustum::{Frustum, Plane};
 pub use input::{Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton};
 pub use log::Log;
@@ -62,7 +62,7 @@ pub use mesh::{Mesh, Vertex};
 pub use registry::{AssetLoadDiagnostics, AssetRegistry};
 pub use render3d::{
     AmbientOcclusion, DepthBuffer, DirectionalLight, Fog, HemisphereLight, Material, MeshBatch,
-    PointLight, RenderOptions, RenderStats, Renderer3D, TextureFilter,
+    PointLight, RenderOptions, RenderStats, Renderer3D, SpotLight, TextureFilter,
 };
 pub use replay::{InputFrame, InputReplay};
 pub use scene::{Scene, SceneSignal, SceneStack};

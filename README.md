@@ -4,7 +4,7 @@ Lantern is a dependency-light Rust game engine used by Mr Wane.
 
 It includes SDL-backed window/audio/input plumbing, a software framebuffer,
 2D helpers, and a growing 3D renderer with meshes, materials, culling,
-depth clipping, fog, directional lights, point lights, collision helpers,
+depth clipping, fog, directional lights, point/spot lights, collision helpers,
 first-person controller utilities, and render capture/contact-sheet helpers
 for headless QA.
 It also includes small reusable diagnostics primitives such as fixed-size visit
@@ -170,6 +170,10 @@ and mesh normals are transformed correctly under non-uniform instance scale.
 `PointLight::attenuation_at` and `PointLight::influence_at` expose the renderer's
 smooth radial falloff for gameplay, effects, and authoring previews; point lights
 ease to zero at their radius instead of producing a hard illumination boundary.
+`SpotLight` adds a soft inner/outer cone on top of that bounded radial falloff.
+Configure camera-mounted flashlights and other scene-wide cones with
+`Renderer3D::set_spot_lights`; spotlights persist across render passes until
+replaced or cleared, and do not need to be copied into each material.
 Visual manifests can use the built-in `beveled_cube`/`beveled_box` primitive for
 box-shaped assets that need readable edge highlights without a custom mesh.
 After submitting 3D geometry, `Renderer3D::apply_ambient_occlusion` can add
@@ -179,6 +183,12 @@ controls its screen radius, view-space range, bias, strength, and distance fade.
 `Frame::color_grade` combines exposure, contrast, saturation, lift, and tint in
 a single post-processing traversal. The older `Frame::bloom` helper remains as
 a compact compatibility wrapper.
+`Frame::apply_fxaa` provides a bounded edge-aware anti-aliasing pass for the
+software framebuffer. Apply it after scene post-processing but before HUD/text
+so 3D silhouettes are smoothed without softening interface elements. It cannot
+recover detail discarded by a low native render resolution; realistic projects
+should render near the presentation resolution rather than integer-upscaling a
+small pixel-art framebuffer.
 Materials with opacity below one use source-over blending without writing to
 the depth buffer. `Mesh::disc` provides reusable horizontal geometry for
 decals, selection markers, and layered soft planar shadows.

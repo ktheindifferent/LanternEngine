@@ -37,6 +37,33 @@ pub struct ColorGrade {
     pub tint_strength: f32,
 }
 
+/// Configures the fast approximate anti-aliasing pass.
+///
+/// The pass looks for high-contrast luminance discontinuities and blends only
+/// across the detected edge direction. It is intended to run after 3D scene
+/// post-processing and before crisp HUD/text drawing. Unlike a full-screen
+/// blur, flat regions and texture detail below the configured thresholds are
+/// left untouched.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fxaa {
+    /// Minimum absolute luminance range considered an edge.
+    pub absolute_threshold: f32,
+    /// Edge threshold relative to the brightest local sample.
+    pub relative_threshold: f32,
+    /// Maximum contribution from the cross-edge samples.
+    pub blend_strength: f32,
+}
+
+impl Default for Fxaa {
+    fn default() -> Self {
+        Self {
+            absolute_threshold: 0.0312,
+            relative_threshold: 0.125,
+            blend_strength: 0.75,
+        }
+    }
+}
+
 impl Default for ColorGrade {
     fn default() -> Self {
         Self {
@@ -56,6 +83,7 @@ pub struct Frame {
     pixels: Vec<u32>,
     bloom_extract: Vec<[f32; 3]>,
     bloom_blur: Vec<[f32; 3]>,
+    antialias_scratch: Vec<u32>,
 }
 
 impl Frame {
@@ -66,6 +94,7 @@ impl Frame {
             pixels: vec![0; width * height],
             bloom_extract: Vec::new(),
             bloom_blur: Vec::new(),
+            antialias_scratch: Vec::new(),
         }
     }
 
@@ -244,6 +273,88 @@ impl Frame {
         }
     }
 
+    /// Applies a single-pass, edge-aware anti-aliasing filter.
+    ///
+    /// This is a software-friendly approximation of FXAA: it detects the
+    /// dominant local edge orientation from a 3x3 luminance neighborhood and
+    /// blends across that edge. Call it before drawing UI when text and HUD
+    /// geometry should remain perfectly sharp.
+    pub fn apply_fxaa(&mut self, config: Fxaa) {
+        if self.width < 3 || self.height < 3 {
+            return;
+        }
+        let absolute_threshold = config.absolute_threshold.clamp(0.0, 1.0);
+        let relative_threshold = config.relative_threshold.clamp(0.0, 1.0);
+        let blend_strength = config.blend_strength.clamp(0.0, 1.0);
+        if blend_strength <= 0.0 {
+            return;
+        }
+
+        self.antialias_scratch.resize(self.pixels.len(), 0);
+        self.antialias_scratch.copy_from_slice(&self.pixels);
+
+        for y in 1..self.height - 1 {
+            for x in 1..self.width - 1 {
+                let center_index = y * self.width + x;
+                let center = self.pixels[center_index];
+                let north = self.pixels[(y - 1) * self.width + x];
+                let south = self.pixels[(y + 1) * self.width + x];
+                let west = self.pixels[y * self.width + x - 1];
+                let east = self.pixels[y * self.width + x + 1];
+                let north_west = self.pixels[(y - 1) * self.width + x - 1];
+                let north_east = self.pixels[(y - 1) * self.width + x + 1];
+                let south_west = self.pixels[(y + 1) * self.width + x - 1];
+                let south_east = self.pixels[(y + 1) * self.width + x + 1];
+
+                let luma_center = argb_luma(center);
+                let luma_north = argb_luma(north);
+                let luma_south = argb_luma(south);
+                let luma_west = argb_luma(west);
+                let luma_east = argb_luma(east);
+                let luma_min = luma_center
+                    .min(luma_north)
+                    .min(luma_south)
+                    .min(luma_west)
+                    .min(luma_east);
+                let luma_max = luma_center
+                    .max(luma_north)
+                    .max(luma_south)
+                    .max(luma_west)
+                    .max(luma_east);
+                let luma_range = luma_max - luma_min;
+                if luma_range < absolute_threshold.max(relative_threshold * luma_max.max(0.0001)) {
+                    continue;
+                }
+
+                let horizontal_edge = (luma_north + luma_south - 2.0 * luma_center).abs() * 2.0
+                    + (argb_luma(north_west) + argb_luma(south_west) - 2.0 * luma_west).abs()
+                    + (argb_luma(north_east) + argb_luma(south_east) - 2.0 * luma_east).abs();
+                let vertical_edge = (luma_west + luma_east - 2.0 * luma_center).abs() * 2.0
+                    + (argb_luma(north_west) + argb_luma(north_east) - 2.0 * luma_north).abs()
+                    + (argb_luma(south_west) + argb_luma(south_east) - 2.0 * luma_south).abs();
+
+                let (sample_a, sample_b, neighbor_luma) = if horizontal_edge >= vertical_edge {
+                    (north, south, (luma_north + luma_south) * 0.5)
+                } else {
+                    (west, east, (luma_west + luma_east) * 0.5)
+                };
+                let edge_contrast =
+                    ((luma_center - neighbor_luma).abs() / luma_range.max(0.0001)).clamp(0.0, 1.0);
+                let neighborhood_luma = (luma_north + luma_south + luma_west + luma_east) * 0.25;
+                let subpixel = ((neighborhood_luma - luma_center).abs() / luma_range.max(0.0001))
+                    .clamp(0.0, 1.0);
+                let blend = (edge_contrast * 0.65 + subpixel * subpixel * 0.35) * blend_strength;
+                if blend <= 0.0 {
+                    continue;
+                }
+                let across_edge = mix_argb(sample_a, sample_b, 0.5);
+                self.antialias_scratch[center_index] = mix_argb(center, across_edge, blend);
+            }
+        }
+
+        std::mem::swap(&mut self.pixels, &mut self.antialias_scratch);
+    }
+
     pub fn vignette(&mut self, color: Color, intensity: f32) {
         let intensity = intensity.clamp(0.0, 1.0);
         if intensity <= 0.0 || self.width == 0 || self.height == 0 {
@@ -412,6 +523,27 @@ fn grain_noise(seed: u32, index: u32) -> u8 {
     (v >> 24) as u8
 }
 
+fn argb_luma(pixel: u32) -> f32 {
+    let r = ((pixel >> 16) & 0xff) as f32 / 255.0;
+    let g = ((pixel >> 8) & 0xff) as f32 / 255.0;
+    let b = (pixel & 0xff) as f32 / 255.0;
+    r * 0.2126 + g * 0.7152 + b * 0.0722
+}
+
+fn mix_argb(a: u32, b: u32, amount: f32) -> u32 {
+    let amount = amount.clamp(0.0, 1.0);
+    let ar = ((a >> 16) & 0xff) as f32;
+    let ag = ((a >> 8) & 0xff) as f32;
+    let ab = (a & 0xff) as f32;
+    let br = ((b >> 16) & 0xff) as f32;
+    let bg = ((b >> 8) & 0xff) as f32;
+    let bb = (b & 0xff) as f32;
+    let r = (ar + (br - ar) * amount).round().clamp(0.0, 255.0) as u32;
+    let g = (ag + (bg - ag) * amount).round().clamp(0.0, 255.0) as u32;
+    let b = (ab + (bb - ab) * amount).round().clamp(0.0, 255.0) as u32;
+    0xff00_0000 | (r << 16) | (g << 8) | b
+}
+
 fn gaussian_kernel(radius: usize) -> Vec<f32> {
     let sigma = (radius as f32 * 0.5).max(0.5);
     let divisor = 2.0 * sigma * sigma;
@@ -422,7 +554,7 @@ fn gaussian_kernel(radius: usize) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bloom, ColorGrade, Frame};
+    use super::{Bloom, ColorGrade, Frame, Fxaa};
     use crate::Color;
 
     #[test]
@@ -526,5 +658,51 @@ mod tests {
         b.grain(42, 0.08);
 
         assert_eq!(a.pixels(), b.pixels());
+    }
+
+    #[test]
+    fn fxaa_preserves_uniform_regions() {
+        let mut frame = Frame::new(9, 9);
+        frame.clear(Color::rgb(83, 117, 146));
+        let before = frame.pixels().to_vec();
+
+        frame.apply_fxaa(Fxaa::default());
+
+        assert_eq!(frame.pixels(), before.as_slice());
+    }
+
+    #[test]
+    fn fxaa_blends_a_jagged_high_contrast_edge_without_touching_frame_border() {
+        let mut frame = Frame::new(9, 9);
+        frame.clear(Color::BLACK);
+        for y in 0..9 {
+            for x in (y / 2 + 3)..9 {
+                frame.set(x, y, Color::WHITE);
+            }
+        }
+        let border_before = frame.pixels()[8];
+
+        frame.apply_fxaa(Fxaa::default());
+
+        assert_eq!(frame.pixels()[8], border_before);
+        assert!(frame.pixels().iter().any(|pixel| {
+            let value = pixel & 0xff;
+            value > 0 && value < 255
+        }));
+    }
+
+    #[test]
+    fn disabled_fxaa_is_pixel_identical() {
+        let mut frame = Frame::new(5, 5);
+        frame.clear(Color::BLACK);
+        frame.set(2, 2, Color::WHITE);
+        let before = frame.pixels().to_vec();
+
+        frame.apply_fxaa(Fxaa {
+            blend_strength: 0.0,
+            ..Fxaa::default()
+        });
+
+        assert_eq!(frame.pixels(), before.as_slice());
     }
 }
