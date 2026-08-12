@@ -54,6 +54,8 @@ pub struct Frame {
     width: usize,
     height: usize,
     pixels: Vec<u32>,
+    bloom_extract: Vec<[f32; 3]>,
+    bloom_blur: Vec<[f32; 3]>,
 }
 
 impl Frame {
@@ -62,6 +64,8 @@ impl Frame {
             width,
             height,
             pixels: vec![0; width * height],
+            bloom_extract: Vec::new(),
+            bloom_blur: Vec::new(),
         }
     }
 
@@ -131,7 +135,8 @@ impl Frame {
             return;
         }
 
-        let mut bright = vec![[0.0_f32; 3]; self.pixels.len()];
+        self.bloom_extract.resize(self.pixels.len(), [0.0; 3]);
+        self.bloom_blur.resize(self.pixels.len(), [0.0; 3]);
         let knee = (threshold * soft_knee).max(0.0001);
         for (index, pixel) in self.pixels.iter().copied().enumerate() {
             let r = ((pixel >> 16) & 0xff) as f32;
@@ -141,11 +146,10 @@ impl Frame {
             let hard = (luma - threshold).max(0.0);
             let soft = ((luma - threshold + knee) / (2.0 * knee)).clamp(0.0, 1.0);
             let contribution = hard.max(soft * soft * knee) / luma.max(0.0001);
-            bright[index] = [r * contribution, g * contribution, b * contribution];
+            self.bloom_extract[index] = [r * contribution, g * contribution, b * contribution];
         }
 
         let kernel = gaussian_kernel(radius);
-        let mut horizontal = vec![[0.0_f32; 3]; self.pixels.len()];
         for y in 0..self.height {
             for x in 0..self.width {
                 let mut acc_r = 0.0;
@@ -158,13 +162,13 @@ impl Frame {
                         continue;
                     }
                     let weight = kernel[(offset + radius as i32) as usize];
-                    let sample = bright[y * self.width + sx as usize];
+                    let sample = self.bloom_extract[y * self.width + sx as usize];
                     acc_r += sample[0] * weight;
                     acc_g += sample[1] * weight;
                     acc_b += sample[2] * weight;
                     weight_sum += weight;
                 }
-                horizontal[y * self.width + x] =
+                self.bloom_blur[y * self.width + x] =
                     [acc_r / weight_sum, acc_g / weight_sum, acc_b / weight_sum];
             }
         }
@@ -181,7 +185,7 @@ impl Frame {
                         continue;
                     }
                     let weight = kernel[(offset + radius as i32) as usize];
-                    let sample = horizontal[sy as usize * self.width + x];
+                    let sample = self.bloom_blur[sy as usize * self.width + x];
                     acc_r += sample[0] * weight;
                     acc_g += sample[1] * weight;
                     acc_b += sample[2] * weight;
