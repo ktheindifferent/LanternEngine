@@ -3,6 +3,7 @@ pub mod animation;
 pub mod assets;
 pub mod audio;
 pub mod camera;
+pub mod capture;
 pub mod collision3d;
 pub mod config;
 pub mod controller3d;
@@ -34,6 +35,11 @@ pub use animation::{Timer, pulse};
 pub use assets::TextureAsset;
 pub use audio::Audio;
 pub use camera::{Camera2D, Camera3D, RayHit, cast_grid_ray};
+pub use capture::{
+    ContactSheetConfig, read_ppm, write_capture_from_env, write_contact_sheet,
+    write_contact_sheet_from_env, write_frame_ppm, write_labeled_capture_from_env,
+    write_ppm_pixels,
+};
 pub use collision3d::{Aabb, Ray3, resolve_aabb_move};
 pub use config::EngineConfig;
 pub use controller3d::FirstPersonController;
