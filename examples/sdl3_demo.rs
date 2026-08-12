@@ -318,6 +318,7 @@ impl Game for Demo {
             perspective_correct: true,
             frustum_culling: true,
             depth_clipping: true,
+            view_position: self.camera.pos,
         });
         self.renderer.draw_scene(frame, &scene, vp);
 

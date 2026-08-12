@@ -172,6 +172,36 @@ impl Frame {
         }
     }
 
+    /// Applies a compact filmic grade suitable for the low-resolution renderer.
+    /// Contrast and saturation are centered around 1.0; tint strength is 0..=1.
+    pub fn color_grade(&mut self, contrast: f32, saturation: f32, tint: Color, tint_strength: f32) {
+        let contrast = contrast.max(0.0);
+        let saturation = saturation.max(0.0);
+        let tint_strength = tint_strength.clamp(0.0, 1.0);
+        let tr = tint.r() as f32;
+        let tg = tint.g() as f32;
+        let tb = tint.b() as f32;
+        for pixel in &mut self.pixels {
+            let mut r = ((*pixel >> 16) & 0xff) as f32;
+            let mut g = ((*pixel >> 8) & 0xff) as f32;
+            let mut b = (*pixel & 0xff) as f32;
+            let luma = r * 0.2126 + g * 0.7152 + b * 0.0722;
+            r = luma + (r - luma) * saturation;
+            g = luma + (g - luma) * saturation;
+            b = luma + (b - luma) * saturation;
+            r = (r - 128.0) * contrast + 128.0;
+            g = (g - 128.0) * contrast + 128.0;
+            b = (b - 128.0) * contrast + 128.0;
+            r += (tr - r) * tint_strength;
+            g += (tg - g) * tint_strength;
+            b += (tb - b) * tint_strength;
+            *pixel = 0xff00_0000
+                | ((r.clamp(0.0, 255.0) as u32) << 16)
+                | ((g.clamp(0.0, 255.0) as u32) << 8)
+                | (b.clamp(0.0, 255.0) as u32);
+        }
+    }
+
     pub fn blit_argb(&mut self, x: i32, y: i32, width: usize, height: usize, pixels: &[u32]) {
         if pixels.len() < width * height {
             return;
@@ -344,5 +374,19 @@ mod tests {
         b.grain(42, 0.08);
 
         assert_eq!(a.pixels(), b.pixels());
+    }
+
+    #[test]
+    fn color_grade_preserves_black_and_applies_tint() {
+        let mut frame = Frame::new(2, 1);
+        frame.set(0, 0, Color::BLACK);
+        frame.set(1, 0, Color::rgb(180, 100, 60));
+
+        frame.color_grade(1.0, 0.7, Color::rgb(90, 110, 130), 0.25);
+
+        assert_eq!(frame.pixels()[0], Color::BLACK.argb());
+        let graded = frame.pixels()[1];
+        assert_ne!(graded, Color::rgb(180, 100, 60).argb());
+        assert!((graded & 0xff) > ((graded >> 16) & 0xff));
     }
 }

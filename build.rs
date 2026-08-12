@@ -7,7 +7,7 @@ fn main() {
         .ok()
         .is_some_and(|target| target.contains("emscripten"))
     {
-        println!("cargo:rustc-link-arg=-sUSE_SDL=2");
+        println!("cargo:rustc-link-arg=-sUSE_SDL=3");
         return;
     }
 

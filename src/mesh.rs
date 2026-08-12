@@ -216,6 +216,34 @@ impl Mesh {
         )
     }
 
+    pub fn disc(radius: f32, sides: usize, color: Color) -> Self {
+        let sides = sides.max(3);
+        let mut vertices = Vec::with_capacity(sides + 1);
+        vertices.push(Vertex::with_normal_uv(
+            Vec3::ZERO,
+            Vec3::Y,
+            Vec2::new(0.5, 0.5),
+            color,
+        ));
+        for i in 0..sides {
+            let t = i as f32 / sides as f32;
+            let angle = t * std::f32::consts::TAU;
+            let (sin, cos) = angle.sin_cos();
+            vertices.push(Vertex::with_normal_uv(
+                Vec3::new(cos * radius, 0.0, sin * radius),
+                Vec3::Y,
+                Vec2::new(cos * 0.5 + 0.5, sin * 0.5 + 0.5),
+                color,
+            ));
+        }
+        let mut indices = Vec::with_capacity(sides * 3);
+        for i in 0..sides {
+            let next = (i + 1) % sides;
+            indices.extend_from_slice(&[0, i + 1, next + 1]);
+        }
+        Self::new(vertices, indices)
+    }
+
     pub fn upright_quad(width: f32, height: f32, color: Color) -> Self {
         let w = width * 0.5;
         Self::new(

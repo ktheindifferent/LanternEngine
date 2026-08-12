@@ -25,6 +25,10 @@ pub struct Material<'a> {
     pub emissive: Color,
     pub emissive_intensity: f32,
     pub alpha_cutoff: f32,
+    /// Strength of the directional highlight. Zero preserves diffuse-only rendering.
+    pub specular: f32,
+    /// Surface roughness in the range 0..=1; lower values produce tighter highlights.
+    pub roughness: f32,
     pub light: DirectionalLight,
     pub point_light: Option<PointLight>,
     pub point_lights: &'a [PointLight],
@@ -77,6 +81,8 @@ impl Default for Material<'_> {
             emissive: Color::BLACK,
             emissive_intensity: 0.0,
             alpha_cutoff: 0.0,
+            specular: 0.0,
+            roughness: 0.72,
             light: DirectionalLight::default(),
             point_light: None,
             point_lights: &[],
@@ -208,6 +214,8 @@ pub struct RenderOptions {
     pub perspective_correct: bool,
     pub frustum_culling: bool,
     pub depth_clipping: bool,
+    /// World-space camera position used for material highlights.
+    pub view_position: Vec3,
 }
 
 impl Default for RenderOptions {
@@ -217,6 +225,7 @@ impl Default for RenderOptions {
             perspective_correct: true,
             frustum_culling: true,
             depth_clipping: true,
+            view_position: Vec3::ZERO,
         }
     }
 }
@@ -455,6 +464,7 @@ impl Renderer3D {
                 .min(frame.height() as f32 - 1.0) as i32;
         let opaque_depth = material.alpha_cutoff <= 0.0;
         let light_dir = material.light.direction.normalized() * -1.0;
+        let view_position = self.options.view_position;
         let fog = material
             .fog
             .map(|fog| (fog, 1.0 / (fog.end - fog.start).max(0.001)));
@@ -497,6 +507,18 @@ impl Renderer3D {
                         let mut lit = color
                             .shade((material.ambient + diffuse).clamp(0.0, 1.5))
                             .multiply(material.light.color);
+                        if material.specular > 0.0 {
+                            let view_dir = (view_position - attrs.world_pos).normalized();
+                            let half_vector = (light_dir + view_dir).normalized();
+                            let highlight = attrs
+                                .normal
+                                .dot(half_vector)
+                                .max(0.0)
+                                .powf(2.0 + (1.0 - material.roughness.clamp(0.0, 1.0)) * 126.0)
+                                * material.specular
+                                * material.light.intensity;
+                            lit = add_color(lit, material.light.color.shade(highlight));
+                        }
                         if let Some(point) = material.point_light {
                             lit =
                                 apply_point_light(lit, color, attrs.normal, attrs.world_pos, point);
@@ -1016,6 +1038,7 @@ mod tests {
             perspective_correct: true,
             frustum_culling: true,
             depth_clipping: true,
+            view_position: Vec3::ZERO,
         });
         let mesh = Mesh::new(
             vec![

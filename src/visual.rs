@@ -212,6 +212,8 @@ pub struct VisualMaterialDef {
     pub emissive: Color,
     pub emissive_intensity: f32,
     pub alpha_cutoff: f32,
+    pub specular: f32,
+    pub roughness: f32,
 }
 
 impl Default for VisualMaterialDef {
@@ -224,6 +226,8 @@ impl Default for VisualMaterialDef {
             emissive: Color::BLACK,
             emissive_intensity: 0.0,
             alpha_cutoff: 0.0,
+            specular: 0.08,
+            roughness: 0.78,
         }
     }
 }
@@ -249,7 +253,7 @@ impl VisualMaterialCatalog {
                 continue;
             }
             let parts: Vec<_> = line.split_whitespace().collect();
-            if parts.len() != 11 {
+            if parts.len() != 11 && parts.len() != 13 {
                 return Err(format!(
                     "material manifest line {} has wrong field count",
                     line_number + 1
@@ -271,6 +275,12 @@ impl VisualMaterialCatalog {
                 ),
                 emissive_intensity: parse_f32(parts[9], line_number)?,
                 alpha_cutoff: parse_f32(parts[10], line_number)?,
+                specular: parts
+                    .get(11)
+                    .map_or(Ok(0.08), |value| parse_f32(value, line_number))?,
+                roughness: parts
+                    .get(12)
+                    .map_or(Ok(0.78), |value| parse_f32(value, line_number))?,
             };
             index_by_id.insert(material.id.clone(), materials.len());
             materials.push(material);
@@ -343,6 +353,8 @@ pub fn build_visual_material<'a>(
         alpha_cutoff: material.map_or(Material::default().alpha_cutoff, |material| {
             material.alpha_cutoff
         }),
+        specular: Material::default().specular,
+        roughness: Material::default().roughness,
         light: config.light,
         point_light: config.point_light,
         point_lights: config.point_lights,
@@ -444,6 +456,18 @@ pub fn validate_visual_catalogs(
         if !(0.0..=1.0).contains(&material.alpha_cutoff) {
             diagnostics.errors.push(format!(
                 "material '{}' has alpha cutoff outside 0..1",
+                material.id
+            ));
+        }
+        if material.specular < 0.0 {
+            diagnostics.errors.push(format!(
+                "material '{}' has negative specular strength",
+                material.id
+            ));
+        }
+        if !(0.0..=1.0).contains(&material.roughness) {
+            diagnostics.errors.push(format!(
+                "material '{}' has roughness outside 0..1",
                 material.id
             ));
         }
