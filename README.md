@@ -38,6 +38,14 @@ scripts/sdl3_smoke.sh
 
 Texture manifests can reference `.ppm` or `.png` files.
 
+Lantern also includes reusable rigid-part animation primitives. `TransformRig`
+validates a named, parent-first joint hierarchy, `TransformPose` stores its
+local transforms, and pose composition produces model matrices beneath an
+arbitrary character or prop root. Pose blending takes the shortest path around
+Euler rotation axes, while exponential pose smoothing remains stable across
+different frame rates. These APIs support procedural articulated characters
+today and provide a shared pose target for future keyframed clips or skinning.
+
 Lantern also includes a small manifest-driven 3D world layer. It supports
 `entity`, `use_prefab`, `spawn`, `light`, and `collider` records, plus helpers
 for scatter placement, generated colliders, world-to-scene rendering, runtime
@@ -47,6 +55,13 @@ authored camera/controller/transition profiles, reusable world flow state,
 timed world sequences, state variables, conditional commands, builder-based
 authoring, debug overlay drawing, and simple bob/spin and light flicker
 animation.
+
+`WorldClock` adds a deterministic 24-hour timeline for those worlds.
+`WorldClockConfig` controls real-time day length, initial hour, sunrise,
+sunset, and twilight duration. Each `DayCycleSample` reports the calendar day,
+hour, phase, and smooth daylight, night, and twilight factors so games can
+drive atmosphere, lighting, schedules, and AI without putting game-specific
+rules in the engine.
 
 Runtime snapshots can persist alpha-stage game progress in a small text format:
 

@@ -32,7 +32,10 @@ pub mod visual;
 pub mod world3d;
 
 pub use action::{ActionBinding, ActionInput, ActionMap, ButtonBinding};
-pub use animation::{Timer, pulse};
+pub use animation::{
+    RigError, RigJoint, Timer, TransformPose, TransformRig, animation_smoothing, blend_transform,
+    pulse,
+};
 pub use assets::TextureAsset;
 pub use audio::Audio;
 pub use camera::{Camera2D, Camera3D, RayHit, cast_grid_ray};
@@ -84,12 +87,13 @@ pub use visual::{
     build_visual_material, validate_visual_catalogs,
 };
 pub use world3d::{
-    BobAnimation, FlickerAnimation, SaveSlot, ScatterArea, ScatterConfig, SpinAnimation,
-    WORLD_RUNTIME_SNAPSHOT_VERSION, World3D, WorldAssetBundle, WorldAssetBundlePaths,
-    WorldAssetDependencyReport, WorldBuilder, WorldCameraProfile, WorldCollider, WorldCommand,
-    WorldControllerConfig, WorldControllerProfile, WorldDebugOverlayConfig, WorldDebugOverlayStats,
-    WorldDiagnostics, WorldEntity, WorldEnvironment, WorldEvent, WorldEventKind, WorldFlow,
-    WorldFlowEvent, WorldInteractable, WorldLevel, WorldLight, WorldPrefab, WorldPrefabCatalog,
+    BobAnimation, DayCycleSample, DayPhase, FlickerAnimation, SaveSlot, ScatterArea, ScatterConfig,
+    SpinAnimation, WORLD_RUNTIME_SNAPSHOT_VERSION, World3D, WorldAssetBundle,
+    WorldAssetBundlePaths, WorldAssetDependencyReport, WorldBuilder, WorldCameraProfile,
+    WorldClock, WorldClockConfig, WorldCollider, WorldCommand, WorldControllerConfig,
+    WorldControllerProfile, WorldDebugOverlayConfig, WorldDebugOverlayStats, WorldDiagnostics,
+    WorldEntity, WorldEnvironment, WorldEvent, WorldEventKind, WorldFlow, WorldFlowEvent,
+    WorldInteractable, WorldLevel, WorldLight, WorldPrefab, WorldPrefabCatalog,
     WorldPrefabCollider, WorldPrefabInteractable, WorldRayHit, WorldRayHitKind, WorldRuntime,
     WorldRuntimeSnapshot, WorldSaveStore, WorldSequence, WorldSequenceStep, WorldSnapshotEntity,
     WorldSnapshotLight, WorldSnapshotMigrationReport, WorldSnapshotMigrationStep,

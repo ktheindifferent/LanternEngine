@@ -9,6 +9,7 @@ use crate::{
 mod animation;
 mod authoring;
 mod bundle;
+mod clock;
 mod environment;
 mod flow;
 mod level;
@@ -27,6 +28,7 @@ pub use crate::storage::StoragePaths;
 pub use animation::{bob_transform, flicker_light, spin_transform};
 pub use authoring::{collider_for_entity, default_world_render_config, scatter_world_entities};
 pub use bundle::{WorldAssetBundle, WorldAssetBundlePaths, WorldAssetDependencyReport};
+pub use clock::{DayCycleSample, DayPhase, WorldClock, WorldClockConfig};
 pub use environment::WorldEnvironment;
 pub use flow::{WorldFlow, WorldFlowEvent, WorldTransitionState};
 pub use level::{
