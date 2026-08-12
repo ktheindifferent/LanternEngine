@@ -157,6 +157,10 @@ box-shaped assets that need readable edge highlights without a custom mesh.
 After submitting 3D geometry, `Renderer3D::apply_ambient_occlusion` can add
 depth/normal-aware contact shading before HUD rendering. `AmbientOcclusion`
 controls its screen radius, view-space range, bias, strength, and distance fade.
+`Frame::apply_bloom` provides configurable soft-knee Gaussian bloom, while
+`Frame::color_grade` combines exposure, contrast, saturation, lift, and tint in
+a single post-processing traversal. The older `Frame::bloom` helper remains as
+a compact compatibility wrapper.
 
 Level files can define terrain plus static geometry. Use `static_visual` for
 catalog-backed level meshes and `solid_box` for quick inline-color debug shapes:

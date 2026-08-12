@@ -49,7 +49,7 @@ pub use devtools::{
     draw_developer_console_overlay,
 };
 pub use engine::{Diagnostics, Engine, EngineControl, Game};
-pub use frame::Frame;
+pub use frame::{Bloom, ColorGrade, Frame};
 pub use frustum::{Frustum, Plane};
 pub use input::{Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton};
 pub use log::Log;

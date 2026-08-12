@@ -3,6 +3,53 @@ use std::io::Write;
 
 use crate::Color;
 
+/// Configures a soft-threshold bloom pass. Radius is measured in pixels and is
+/// clamped to keep the software blur bounded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bloom {
+    pub threshold: f32,
+    pub soft_knee: f32,
+    pub intensity: f32,
+    pub radius: usize,
+}
+
+impl Default for Bloom {
+    fn default() -> Self {
+        Self {
+            threshold: 0.65,
+            soft_knee: 0.1,
+            intensity: 0.35,
+            radius: 3,
+        }
+    }
+}
+
+/// Applies a compact display-space color grade after scene rendering.
+/// Exposure is measured in stops; the remaining scalar controls use `1.0` as
+/// their neutral value. Lift is an additive normalized-color offset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorGrade {
+    pub exposure: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub lift: f32,
+    pub tint: Color,
+    pub tint_strength: f32,
+}
+
+impl Default for ColorGrade {
+    fn default() -> Self {
+        Self {
+            exposure: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            lift: 0.0,
+            tint: Color::WHITE,
+            tint_strength: 0.0,
+        }
+    }
+}
+
 pub struct Frame {
     width: usize,
     height: usize,
@@ -64,51 +111,81 @@ impl Frame {
     }
 
     pub fn bloom(&mut self, threshold: f32, intensity: f32) {
-        let threshold = threshold.clamp(0.0, 1.0);
-        let intensity = intensity.max(0.0);
-        if intensity <= 0.0 || self.width == 0 || self.height == 0 {
+        self.apply_bloom(Bloom {
+            threshold,
+            intensity,
+            radius: 2,
+            ..Bloom::default()
+        });
+    }
+
+    /// Adds a separable Gaussian glow from a soft bright-pass. Unlike a box
+    /// blur, the contribution falls off smoothly and isolated highlights do
+    /// not get renormalized into square halos.
+    pub fn apply_bloom(&mut self, config: Bloom) {
+        let threshold = config.threshold.clamp(0.0, 1.0);
+        let soft_knee = config.soft_knee.clamp(0.0, 1.0);
+        let intensity = config.intensity.max(0.0);
+        let radius = config.radius.min(12);
+        if intensity <= 0.0 || radius == 0 || self.width == 0 || self.height == 0 {
             return;
         }
-        let source = self.pixels.clone();
+
+        let mut bright = vec![[0.0_f32; 3]; self.pixels.len()];
+        let knee = (threshold * soft_knee).max(0.0001);
+        for (index, pixel) in self.pixels.iter().copied().enumerate() {
+            let r = ((pixel >> 16) & 0xff) as f32;
+            let g = ((pixel >> 8) & 0xff) as f32;
+            let b = (pixel & 0xff) as f32;
+            let luma = (r * 0.2126 + g * 0.7152 + b * 0.0722) / 255.0;
+            let hard = (luma - threshold).max(0.0);
+            let soft = ((luma - threshold + knee) / (2.0 * knee)).clamp(0.0, 1.0);
+            let contribution = hard.max(soft * soft * knee) / luma.max(0.0001);
+            bright[index] = [r * contribution, g * contribution, b * contribution];
+        }
+
+        let kernel = gaussian_kernel(radius);
+        let mut horizontal = vec![[0.0_f32; 3]; self.pixels.len()];
         for y in 0..self.height {
             for x in 0..self.width {
                 let mut acc_r = 0.0;
                 let mut acc_g = 0.0;
                 let mut acc_b = 0.0;
                 let mut weight_sum = 0.0;
-                for oy in -2..=2 {
-                    let sy = y as i32 + oy;
+                for offset in -(radius as i32)..=radius as i32 {
+                    let sx = x as i32 + offset;
+                    if sx < 0 || sx >= self.width as i32 {
+                        continue;
+                    }
+                    let weight = kernel[(offset + radius as i32) as usize];
+                    let sample = bright[y * self.width + sx as usize];
+                    acc_r += sample[0] * weight;
+                    acc_g += sample[1] * weight;
+                    acc_b += sample[2] * weight;
+                    weight_sum += weight;
+                }
+                horizontal[y * self.width + x] =
+                    [acc_r / weight_sum, acc_g / weight_sum, acc_b / weight_sum];
+            }
+        }
+
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let mut acc_r = 0.0;
+                let mut acc_g = 0.0;
+                let mut acc_b = 0.0;
+                let mut weight_sum = 0.0;
+                for offset in -(radius as i32)..=radius as i32 {
+                    let sy = y as i32 + offset;
                     if sy < 0 || sy >= self.height as i32 {
                         continue;
                     }
-                    for ox in -2..=2 {
-                        let sx = x as i32 + ox;
-                        if sx < 0 || sx >= self.width as i32 {
-                            continue;
-                        }
-                        let weight = match ox.abs().max(oy.abs()) {
-                            0 => 0.45,
-                            1 => 0.22,
-                            _ => 0.08,
-                        };
-                        let pixel = source[sy as usize * self.width + sx as usize];
-                        let r = ((pixel >> 16) & 0xff) as f32;
-                        let g = ((pixel >> 8) & 0xff) as f32;
-                        let b = (pixel & 0xff) as f32;
-                        let luma = (r * 0.2126 + g * 0.7152 + b * 0.0722) / 255.0;
-                        if luma < threshold {
-                            continue;
-                        }
-                        let excess =
-                            ((luma - threshold) / (1.0 - threshold).max(0.001)).clamp(0.0, 1.0);
-                        acc_r += r * weight * excess;
-                        acc_g += g * weight * excess;
-                        acc_b += b * weight * excess;
-                        weight_sum += weight;
-                    }
-                }
-                if weight_sum <= 0.0 {
-                    continue;
+                    let weight = kernel[(offset + radius as i32) as usize];
+                    let sample = horizontal[sy as usize * self.width + x];
+                    acc_r += sample[0] * weight;
+                    acc_g += sample[1] * weight;
+                    acc_b += sample[2] * weight;
+                    weight_sum += weight;
                 }
                 let index = y * self.width + x;
                 let dst = self.pixels[index];
@@ -120,6 +197,46 @@ impl Frame {
                 let nb = (b + acc_b / weight_sum * intensity).clamp(0.0, 255.0) as u32;
                 self.pixels[index] = 0xff00_0000 | (nr << 16) | (ng << 8) | nb;
             }
+        }
+    }
+
+    /// Applies exposure, contrast, saturation, lift, and normalized tint in a
+    /// single traversal. The default grade is pixel-identical to no pass.
+    pub fn color_grade(&mut self, grade: ColorGrade) {
+        if grade == ColorGrade::default() {
+            return;
+        }
+        let exposure = grade.exposure.clamp(-8.0, 8.0).exp2();
+        let contrast = grade.contrast.max(0.0);
+        let saturation = grade.saturation.max(0.0);
+        let tint_strength = grade.tint_strength.clamp(0.0, 1.0);
+        let tint = grade.tint.argb();
+        let tint_r = ((tint >> 16) & 0xff) as f32 / 255.0;
+        let tint_g = ((tint >> 8) & 0xff) as f32 / 255.0;
+        let tint_b = (tint & 0xff) as f32 / 255.0;
+        let tint_luma = (tint_r * 0.2126 + tint_g * 0.7152 + tint_b * 0.0722).max(0.001);
+        let tint_scale = [tint_r / tint_luma, tint_g / tint_luma, tint_b / tint_luma];
+
+        for pixel in &mut self.pixels {
+            let mut channels = [
+                ((*pixel >> 16) & 0xff) as f32 / 255.0,
+                ((*pixel >> 8) & 0xff) as f32 / 255.0,
+                (*pixel & 0xff) as f32 / 255.0,
+            ];
+            for channel in &mut channels {
+                *channel *= exposure;
+            }
+            let luma = channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+            for (channel, tint) in channels.iter_mut().zip(tint_scale) {
+                *channel = luma + (*channel - luma) * saturation;
+                *channel = (*channel - 0.5) * contrast + 0.5 + grade.lift;
+                *channel *= 1.0 + (tint - 1.0) * tint_strength;
+                *channel = (*channel).clamp(0.0, 1.0);
+            }
+            let r = (channels[0] * 255.0).round() as u32;
+            let g = (channels[1] * 255.0).round() as u32;
+            let b = (channels[2] * 255.0).round() as u32;
+            *pixel = 0xff00_0000 | (r << 16) | (g << 8) | b;
         }
     }
 
@@ -291,9 +408,17 @@ fn grain_noise(seed: u32, index: u32) -> u8 {
     (v >> 24) as u8
 }
 
+fn gaussian_kernel(radius: usize) -> Vec<f32> {
+    let sigma = (radius as f32 * 0.5).max(0.5);
+    let divisor = 2.0 * sigma * sigma;
+    (-(radius as i32)..=radius as i32)
+        .map(|offset| (-(offset * offset) as f32 / divisor).exp())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Frame;
+    use super::{Bloom, ColorGrade, Frame};
     use crate::Color;
 
     #[test]
@@ -319,6 +444,59 @@ mod tests {
         frame.bloom(0.5, 0.8);
 
         assert_eq!(frame.pixels(), before.as_slice());
+    }
+
+    #[test]
+    fn bloom_falls_off_smoothly_from_an_isolated_highlight() {
+        let mut frame = Frame::new(9, 9);
+        frame.clear(Color::BLACK);
+        frame.set(4, 4, Color::WHITE);
+
+        frame.apply_bloom(Bloom {
+            threshold: 0.5,
+            soft_knee: 0.1,
+            intensity: 1.0,
+            radius: 3,
+        });
+
+        let near = frame.pixels()[4 * 9 + 5] & 0xff;
+        let far = frame.pixels()[4 * 9 + 7] & 0xff;
+        assert!(near > far, "Gaussian glow should fade with distance");
+        assert!(far > 0, "configured radius should reach the outer sample");
+    }
+
+    #[test]
+    fn default_color_grade_is_pixel_identical() {
+        let mut frame = Frame::new(2, 1);
+        frame.set(0, 0, Color::rgb(18, 93, 207));
+        frame.set(1, 0, Color::rgb(240, 119, 7));
+        let before = frame.pixels().to_vec();
+
+        frame.color_grade(ColorGrade::default());
+
+        assert_eq!(frame.pixels(), before.as_slice());
+    }
+
+    #[test]
+    fn color_grade_controls_exposure_and_saturation() {
+        let mut exposed = Frame::new(1, 1);
+        exposed.set(0, 0, Color::rgb(40, 70, 100));
+        let before = exposed.pixels()[0] & 0xff;
+        exposed.color_grade(ColorGrade {
+            exposure: 0.5,
+            ..ColorGrade::default()
+        });
+        assert!((exposed.pixels()[0] & 0xff) > before);
+
+        let mut monochrome = Frame::new(1, 1);
+        monochrome.set(0, 0, Color::rgb(210, 80, 30));
+        monochrome.color_grade(ColorGrade {
+            saturation: 0.0,
+            ..ColorGrade::default()
+        });
+        let pixel = monochrome.pixels()[0];
+        assert_eq!((pixel >> 16) & 0xff, (pixel >> 8) & 0xff);
+        assert_eq!((pixel >> 8) & 0xff, pixel & 0xff);
     }
 
     #[test]
