@@ -439,18 +439,20 @@ impl Renderer3D {
                 } else {
                     1.0
                 };
-                let amount =
-                    (occlusion / offsets.len() as f32 * config.intensity.max(0.0) * distance_fade)
-                        .clamp(0.0, 0.85);
-                if amount <= 0.0 {
-                    continue;
-                }
                 let pixel = frame.pixels()[index];
                 let color = Color::rgb(
                     ((pixel >> 16) & 0xff) as u8,
                     ((pixel >> 8) & 0xff) as u8,
                     (pixel & 0xff) as u8,
                 );
+                let luminance_weight = smoothstep(0.06, 0.24, color_luma(color));
+                let amount =
+                    (occlusion / offsets.len() as f32 * config.intensity.max(0.0) * distance_fade)
+                        * luminance_weight;
+                let amount = amount.clamp(0.0, 0.85);
+                if amount <= 0.0 {
+                    continue;
+                }
                 frame.set(x, y, color.shade(1.0 - amount));
                 shaded += 1;
             }
@@ -1405,6 +1407,30 @@ mod tests {
         renderer.begin(&frame);
         renderer.surface.write(3, 3, 2.0, Vec3::Z);
         renderer.surface.write(2, 3, 1.5, Vec3::Z);
+
+        let shaded = renderer.apply_ambient_occlusion(
+            &mut frame,
+            AmbientOcclusion {
+                intensity: 1.0,
+                fade_start: 10.0,
+                fade_end: 20.0,
+                ..AmbientOcclusion::default()
+            },
+        );
+
+        assert_eq!(shaded, 0);
+        assert_eq!(frame.pixels(), before.as_slice());
+    }
+
+    #[test]
+    fn ambient_occlusion_does_not_crush_already_dark_pixels() {
+        let mut frame = Frame::new(7, 7);
+        frame.clear(Color::rgb(10, 10, 10));
+        let before = frame.pixels().to_vec();
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        renderer.begin(&frame);
+        renderer.surface.write(3, 3, 2.0, Vec3::Z);
+        renderer.surface.write(2, 3, 1.5, Vec3::X);
 
         let shaded = renderer.apply_ambient_occlusion(
             &mut frame,
