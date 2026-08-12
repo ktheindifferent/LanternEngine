@@ -25,6 +25,10 @@ pub struct Material<'a> {
     pub emissive: Color,
     pub emissive_intensity: f32,
     pub alpha_cutoff: f32,
+    /// Uniform surface opacity. Values below one use source-over blending and
+    /// depth-test without writing depth, so general transparent surfaces
+    /// should be submitted after opaque geometry.
+    pub opacity: f32,
     /// Strength of view-dependent highlights. Zero disables specular lighting.
     pub specular: f32,
     /// Surface microsurface roughness in the `0..=1` range.
@@ -83,6 +87,7 @@ impl Default for Material<'_> {
             emissive: Color::BLACK,
             emissive_intensity: 0.0,
             alpha_cutoff: 0.0,
+            opacity: 1.0,
             specular: 0.0,
             roughness: 0.75,
             ambient_light: None,
@@ -661,7 +666,12 @@ impl Renderer3D {
                 .max(c.y)
                 .ceil()
                 .min(frame.height() as f32 - 1.0) as i32;
-        let opaque_depth = material.alpha_cutoff <= 0.0;
+        let opacity = material.opacity.clamp(0.0, 1.0);
+        if opacity <= 0.0 {
+            return;
+        }
+        let writes_depth = opacity >= 1.0;
+        let immediate_depth = writes_depth && material.alpha_cutoff <= 0.0;
         let light_dir = material.light.direction.normalized() * -1.0;
         let fog = material
             .fog
@@ -676,7 +686,7 @@ impl Renderer3D {
                 let w2 = edge(a.x, a.y, b.x, b.y, px, py) / area;
                 if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0) || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0) {
                     let depth = a.z * w0 + b.z * w1 + c.z * w2;
-                    let visible = if opaque_depth {
+                    let visible = if immediate_depth {
                         self.depth.test_and_write(x, y, depth)
                     } else {
                         self.depth.test(x, y, depth)
@@ -760,11 +770,22 @@ impl Renderer3D {
                         } else {
                             lit
                         };
-                        if !opaque_depth {
+                        if writes_depth && !immediate_depth {
                             self.depth.write(x, y, depth);
                         }
-                        self.surface.write(x, y, attrs.view_depth, attrs.normal);
-                        frame.set(x, y, final_color);
+                        if writes_depth {
+                            self.surface.write(x, y, attrs.view_depth, attrs.normal);
+                            frame.set(x, y, final_color);
+                        } else {
+                            let destination =
+                                frame.pixels()[y as usize * frame.width() + x as usize];
+                            let destination = Color::rgb(
+                                ((destination >> 16) & 0xff) as u8,
+                                ((destination >> 8) & 0xff) as u8,
+                                (destination & 0xff) as u8,
+                            );
+                            frame.set(x, y, destination.mix(final_color, opacity));
+                        }
                         self.stats.pixels_drawn += 1;
                     }
                 }
@@ -1121,6 +1142,44 @@ mod tests {
                 .iter()
                 .any(|pixel| *pixel != Color::BLACK.argb())
         );
+    }
+
+    #[test]
+    fn translucent_material_blends_without_writing_depth_or_surface() {
+        let background = Color::rgb(40, 60, 80);
+        let mut frame = Frame::new(64, 48);
+        frame.clear(background);
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let aspect = frame.width() as f32 / frame.height() as f32;
+        let material = Material {
+            ambient: 1.0,
+            opacity: 0.5,
+            light: super::DirectionalLight {
+                intensity: 0.0,
+                ..Default::default()
+            },
+            ..Material::default()
+        };
+
+        renderer.begin(&frame);
+        renderer.draw_mesh_material(
+            &mut frame,
+            &Mesh::upright_quad(2.0, 2.0, Color::WHITE),
+            Mat4::translation(Vec3::new(0.0, -1.0, 0.0)),
+            camera.view_projection(aspect),
+            &material,
+        );
+
+        let index = frame.height() / 2 * frame.width() + frame.width() / 2;
+        let pixel = frame.pixels()[index];
+        let red = (pixel >> 16) & 0xff;
+        assert!(red > u32::from(background.r()) && red < 255);
+        assert!(renderer.depth.values[index].is_infinite());
+        assert!(renderer.surface.view_depth[index].is_infinite());
     }
 
     #[test]

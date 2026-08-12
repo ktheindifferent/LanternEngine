@@ -275,6 +275,37 @@ impl Mesh {
         )
     }
 
+    /// Builds a horizontal triangle-fan disc suitable for decals, selection
+    /// markers, and planar character shadows.
+    pub fn disc(segments: usize, radius: f32, color: Color) -> Self {
+        let segments = segments.max(3);
+        let radius = radius.abs();
+        let mut vertices = Vec::with_capacity(segments + 1);
+        let mut indices = Vec::with_capacity(segments * 3);
+        vertices.push(Vertex::with_normal_uv(
+            Vec3::ZERO,
+            Vec3::Y,
+            Vec2::new(0.5, 0.5),
+            color,
+        ));
+        for index in 0..segments {
+            let angle = index as f32 / segments as f32 * std::f32::consts::TAU;
+            let (sin, cos) = angle.sin_cos();
+            vertices.push(Vertex::with_normal_uv(
+                Vec3::new(cos * radius, 0.0, sin * radius),
+                Vec3::Y,
+                Vec2::new(cos * 0.5 + 0.5, sin * 0.5 + 0.5),
+                color,
+            ));
+        }
+        for index in 0..segments {
+            let current = index + 1;
+            let next = (index + 1) % segments + 1;
+            indices.extend_from_slice(&[0, next, current]);
+        }
+        Self::new(vertices, indices)
+    }
+
     pub fn upright_quad(width: f32, height: f32, color: Color) -> Self {
         let w = width * 0.5;
         Self::new(
@@ -620,6 +651,18 @@ f 1/1 2/2 3/3 4/4
         assert_eq!(mesh.indices().len(), 72);
         assert!(bounds.contains(crate::Vec3::new(0.75, 0.0, 0.0)));
         assert!(bounds.contains(crate::Vec3::new(0.0, 1.25, 0.0)));
+    }
+
+    #[test]
+    fn disc_builds_planar_triangle_fan() {
+        let mesh = Mesh::disc(12, 0.75, Color::WHITE);
+        let bounds = mesh.bounds();
+
+        assert_eq!(mesh.vertices().len(), 13);
+        assert_eq!(mesh.indices().len(), 36);
+        assert!(bounds.contains(crate::Vec3::new(0.75, 0.0, 0.0)));
+        assert_eq!(bounds.min.y, 0.0);
+        assert_eq!(bounds.max.y, 0.0);
     }
 
     #[test]

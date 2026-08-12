@@ -145,8 +145,8 @@ Material manifests use the following columns. The final `specular` and
 `roughness` values are optional so existing 11-column manifests remain valid:
 
 ```txt
-# id texture r g b ambient er eg eb emissive_intensity alpha_cutoff [specular roughness]
-wet_stone stone 130 135 140 0.38 0 0 0 0 0 0.45 0.28
+# id texture r g b ambient er eg eb emissive_intensity alpha_cutoff [specular roughness [opacity]]
+wet_stone stone 130 135 140 0.38 0 0 0 0 0 0.45 0.28 1.0
 ```
 
 Call `Renderer3D::begin_view` with the camera position to enable view-dependent
@@ -161,6 +161,9 @@ controls its screen radius, view-space range, bias, strength, and distance fade.
 `Frame::color_grade` combines exposure, contrast, saturation, lift, and tint in
 a single post-processing traversal. The older `Frame::bloom` helper remains as
 a compact compatibility wrapper.
+Materials with opacity below one use source-over blending without writing to
+the depth buffer. `Mesh::disc` provides reusable horizontal geometry for
+decals, selection markers, and layered soft planar shadows.
 
 Level files can define terrain plus static geometry. Use `static_visual` for
 catalog-backed level meshes and `solid_box` for quick inline-color debug shapes:
