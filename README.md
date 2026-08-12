@@ -152,6 +152,8 @@ wet_stone stone 130 135 140 0.38 0 0 0 0 0 0.45 0.28
 Call `Renderer3D::begin_view` with the camera position to enable view-dependent
 surface highlights. `HemisphereLight` provides reusable sky/ground ambient fill,
 and mesh normals are transformed correctly under non-uniform instance scale.
+Visual manifests can use the built-in `beveled_cube`/`beveled_box` primitive for
+box-shaped assets that need readable edge highlights without a custom mesh.
 
 Level files can define terrain plus static geometry. Use `static_visual` for
 catalog-backed level meshes and `solid_box` for quick inline-color debug shapes:

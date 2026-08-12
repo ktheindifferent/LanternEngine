@@ -203,6 +203,65 @@ impl Mesh {
         Self { vertices, indices }
     }
 
+    /// Builds a box with rounded bevels that catch light along edges and
+    /// corners. `bevel` is measured in local mesh units and is clamped to half
+    /// the box size.
+    pub fn beveled_cube(size: f32, bevel: f32, color: Color) -> Self {
+        let half = size.abs() * 0.5;
+        let bevel = bevel.abs().min(half);
+        if half <= 0.0001 || bevel <= 0.0001 {
+            return Self::cube(size, color);
+        }
+        let inner = half - bevel;
+        let steps = [-half, -inner, inner, half];
+        let faces = [
+            (Vec3::X, Vec3::Z, Vec3::Y),
+            (Vec3::X * -1.0, Vec3::Z * -1.0, Vec3::Y),
+            (Vec3::Y, Vec3::X, Vec3::Z),
+            (Vec3::Y * -1.0, Vec3::X, Vec3::Z * -1.0),
+            (Vec3::Z, Vec3::X * -1.0, Vec3::Y),
+            (Vec3::Z * -1.0, Vec3::X, Vec3::Y),
+        ];
+        let mut vertices = Vec::with_capacity(faces.len() * 16);
+        let mut indices = Vec::with_capacity(faces.len() * 54);
+
+        for (face_normal, u_axis, v_axis) in faces {
+            let start = vertices.len();
+            for (v_index, &v) in steps.iter().enumerate() {
+                for (u_index, &u) in steps.iter().enumerate() {
+                    let cube_point = face_normal * half + u_axis * u + v_axis * v;
+                    let closest = Vec3::new(
+                        cube_point.x.clamp(-inner, inner),
+                        cube_point.y.clamp(-inner, inner),
+                        cube_point.z.clamp(-inner, inner),
+                    );
+                    let offset = cube_point - closest;
+                    let normal = if offset.len() > 0.0001 {
+                        offset.normalized()
+                    } else {
+                        face_normal
+                    };
+                    vertices.push(Vertex::with_normal_uv(
+                        closest + normal * bevel,
+                        normal,
+                        Vec2::new(u_index as f32 / 3.0, 1.0 - v_index as f32 / 3.0),
+                        color,
+                    ));
+                }
+            }
+            for v in 0..3 {
+                for u in 0..3 {
+                    let a = start + v * 4 + u;
+                    let b = a + 1;
+                    let c = a + 4;
+                    let d = c + 1;
+                    indices.extend_from_slice(&[a, c, b, b, c, d]);
+                }
+            }
+        }
+        Self { vertices, indices }
+    }
+
     pub fn plane(size: f32, color: Color) -> Self {
         let h = size * 0.5;
         Self::new(
@@ -523,6 +582,22 @@ f 1/1 2/2 3/3 4/4
 
         assert!(bounds.contains(crate::Vec3::new(-1.0, -1.0, -1.0)));
         assert!(bounds.contains(crate::Vec3::new(1.0, 1.0, 1.0)));
+    }
+
+    #[test]
+    fn beveled_cube_preserves_bounds_and_adds_edge_geometry() {
+        let mesh = Mesh::beveled_cube(2.0, 0.15, Color::WHITE);
+        let bounds = mesh.bounds();
+
+        assert_eq!(mesh.vertices().len(), 96);
+        assert_eq!(mesh.indices().len(), 324);
+        assert!(bounds.contains(crate::Vec3::new(-1.0, 0.0, 0.0)));
+        assert!(bounds.contains(crate::Vec3::new(1.0, 0.0, 0.0)));
+        assert!(mesh.vertices().iter().any(|vertex| {
+            vertex.normal.x.abs() > 0.1
+                && vertex.normal.y.abs() > 0.1
+                && vertex.normal.z.abs() > 0.1
+        }));
     }
 
     #[test]

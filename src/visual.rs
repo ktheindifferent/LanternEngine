@@ -556,6 +556,7 @@ fn scaled_visual_transform(asset: &VisualAsset, mut transform: Transform3D) -> T
 fn load_visual_mesh(mesh: &str, color: Color, base_dir: impl AsRef<Path>) -> Result<Mesh, String> {
     match mesh {
         "cube" => Ok(Mesh::cube(1.0, color)),
+        "beveled_cube" | "beveled_box" => Ok(Mesh::beveled_cube(1.0, 0.08, color)),
         "plane" => Ok(Mesh::plane(1.0, color)),
         "cone" => Ok(Mesh::cone(8, 0.5, 1.0, color)),
         "tapered_cylinder" | "trunk" | "post" => {
@@ -602,7 +603,7 @@ mod tests {
         VisualRenderConfig, build_terrain_patch, build_visual_batch, build_visual_instance,
         build_visual_material, validate_visual_catalogs,
     };
-    use crate::{AssetRegistry, Color, TextureAsset, TextureFilter, Transform3D, Vec3};
+    use crate::{AssetRegistry, Color, Mesh, TextureAsset, TextureFilter, Transform3D, Vec3};
 
     #[test]
     fn visual_manifest_parses_entries() {
@@ -626,6 +627,17 @@ mod tests {
         assert_eq!(marker.mesh.indices().len(), 6);
         assert_eq!(marker.texture.as_deref(), Some("trail_sign"));
         assert_eq!(marker.scale.x, 0.58);
+    }
+
+    #[test]
+    fn visual_catalog_resolves_beveled_box_primitive() {
+        let manifest = VisualManifest::parse("crate beveled_box - 80 82 76 1 1 1\n").unwrap();
+        let catalog = VisualAssetCatalog::from_manifest(&manifest, "").unwrap();
+        let asset = catalog.find("crate").unwrap();
+
+        assert!(asset.mesh.vertices().len() > Mesh::cube(1.0, Color::WHITE).vertices().len());
+        assert_eq!(asset.bounds.min, Vec3::new(-0.5, -0.5, -0.5));
+        assert_eq!(asset.bounds.max, Vec3::new(0.5, 0.5, 0.5));
     }
 
     #[test]
