@@ -3,8 +3,8 @@ use std::fs::read_to_string;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    Aabb, AssetRegistry, Color, DirectionalLight, Fog, Frame, Material, Mesh, MeshBatch,
-    MeshInstance, PointLight, TextureFilter, Transform3D, Vec2, Vec3, Vertex,
+    Aabb, AssetRegistry, Color, DirectionalLight, Fog, Frame, HemisphereLight, Material, Mesh,
+    MeshBatch, MeshInstance, PointLight, TextureFilter, Transform3D, Vec2, Vec3, Vertex,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -212,6 +212,8 @@ pub struct VisualMaterialDef {
     pub emissive: Color,
     pub emissive_intensity: f32,
     pub alpha_cutoff: f32,
+    pub specular: f32,
+    pub roughness: f32,
 }
 
 impl Default for VisualMaterialDef {
@@ -224,6 +226,8 @@ impl Default for VisualMaterialDef {
             emissive: Color::BLACK,
             emissive_intensity: 0.0,
             alpha_cutoff: 0.0,
+            specular: 0.0,
+            roughness: 0.75,
         }
     }
 }
@@ -249,9 +253,9 @@ impl VisualMaterialCatalog {
                 continue;
             }
             let parts: Vec<_> = line.split_whitespace().collect();
-            if parts.len() != 11 {
+            if parts.len() != 11 && parts.len() != 13 {
                 return Err(format!(
-                    "material manifest line {} has wrong field count",
+                    "material manifest line {} has wrong field count (expected 11 or 13)",
                     line_number + 1
                 ));
             }
@@ -271,6 +275,16 @@ impl VisualMaterialCatalog {
                 ),
                 emissive_intensity: parse_f32(parts[9], line_number)?,
                 alpha_cutoff: parse_f32(parts[10], line_number)?,
+                specular: if parts.len() == 13 {
+                    parse_f32(parts[11], line_number)?
+                } else {
+                    0.0
+                },
+                roughness: if parts.len() == 13 {
+                    parse_f32(parts[12], line_number)?
+                } else {
+                    0.75
+                },
             };
             index_by_id.insert(material.id.clone(), materials.len());
             materials.push(material);
@@ -299,6 +313,7 @@ pub struct VisualRenderConfig<'a> {
     pub point_light: Option<PointLight>,
     pub point_lights: &'a [PointLight],
     pub fog: Option<Fog>,
+    pub ambient_light: Option<HemisphereLight>,
 }
 
 impl Default for VisualRenderConfig<'_> {
@@ -309,6 +324,7 @@ impl Default for VisualRenderConfig<'_> {
             point_light: None,
             point_lights: &[],
             fog: None,
+            ambient_light: None,
         }
     }
 }
@@ -343,6 +359,9 @@ pub fn build_visual_material<'a>(
         alpha_cutoff: material.map_or(Material::default().alpha_cutoff, |material| {
             material.alpha_cutoff
         }),
+        specular: material.map_or(Material::default().specular, |material| material.specular),
+        roughness: material.map_or(Material::default().roughness, |material| material.roughness),
+        ambient_light: config.ambient_light,
         light: config.light,
         point_light: config.point_light,
         point_lights: config.point_lights,
@@ -444,6 +463,18 @@ pub fn validate_visual_catalogs(
         if !(0.0..=1.0).contains(&material.alpha_cutoff) {
             diagnostics.errors.push(format!(
                 "material '{}' has alpha cutoff outside 0..1",
+                material.id
+            ));
+        }
+        if !(0.0..=1.0).contains(&material.specular) {
+            diagnostics.errors.push(format!(
+                "material '{}' has specular outside 0..1",
+                material.id
+            ));
+        }
+        if !(0.0..=1.0).contains(&material.roughness) {
+            diagnostics.errors.push(format!(
+                "material '{}' has roughness outside 0..1",
                 material.id
             ));
         }
@@ -633,15 +664,27 @@ mod tests {
 
     #[test]
     fn material_catalog_parses_lighting_fields() {
-        let catalog =
-            VisualMaterialCatalog::parse("lamp trail_sign 220 160 80 0.5 255 180 90 0.8 0.1\n")
-                .unwrap();
+        let catalog = VisualMaterialCatalog::parse(
+            "lamp trail_sign 220 160 80 0.5 255 180 90 0.8 0.1 0.65 0.2\n",
+        )
+        .unwrap();
         let lamp = catalog.find("lamp").unwrap();
 
         assert_eq!(lamp.texture.as_deref(), Some("trail_sign"));
         assert_eq!(lamp.emissive, Color::rgb(255, 180, 90));
         assert_eq!(lamp.emissive_intensity, 0.8);
         assert_eq!(lamp.alpha_cutoff, 0.1);
+        assert_eq!(lamp.specular, 0.65);
+        assert_eq!(lamp.roughness, 0.2);
+    }
+
+    #[test]
+    fn material_catalog_keeps_legacy_surface_defaults() {
+        let catalog = VisualMaterialCatalog::parse("stone - 100 100 100 0.4 0 0 0 0 0\n").unwrap();
+        let stone = catalog.find("stone").unwrap();
+
+        assert_eq!(stone.specular, 0.0);
+        assert_eq!(stone.roughness, 0.75);
     }
 
     #[test]
@@ -700,6 +743,8 @@ mod tests {
         assert_eq!(material.emissive, Color::rgb(255, 180, 90));
         assert_eq!(material.emissive_intensity, 0.8);
         assert_eq!(material.alpha_cutoff, 0.1);
+        assert_eq!(material.specular, 0.0);
+        assert_eq!(material.roughness, 0.75);
     }
 
     #[test]

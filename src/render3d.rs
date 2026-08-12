@@ -25,6 +25,12 @@ pub struct Material<'a> {
     pub emissive: Color,
     pub emissive_intensity: f32,
     pub alpha_cutoff: f32,
+    /// Strength of view-dependent highlights. Zero disables specular lighting.
+    pub specular: f32,
+    /// Surface microsurface roughness in the `0..=1` range.
+    pub roughness: f32,
+    /// Optional sky/ground fill light used instead of flat white ambient light.
+    pub ambient_light: Option<HemisphereLight>,
     pub light: DirectionalLight,
     pub point_light: Option<PointLight>,
     pub point_lights: &'a [PointLight],
@@ -77,6 +83,9 @@ impl Default for Material<'_> {
             emissive: Color::BLACK,
             emissive_intensity: 0.0,
             alpha_cutoff: 0.0,
+            specular: 0.0,
+            roughness: 0.75,
+            ambient_light: None,
             light: DirectionalLight::default(),
             point_light: None,
             point_lights: &[],
@@ -91,6 +100,23 @@ pub struct PointLight {
     pub color: Color,
     pub intensity: f32,
     pub radius: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HemisphereLight {
+    pub sky_color: Color,
+    pub ground_color: Color,
+    pub intensity: f32,
+}
+
+impl Default for HemisphereLight {
+    fn default() -> Self {
+        Self {
+            sky_color: Color::WHITE,
+            ground_color: Color::WHITE,
+            intensity: 1.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +215,7 @@ pub struct Renderer3D {
     depth: DepthBuffer,
     stats: RenderStats,
     options: RenderOptions,
+    view_position: Option<Vec3>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -227,6 +254,7 @@ impl Renderer3D {
             depth: DepthBuffer::new(width, height),
             stats: RenderStats::default(),
             options: RenderOptions::default(),
+            view_position: None,
         }
     }
 
@@ -247,9 +275,20 @@ impl Renderer3D {
     }
 
     pub fn begin(&mut self, frame: &Frame) {
+        self.begin_internal(frame, None);
+    }
+
+    /// Begins a 3D pass with the camera position needed for view-dependent
+    /// material lighting such as specular highlights.
+    pub fn begin_view(&mut self, frame: &Frame, view_position: Vec3) {
+        self.begin_internal(frame, Some(view_position));
+    }
+
+    fn begin_internal(&mut self, frame: &Frame, view_position: Option<Vec3>) {
         self.depth.resize(frame.width(), frame.height());
         self.depth.clear();
         self.stats = RenderStats::default();
+        self.view_position = view_position;
     }
 
     pub fn draw_scene(&mut self, frame: &mut Frame, scene: &Scene3D<'_>, view_projection: Mat4) {
@@ -494,16 +533,50 @@ impl Renderer3D {
                         }
                         let diffuse =
                             attrs.normal.dot(light_dir).max(0.0) * material.light.intensity;
+                        let ambient_color = material.ambient_light.map_or(Color::WHITE, |light| {
+                            let amount = (attrs.normal.y * 0.5 + 0.5).clamp(0.0, 1.0);
+                            light.ground_color.mix(light.sky_color, amount)
+                        });
+                        let ambient_intensity = material
+                            .ambient_light
+                            .map_or(1.0, |light| light.intensity.max(0.0));
                         let mut lit = color
-                            .shade((material.ambient + diffuse).clamp(0.0, 1.5))
-                            .multiply(material.light.color);
+                            .shade(material.ambient.max(0.0) * ambient_intensity)
+                            .multiply(ambient_color);
+                        lit = add_color(lit, color.shade(diffuse).multiply(material.light.color));
+                        if let Some(view_position) = self.view_position {
+                            let specular = specular_factor(
+                                attrs.normal,
+                                light_dir,
+                                view_position - attrs.world_pos,
+                                material.specular,
+                                material.roughness,
+                            ) * material.light.intensity;
+                            lit = add_color(lit, material.light.color.shade(specular));
+                        }
                         if let Some(point) = material.point_light {
-                            lit =
-                                apply_point_light(lit, color, attrs.normal, attrs.world_pos, point);
+                            lit = apply_point_light(
+                                lit,
+                                color,
+                                attrs.normal,
+                                attrs.world_pos,
+                                point,
+                                self.view_position,
+                                material.specular,
+                                material.roughness,
+                            );
                         }
                         for &point in material.point_lights {
-                            lit =
-                                apply_point_light(lit, color, attrs.normal, attrs.world_pos, point);
+                            lit = apply_point_light(
+                                lit,
+                                color,
+                                attrs.normal,
+                                attrs.world_pos,
+                                point,
+                                self.view_position,
+                                material.specular,
+                                material.roughness,
+                            );
                         }
                         if material.emissive_intensity > 0.0 {
                             lit = add_color(
@@ -535,7 +608,7 @@ fn clip_vertex(vertex: Vertex, transform: Mat4, mvp: Mat4) -> ClipVertex {
     ClipVertex {
         clip: mvp.transform_point(vertex.pos),
         uv: vertex.uv,
-        normal: transform.transform_vector(vertex.normal).normalized(),
+        normal: transform.transform_normal(vertex.normal),
         world_pos: point3(world),
         color: vertex.color,
     }
@@ -691,15 +764,46 @@ fn apply_point_light(
     normal: Vec3,
     world_pos: Vec3,
     point: PointLight,
+    view_position: Option<Vec3>,
+    specular: f32,
+    roughness: f32,
 ) -> Color {
     let to_light = point.position - world_pos;
     let dist = to_light.len();
     if dist >= point.radius {
         return lit;
     }
+    let light_dir = to_light.normalized();
     let attenuation = 1.0 - dist / point.radius;
-    let point_diffuse = normal.dot(to_light.normalized()).max(0.0) * point.intensity * attenuation;
-    add_color(lit, color.shade(point_diffuse).multiply(point.color))
+    let point_diffuse = normal.dot(light_dir).max(0.0) * point.intensity * attenuation;
+    let mut lit = add_color(lit, color.shade(point_diffuse).multiply(point.color));
+    if let Some(view_position) = view_position {
+        let highlight = specular_factor(
+            normal,
+            light_dir,
+            view_position - world_pos,
+            specular,
+            roughness,
+        ) * point.intensity
+            * attenuation;
+        lit = add_color(lit, point.color.shade(highlight));
+    }
+    lit
+}
+
+fn specular_factor(
+    normal: Vec3,
+    light_dir: Vec3,
+    view_dir: Vec3,
+    specular: f32,
+    roughness: f32,
+) -> f32 {
+    if specular <= 0.0 {
+        return 0.0;
+    }
+    let half_dir = (light_dir + view_dir.normalized()).normalized();
+    let exponent = 4.0 + (1.0 - roughness.clamp(0.0, 1.0)).powi(2) * 124.0;
+    normal.dot(half_dir).max(0.0).powf(exponent) * specular.max(0.0)
 }
 
 fn color_luma(color: Color) -> f32 {
@@ -730,7 +834,7 @@ fn mix3_weighted(a: Color, b: Color, c: Color, w0: f32, w1: f32, w2: f32) -> Col
 
 #[cfg(test)]
 mod tests {
-    use super::{Material, PointLight, RenderOptions, Renderer3D, TextureFilter};
+    use super::{HemisphereLight, Material, PointLight, RenderOptions, Renderer3D, TextureFilter};
     use crate::{
         Camera3D, Color, Frame, Mat4, Mesh, MeshBatch, MeshInstance, Scene3D, TextureAsset,
         Transform3D, Vec3, Vertex,
@@ -981,6 +1085,92 @@ mod tests {
         let single_sum: u64 = single.pixels().iter().map(|p| (*p & 0xff) as u64).sum();
         let stacked_sum: u64 = stacked.pixels().iter().map(|p| (*p & 0xff) as u64).sum();
         assert!(stacked_sum > single_sum);
+    }
+
+    #[test]
+    fn view_pass_enables_surface_specular_highlights() {
+        let mut matte = Frame::new(64, 48);
+        matte.clear(Color::BLACK);
+        let mut polished = Frame::new(64, 48);
+        polished.clear(Color::BLACK);
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let mesh = Mesh::cube(1.0, Color::rgb(70, 70, 70));
+        let vp = camera.view_projection(matte.width() as f32 / matte.height() as f32);
+        let mut renderer = Renderer3D::new(matte.width(), matte.height());
+        let base = Material {
+            ambient: 0.05,
+            light: super::DirectionalLight {
+                direction: Vec3::new(0.0, 0.0, -1.0),
+                intensity: 0.8,
+                ..Default::default()
+            },
+            ..Material::default()
+        };
+
+        renderer.begin_view(&matte, camera.pos);
+        renderer.draw_mesh_material(&mut matte, &mesh, Mat4::IDENTITY, vp, &base);
+        renderer.begin_view(&polished, camera.pos);
+        renderer.draw_mesh_material(
+            &mut polished,
+            &mesh,
+            Mat4::IDENTITY,
+            vp,
+            &Material {
+                specular: 0.8,
+                roughness: 0.25,
+                ..base
+            },
+        );
+
+        let matte_sum: u64 = matte.pixels().iter().map(|p| (*p & 0xff) as u64).sum();
+        let polished_sum: u64 = polished.pixels().iter().map(|p| (*p & 0xff) as u64).sum();
+        assert!(polished_sum > matte_sum);
+    }
+
+    #[test]
+    fn hemisphere_light_tints_ambient_fill() {
+        let mut neutral = Frame::new(64, 48);
+        neutral.clear(Color::BLACK);
+        let mut tinted = Frame::new(64, 48);
+        tinted.clear(Color::BLACK);
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let mesh = Mesh::cube(1.0, Color::WHITE);
+        let vp = camera.view_projection(neutral.width() as f32 / neutral.height() as f32);
+        let mut renderer = Renderer3D::new(neutral.width(), neutral.height());
+        let base = Material {
+            ambient: 1.0,
+            light: super::DirectionalLight {
+                intensity: 0.0,
+                ..Default::default()
+            },
+            ..Material::default()
+        };
+
+        renderer.begin(&neutral);
+        renderer.draw_mesh_material(&mut neutral, &mesh, Mat4::IDENTITY, vp, &base);
+        renderer.begin(&tinted);
+        renderer.draw_mesh_material(
+            &mut tinted,
+            &mesh,
+            Mat4::IDENTITY,
+            vp,
+            &Material {
+                ambient_light: Some(HemisphereLight {
+                    sky_color: Color::rgb(80, 120, 255),
+                    ground_color: Color::rgb(255, 80, 40),
+                    intensity: 1.0,
+                }),
+                ..base
+            },
+        );
+
+        assert_ne!(neutral.pixels(), tinted.pixels());
     }
 
     #[test]

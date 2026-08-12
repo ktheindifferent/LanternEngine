@@ -265,6 +265,33 @@ impl Mat4 {
             self.m[2][0] * vector.x + self.m[2][1] * vector.y + self.m[2][2] * vector.z,
         )
     }
+
+    /// Transforms a surface normal by the inverse transpose of this matrix's
+    /// upper-left 3x3 transform.
+    ///
+    /// Unlike [`Self::transform_vector`], this preserves perpendicularity when
+    /// a mesh uses non-uniform scale. Singular transforms fall back to the
+    /// ordinary vector transform so malformed or deliberately flat instances
+    /// still produce a finite direction.
+    pub fn transform_normal(self, normal: Vec3) -> Vec3 {
+        let [a, b, c] = [self.m[0][0], self.m[0][1], self.m[0][2]];
+        let [d, e, f] = [self.m[1][0], self.m[1][1], self.m[1][2]];
+        let [g, h, i] = [self.m[2][0], self.m[2][1], self.m[2][2]];
+        let determinant = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+        if determinant.abs() <= 0.000_001 {
+            return self.transform_vector(normal).normalized();
+        }
+        let inv_det = determinant.recip();
+        Vec3::new(
+            ((e * i - f * h) * normal.x + (f * g - d * i) * normal.y + (d * h - e * g) * normal.z)
+                * inv_det,
+            ((c * h - b * i) * normal.x + (a * i - c * g) * normal.y + (b * g - a * h) * normal.z)
+                * inv_det,
+            ((b * f - c * e) * normal.x + (c * d - a * f) * normal.y + (a * e - b * d) * normal.z)
+                * inv_det,
+        )
+        .normalized()
+    }
 }
 
 impl Mul for Mat4 {
@@ -338,5 +365,30 @@ impl Color {
 
     pub fn argb(self) -> u32 {
         0xff00_0000 | ((self.r as u32) << 16) | ((self.g as u32) << 8) | self.b as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mat4, Vec3};
+
+    #[test]
+    fn normal_transform_preserves_perpendicularity_under_non_uniform_scale() {
+        let tangent = Vec3::new(1.0, 1.0, 0.0).normalized();
+        let normal = Vec3::new(-1.0, 1.0, 0.0).normalized();
+        let transform = Mat4::rotation_y(0.7) * Mat4::scale(Vec3::new(3.0, 0.5, 2.0));
+
+        let transformed_tangent = transform.transform_vector(tangent).normalized();
+        let transformed_normal = transform.transform_normal(normal);
+
+        assert!(transformed_tangent.dot(transformed_normal).abs() < 0.0001);
+    }
+
+    #[test]
+    fn normal_transform_ignores_translation() {
+        let normal = Vec3::new(0.0, 1.0, 0.0);
+        let transform = Mat4::translation(Vec3::new(100.0, -20.0, 5.0));
+
+        assert_eq!(transform.transform_normal(normal), normal);
     }
 }

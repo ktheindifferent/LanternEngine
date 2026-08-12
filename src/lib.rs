@@ -58,8 +58,8 @@ pub use math::{Color, Mat4, Vec2, Vec3};
 pub use mesh::{Mesh, Vertex};
 pub use registry::{AssetLoadDiagnostics, AssetRegistry};
 pub use render3d::{
-    DepthBuffer, DirectionalLight, Fog, Material, MeshBatch, PointLight, RenderOptions,
-    RenderStats, Renderer3D, TextureFilter,
+    DepthBuffer, DirectionalLight, Fog, HemisphereLight, Material, MeshBatch, PointLight,
+    RenderOptions, RenderStats, Renderer3D, TextureFilter,
 };
 pub use replay::{InputFrame, InputReplay};
 pub use scene::{Scene, SceneSignal, SceneStack};
