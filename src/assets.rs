@@ -213,6 +213,31 @@ impl TextureAsset {
         })
     }
 
+    /// Builds a square unpremultiplied texture whose alpha fades radially from
+    /// opaque at `inner_radius` to transparent at `outer_radius`. Radii are
+    /// normalized so `1.0` reaches the midpoint of each texture edge.
+    pub fn radial_alpha(size: usize, color: Color, inner_radius: f32, outer_radius: f32) -> Self {
+        let size = size.max(1);
+        let inner = inner_radius.max(0.0);
+        let outer = outer_radius.max(inner + 0.0001);
+        let mut alpha = Vec::with_capacity(size * size);
+        for y in 0..size {
+            for x in 0..size {
+                let nx = ((x as f32 + 0.5) / size as f32 - 0.5) * 2.0;
+                let ny = ((y as f32 + 0.5) / size as f32 - 0.5) * 2.0;
+                let distance = (nx * nx + ny * ny).sqrt();
+                let amount = 1.0 - smoothstep(inner, outer, distance);
+                alpha.push((amount * 255.0).round() as u8);
+            }
+        }
+        Self {
+            width: size,
+            height: size,
+            pixels: vec![color; size * size],
+            alpha,
+        }
+    }
+
     pub fn checkerboard(width: usize, height: usize, cell_size: usize, a: Color, b: Color) -> Self {
         let cell_size = cell_size.max(1);
         let mut pixels = Vec::with_capacity(width * height);
@@ -291,6 +316,11 @@ fn parse_ppm_u8(bytes: &[u8], cursor: &mut usize, channel: &str) -> Result<u8, S
     Ok(value as u8)
 }
 
+fn smoothstep(start: f32, end: f32, value: f32) -> f32 {
+    let amount = ((value - start) / (end - start).max(0.0001)).clamp(0.0, 1.0);
+    amount * amount * (3.0 - 2.0 * amount)
+}
+
 #[cfg(test)]
 mod tests {
     use super::TextureAsset;
@@ -364,5 +394,15 @@ mod tests {
         let alpha = texture.sample_alpha_linear(0.5, 0.5);
 
         assert!(alpha > 100 && alpha < 155);
+    }
+
+    #[test]
+    fn radial_alpha_has_soft_opaque_center_and_transparent_corners() {
+        let texture = TextureAsset::radial_alpha(17, Color::WHITE, 0.2, 1.0);
+
+        assert_eq!(texture.sample_alpha_nearest(0.5, 0.5), 255);
+        assert_eq!(texture.sample_alpha_nearest(0.0, 0.0), 0);
+        let feather = texture.sample_alpha_nearest(0.75, 0.5);
+        assert!(feather > 0 && feather < 255);
     }
 }
