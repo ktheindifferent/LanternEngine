@@ -99,6 +99,15 @@ pub struct EngineConfig {
     /// overloaded game from entering a spiral of death. Excess accumulated
     /// time is discarded once this budget is exhausted.
     pub max_fixed_updates_per_frame: u32,
+    /// Writes the first presented frame to this PPM path, then exits the run
+    /// loop. This supports deterministic screenshot and visual-regression
+    /// startup flows without coupling Lantern to an application's environment
+    /// variable names.
+    ///
+    /// Games can map their own command-line option or environment variable
+    /// into this field. Captures requested after startup should use
+    /// [`crate::EngineControl::capture_frame`] instead.
+    pub startup_capture_path: Option<String>,
     pub graphics_backend: GraphicsBackendKind,
 }
 
@@ -120,6 +129,7 @@ impl EngineConfig {
             target_fps: Some(500),
             fixed_timestep: None,
             max_fixed_updates_per_frame: 8,
+            startup_capture_path: None,
             graphics_backend: GraphicsBackendKind::Auto,
         }
     }
@@ -143,6 +153,18 @@ mod tests {
         );
         assert_eq!(config.texture_anisotropy, 8.0);
         assert_eq!(config.native_multisampling, NativeMultisampling::X2);
+        assert_eq!(config.startup_capture_path, None);
+    }
+
+    #[test]
+    fn startup_capture_path_is_application_configurable() {
+        let mut config = EngineConfig::new("capture", 320, 180);
+        config.startup_capture_path = Some("target/qa/capture.ppm".to_string());
+
+        assert_eq!(
+            config.startup_capture_path.as_deref(),
+            Some("target/qa/capture.ppm")
+        );
     }
 
     #[test]

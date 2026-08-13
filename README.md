@@ -139,6 +139,20 @@ tightly packed, top-left RGBA8 encoded display output; it can also write a PPM
 directly. Native readback resources, texture copies, fences, and CPU waits are
 absent from ordinary frames and created only after a capture is requested.
 
+Automation that needs the first presented frame can set
+`EngineConfig::startup_capture_path` before constructing the engine. Lantern
+writes that frame as a PPM and exits the run loop; applications remain free to
+map their own command-line option or environment variable into the setting:
+
+```rust
+let mut config = EngineConfig::new("My Game", 640, 360);
+config.startup_capture_path = std::env::var("MY_GAME_CAPTURE_FRAME").ok();
+```
+
+Lantern does not reserve application-specific environment-variable names.
+The bundled SDL demo maps `LANTERN_CAPTURE_FRAME` into this field for its
+smoke-test script; that variable is demo compatibility, not engine policy.
+
 Native scene packets may request one shadow map with `SceneShadow`, selecting
 the environment's directional light or a spotlight by stable array index.
 Games provide the light view-projection matrix and tune resolution, constant

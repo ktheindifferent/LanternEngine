@@ -207,6 +207,7 @@ pub struct Engine {
     fixed_accumulator: f64,
     graphics_backend: GraphicsBackendKind,
     drawable_extent: DrawableExtent,
+    startup_capture_path: Option<String>,
 }
 
 struct RunClock {
@@ -221,11 +222,11 @@ struct RunClock {
 
 impl RunClock {
     #[cfg(not(target_os = "emscripten"))]
-    fn new() -> Self {
+    fn new(capture_path: Option<String>) -> Self {
         Self {
             last_ticks: 0,
             perf_freq: 0.0,
-            capture_path: std::env::var("MR_WANE_CAPTURE_FRAME").ok(),
+            capture_path,
         }
     }
 
@@ -248,10 +249,10 @@ impl RunClock {
     }
 
     #[cfg(target_os = "emscripten")]
-    fn new() -> Self {
+    fn new(capture_path: Option<String>) -> Self {
         Self {
             last: Instant::now(),
-            capture_path: std::env::var("MR_WANE_CAPTURE_FRAME").ok(),
+            capture_path,
         }
     }
 
@@ -458,6 +459,7 @@ impl Engine {
             fixed_accumulator: 0.0,
             graphics_backend,
             drawable_extent,
+            startup_capture_path: config.startup_capture_path,
         };
         engine.log.info("engine initialized");
         engine.log.info("audio initialized");
@@ -469,7 +471,7 @@ impl Engine {
     }
 
     pub fn run<G: Game>(&mut self, game: &mut G) -> Result<(), String> {
-        let mut clock = RunClock::new();
+        let mut clock = RunClock::new(self.startup_capture_path.take());
         while !self.input.quit {
             self.run_frame(game, &mut clock)?;
         }
@@ -653,11 +655,12 @@ impl Engine {
     }
 
     #[cfg(target_os = "emscripten")]
-    pub fn run_browser<G: Game + 'static>(self, game: G) -> Result<(), String> {
+    pub fn run_browser<G: Game + 'static>(mut self, game: G) -> Result<(), String> {
+        let startup_capture_path = self.startup_capture_path.take();
         let state = Box::new(BrowserRunLoop {
             engine: self,
             game,
-            clock: RunClock::new(),
+            clock: RunClock::new(startup_capture_path),
         });
         let ptr = Box::into_raw(state).cast::<c_void>();
         unsafe {
@@ -675,8 +678,8 @@ mod tests {
     };
 
     use super::{
-        DrawableExtent, GraphicsSubmission, accumulate_fixed_steps, graphics_overlay_extent,
-        resize_frame_if_needed,
+        DrawableExtent, GraphicsSubmission, RunClock, accumulate_fixed_steps,
+        graphics_overlay_extent, resize_frame_if_needed,
     };
 
     struct SoftwareOnlyGame;
@@ -717,6 +720,14 @@ mod tests {
 
         assert!(control.requested_capture_pixels);
         assert!(control.requested_capture.is_none());
+    }
+
+    #[test]
+    fn run_clock_uses_only_the_capture_path_supplied_by_the_application() {
+        let clock = RunClock::new(Some("target/qa/startup.ppm".to_string()));
+
+        assert_eq!(clock.capture_path.as_deref(), Some("target/qa/startup.ppm"));
+        assert!(RunClock::new(None).capture_path.is_none());
     }
 
     #[test]
