@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::{
     GraphicsResources, Mat4, ModelAnimationError, ModelAsset, ModelHandle, ModelPose,
-    PbrTextureRef, ResourceRevision, TextureHandle,
+    PbrMaterialAsset, PbrTextureRef, ResourceRevision, TextureHandle,
 };
 
 /// Stable texture positions used by a metallic-roughness model shader.
@@ -88,6 +88,7 @@ impl PbrMaterialBinding {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelGraphicsBindings {
     materials: Vec<PbrMaterialBinding>,
+    authored_textures: Vec<[Option<PbrTextureRef>; 5]>,
 }
 
 impl ModelGraphicsBindings {
@@ -101,7 +102,9 @@ impl ModelGraphicsBindings {
             .require_valid()
             .map_err(ModelGraphicsError::InvalidModel)?;
         let mut materials = Vec::with_capacity(model.materials.len());
+        let mut authored_textures = Vec::with_capacity(model.materials.len());
         for (material_index, material) in model.materials.iter().enumerate() {
+            authored_textures.push(material_texture_signature(material));
             materials.push(PbrMaterialBinding {
                 base_color: resolve_slot(
                     resources,
@@ -140,7 +143,10 @@ impl ModelGraphicsBindings {
                 )?,
             });
         }
-        Ok(Self { materials })
+        Ok(Self {
+            materials,
+            authored_textures,
+        })
     }
 
     pub fn materials(&self) -> &[PbrMaterialBinding] {
@@ -187,6 +193,30 @@ impl ModelGraphicsBindings {
                 expected: model.materials.len(),
                 actual: self.materials.len(),
             });
+        }
+        if self.authored_textures.len() != model.materials.len() {
+            return Err(ModelGraphicsError::MaterialBindingCountMismatch {
+                expected: model.materials.len(),
+                actual: self.authored_textures.len(),
+            });
+        }
+        for (material_index, (material, encoded)) in model
+            .materials
+            .iter()
+            .zip(&self.authored_textures)
+            .enumerate()
+        {
+            let current = material_texture_refs(material);
+            for (slot_index, slot) in PbrTextureSlot::ALL.into_iter().enumerate() {
+                if encoded[slot_index].as_ref() != current[slot_index] {
+                    return Err(ModelGraphicsError::AuthoredTextureMismatch {
+                        material: material_index,
+                        slot,
+                        encoded: encoded[slot_index].clone(),
+                        current: current[slot_index].cloned(),
+                    });
+                }
+            }
         }
         self.validate(resources)
     }
@@ -313,6 +343,12 @@ pub enum ModelGraphicsError {
         expected: usize,
         actual: usize,
     },
+    AuthoredTextureMismatch {
+        material: usize,
+        slot: PbrTextureSlot,
+        encoded: Option<PbrTextureRef>,
+        current: Option<PbrTextureRef>,
+    },
     MissingTextureBinding {
         material: usize,
         slot: PbrTextureSlot,
@@ -348,6 +384,18 @@ impl Display for ModelGraphicsError {
             Self::MaterialBindingCountMismatch { expected, actual } => write!(
                 formatter,
                 "model has {expected} materials but graphics bindings contain {actual}"
+            ),
+            Self::AuthoredTextureMismatch {
+                material,
+                slot,
+                encoded,
+                current,
+            } => write!(
+                formatter,
+                "model material {material} {} binding was resolved for {} but the model now authors {}",
+                slot.label(),
+                texture_ref_label(encoded.as_ref()),
+                texture_ref_label(current.as_ref())
             ),
             Self::MissingTextureBinding {
                 material,
@@ -443,6 +491,33 @@ fn resolve_slot(
         tex_coord: authored.tex_coord,
         revision,
     }))
+}
+
+fn material_texture_signature(material: &PbrMaterialAsset) -> [Option<PbrTextureRef>; 5] {
+    [
+        material.base_color_texture.clone(),
+        material.metallic_roughness_texture.clone(),
+        material.normal_texture.clone(),
+        material.occlusion_texture.clone(),
+        material.emissive_texture.clone(),
+    ]
+}
+
+fn material_texture_refs(material: &PbrMaterialAsset) -> [Option<&PbrTextureRef>; 5] {
+    [
+        material.base_color_texture.as_ref(),
+        material.metallic_roughness_texture.as_ref(),
+        material.normal_texture.as_ref(),
+        material.occlusion_texture.as_ref(),
+        material.emissive_texture.as_ref(),
+    ]
+}
+
+fn texture_ref_label(reference: Option<&PbrTextureRef>) -> String {
+    reference.map_or_else(
+        || "no texture".to_string(),
+        |reference| format!("'{}' on UV{}", reference.asset_id, reference.tex_coord),
+    )
 }
 
 #[cfg(test)]
@@ -558,6 +633,60 @@ mod tests {
             bindings.validate(&resources),
             Err(ModelGraphicsError::StaleTexture {
                 slot: PbrTextureSlot::Emissive,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn bindings_reject_a_different_models_same_shaped_materials() {
+        let mut resources = GraphicsResources::new();
+        let texture = resources
+            .insert_texture(TextureAsset::solid(1, 1, Color::WHITE))
+            .unwrap();
+        let original = static_model(PbrMaterialAsset {
+            base_color_texture: Some(PbrTextureRef::new("borrowed_skin")),
+            ..PbrMaterialAsset::default()
+        });
+        let replacement = static_model(PbrMaterialAsset {
+            base_color_texture: Some(PbrTextureRef::new("true_skin")),
+            ..PbrMaterialAsset::default()
+        });
+        let bindings =
+            ModelGraphicsBindings::resolve(&original, &resources, |_| Some(texture)).unwrap();
+
+        assert!(matches!(
+            bindings.validate_for_model(&replacement, &resources),
+            Err(ModelGraphicsError::AuthoredTextureMismatch {
+                material: 0,
+                slot: PbrTextureSlot::BaseColor,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn bindings_reject_changed_texture_uv_channels() {
+        let mut resources = GraphicsResources::new();
+        let texture = resources
+            .insert_texture(TextureAsset::solid(1, 1, Color::WHITE))
+            .unwrap();
+        let original = static_model(PbrMaterialAsset {
+            normal_texture: Some(PbrTextureRef::new("pores").with_tex_coord(0)),
+            ..PbrMaterialAsset::default()
+        });
+        let replacement = static_model(PbrMaterialAsset {
+            normal_texture: Some(PbrTextureRef::new("pores").with_tex_coord(1)),
+            ..PbrMaterialAsset::default()
+        });
+        let bindings =
+            ModelGraphicsBindings::resolve(&original, &resources, |_| Some(texture)).unwrap();
+
+        assert!(matches!(
+            bindings.validate_for_model(&replacement, &resources),
+            Err(ModelGraphicsError::AuthoredTextureMismatch {
+                material: 0,
+                slot: PbrTextureSlot::Normal,
                 ..
             })
         ));
