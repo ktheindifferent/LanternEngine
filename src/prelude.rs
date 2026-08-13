@@ -45,6 +45,15 @@ pub use crate::{
     write_ppm_pixels,
 };
 
+pub use crate::{
+    AnimationChannel, AnimationClip, AnimationInterpolation, AnimationPlayer,
+    AnimationValidationDiagnostics, MODEL_VERTEX_INFLUENCES, ModelAnimationError, ModelAsset,
+    ModelMeshAsset, ModelNodeAsset, ModelPose, ModelPrimitiveAsset, ModelValidationDiagnostics,
+    ModelVertex, MorphTargetAsset, MorphWeightAnimationTrack, PbrAlphaMode, PbrMaterialAsset,
+    PbrTextureRef, PlaybackMode, Quat, QuatAnimationTrack, SkinAsset, SkinPalette, TransformTrs,
+    Vec3AnimationTrack,
+};
+
 pub use crate::text::{
     TextAlign, TextMetrics, TextStyle, draw_text, draw_text_scaled, draw_text_styled,
     draw_text_wrapped, measure_text, measure_text_styled, measure_text_wrapped,

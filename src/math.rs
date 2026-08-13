@@ -1,6 +1,6 @@
 use std::ops::{Add, AddAssign, Div, Mul, Sub};
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec2 {
     pub x: f32,
     pub y: f32,
@@ -26,6 +26,10 @@ impl Vec2 {
 
     pub fn dot(self, other: Self) -> f32 {
         self.x * other.x + self.y * other.y
+    }
+
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
     }
 }
 
@@ -105,6 +109,10 @@ impl Vec3 {
             self.x * other.y - self.y * other.x,
         )
     }
+
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
 }
 
 impl Add for Vec3 {
@@ -144,6 +152,137 @@ impl Div<f32> for Vec3 {
 
     fn div(self, rhs: f32) -> Self::Output {
         Self::new(self.x / rhs, self.y / rhs, self.z / rhs)
+    }
+}
+
+/// A unit quaternion used for stable 3D orientation and skeletal animation.
+///
+/// [`Quat::slerp`] always follows the shortest arc and normalizes its result,
+/// avoiding the axis wrapping and drift that Euler animation introduces.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quat {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+impl Quat {
+    pub const IDENTITY: Self = Self::new(0.0, 0.0, 0.0, 1.0);
+
+    pub const fn new(x: f32, y: f32, z: f32, w: f32) -> Self {
+        Self { x, y, z, w }
+    }
+
+    pub fn from_axis_angle(axis: Vec3, angle: f32) -> Self {
+        let length = axis.len();
+        if !length.is_finite() || length <= 0.000_001 || !angle.is_finite() {
+            return Self::IDENTITY;
+        }
+        let axis = axis / length;
+        let (sin, cos) = (angle * 0.5).sin_cos();
+        Self::new(axis.x * sin, axis.y * sin, axis.z * sin, cos).normalized()
+    }
+
+    pub fn dot(self, other: Self) -> f32 {
+        self.x * other.x + self.y * other.y + self.z * other.z + self.w * other.w
+    }
+
+    pub fn len_squared(self) -> f32 {
+        self.dot(self)
+    }
+
+    pub fn normalized(self) -> Self {
+        let length_squared = self.len_squared();
+        if !length_squared.is_finite() || length_squared <= 0.000_000_000_001 {
+            Self::IDENTITY
+        } else {
+            let inverse_length = length_squared.sqrt().recip();
+            Self::new(
+                self.x * inverse_length,
+                self.y * inverse_length,
+                self.z * inverse_length,
+                self.w * inverse_length,
+            )
+        }
+    }
+
+    pub const fn conjugate(self) -> Self {
+        Self::new(-self.x, -self.y, -self.z, self.w)
+    }
+
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite() && self.w.is_finite()
+    }
+
+    /// Interpolates two rotations along the shortest spherical arc.
+    pub fn slerp(self, target: Self, amount: f32) -> Self {
+        let amount = if amount.is_finite() {
+            amount.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let from = self.normalized();
+        let mut to = target.normalized();
+        let mut dot = from.dot(to);
+
+        // q and -q encode the same orientation. Flipping one endpoint makes
+        // interpolation choose the short route instead of rotating the long way.
+        if dot < 0.0 {
+            to = Self::new(-to.x, -to.y, -to.z, -to.w);
+            dot = -dot;
+        }
+
+        if dot > 0.999_5 {
+            return Self::new(
+                from.x + (to.x - from.x) * amount,
+                from.y + (to.y - from.y) * amount,
+                from.z + (to.z - from.z) * amount,
+                from.w + (to.w - from.w) * amount,
+            )
+            .normalized();
+        }
+
+        let angle = dot.clamp(-1.0, 1.0).acos();
+        let sin_angle = angle.sin();
+        if sin_angle.abs() <= 0.000_001 {
+            return from;
+        }
+        let from_weight = ((1.0 - amount) * angle).sin() / sin_angle;
+        let to_weight = (amount * angle).sin() / sin_angle;
+        Self::new(
+            from.x * from_weight + to.x * to_weight,
+            from.y * from_weight + to.y * to_weight,
+            from.z * from_weight + to.z * to_weight,
+            from.w * from_weight + to.w * to_weight,
+        )
+        .normalized()
+    }
+
+    pub fn rotate_vector(self, vector: Vec3) -> Vec3 {
+        let rotation = self.normalized();
+        let vector_quat = Self::new(vector.x, vector.y, vector.z, 0.0);
+        let rotated = rotation * vector_quat * rotation.conjugate();
+        Vec3::new(rotated.x, rotated.y, rotated.z)
+    }
+}
+
+impl Default for Quat {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Mul for Quat {
+    type Output = Self;
+
+    fn mul(self, rhs: Self) -> Self::Output {
+        Self::new(
+            self.w * rhs.x + self.x * rhs.w + self.y * rhs.z - self.z * rhs.y,
+            self.w * rhs.y - self.x * rhs.z + self.y * rhs.w + self.z * rhs.x,
+            self.w * rhs.z + self.x * rhs.y - self.y * rhs.x + self.z * rhs.w,
+            self.w * rhs.w - self.x * rhs.x - self.y * rhs.y - self.z * rhs.z,
+        )
     }
 }
 
@@ -215,6 +354,38 @@ impl Mat4 {
                 [0.0, 0.0, 0.0, 1.0],
             ],
         }
+    }
+
+    pub fn rotation_quat(rotation: Quat) -> Self {
+        let rotation = rotation.normalized();
+        let (x, y, z, w) = (rotation.x, rotation.y, rotation.z, rotation.w);
+        Self {
+            m: [
+                [
+                    1.0 - 2.0 * (y * y + z * z),
+                    2.0 * (x * y - z * w),
+                    2.0 * (x * z + y * w),
+                    0.0,
+                ],
+                [
+                    2.0 * (x * y + z * w),
+                    1.0 - 2.0 * (x * x + z * z),
+                    2.0 * (y * z - x * w),
+                    0.0,
+                ],
+                [
+                    2.0 * (x * z - y * w),
+                    2.0 * (y * z + x * w),
+                    1.0 - 2.0 * (x * x + y * y),
+                    0.0,
+                ],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
+    pub fn from_trs(translation: Vec3, rotation: Quat, scale: Vec3) -> Self {
+        Self::translation(translation) * Self::rotation_quat(rotation) * Self::scale(scale)
     }
 
     pub fn perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> Self {
@@ -291,6 +462,10 @@ impl Mat4 {
                 * inv_det,
         )
         .normalized()
+    }
+
+    pub fn is_finite(self) -> bool {
+        self.m.iter().flatten().all(|value| value.is_finite())
     }
 }
 
@@ -370,7 +545,7 @@ impl Color {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mat4, Vec3};
+    use super::{Mat4, Quat, Vec3};
 
     #[test]
     fn normal_transform_preserves_perpendicularity_under_non_uniform_scale() {
@@ -390,5 +565,38 @@ mod tests {
         let transform = Mat4::translation(Vec3::new(100.0, -20.0, 5.0));
 
         assert_eq!(transform.transform_normal(normal), normal);
+    }
+
+    #[test]
+    fn quaternion_axis_angle_matches_existing_y_rotation() {
+        let rotation = Quat::from_axis_angle(Vec3::Y, std::f32::consts::FRAC_PI_2);
+        let quaternion_result = rotation.rotate_vector(Vec3::X);
+        let matrix_result = Mat4::rotation_quat(rotation).transform_vector(Vec3::X);
+        let euler_result = Mat4::rotation_y(std::f32::consts::FRAC_PI_2).transform_vector(Vec3::X);
+
+        assert!((quaternion_result - Vec3::new(0.0, 0.0, -1.0)).len() < 0.0001);
+        assert!((matrix_result - euler_result).len() < 0.0001);
+    }
+
+    #[test]
+    fn quaternion_slerp_uses_shortest_arc_and_stays_normalized() {
+        let degrees = std::f32::consts::PI / 180.0;
+        let from = Quat::from_axis_angle(Vec3::Y, 170.0 * degrees);
+        let to = Quat::from_axis_angle(Vec3::Y, -170.0 * degrees);
+        let halfway = from.slerp(to, 0.5);
+        let forward = halfway.rotate_vector(Vec3::Z);
+
+        assert!((halfway.len_squared() - 1.0).abs() < 0.0001);
+        assert!((forward - Vec3::new(0.0, 0.0, -1.0)).len() < 0.0001);
+    }
+
+    #[test]
+    fn invalid_quaternion_input_falls_back_to_identity() {
+        assert_eq!(Quat::new(0.0, 0.0, 0.0, 0.0).normalized(), Quat::IDENTITY);
+        assert_eq!(
+            Quat::from_axis_angle(Vec3::ZERO, std::f32::consts::PI),
+            Quat::IDENTITY
+        );
+        assert!(Mat4::from_trs(Vec3::ZERO, Quat::IDENTITY, Vec3::new(1.0, 2.0, 3.0)).is_finite());
     }
 }

@@ -18,6 +18,8 @@ pub mod log;
 pub mod manifest;
 pub mod math;
 pub mod mesh;
+pub mod model;
+pub mod model_animation;
 pub mod prelude;
 pub mod registry;
 pub mod render3d;
@@ -63,8 +65,18 @@ pub use graphics::{
 pub use input::{Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton};
 pub use log::Log;
 pub use manifest::{AssetEntry, AssetManifest};
-pub use math::{Color, Mat4, Vec2, Vec3};
+pub use math::{Color, Mat4, Quat, Vec2, Vec3};
 pub use mesh::{Mesh, Vertex};
+pub use model::{
+    MODEL_VERTEX_INFLUENCES, ModelAsset, ModelMeshAsset, ModelNodeAsset, ModelPrimitiveAsset,
+    ModelValidationDiagnostics, ModelVertex, MorphTargetAsset, PbrAlphaMode, PbrMaterialAsset,
+    PbrTextureRef, SkinAsset, TransformTrs,
+};
+pub use model_animation::{
+    AnimationChannel, AnimationClip, AnimationInterpolation, AnimationPlayer,
+    AnimationValidationDiagnostics, ModelAnimationError, ModelPose, MorphWeightAnimationTrack,
+    PlaybackMode, QuatAnimationTrack, SkinPalette, Vec3AnimationTrack,
+};
 pub use registry::{AssetLoadDiagnostics, AssetRegistry};
 pub use render3d::{
     AmbientOcclusion, DepthBuffer, DirectionalLight, Fog, HemisphereLight, Material, MeshBatch,
