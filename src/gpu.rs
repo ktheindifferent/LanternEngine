@@ -12,7 +12,7 @@ use std::ptr::{copy_nonoverlapping, null, null_mut};
 
 use sdl3_sys::everything::*;
 
-use crate::{Frame, GraphicsResources, ScenePacket};
+use crate::{Frame, FrameCapture, GraphicsResources, ScenePacket};
 
 #[path = "gpu_scene.rs"]
 mod scene;
@@ -29,6 +29,12 @@ pub(super) struct SdlSceneOverlay {
     pub(super) upload: *mut SDL_GPUTransferBuffer,
     pub(super) width: u32,
     pub(super) height: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SdlScenePresentation {
+    pub(super) pipeline: *mut SDL_GPUGraphicsPipeline,
+    pub(super) sampler: *mut SDL_GPUSampler,
 }
 
 /// Shader binaries or source formats that Lantern can package for SDL GPU.
@@ -136,46 +142,65 @@ impl SdlGpuContext {
         resources: &GraphicsResources,
     ) -> Result<(), String> {
         self.scene
-            .present(self.device, self.window, packet, resources, None)
+            .present(self.device, self.window, packet, resources, None, None)
+            .map(|_| ())
     }
 
     /// Renders a native scene and composites a transparent CPU frame over it.
     ///
-    /// The scene renderer owns swapchain acquisition, so it records the upload
-    /// and `LOAD` blend pass into the same command buffer and backbuffer as the
-    /// 3D pass. This avoids both GPU readback and scene copies.
-    pub(crate) fn present_scene_with_overlay(
+    /// The scene renderer owns swapchain acquisition, so it records the overlay
+    /// upload and `LOAD` blend pass in the 3D command buffer. When `capture` is
+    /// true it explicitly renders through a sampleable target and reads the
+    /// final composition once. Ordinary presentation does not allocate, copy,
+    /// fence, wait, or map any capture resources.
+    pub(crate) fn present_scene_with_overlay_capture(
         &mut self,
         packet: &ScenePacket,
         resources: &GraphicsResources,
         overlay: &Frame,
-    ) -> Result<(), String> {
-        if !frame_has_visible_pixels(overlay) {
-            return self.present_scene(packet, resources);
+        capture: bool,
+    ) -> Result<Option<FrameCapture>, String> {
+        let overlay_visible = frame_has_visible_pixels(overlay);
+        if !overlay_visible && !capture {
+            return self.present_scene(packet, resources).map(|()| None);
         }
         let width = u32::try_from(overlay.width())
             .map_err(|_| "overlay width exceeds SDL GPU limits".to_string())?;
         let height = u32::try_from(overlay.height())
             .map_err(|_| "overlay height exceeds SDL GPU limits".to_string())?;
-        if width == 0 || height == 0 {
-            return self.present_scene(packet, resources);
+        if (width == 0 || height == 0) && !capture {
+            return self.present_scene(packet, resources).map(|()| None);
         }
         let current_format = unsafe { SDL_GetGPUSwapchainTextureFormat(self.device, self.window) };
         if current_format != self.swapchain_format {
             self.create_present_pipeline()?;
         }
-        self.ensure_frame_resources(width, height)?;
-        self.upload_frame_pixels(overlay)?;
-        let overlay = SdlSceneOverlay {
-            pipeline: self.overlay_pipeline,
-            sampler: self.present_sampler,
-            texture: self.frame_texture,
-            upload: self.frame_upload,
-            width,
-            height,
+        let overlay = if overlay_visible && width > 0 && height > 0 {
+            self.ensure_frame_resources(width, height)?;
+            self.upload_frame_pixels(overlay)?;
+            Some(SdlSceneOverlay {
+                pipeline: self.overlay_pipeline,
+                sampler: self.present_sampler,
+                texture: self.frame_texture,
+                upload: self.frame_upload,
+                width,
+                height,
+            })
+        } else {
+            None
         };
-        self.scene
-            .present(self.device, self.window, packet, resources, Some(overlay))
+        let presentation = capture.then_some(SdlScenePresentation {
+            pipeline: self.present_pipeline,
+            sampler: self.present_sampler,
+        });
+        self.scene.present(
+            self.device,
+            self.window,
+            packet,
+            resources,
+            overlay,
+            presentation,
+        )
     }
 
     /// Uploads and displays a software frame through the native GPU swapchain.
@@ -797,7 +822,26 @@ mod tests {
             );
             let shadow_packet = shadow_encoder.finish().map_err(|err| err.to_string())?;
             gpu.present_scene(&shadow_packet, &resources)?;
-            gpu.present_scene(&shadow_packet, &resources)
+            let mut overlay = Frame::new(480, 320);
+            overlay.clear_transparent();
+            overlay.rect(8, 8, 48, 32, Color::rgb(255, 0, 255));
+            let capture = gpu
+                .present_scene_with_overlay_capture(&shadow_packet, &resources, &overlay, true)?
+                .ok_or_else(|| "interactive Metal capture produced no drawable".to_string())?;
+            if capture.width() == 0
+                || capture.height() == 0
+                || capture.rgba().len() != capture.width() * capture.height() * 4
+            {
+                return Err("interactive Metal capture returned invalid dimensions".to_string());
+            }
+            if !capture
+                .rgba()
+                .chunks_exact(4)
+                .any(|pixel| pixel[0] > 200 && pixel[1] < 80 && pixel[2] > 200)
+            {
+                return Err("interactive Metal capture omitted the final CPU overlay".to_string());
+            }
+            Ok(())
         })();
 
         unsafe {

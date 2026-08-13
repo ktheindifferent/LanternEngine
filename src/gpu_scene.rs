@@ -23,11 +23,11 @@ use crate::gpu_shader::{
     SHADOW_METAL_SOURCE, SHADOW_VERTEX_UNIFORM_BUFFER_COUNT,
 };
 use crate::{
-    GraphicsMaterial, GraphicsResources, Mesh, MeshHandle, ResourceRevision, SceneDraw,
-    ScenePacket, TextureAsset, TextureFilter, TextureHandle,
+    FrameCapture, GraphicsMaterial, GraphicsResources, Mesh, MeshHandle, ResourceRevision,
+    SceneDraw, ScenePacket, TextureAsset, TextureFilter, TextureHandle,
 };
 
-use super::{SdlSceneOverlay, last_error};
+use super::{SdlSceneOverlay, SdlScenePresentation, last_error};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct MeshCacheKey {
@@ -110,6 +110,11 @@ pub(super) struct SdlSceneRenderer {
     shadow_resolution: u32,
     shadow_depth_format: SDL_GPUTextureFormat,
     swapchain_format: SDL_GPUTextureFormat,
+    capture_texture: *mut SDL_GPUTexture,
+    capture_download: *mut SDL_GPUTransferBuffer,
+    capture_width: u32,
+    capture_height: u32,
+    capture_format: SDL_GPUTextureFormat,
     meshes: HashMap<MeshCacheKey, CachedMesh>,
     textures: HashMap<TextureCacheKey, CachedTexture>,
 }
@@ -134,6 +139,11 @@ impl Default for SdlSceneRenderer {
             shadow_resolution: 0,
             shadow_depth_format: SDL_GPUTextureFormat::INVALID,
             swapchain_format: SDL_GPUTextureFormat::INVALID,
+            capture_texture: null_mut(),
+            capture_download: null_mut(),
+            capture_width: 0,
+            capture_height: 0,
+            capture_format: SDL_GPUTextureFormat::INVALID,
             meshes: HashMap::new(),
             textures: HashMap::new(),
         }
@@ -168,7 +178,8 @@ impl SdlSceneRenderer {
         packet: &ScenePacket,
         resources: &GraphicsResources,
         overlay: Option<SdlSceneOverlay>,
-    ) -> Result<(), String> {
+        capture: Option<SdlScenePresentation>,
+    ) -> Result<Option<FrameCapture>, String> {
         packet
             .validate(resources)
             .map_err(|report| format!("native scene packet validation failed: {report}"))?;
@@ -241,11 +252,31 @@ impl SdlSceneRenderer {
         // Once acquisition succeeds SDL forbids cancelling this command buffer,
         // even when a minimized window yields no drawable texture.
         if target.is_null() || width == 0 || height == 0 {
-            return submit_command_buffer(command_buffer, "empty native scene");
+            submit_command_buffer(command_buffer, "empty native scene")?;
+            return Ok(None);
         }
         if let Err(err) = self.ensure_depth_target(device, width, height) {
             return Err(submit_after_acquire(command_buffer, err));
         }
+        let capture_layout = if capture.is_some() {
+            let layout = match CaptureLayout::new(swapchain_format, width, height) {
+                Ok(layout) => layout,
+                Err(err) => return Err(submit_after_acquire(command_buffer, err)),
+            };
+            if let Err(err) =
+                self.ensure_capture_target(device, width, height, swapchain_format, layout)
+            {
+                return Err(submit_after_acquire(command_buffer, err));
+            }
+            Some(layout)
+        } else {
+            None
+        };
+        let render_target = if capture_layout.is_some() {
+            self.capture_texture
+        } else {
+            target
+        };
 
         let shadow_frame = GpuShadowFrameUniform::from_scene_packet(packet);
         if let Some(shadow) = packet.shadow() {
@@ -337,7 +368,7 @@ impl SdlSceneRenderer {
 
         let clear = packet.environment().clear_color;
         let color_target = SDL_GPUColorTargetInfo {
-            texture: target,
+            texture: render_target,
             clear_color: SDL_FColor {
                 r: f32::from(clear.r()) / 255.0,
                 g: f32::from(clear.g()) / 255.0,
@@ -442,7 +473,7 @@ impl SdlSceneRenderer {
 
         if let Some(overlay) = overlay {
             let color_target = SDL_GPUColorTargetInfo {
-                texture: target,
+                texture: render_target,
                 load_op: SDL_GPU_LOADOP_LOAD,
                 store_op: SDL_GPU_STOREOP_STORE,
                 ..Default::default()
@@ -464,7 +495,77 @@ impl SdlSceneRenderer {
                 SDL_EndGPURenderPass(overlay_pass);
             }
         }
-        submit_command_buffer(command_buffer, "native indexed scene")
+
+        let Some((presentation, layout)) = capture.zip(capture_layout) else {
+            submit_command_buffer(command_buffer, "native indexed scene")?;
+            return Ok(None);
+        };
+
+        let present_target = SDL_GPUColorTargetInfo {
+            texture: target,
+            clear_color: SDL_FColor {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            load_op: SDL_GPU_LOADOP_CLEAR,
+            store_op: SDL_GPU_STOREOP_STORE,
+            ..Default::default()
+        };
+        let present_pass =
+            unsafe { SDL_BeginGPURenderPass(command_buffer, &present_target, 1, null_mut()) };
+        if present_pass.is_null() {
+            let err = last_error("SDL GPU capture presentation pass creation failed");
+            return Err(submit_after_acquire(command_buffer, err));
+        }
+        let capture_binding = SDL_GPUTextureSamplerBinding {
+            texture: self.capture_texture,
+            sampler: presentation.sampler,
+        };
+        unsafe {
+            SDL_BindGPUGraphicsPipeline(present_pass, presentation.pipeline);
+            SDL_BindGPUFragmentSamplers(present_pass, 0, &capture_binding, 1);
+            SDL_DrawGPUPrimitives(present_pass, 3, 1, 0, 0);
+            SDL_EndGPURenderPass(present_pass);
+        }
+
+        let copy_pass = unsafe { SDL_BeginGPUCopyPass(command_buffer) };
+        if copy_pass.is_null() {
+            let err = last_error("SDL GPU capture copy-pass creation failed");
+            return Err(submit_after_acquire(command_buffer, err));
+        }
+        let source = SDL_GPUTextureRegion {
+            texture: self.capture_texture,
+            mip_level: 0,
+            layer: 0,
+            x: 0,
+            y: 0,
+            z: 0,
+            w: width,
+            h: height,
+            d: 1,
+        };
+        let destination = SDL_GPUTextureTransferInfo {
+            transfer_buffer: self.capture_download,
+            offset: 0,
+            pixels_per_row: layout.pixels_per_row,
+            rows_per_layer: height,
+        };
+        unsafe {
+            SDL_DownloadFromGPUTexture(copy_pass, &source, &destination);
+            SDL_EndGPUCopyPass(copy_pass);
+        }
+
+        submit_and_read_capture(
+            device,
+            command_buffer,
+            self.capture_download,
+            width,
+            height,
+            layout,
+        )
+        .map(Some)
     }
 
     fn prepare_draws(
@@ -780,6 +881,74 @@ impl SdlSceneRenderer {
         Ok(())
     }
 
+    fn ensure_capture_target(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        width: u32,
+        height: u32,
+        format: SDL_GPUTextureFormat,
+        layout: CaptureLayout,
+    ) -> Result<(), String> {
+        if !self.capture_texture.is_null()
+            && !self.capture_download.is_null()
+            && self.capture_width == width
+            && self.capture_height == height
+            && self.capture_format == format
+        {
+            return Ok(());
+        }
+
+        let usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        if !unsafe { SDL_GPUTextureSupportsFormat(device, format, SDL_GPU_TEXTURETYPE_2D, usage) } {
+            return Err(format!(
+                "SDL GPU swapchain format {} cannot be used for a sampleable capture target",
+                format.value()
+            ));
+        }
+        let texture_info = SDL_GPUTextureCreateInfo {
+            r#type: SDL_GPU_TEXTURETYPE_2D,
+            format,
+            usage,
+            width,
+            height,
+            layer_count_or_depth: 1,
+            num_levels: 1,
+            sample_count: SDL_GPU_SAMPLECOUNT_1,
+            ..Default::default()
+        };
+        let texture = unsafe { SDL_CreateGPUTexture(device, &texture_info) };
+        if texture.is_null() {
+            return Err(last_error("SDL GPU capture texture creation failed"));
+        }
+        let download_info = SDL_GPUTransferBufferCreateInfo {
+            usage: SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
+            size: layout.byte_len,
+            ..Default::default()
+        };
+        let download = unsafe { SDL_CreateGPUTransferBuffer(device, &download_info) };
+        if download.is_null() {
+            unsafe { SDL_ReleaseGPUTexture(device, texture) };
+            return Err(last_error(
+                "SDL GPU capture download-buffer creation failed",
+            ));
+        }
+
+        unsafe {
+            if !self.capture_download.is_null() {
+                SDL_ReleaseGPUTransferBuffer(device, self.capture_download);
+            }
+            if !self.capture_texture.is_null() {
+                SDL_ReleaseGPUTexture(device, self.capture_texture);
+            }
+        }
+        self.capture_texture = texture;
+        self.capture_download = download;
+        self.capture_width = width;
+        self.capture_height = height;
+        self.capture_format = format;
+        Ok(())
+    }
+
     fn ensure_pipelines(
         &mut self,
         device: *mut SDL_GPUDevice,
@@ -876,6 +1045,14 @@ impl SdlSceneRenderer {
             if !self.shadow_texture.is_null() {
                 SDL_ReleaseGPUTexture(device, self.shadow_texture);
                 self.shadow_texture = null_mut();
+            }
+            if !self.capture_download.is_null() {
+                SDL_ReleaseGPUTransferBuffer(device, self.capture_download);
+                self.capture_download = null_mut();
+            }
+            if !self.capture_texture.is_null() {
+                SDL_ReleaseGPUTexture(device, self.capture_texture);
+                self.capture_texture = null_mut();
             }
             if !self.white_texture.is_null() {
                 SDL_ReleaseGPUTexture(device, self.white_texture);
@@ -1585,6 +1762,119 @@ fn push_fragment_uniform<T>(command_buffer: *mut SDL_GPUCommandBuffer, slot: u32
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureChannelOrder {
+    Rgba,
+    Bgra,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CaptureLayout {
+    row_pitch: u32,
+    pixels_per_row: u32,
+    byte_len: u32,
+    channel_order: CaptureChannelOrder,
+}
+
+impl CaptureLayout {
+    fn new(format: SDL_GPUTextureFormat, width: u32, height: u32) -> Result<Self, String> {
+        let channel_order = if format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
+            || format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB
+        {
+            CaptureChannelOrder::Rgba
+        } else if format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM
+            || format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB
+        {
+            CaptureChannelOrder::Bgra
+        } else {
+            return Err(format!(
+                "native frame capture requires an RGBA8 or BGRA8 SDR swapchain, got SDL format {}",
+                format.value()
+            ));
+        };
+
+        let packed_pitch = width
+            .checked_mul(4)
+            .ok_or_else(|| "native frame capture row size exceeds SDL GPU limits".to_string())?;
+        // D3D12 requires 256-byte rows. Keeping that alignment everywhere
+        // avoids SDL allocating an implicit repack buffer on that backend.
+        let row_pitch = packed_pitch
+            .checked_add(255)
+            .map(|value| value & !255)
+            .ok_or_else(|| "native frame capture row alignment overflowed".to_string())?;
+        let byte_len = row_pitch
+            .checked_mul(height)
+            .ok_or_else(|| "native frame capture exceeds SDL GPU's 4 GiB limit".to_string())?;
+        Ok(Self {
+            row_pitch,
+            pixels_per_row: row_pitch / 4,
+            byte_len,
+            channel_order,
+        })
+    }
+}
+
+fn submit_and_read_capture(
+    device: *mut SDL_GPUDevice,
+    command_buffer: *mut SDL_GPUCommandBuffer,
+    download: *mut SDL_GPUTransferBuffer,
+    width: u32,
+    height: u32,
+    layout: CaptureLayout,
+) -> Result<FrameCapture, String> {
+    let fence = unsafe { SDL_SubmitGPUCommandBufferAndAcquireFence(command_buffer) };
+    if fence.is_null() {
+        return Err(last_error(
+            "SDL GPU capture command-buffer submission failed",
+        ));
+    }
+    let waited = unsafe { SDL_WaitForGPUFences(device, true, &fence, 1) };
+    if !waited {
+        let mut err = last_error("SDL GPU capture fence wait failed");
+        // Preserve transfer-buffer lifetime safety even if the narrower fence
+        // wait itself fails. SDL defers released resource destruction, but an
+        // idle wait also prevents this buffer from being recycled too early.
+        let idle = unsafe { SDL_WaitForGPUIdle(device) };
+        let idle_err = (!idle).then(|| last_error("GPU idle fallback also failed"));
+        unsafe { SDL_ReleaseGPUFence(device, fence) };
+        if let Some(idle_err) = idle_err {
+            err.push_str("; ");
+            err.push_str(&idle_err);
+        }
+        return Err(err);
+    }
+
+    let mapped = unsafe { SDL_MapGPUTransferBuffer(device, download, false) };
+    if mapped.is_null() {
+        unsafe { SDL_ReleaseGPUFence(device, fence) };
+        return Err(last_error("SDL GPU capture download-buffer mapping failed"));
+    }
+    let bytes =
+        unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), layout.byte_len as usize) };
+    let width =
+        usize::try_from(width).map_err(|_| "native capture width exceeds host limits".to_string());
+    let height = usize::try_from(height)
+        .map_err(|_| "native capture height exceeds host limits".to_string());
+    let row_pitch = usize::try_from(layout.row_pitch)
+        .map_err(|_| "native capture row pitch exceeds host limits".to_string());
+    let capture = match (width, height, row_pitch) {
+        (Ok(width), Ok(height), Ok(row_pitch)) => match layout.channel_order {
+            CaptureChannelOrder::Rgba => {
+                FrameCapture::from_strided_rgba(width, height, row_pitch, bytes)
+            }
+            CaptureChannelOrder::Bgra => {
+                FrameCapture::from_strided_bgra(width, height, row_pitch, bytes)
+            }
+        },
+        (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => Err(err),
+    };
+    unsafe {
+        SDL_UnmapGPUTransferBuffer(device, download);
+        SDL_ReleaseGPUFence(device, fence);
+    }
+    capture
+}
+
 fn submit_command_buffer(
     command_buffer: *mut SDL_GPUCommandBuffer,
     label: &str,
@@ -1610,9 +1900,35 @@ mod tests {
     use crate::{Color, GraphicsMaterial, GraphicsResources, TextureAsset};
 
     use super::{
-        MeshCacheKey, TextureCacheKey, TextureColorSpace, material_needs_blending,
-        texture_byte_len, texture_rgba_bytes,
+        CaptureChannelOrder, CaptureLayout, MeshCacheKey, TextureCacheKey, TextureColorSpace,
+        material_needs_blending, texture_byte_len, texture_rgba_bytes,
     };
+
+    #[test]
+    fn capture_rows_use_cross_backend_alignment_without_repacking_pixels() {
+        let rgba = CaptureLayout::new(super::SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 65, 3)
+            .expect("RGBA8 capture layout");
+        assert_eq!(rgba.row_pitch, 512);
+        assert_eq!(rgba.pixels_per_row, 128);
+        assert_eq!(rgba.byte_len, 1_536);
+        assert_eq!(rgba.channel_order, CaptureChannelOrder::Rgba);
+
+        let bgra = CaptureLayout::new(super::SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB, 64, 2)
+            .expect("BGRA8 capture layout");
+        assert_eq!(bgra.row_pitch, 256);
+        assert_eq!(bgra.byte_len, 512);
+        assert_eq!(bgra.channel_order, CaptureChannelOrder::Bgra);
+    }
+
+    #[test]
+    fn capture_layout_rejects_hdr_and_overflowing_targets() {
+        assert!(
+            CaptureLayout::new(super::SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 320, 200).is_err()
+        );
+        assert!(
+            CaptureLayout::new(super::SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, u32::MAX, 2).is_err()
+        );
+    }
 
     #[test]
     fn cache_keys_include_typed_handle_and_revision() {

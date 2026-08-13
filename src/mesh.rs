@@ -144,62 +144,49 @@ impl Mesh {
         Ok(mesh)
     }
 
+    /// Builds a hard-edged cube with one independent vertex quad per face.
+    ///
+    /// The duplicated corner positions are intentional: a cube corner belongs
+    /// to three faces with different normals and UVs. Sharing only eight
+    /// vertices would force those faces to share surface attributes, producing
+    /// incorrect lighting and texture mapping on four of the six sides.
     pub fn cube(size: f32, color: Color) -> Self {
-        let h = size * 0.5;
-        let vertices = vec![
-            Vertex::with_normal_uv(
-                Vec3::new(-h, -h, -h),
-                Vec3::new(0.0, 0.0, -1.0),
-                Vec2::new(0.0, 1.0),
-                color,
-            ),
-            Vertex::with_normal_uv(
-                Vec3::new(h, -h, -h),
-                Vec3::new(0.0, 0.0, -1.0),
-                Vec2::new(1.0, 1.0),
-                color,
-            ),
-            Vertex::with_normal_uv(
-                Vec3::new(h, h, -h),
-                Vec3::new(0.0, 0.0, -1.0),
-                Vec2::new(1.0, 0.0),
-                color,
-            ),
-            Vertex::with_normal_uv(
-                Vec3::new(-h, h, -h),
-                Vec3::new(0.0, 0.0, -1.0),
-                Vec2::new(0.0, 0.0),
-                color,
-            ),
-            Vertex::with_normal_uv(
-                Vec3::new(-h, -h, h),
-                Vec3::new(0.0, 0.0, 1.0),
-                Vec2::new(1.0, 1.0),
-                color,
-            ),
-            Vertex::with_normal_uv(
-                Vec3::new(h, -h, h),
-                Vec3::new(0.0, 0.0, 1.0),
-                Vec2::new(0.0, 1.0),
-                color,
-            ),
-            Vertex::with_normal_uv(
-                Vec3::new(h, h, h),
-                Vec3::new(0.0, 0.0, 1.0),
-                Vec2::new(0.0, 0.0),
-                color,
-            ),
-            Vertex::with_normal_uv(
-                Vec3::new(-h, h, h),
-                Vec3::new(0.0, 0.0, 1.0),
-                Vec2::new(1.0, 0.0),
-                color,
-            ),
-        ];
-        let indices = vec![
-            0, 1, 2, 0, 2, 3, 5, 4, 7, 5, 7, 6, 4, 0, 3, 4, 3, 7, 1, 5, 6, 1, 6, 2, 3, 2, 6, 3, 6,
-            7, 4, 5, 1, 4, 1, 0,
-        ];
+        let half = size.abs() * 0.5;
+        let mut vertices = Vec::with_capacity(24);
+        let mut indices = Vec::with_capacity(36);
+
+        let mut push_face = |normal: Vec3, u_axis: Vec3, v_axis: Vec3| {
+            debug_assert!(u_axis.cross(v_axis).dot(normal) > 0.999);
+
+            let center = normal * half;
+            let start = vertices.len();
+            let corners = [
+                (-1.0, -1.0, Vec2::new(0.0, 1.0)),
+                (1.0, -1.0, Vec2::new(1.0, 1.0)),
+                (1.0, 1.0, Vec2::new(1.0, 0.0)),
+                (-1.0, 1.0, Vec2::new(0.0, 0.0)),
+            ];
+            for (u, v, uv) in corners {
+                vertices.push(Vertex::with_normal_uv(
+                    center + u_axis * (u * half) + v_axis * (v * half),
+                    normal,
+                    uv,
+                    color,
+                ));
+            }
+            indices.extend_from_slice(&[start, start + 1, start + 2, start, start + 2, start + 3]);
+        };
+
+        // Each pair of texture axes is oriented as viewed from outside the
+        // corresponding face. Their cross product points along the face normal,
+        // so all triangles have consistent outward counter-clockwise winding.
+        push_face(Vec3::X, Vec3::Z * -1.0, Vec3::Y);
+        push_face(Vec3::X * -1.0, Vec3::Z, Vec3::Y);
+        push_face(Vec3::Y, Vec3::X, Vec3::Z * -1.0);
+        push_face(Vec3::Y * -1.0, Vec3::X, Vec3::Z);
+        push_face(Vec3::Z, Vec3::X, Vec3::Y);
+        push_face(Vec3::Z * -1.0, Vec3::X * -1.0, Vec3::Y);
+
         Self { vertices, indices }
     }
 
@@ -582,7 +569,7 @@ fn parse_obj_index(value: &str, len: usize, line_number: usize) -> Result<usize,
 #[cfg(test)]
 mod tests {
     use super::Mesh;
-    use crate::Color;
+    use crate::{Color, Vec2, Vec3};
 
     #[test]
     fn obj_loader_triangulates_quad_faces() {
@@ -613,6 +600,79 @@ f 1/1 2/2 3/3 4/4
 
         assert!(bounds.contains(crate::Vec3::new(-1.0, -1.0, -1.0)));
         assert!(bounds.contains(crate::Vec3::new(1.0, 1.0, 1.0)));
+    }
+
+    #[test]
+    fn cube_uses_an_independent_vertex_quad_for_every_face() {
+        let color = Color::rgb(37, 91, 143);
+        let mesh = Mesh::cube(2.0, color);
+        let expected_normals = [
+            Vec3::X,
+            Vec3::X * -1.0,
+            Vec3::Y,
+            Vec3::Y * -1.0,
+            Vec3::Z,
+            Vec3::Z * -1.0,
+        ];
+
+        assert_eq!(mesh.vertices().len(), 24);
+        assert_eq!(mesh.indices().len(), 36);
+        for (face, expected_normal) in mesh.vertices().chunks_exact(4).zip(expected_normals) {
+            assert!(face.iter().all(|vertex| vertex.normal == expected_normal));
+            assert!(face.iter().all(|vertex| vertex.color == color));
+        }
+    }
+
+    #[test]
+    fn every_cube_face_covers_the_full_uv_square() {
+        let mesh = Mesh::cube(1.0, Color::WHITE);
+        let expected = [
+            Vec2::new(0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(0.0, 0.0),
+        ];
+
+        for face in mesh.vertices().chunks_exact(4) {
+            for uv in expected {
+                assert!(
+                    face.iter().any(|vertex| vertex.uv == uv),
+                    "face is missing UV corner {uv:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cube_indices_are_valid_face_local_and_wound_outward() {
+        let mesh = Mesh::cube(2.0, Color::WHITE);
+
+        for triangle in mesh.indices().chunks_exact(3) {
+            assert!(triangle.iter().all(|&index| index < mesh.vertices().len()));
+            assert_eq!(triangle[0] / 4, triangle[1] / 4);
+            assert_eq!(triangle[0] / 4, triangle[2] / 4);
+
+            let a = mesh.vertices()[triangle[0]];
+            let b = mesh.vertices()[triangle[1]];
+            let c = mesh.vertices()[triangle[2]];
+            let geometric_normal = (b.pos - a.pos).cross(c.pos - a.pos).normalized();
+            assert!(geometric_normal.dot(a.normal) > 0.999);
+            assert_eq!(a.normal, b.normal);
+            assert_eq!(a.normal, c.normal);
+        }
+    }
+
+    #[test]
+    fn cube_bounds_use_the_absolute_size() {
+        let positive = Mesh::cube(3.0, Color::WHITE).bounds();
+        let negative = Mesh::cube(-3.0, Color::WHITE).bounds();
+        let expected_min = Vec3::new(-1.5, -1.5, -1.5);
+        let expected_max = Vec3::new(1.5, 1.5, 1.5);
+
+        assert_eq!(positive.min, expected_min);
+        assert_eq!(positive.max, expected_max);
+        assert_eq!(negative.min, expected_min);
+        assert_eq!(negative.max, expected_max);
     }
 
     #[test]

@@ -46,7 +46,7 @@ pub use assets::TextureAsset;
 pub use audio::Audio;
 pub use camera::{Camera2D, Camera3D, RayHit, cast_grid_ray};
 pub use capture::{
-    ContactSheetConfig, read_ppm, write_capture_from_env, write_contact_sheet,
+    ContactSheetConfig, FrameCapture, read_ppm, write_capture_from_env, write_contact_sheet,
     write_contact_sheet_from_env, write_frame_ppm, write_labeled_capture_from_env,
     write_ppm_pixels,
 };

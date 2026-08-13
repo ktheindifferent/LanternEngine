@@ -5,8 +5,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::{
-    Audio, EngineConfig, Frame, GpuAdapterInfo, GraphicsBackendKind, GraphicsResources, Input, Log,
-    ScenePacket, SceneValidationReport, gpu, sdl,
+    Audio, EngineConfig, Frame, FrameCapture, GpuAdapterInfo, GraphicsBackendKind,
+    GraphicsResources, Input, Log, ScenePacket, SceneValidationReport, gpu, sdl,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -41,6 +41,14 @@ pub trait Game {
     fn graphics_submission(&mut self) -> Result<Option<GraphicsSubmission<'_>>, String> {
         Ok(None)
     }
+
+    /// Receives an explicitly requested frame as owned, top-left RGBA8 display
+    /// pixels after native 3D rendering and CPU overlay composition.
+    ///
+    /// Call [`EngineControl::capture_frame_pixels`] during `update` to request
+    /// this one-shot callback. Software backends provide the equivalent pixels
+    /// from their completed [`Frame`].
+    fn frame_captured(&mut self, _capture: FrameCapture) {}
 }
 
 /// One scene packet paired with the registry that owns all of its handles.
@@ -81,6 +89,7 @@ pub struct EngineControl {
     mouse_captured: bool,
     pub(crate) requested_mouse_capture: Option<bool>,
     pub(crate) requested_capture: Option<String>,
+    pub(crate) requested_capture_pixels: bool,
     quit: bool,
     frame_seconds: f32,
     diagnostics: Diagnostics,
@@ -94,6 +103,7 @@ impl EngineControl {
             mouse_captured: diagnostics.mouse_captured,
             requested_mouse_capture: None,
             requested_capture: None,
+            requested_capture_pixels: false,
             quit: false,
             frame_seconds: diagnostics.frame_seconds,
             diagnostics,
@@ -124,6 +134,12 @@ impl EngineControl {
 
     pub fn capture_frame(&mut self, path: impl Into<String>) {
         self.requested_capture = Some(path.into());
+    }
+
+    /// Requests one owned capture of the frame presented after this update.
+    /// The result is delivered through [`Game::frame_captured`].
+    pub fn capture_frame_pixels(&mut self) {
+        self.requested_capture_pixels = true;
     }
 
     pub fn quit(&mut self) {
@@ -434,7 +450,12 @@ impl Engine {
             return Err(err);
         }
         self.audio.clear_queue();
+        let capture_requested = control.requested_capture.is_some()
+            || clock.capture_path.is_some()
+            || control.requested_capture_pixels;
         let mut rendered_software = false;
+        let mut rendered_native_scene = false;
+        let mut captured_frame = None;
         if let Some(gpu) = &mut self.gpu {
             // Build the owned CPU overlay before borrowing game resources for
             // the native submission. This ordering keeps the API safe for
@@ -442,10 +463,12 @@ impl Engine {
             self.frame.clear_transparent();
             game.render_graphics_overlay(&mut self.frame);
             if let Some(submission) = game.graphics_submission()? {
-                gpu.present_scene_with_overlay(
+                rendered_native_scene = true;
+                captured_frame = gpu.present_scene_with_overlay_capture(
                     submission.packet(),
                     submission.resources(),
                     &self.frame,
+                    capture_requested,
                 )?;
             } else {
                 game.render(&mut self.frame);
@@ -460,18 +483,32 @@ impl Engine {
                 return Err(err);
             }
         }
-        let capture_requested = control.requested_capture.is_some() || clock.capture_path.is_some();
-        if capture_requested && !rendered_software {
-            // Keep deterministic capture/headless output available while GPU
-            // readback remains an explicit future API rather than a per-frame
-            // performance penalty.
-            game.render(&mut self.frame);
+        if capture_requested && rendered_native_scene && captured_frame.is_none() {
+            return Err(
+                "native frame capture was requested but the swapchain has no drawable texture"
+                    .to_string(),
+            );
         }
-        if let Some(path) = control.requested_capture.as_deref() {
-            self.frame.write_ppm(path)?;
+        for path in [
+            control.requested_capture.as_deref(),
+            clock.capture_path.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if rendered_software {
+                self.frame.write_ppm(path)?;
+            } else if let Some(capture) = captured_frame.as_ref() {
+                capture.write_ppm(path).map_err(|err| err.to_string())?;
+            }
         }
-        if let Some(path) = clock.capture_path.as_deref() {
-            self.frame.write_ppm(path)?;
+        if control.requested_capture_pixels {
+            let capture = captured_frame
+                .take()
+                .unwrap_or_else(|| FrameCapture::from_frame(&self.frame));
+            game.frame_captured(capture);
+        }
+        if clock.capture_path.is_some() {
             self.input.quit = true;
         }
 
@@ -551,6 +588,17 @@ mod tests {
 
         game.render(&mut frame);
         assert_eq!(frame.pixels(), &[Color::rgb(23, 47, 89).argb(); 2]);
+    }
+
+    #[test]
+    fn pixel_capture_request_is_explicit_and_one_shot_per_control_frame() {
+        let mut control = EngineControl::new(Default::default());
+        assert!(!control.requested_capture_pixels);
+
+        control.capture_frame_pixels();
+
+        assert!(control.requested_capture_pixels);
+        assert!(control.requested_capture.is_none());
     }
 
     #[test]

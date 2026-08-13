@@ -127,6 +127,8 @@ pub struct SceneDraw {
     pub mesh: MeshHandle,
     pub material: MaterialHandle,
     pub transform: Mat4,
+    /// Per-instance UV multiplier composed with the material's UV scale.
+    pub uv_scale: crate::Vec2,
     pub submission_index: u64,
     pub mesh_revision: ResourceRevision,
     pub material_revision: ResourceRevision,
@@ -196,6 +198,13 @@ impl ScenePacket {
             if !mat4_finite(draw.transform) {
                 errors.push(SceneValidationError::NonFiniteTransform { draw_index });
             }
+            let draw_uv_scale_valid = draw.uv_scale.x.is_finite()
+                && draw.uv_scale.y.is_finite()
+                && draw.uv_scale.x > 0.0
+                && draw.uv_scale.y > 0.0;
+            if !draw_uv_scale_valid {
+                errors.push(SceneValidationError::InvalidUvScale { draw_index });
+            }
             match resources.mesh_revision(draw.mesh) {
                 None => errors.push(SceneValidationError::MissingMesh {
                     draw_index,
@@ -234,6 +243,19 @@ impl ScenePacket {
                 });
                 continue;
             };
+            if draw_uv_scale_valid {
+                let composed_uv_scale = crate::Vec2::new(
+                    material.uv_scale.x * draw.uv_scale.x,
+                    material.uv_scale.y * draw.uv_scale.y,
+                );
+                if !composed_uv_scale.x.is_finite()
+                    || !composed_uv_scale.y.is_finite()
+                    || composed_uv_scale.x <= 0.0
+                    || composed_uv_scale.y <= 0.0
+                {
+                    errors.push(SceneValidationError::InvalidComposedUvScale { draw_index });
+                }
+            }
             for (texture, encoded_revision) in [
                 (material.texture, draw.texture_revision),
                 (material.normal_texture, draw.normal_texture_revision),
@@ -363,6 +385,7 @@ impl<'a> SceneEncoder<'a> {
             mesh,
             material,
             transform,
+            uv_scale: crate::Vec2::new(1.0, 1.0),
             submission_index: self.packet.draws.len() as u64,
             mesh_revision: self
                 .resources
@@ -393,6 +416,21 @@ impl<'a> SceneEncoder<'a> {
                 .and_then(|material| material.emissive_texture)
                 .and_then(|texture| self.resources.texture_revision(texture)),
         });
+        self
+    }
+
+    /// Records one draw with an additional per-instance UV multiplier.
+    pub fn draw_tiled(
+        &mut self,
+        mesh: MeshHandle,
+        material: MaterialHandle,
+        transform: Mat4,
+        uv_scale: crate::Vec2,
+    ) -> &mut Self {
+        self.draw(mesh, material, transform);
+        if let Some(draw) = self.packet.draws.last_mut() {
+            draw.uv_scale = uv_scale;
+        }
         self
     }
 
@@ -445,6 +483,12 @@ pub enum SceneValidationError {
         light_count: usize,
     },
     NonFiniteTransform {
+        draw_index: usize,
+    },
+    InvalidUvScale {
+        draw_index: usize,
+    },
+    InvalidComposedUvScale {
         draw_index: usize,
     },
     MissingMesh {
@@ -513,6 +557,18 @@ impl fmt::Display for SceneValidationError {
             ),
             Self::NonFiniteTransform { draw_index } => {
                 write!(formatter, "draw {draw_index} transform is not finite")
+            }
+            Self::InvalidUvScale { draw_index } => {
+                write!(
+                    formatter,
+                    "draw {draw_index} UV scale must be finite and positive"
+                )
+            }
+            Self::InvalidComposedUvScale { draw_index } => {
+                write!(
+                    formatter,
+                    "draw {draw_index} material and instance UV scales do not compose to a finite positive value"
+                )
             }
             Self::MissingMesh { draw_index, handle } => {
                 write!(formatter, "draw {draw_index} references missing {handle}")
@@ -843,6 +899,56 @@ mod tests {
                 SceneValidationError::NonFiniteTransform { draw_index: 0 },
             ]
         );
+    }
+
+    #[test]
+    fn tiled_draws_preserve_positive_uv_scale_and_reject_invalid_values() {
+        let (resources, mesh, material) = resources();
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder.draw_tiled(mesh, material, Mat4::IDENTITY, crate::Vec2::new(3.0, 5.0));
+        let packet = encoder.finish().unwrap();
+        assert_eq!(packet.draws()[0].uv_scale, crate::Vec2::new(3.0, 5.0));
+
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder.draw_tiled(mesh, material, Mat4::IDENTITY, crate::Vec2::new(0.0, 1.0));
+        let report = encoder.finish().unwrap_err();
+        assert_eq!(
+            report.errors(),
+            &[SceneValidationError::InvalidUvScale { draw_index: 0 }]
+        );
+    }
+
+    #[test]
+    fn packet_rejects_uv_scale_composition_overflow_and_underflow() {
+        for material_scale in [f32::MAX, f32::MIN_POSITIVE] {
+            let mut resources = GraphicsResources::new();
+            let mesh = resources
+                .insert_mesh(Mesh::cube(1.0, Color::WHITE))
+                .unwrap();
+            let material = resources
+                .insert_material(GraphicsMaterial {
+                    uv_scale: crate::Vec2::new(material_scale, 1.0),
+                    ..GraphicsMaterial::default()
+                })
+                .unwrap();
+            let draw_scale = if material_scale == f32::MAX {
+                2.0
+            } else {
+                f32::MIN_POSITIVE
+            };
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.draw_tiled(
+                mesh,
+                material,
+                Mat4::IDENTITY,
+                crate::Vec2::new(draw_scale, 1.0),
+            );
+
+            assert_eq!(
+                encoder.finish().unwrap_err().errors(),
+                &[SceneValidationError::InvalidComposedUvScale { draw_index: 0 }]
+            );
+        }
     }
 
     #[test]

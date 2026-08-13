@@ -57,8 +57,7 @@ Games opt into direct indexed drawing by implementing
 `Game::graphics_submission` and returning a `GraphicsSubmission` that pairs a
 packet with its resource registry. The default returns `None`, so existing
 games stay source-compatible. Software/headless runs continue through
-`Game::render`; native runs invoke that CPU path only when a deterministic
-capture is requested.
+`Game::render`.
 
 Native games can keep their existing CPU text, sprite, and HUD code by moving
 it into `Game::render_graphics_overlay`. Lantern clears that frame to
@@ -66,6 +65,16 @@ transparent black, uploads its straight-alpha ARGB pixels, and blends it after
 the indexed 3D pass on the same swapchain image. Empty overlays skip the upload
 and pass entirely. The hook defaults to a no-op and is not used by the software
 path, where `Game::render` remains the complete frame renderer.
+
+Frame capture is explicit and one-shot. `EngineControl::capture_frame(path)`
+writes the frame that is actually presented: native scene games are rendered
+with their final CPU overlay into a temporary sampleable target and read back,
+while software games retain their existing `Frame` capture path. Games and
+tests that need pixels instead call `EngineControl::capture_frame_pixels` and
+receive an owned `FrameCapture` through `Game::frame_captured`. Its bytes are
+tightly packed, top-left RGBA8 encoded display output; it can also write a PPM
+directly. Native readback resources, texture copies, fences, and CPU waits are
+absent from ordinary frames and created only after a capture is requested.
 
 Native scene packets may request one shadow map with `SceneShadow`, selecting
 the environment's directional light or a spotlight by stable array index.
@@ -116,6 +125,12 @@ finite PBR scalar ranges. Callers choose the texture filter explicitly when
 building the graphics material. The existing `build_visual_material` software
 path keeps its behavior and ignores the native-only normal, ORM, emissive-map,
 and metallic controls.
+
+Native `GraphicsMaterial` values also expose a positive `uv_scale`, and
+`SceneEncoder::draw_tiled` composes a per-instance multiplier with it. This
+keeps texel density consistent on large floors and walls that share normalized
+primitive UVs, without duplicating meshes or baking game-specific dimensions
+into Lantern.
 
 Meshes do not need a tangent attribute. The Metal fragment shader derives a
 mirrored-UV-aware tangent frame from world-position and UV derivatives and

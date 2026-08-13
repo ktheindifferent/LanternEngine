@@ -115,6 +115,9 @@ pub struct GraphicsMaterial {
     pub emissive_texture: Option<TextureHandle>,
     /// Sampling filter shared by every populated material texture slot.
     pub texture_filter: TextureFilter,
+    /// Per-material UV tiling applied by native backends before sampling all
+    /// populated texture slots. Values must be finite and greater than zero.
+    pub uv_scale: crate::Vec2,
     pub ambient: f32,
     /// sRGB emissive factor.
     pub emissive: Color,
@@ -153,6 +156,7 @@ impl Default for GraphicsMaterial {
             orm_texture: None,
             emissive_texture: None,
             texture_filter: TextureFilter::Linear,
+            uv_scale: crate::Vec2::new(1.0, 1.0),
             ambient: 0.24,
             emissive: Color::BLACK,
             emissive_intensity: 0.0,
@@ -791,6 +795,8 @@ fn validate_texture(texture: &TextureAsset) -> Result<(), GraphicsResourceError>
 }
 
 fn validate_material_fields(material: &GraphicsMaterial) -> Result<(), GraphicsResourceError> {
+    validate_material_min("uv_scale.x", material.uv_scale.x, f32::MIN_POSITIVE)?;
+    validate_material_min("uv_scale.y", material.uv_scale.y, f32::MIN_POSITIVE)?;
     validate_material_min("ambient", material.ambient, 0.0)?;
     validate_material_min("emissive_intensity", material.emissive_intensity, 0.0)?;
     validate_material_range("alpha_cutoff", material.alpha_cutoff, 0.0, 1.0)?;
@@ -1041,6 +1047,31 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn material_uv_scale_must_be_finite_and_positive() {
+        let mut resources = GraphicsResources::new();
+
+        assert!(matches!(
+            resources.insert_material(GraphicsMaterial {
+                uv_scale: crate::Vec2::new(0.0, 1.0),
+                ..GraphicsMaterial::default()
+            }),
+            Err(GraphicsResourceError::MaterialFieldOutOfRange {
+                field: "uv_scale.x",
+                ..
+            })
+        ));
+        assert!(matches!(
+            resources.insert_material(GraphicsMaterial {
+                uv_scale: crate::Vec2::new(1.0, f32::NAN),
+                ..GraphicsMaterial::default()
+            }),
+            Err(GraphicsResourceError::NonFiniteMaterialField {
+                field: "uv_scale.y"
+            })
+        ));
     }
 
     #[test]

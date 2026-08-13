@@ -2,6 +2,149 @@ use std::path::{Path, PathBuf};
 
 use crate::Frame;
 
+/// One fully rendered frame copied into owned, tightly packed RGBA8 pixels.
+///
+/// Native GPU captures use the drawable pixel dimensions reported by the
+/// swapchain, which can differ from the logical [`Frame`] dimensions on a
+/// high-DPI display. Pixels are ordered from the top-left, one row at a time,
+/// with four bytes per pixel in red, green, blue, alpha order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameCapture {
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+}
+
+impl FrameCapture {
+    /// Builds a capture from tightly packed RGBA8 pixels.
+    pub fn from_rgba(width: usize, height: usize, rgba: Vec<u8>) -> Result<Self, String> {
+        let expected = capture_byte_len(width, height)?;
+        if rgba.len() != expected {
+            return Err(format!(
+                "frame capture expected {expected} RGBA bytes for {width}x{height}, got {}",
+                rgba.len()
+            ));
+        }
+        Ok(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    /// Copies a software frame into the same owned RGBA8 representation used
+    /// by native GPU readback.
+    pub fn from_frame(frame: &Frame) -> Self {
+        let mut rgba = Vec::with_capacity(frame.pixels().len() * 4);
+        for pixel in frame.pixels().iter().copied() {
+            rgba.extend_from_slice(&[
+                ((pixel >> 16) & 0xff) as u8,
+                ((pixel >> 8) & 0xff) as u8,
+                (pixel & 0xff) as u8,
+                ((pixel >> 24) & 0xff) as u8,
+            ]);
+        }
+        Self {
+            width: frame.width(),
+            height: frame.height(),
+            rgba,
+        }
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+
+    pub fn into_rgba(self) -> Vec<u8> {
+        self.rgba
+    }
+
+    /// Writes the RGB channels as a binary PPM image. Alpha remains available
+    /// through [`Self::rgba`] but is not part of the PPM file format.
+    pub fn write_ppm(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        let mut bytes = format!("P6\n{} {}\n255\n", self.width, self.height).into_bytes();
+        bytes.reserve(self.width.saturating_mul(self.height).saturating_mul(3));
+        for pixel in self.rgba.chunks_exact(4) {
+            bytes.extend_from_slice(&pixel[..3]);
+        }
+        std::fs::write(path, bytes)
+    }
+
+    pub(crate) fn from_strided_rgba(
+        width: usize,
+        height: usize,
+        row_pitch: usize,
+        bytes: &[u8],
+    ) -> Result<Self, String> {
+        Self::from_strided(width, height, row_pitch, bytes, false)
+    }
+
+    pub(crate) fn from_strided_bgra(
+        width: usize,
+        height: usize,
+        row_pitch: usize,
+        bytes: &[u8],
+    ) -> Result<Self, String> {
+        Self::from_strided(width, height, row_pitch, bytes, true)
+    }
+
+    fn from_strided(
+        width: usize,
+        height: usize,
+        row_pitch: usize,
+        bytes: &[u8],
+        swap_red_blue: bool,
+    ) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Self::from_rgba(width, height, Vec::new());
+        }
+        let packed_pitch = width
+            .checked_mul(4)
+            .ok_or_else(|| "frame capture row pitch overflowed host limits".to_string())?;
+        if row_pitch < packed_pitch {
+            return Err(format!(
+                "frame capture row pitch {row_pitch} is smaller than {packed_pitch} bytes"
+            ));
+        }
+        let required = row_pitch
+            .checked_mul(height)
+            .ok_or_else(|| "frame capture transfer size overflowed host limits".to_string())?;
+        if bytes.len() < required {
+            return Err(format!(
+                "frame capture transfer contains {} bytes, expected at least {required}",
+                bytes.len()
+            ));
+        }
+
+        let mut rgba = Vec::with_capacity(capture_byte_len(width, height)?);
+        for row in bytes.chunks_exact(row_pitch).take(height) {
+            if swap_red_blue {
+                for pixel in row[..packed_pitch].chunks_exact(4) {
+                    rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+                }
+            } else {
+                rgba.extend_from_slice(&row[..packed_pitch]);
+            }
+        }
+        Self::from_rgba(width, height, rgba)
+    }
+}
+
+fn capture_byte_len(width: usize, height: usize) -> Result<usize, String> {
+    width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "frame capture dimensions overflowed host limits".to_string())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContactSheetConfig {
     pub thumb_width: usize,
@@ -176,6 +319,62 @@ pub fn write_ppm_pixels(
 mod tests {
     use super::*;
     use crate::{Color, Frame};
+
+    #[test]
+    fn owned_capture_validates_rgba_length() {
+        assert!(FrameCapture::from_rgba(2, 1, vec![0; 8]).is_ok());
+        assert!(FrameCapture::from_rgba(2, 1, vec![0; 7]).is_err());
+        assert!(FrameCapture::from_rgba(usize::MAX, 2, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn strided_gpu_rows_are_tightly_packed_and_bgra_is_swizzled() {
+        let bytes = [
+            30, 20, 10, 40, 60, 50, 40, 70, 0, 0, 0, 0, // padded row
+            90, 80, 70, 100, 120, 110, 100, 130, 0, 0, 0, 0,
+        ];
+        let capture = FrameCapture::from_strided_bgra(2, 2, 12, &bytes).expect("valid capture");
+
+        assert_eq!((capture.width(), capture.height()), (2, 2));
+        assert_eq!(
+            capture.rgba(),
+            &[
+                10, 20, 30, 40, 40, 50, 60, 70, 70, 80, 90, 100, 100, 110, 120, 130
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_strided_captures_do_not_divide_rows_by_zero() {
+        let capture = FrameCapture::from_strided_rgba(0, 4, 0, &[]).expect("empty capture");
+
+        assert_eq!((capture.width(), capture.height()), (0, 4));
+        assert!(capture.rgba().is_empty());
+    }
+
+    #[test]
+    fn software_frames_use_the_same_owned_rgba_layout() {
+        let mut frame = Frame::new(1, 1);
+        frame.set_argb(0, 0, 0x7f12_3456);
+        let capture = FrameCapture::from_frame(&frame);
+
+        assert_eq!(capture.rgba(), &[0x12, 0x34, 0x56, 0x7f]);
+    }
+
+    #[test]
+    fn owned_capture_writes_rgb_channels_without_reordering() {
+        let path = std::env::temp_dir().join("lantern_owned_frame_capture.ppm");
+        let capture = FrameCapture::from_rgba(1, 1, vec![9, 27, 81, 123]).unwrap();
+
+        capture.write_ppm(&path).expect("write owned capture");
+        let (width, height, pixels) = read_ppm(&path)
+            .expect("read owned capture")
+            .expect("valid capture PPM");
+
+        assert_eq!((width, height), (1, 1));
+        assert_eq!(pixels, vec![0xff09_1b51]);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn ppm_roundtrip_preserves_frame_pixels() {

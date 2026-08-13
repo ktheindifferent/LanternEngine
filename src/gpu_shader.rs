@@ -452,6 +452,8 @@ pub struct GpuShadowDrawUniform {
     pub model: GpuMatrix4,
     /// Alpha cutoff, opacity, textured flag, and explicit-alpha flag.
     pub alpha_parameters: [f32; 4],
+    /// Composed U/V texture tiling followed by two reserved values.
+    pub uv_scale_parameters: [f32; 4],
 }
 
 impl GpuShadowDrawUniform {
@@ -473,6 +475,12 @@ impl GpuShadowDrawUniform {
                     0.0
                 },
             ],
+            uv_scale_parameters: [
+                material.uv_scale.x * draw.uv_scale.x,
+                material.uv_scale.y * draw.uv_scale.y,
+                0.0,
+                0.0,
+            ],
         }
     }
 }
@@ -492,7 +500,7 @@ pub struct GpuDrawUniform {
     pub roughness_texture_flags: [f32; 4],
     /// Normal, ORM, and emissive texture flags followed by one reserved value.
     pub material_texture_flags: [f32; 4],
-    /// Normal scale, occlusion strength, and two reserved values.
+    /// Normal scale, occlusion strength, and composed U/V texture tiling.
     pub pbr_factors: [f32; 4],
 }
 
@@ -506,7 +514,7 @@ impl Default for GpuDrawUniform {
             surface_parameters: [0.24, 0.0, 1.0, 0.0],
             roughness_texture_flags: [0.75, 0.0, 0.0, 0.0],
             material_texture_flags: [0.0; 4],
-            pbr_factors: [1.0, 1.0, 0.0, 0.0],
+            pbr_factors: [1.0, 1.0, 1.0, 1.0],
         }
     }
 }
@@ -562,7 +570,12 @@ impl GpuDrawUniform {
                 },
                 0.0,
             ],
-            pbr_factors: [material.normal_scale, material.occlusion_strength, 0.0, 0.0],
+            pbr_factors: [
+                material.normal_scale,
+                material.occlusion_strength,
+                material.uv_scale.x * draw.uv_scale.x,
+                material.uv_scale.y * draw.uv_scale.y,
+            ],
         }
     }
 }
@@ -698,9 +711,10 @@ mod tests {
         assert_eq!(align_of::<GpuShadowFrameUniform>(), 16);
         assert_eq!(size_of::<GpuShadowFrameUniform>(), 64);
         assert_eq!(align_of::<GpuShadowDrawUniform>(), 16);
-        assert_eq!(size_of::<GpuShadowDrawUniform>(), 80);
+        assert_eq!(size_of::<GpuShadowDrawUniform>(), 96);
         assert_eq!(offset_of!(GpuShadowDrawUniform, model), 0);
         assert_eq!(offset_of!(GpuShadowDrawUniform, alpha_parameters), 64);
+        assert_eq!(offset_of!(GpuShadowDrawUniform, uv_scale_parameters), 80);
 
         assert_eq!(align_of::<GpuDrawUniform>(), 16);
         assert_eq!(size_of::<GpuDrawUniform>(), 224);
@@ -717,7 +731,7 @@ mod tests {
             [0.75, 0.0, 0.0, 0.0]
         );
         assert_eq!(GpuDrawUniform::default().material_texture_flags, [0.0; 4]);
-        assert_eq!(GpuDrawUniform::default().pbr_factors, [1.0, 1.0, 0.0, 0.0]);
+        assert_eq!(GpuDrawUniform::default().pbr_factors, [1.0, 1.0, 1.0, 1.0]);
         assert!(size_of::<GpuFrameUniform>() < 4_096);
     }
 
@@ -787,6 +801,7 @@ mod tests {
             metallic: 0.6,
             normal_scale: 0.8,
             occlusion_strength: 0.4,
+            uv_scale: crate::Vec2::new(2.0, 3.0),
             ..GraphicsMaterial::default()
         };
         let mesh = resources
@@ -794,17 +809,21 @@ mod tests {
             .unwrap();
         let material_handle = resources.insert_material(material.clone()).unwrap();
         let mut encoder = SceneEncoder::new(&resources);
-        encoder.draw(
+        encoder.draw_tiled(
             mesh,
             material_handle,
             Mat4::translation(Vec3::new(2.0, 0.0, 0.0)),
+            crate::Vec2::new(4.0, 5.0),
         );
         let packet = encoder.finish().unwrap();
         let packed = GpuDrawUniform::from_scene_draw(&packet.draws()[0], &material, true);
+        let shadow_packed =
+            GpuShadowDrawUniform::from_scene_draw(&packet.draws()[0], &material, true);
         assert_eq!(packed.surface_parameters, [0.3, 0.4, 0.8, 0.7]);
         assert_eq!(packed.roughness_texture_flags, [0.2, 1.0, 1.0, 0.6]);
         assert_eq!(packed.material_texture_flags, [1.0, 1.0, 1.0, 0.0]);
-        assert_eq!(packed.pbr_factors, [0.8, 0.4, 0.0, 0.0]);
+        assert_eq!(packed.pbr_factors, [0.8, 0.4, 8.0, 15.0]);
+        assert_eq!(shadow_packed.uv_scale_parameters, [8.0, 15.0, 0.0, 0.0]);
         assert_eq!(packed.emissive_color_intensity[3], 2.0);
     }
 
@@ -994,8 +1013,8 @@ mod tests {
             "shader must remap Lantern -w..w clip depth to SDL GPU 0..w"
         );
         assert!(
-            source.contains("output.uv = input.uv;"),
-            "shader must preserve Lantern's top-left texture coordinates"
+            source.contains("output.uv = input.uv * draw.pbr_factors.zw;"),
+            "shader must apply UV tiling without flipping Lantern coordinates"
         );
     }
 
@@ -1017,6 +1036,7 @@ mod tests {
             assert!(source.contains(declaration), "missing {declaration}");
         }
         assert!(source.contains("0.5 * (clip_position.z + clip_position.w)"));
+        assert!(source.contains("output.uv = input.uv * draw.uv_scale_parameters.xy;"));
     }
 
     #[test]

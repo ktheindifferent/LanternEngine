@@ -13,6 +13,8 @@ struct LanternShadowDrawUniform {
     float4x4 model;
     // x alpha cutoff, y opacity, z textured, w texture has explicit alpha.
     float4 alpha_parameters;
+    // xy texture UV tiling, zw reserved.
+    float4 uv_scale_parameters;
 };
 
 struct LanternShadowVertex {
@@ -37,7 +39,7 @@ vertex LanternShadowVaryings lantern_shadow_vertex(
         clip_position.y,
         0.5 * (clip_position.z + clip_position.w),
         clip_position.w);
-    output.uv = input.uv;
+    output.uv = input.uv * draw.uv_scale_parameters.xy;
     return output;
 }
 

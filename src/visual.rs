@@ -485,6 +485,7 @@ pub fn build_visual_graphics_material(
         orm_texture,
         emissive_texture,
         texture_filter,
+        uv_scale: Vec2::new(1.0, 1.0),
         ambient: material.map_or(defaults.ambient, |material| material.ambient),
         emissive: material.map_or(defaults.emissive, |material| material.emissive),
         emissive_intensity: material.map_or(defaults.emissive_intensity, |material| {

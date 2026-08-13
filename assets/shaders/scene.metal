@@ -62,7 +62,7 @@ struct LanternDrawUniform {
     float4 roughness_texture_flags;
     // x normal textured, y ORM textured, z emissive textured, w reserved.
     float4 material_texture_flags;
-    // x normal scale, y occlusion strength, zw reserved.
+    // x normal scale, y occlusion strength, zw texture UV tiling.
     float4 pbr_factors;
 };
 
@@ -269,7 +269,7 @@ vertex LanternSceneVaryings lantern_scene_vertex(
     output.world_position = world_position.xyz / max(abs(world_position.w), 0.000001);
     output.world_normal = lantern_safe_normalize(normal_matrix * input.normal);
     // Lantern TextureAsset and SDL GPU both use top-left texture coordinates.
-    output.uv = input.uv;
+    output.uv = input.uv * draw.pbr_factors.zw;
     output.color = input.color;
     // Perspective-correct interpolation reconstructs the software renderer's
     // positive clip-w view depth for fog.
