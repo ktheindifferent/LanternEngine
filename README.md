@@ -99,6 +99,24 @@ surface. The physically normalized diffuse term is dimmer than the legacy
 unscaled Lambert/Blinn-Phong path, so existing direct-light intensities may need
 retuning. Omitting the new maps keeps the one-texture material path valid.
 
+Visual material manifests can feed the same PBR path without game-specific
+material assembly. Their compact record grammar is:
+
+```text
+id base_color r g b ambient emit_r emit_g emit_b emit_strength alpha_cutoff [specular roughness [opacity [normal [orm [emissive [metallic [normal_scale [occlusion_strength]]]]]]]]
+```
+
+Use `-` for an omitted texture. Legacy 11-field records remain valid; extended
+records contain 13 through 20 fields so `specular` and `roughness` are always
+introduced together. `build_visual_graphics_material` resolves the authored
+texture names to stable `TextureHandle`s and rejects missing, stale, or
+foreign-registry handles before producing a `GraphicsMaterial`. Catalog and
+world-level dependency diagnostics cover all four texture slots and validate
+finite PBR scalar ranges. Callers choose the texture filter explicitly when
+building the graphics material. The existing `build_visual_material` software
+path keeps its behavior and ignores the native-only normal, ORM, emissive-map,
+and metallic controls.
+
 Meshes do not need a tangent attribute. The Metal fragment shader derives a
 mirrored-UV-aware tangent frame from world-position and UV derivatives and
 falls back to the geometric normal for degenerate UV charts. Alpha cutouts and

@@ -110,8 +110,8 @@ pub use visit::VisitCounter;
 pub use visual::{
     SceneAtmosphere, TerrainPatchConfig, VisualAsset, VisualAssetCatalog, VisualCatalogDiagnostics,
     VisualManifest, VisualMaterialCatalog, VisualMaterialDef, VisualMaterialEntry,
-    VisualRenderConfig, build_terrain_patch, build_visual_batch, build_visual_instance,
-    build_visual_material, validate_visual_catalogs,
+    VisualRenderConfig, build_terrain_patch, build_visual_batch, build_visual_graphics_material,
+    build_visual_instance, build_visual_material, validate_visual_catalogs,
 };
 pub use world3d::{
     BobAnimation, DayCycleSample, DayPhase, FlickerAnimation, LevelCatalog, LevelDescriptor,

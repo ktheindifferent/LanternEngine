@@ -298,6 +298,23 @@ impl WorldLevel {
                     ));
                 }
             }
+            if let Some(material) = material {
+                for (texture_role, texture_id) in [
+                    ("normal map", material.normal_texture.as_deref()),
+                    ("ORM map", material.orm_texture.as_deref()),
+                    ("emissive map", material.emissive_texture.as_deref()),
+                ] {
+                    let Some(texture_id) = texture_id else {
+                        continue;
+                    };
+                    if textures.texture(texture_id).is_none() {
+                        diagnostics.errors.push(format!(
+                            "level static visual '{}' references missing texture '{}' for {}",
+                            visual.id, texture_id, texture_role
+                        ));
+                    }
+                }
+            }
         }
         diagnostics
     }
@@ -654,6 +671,45 @@ solid_box wall 0 1 -2 4 2 0.25 90 100 110 true
 
         assert!(!diagnostics.is_ok());
         assert!(diagnostics.errors[0].contains("missing texture"));
+    }
+
+    #[test]
+    fn level_validates_static_visual_pbr_texture_dependencies() {
+        let level =
+            WorldLevel::parse("static_visual floor floor_tile 0 0 0 0 0 0 4 0.2 4 true\n").unwrap();
+        let visuals = VisualAssetCatalog::from_manifest(
+            &VisualManifest::parse("floor_tile cube floor_tex 255 255 255 1 1 1\n").unwrap(),
+            "",
+        )
+        .unwrap();
+        let materials = VisualMaterialCatalog::parse(
+            "floor_tile floor_tex 255 255 255 0.24 0 0 0 0 0 1 0.7 1 normal_tex orm_tex emissive_tex 0 1 1\n",
+        )
+        .unwrap();
+        let mut textures = AssetRegistry::default();
+        textures.insert_texture("floor_tex", crate::TextureAsset::solid(1, 1, Color::WHITE));
+
+        let diagnostics = level.validate_assets(&visuals, &materials, &textures);
+
+        assert_eq!(diagnostics.errors.len(), 3);
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("normal map"))
+        );
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("ORM map"))
+        );
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("emissive map"))
+        );
     }
 
     #[test]

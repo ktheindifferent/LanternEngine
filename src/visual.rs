@@ -3,8 +3,9 @@ use std::fs::read_to_string;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    Aabb, AssetRegistry, Color, DirectionalLight, Fog, Frame, HemisphereLight, Material, Mesh,
-    MeshBatch, MeshInstance, PointLight, TextureFilter, Transform3D, Vec2, Vec3, Vertex,
+    Aabb, AssetRegistry, Color, DirectionalLight, Fog, Frame, GraphicsMaterial, GraphicsResources,
+    HemisphereLight, Material, Mesh, MeshBatch, MeshInstance, PointLight, TextureFilter,
+    TextureHandle, Transform3D, Vec2, Vec3, Vertex,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -206,7 +207,14 @@ impl VisualCatalogDiagnostics {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VisualMaterialDef {
     pub id: String,
+    /// Optional sRGB base-color texture ID.
     pub texture: Option<String>,
+    /// Optional linear tangent-space normal texture ID.
+    pub normal_texture: Option<String>,
+    /// Optional linear occlusion/roughness/metallic texture ID (R/G/B).
+    pub orm_texture: Option<String>,
+    /// Optional sRGB emissive texture ID.
+    pub emissive_texture: Option<String>,
     pub albedo: Color,
     pub ambient: f32,
     pub emissive: Color,
@@ -215,6 +223,9 @@ pub struct VisualMaterialDef {
     pub opacity: f32,
     pub specular: f32,
     pub roughness: f32,
+    pub metallic: f32,
+    pub normal_scale: f32,
+    pub occlusion_strength: f32,
 }
 
 impl Default for VisualMaterialDef {
@@ -222,6 +233,9 @@ impl Default for VisualMaterialDef {
         Self {
             id: String::new(),
             texture: None,
+            normal_texture: None,
+            orm_texture: None,
+            emissive_texture: None,
             albedo: Color::WHITE,
             ambient: 0.24,
             emissive: Color::BLACK,
@@ -230,6 +244,9 @@ impl Default for VisualMaterialDef {
             opacity: 1.0,
             specular: 0.0,
             roughness: 0.75,
+            metallic: 0.0,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
         }
     }
 }
@@ -255,40 +272,67 @@ impl VisualMaterialCatalog {
                 continue;
             }
             let parts: Vec<_> = line.split_whitespace().collect();
-            if parts.len() != 11 && parts.len() != 13 && parts.len() != 14 {
+            if parts.len() != 11 && !(13..=20).contains(&parts.len()) {
                 return Err(format!(
-                    "material manifest line {} has wrong field count (expected 11, 13, or 14)",
+                    "material manifest line {} has wrong field count (expected 11 or 13 through 20)",
                     line_number + 1
                 ));
             }
             let material = VisualMaterialDef {
                 id: parts[0].to_string(),
                 texture: (parts[1] != "-").then(|| parts[1].to_string()),
+                normal_texture: parts
+                    .get(14)
+                    .filter(|value| **value != "-")
+                    .map(|value| (*value).to_string()),
+                orm_texture: parts
+                    .get(15)
+                    .filter(|value| **value != "-")
+                    .map(|value| (*value).to_string()),
+                emissive_texture: parts
+                    .get(16)
+                    .filter(|value| **value != "-")
+                    .map(|value| (*value).to_string()),
                 albedo: Color::rgb(
-                    parse_u8(parts[2], line_number)?,
-                    parse_u8(parts[3], line_number)?,
-                    parse_u8(parts[4], line_number)?,
+                    parse_material_u8(parts[2], line_number)?,
+                    parse_material_u8(parts[3], line_number)?,
+                    parse_material_u8(parts[4], line_number)?,
                 ),
-                ambient: parse_f32(parts[5], line_number)?,
+                ambient: parse_material_f32(parts[5], line_number)?,
                 emissive: Color::rgb(
-                    parse_u8(parts[6], line_number)?,
-                    parse_u8(parts[7], line_number)?,
-                    parse_u8(parts[8], line_number)?,
+                    parse_material_u8(parts[6], line_number)?,
+                    parse_material_u8(parts[7], line_number)?,
+                    parse_material_u8(parts[8], line_number)?,
                 ),
-                emissive_intensity: parse_f32(parts[9], line_number)?,
-                alpha_cutoff: parse_f32(parts[10], line_number)?,
+                emissive_intensity: parse_material_f32(parts[9], line_number)?,
+                alpha_cutoff: parse_material_f32(parts[10], line_number)?,
                 specular: if parts.len() >= 13 {
-                    parse_f32(parts[11], line_number)?
+                    parse_material_f32(parts[11], line_number)?
                 } else {
                     0.0
                 },
                 roughness: if parts.len() >= 13 {
-                    parse_f32(parts[12], line_number)?
+                    parse_material_f32(parts[12], line_number)?
                 } else {
                     0.75
                 },
-                opacity: if parts.len() == 14 {
-                    parse_f32(parts[13], line_number)?
+                opacity: if parts.len() >= 14 {
+                    parse_material_f32(parts[13], line_number)?
+                } else {
+                    1.0
+                },
+                metallic: if parts.len() >= 18 {
+                    parse_material_f32(parts[17], line_number)?
+                } else {
+                    0.0
+                },
+                normal_scale: if parts.len() >= 19 {
+                    parse_material_f32(parts[18], line_number)?
+                } else {
+                    1.0
+                },
+                occlusion_strength: if parts.len() >= 20 {
+                    parse_material_f32(parts[19], line_number)?
                 } else {
                     1.0
                 },
@@ -377,6 +421,87 @@ pub fn build_visual_material<'a>(
     })
 }
 
+/// Builds an owned, backend-neutral graphics material from visual catalogs.
+///
+/// Authored texture IDs are resolved by the caller so games can keep their own
+/// stable name-to-handle index. Every returned handle is checked against
+/// `resources`; an unresolved ID, stale handle, or handle from another
+/// [`GraphicsResources`] registry is rejected before the material can enter a
+/// scene packet. A material base-color texture overrides the visual asset's
+/// fallback texture, matching [`build_visual_material`]. `texture_filter` is
+/// applied to every populated graphics texture slot.
+pub fn build_visual_graphics_material(
+    asset: &VisualAsset,
+    materials: &VisualMaterialCatalog,
+    resources: &GraphicsResources,
+    texture_filter: TextureFilter,
+    mut resolve_texture: impl FnMut(&str) -> Option<TextureHandle>,
+) -> Result<GraphicsMaterial, String> {
+    let material = materials.find(&asset.id);
+    if let Some(material) = material {
+        validate_material_fields(material)?;
+    }
+    let base_texture = material
+        .and_then(|material| material.texture.as_deref())
+        .or(asset.texture.as_deref());
+    let normal_texture = material.and_then(|material| material.normal_texture.as_deref());
+    let orm_texture = material.and_then(|material| material.orm_texture.as_deref());
+    let emissive_texture = material.and_then(|material| material.emissive_texture.as_deref());
+
+    let texture = resolve_graphics_texture(
+        &asset.id,
+        "base-color",
+        base_texture,
+        resources,
+        &mut resolve_texture,
+    )?;
+    let normal_texture = resolve_graphics_texture(
+        &asset.id,
+        "normal",
+        normal_texture,
+        resources,
+        &mut resolve_texture,
+    )?;
+    let orm_texture = resolve_graphics_texture(
+        &asset.id,
+        "ORM",
+        orm_texture,
+        resources,
+        &mut resolve_texture,
+    )?;
+    let emissive_texture = resolve_graphics_texture(
+        &asset.id,
+        "emissive",
+        emissive_texture,
+        resources,
+        &mut resolve_texture,
+    )?;
+    let defaults = GraphicsMaterial::default();
+
+    Ok(GraphicsMaterial {
+        albedo: material.map_or(asset.albedo, |material| material.albedo),
+        texture,
+        normal_texture,
+        orm_texture,
+        emissive_texture,
+        texture_filter,
+        ambient: material.map_or(defaults.ambient, |material| material.ambient),
+        emissive: material.map_or(defaults.emissive, |material| material.emissive),
+        emissive_intensity: material.map_or(defaults.emissive_intensity, |material| {
+            material.emissive_intensity
+        }),
+        alpha_cutoff: material.map_or(defaults.alpha_cutoff, |material| material.alpha_cutoff),
+        opacity: material.map_or(defaults.opacity, |material| material.opacity),
+        specular: material.map_or(defaults.specular, |material| material.specular),
+        roughness: material.map_or(defaults.roughness, |material| material.roughness),
+        metallic: material.map_or(defaults.metallic, |material| material.metallic),
+        normal_scale: material.map_or(defaults.normal_scale, |material| material.normal_scale),
+        occlusion_strength: material.map_or(defaults.occlusion_strength, |material| {
+            material.occlusion_strength
+        }),
+    })
+}
+
 pub fn build_visual_instance<'a>(
     asset: &'a VisualAsset,
     transform: Transform3D,
@@ -423,7 +548,12 @@ pub fn validate_visual_catalogs(
                 .errors
                 .push(format!("duplicate visual id '{}'", visual.id));
         }
-        if visual.scale.x <= 0.0 || visual.scale.y <= 0.0 || visual.scale.z <= 0.0 {
+        if !visual.scale.x.is_finite() || !visual.scale.y.is_finite() || !visual.scale.z.is_finite()
+        {
+            diagnostics
+                .errors
+                .push(format!("visual '{}' has non-finite scale", visual.id));
+        } else if visual.scale.x <= 0.0 || visual.scale.y <= 0.0 || visual.scale.z <= 0.0 {
             diagnostics
                 .errors
                 .push(format!("visual '{}' has non-positive scale", visual.id));
@@ -449,52 +579,90 @@ pub fn validate_visual_catalogs(
                 .errors
                 .push(format!("duplicate material id '{}'", material.id));
         }
-        if let Some(texture) = material.texture.as_deref() {
+        for (texture_role, texture) in material_texture_dependencies(material) {
             if !texture_ids.contains(texture) {
                 diagnostics.errors.push(format!(
-                    "material '{}' references missing texture '{}'",
-                    material.id, texture
+                    "material '{}' references missing texture '{}' for {}",
+                    material.id, texture, texture_role
                 ));
             }
         }
-        if material.ambient < 0.0 {
-            diagnostics
-                .errors
-                .push(format!("material '{}' has negative ambient", material.id));
-        }
-        if material.emissive_intensity < 0.0 {
-            diagnostics.errors.push(format!(
-                "material '{}' has negative emissive intensity",
-                material.id
-            ));
-        }
-        if !(0.0..=1.0).contains(&material.alpha_cutoff) {
-            diagnostics.errors.push(format!(
-                "material '{}' has alpha cutoff outside 0..1",
-                material.id
-            ));
-        }
-        if !(0.0..=1.0).contains(&material.opacity) {
-            diagnostics.errors.push(format!(
-                "material '{}' has opacity outside 0..1",
-                material.id
-            ));
-        }
-        if !(0.0..=1.0).contains(&material.specular) {
-            diagnostics.errors.push(format!(
-                "material '{}' has specular outside 0..1",
-                material.id
-            ));
-        }
-        if !(0.0..=1.0).contains(&material.roughness) {
-            diagnostics.errors.push(format!(
-                "material '{}' has roughness outside 0..1",
-                material.id
-            ));
-        }
+        diagnostics.errors.extend(material_field_errors(material));
     }
 
     diagnostics
+}
+
+fn resolve_graphics_texture(
+    visual_id: &str,
+    texture_role: &str,
+    texture_id: Option<&str>,
+    resources: &GraphicsResources,
+    resolve_texture: &mut impl FnMut(&str) -> Option<TextureHandle>,
+) -> Result<Option<TextureHandle>, String> {
+    let Some(texture_id) = texture_id else {
+        return Ok(None);
+    };
+    let texture = resolve_texture(texture_id).ok_or_else(|| {
+        format!(
+            "visual '{visual_id}' {texture_role} texture '{texture_id}' has no graphics binding"
+        )
+    })?;
+    if resources.texture(texture).is_none() {
+        return Err(format!(
+            "visual '{visual_id}' {texture_role} texture '{texture_id}' resolved to invalid {texture}"
+        ));
+    }
+    Ok(Some(texture))
+}
+
+fn material_texture_dependencies(
+    material: &VisualMaterialDef,
+) -> impl Iterator<Item = (&'static str, &str)> {
+    [
+        ("base-color map", material.texture.as_deref()),
+        ("normal map", material.normal_texture.as_deref()),
+        ("ORM map", material.orm_texture.as_deref()),
+        ("emissive map", material.emissive_texture.as_deref()),
+    ]
+    .into_iter()
+    .filter_map(|(role, texture)| texture.map(|texture| (role, texture)))
+}
+
+fn validate_material_fields(material: &VisualMaterialDef) -> Result<(), String> {
+    let errors = material_field_errors(material);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
+fn material_field_errors(material: &VisualMaterialDef) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (field, value, maximum) in [
+        ("ambient", material.ambient, None),
+        ("emissive intensity", material.emissive_intensity, None),
+        ("alpha cutoff", material.alpha_cutoff, Some(1.0)),
+        ("opacity", material.opacity, Some(1.0)),
+        ("specular", material.specular, Some(1.0)),
+        ("roughness", material.roughness, Some(1.0)),
+        ("metallic", material.metallic, Some(1.0)),
+        ("normal scale", material.normal_scale, None),
+        ("occlusion strength", material.occlusion_strength, Some(1.0)),
+    ] {
+        if !value.is_finite() {
+            errors.push(format!("material '{}' has non-finite {field}", material.id));
+        } else if let Some(maximum) = maximum.filter(|maximum| !(0.0..=*maximum).contains(&value)) {
+            errors.push(format!(
+                "material '{}' has {field} outside 0..{}",
+                material.id, maximum
+            ));
+        } else if maximum.is_none() && value < 0.0 {
+            errors.push(format!("material '{}' has negative {field}", material.id));
+        }
+    }
+    errors
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -610,14 +778,36 @@ fn parse_f32(value: &str, line_number: usize) -> Result<f32, String> {
         .map_err(|_| format!("visual manifest line {} has invalid scale", line_number + 1))
 }
 
+fn parse_material_u8(value: &str, line_number: usize) -> Result<u8, String> {
+    value.parse().map_err(|_| {
+        format!(
+            "material manifest line {} has invalid color",
+            line_number + 1
+        )
+    })
+}
+
+fn parse_material_f32(value: &str, line_number: usize) -> Result<f32, String> {
+    value.parse().map_err(|_| {
+        format!(
+            "material manifest line {} has invalid number",
+            line_number + 1
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         TerrainPatchConfig, VisualAssetCatalog, VisualManifest, VisualMaterialCatalog,
-        VisualRenderConfig, build_terrain_patch, build_visual_batch, build_visual_instance,
-        build_visual_material, validate_visual_catalogs,
+        VisualRenderConfig, build_terrain_patch, build_visual_batch,
+        build_visual_graphics_material, build_visual_instance, build_visual_material,
+        validate_visual_catalogs,
     };
-    use crate::{AssetRegistry, Color, Mesh, TextureAsset, TextureFilter, Transform3D, Vec3};
+    use crate::{
+        AssetRegistry, Color, GraphicsResources, Mesh, TextureAsset, TextureFilter, Transform3D,
+        Vec3,
+    };
 
     #[test]
     fn visual_manifest_parses_entries() {
@@ -703,6 +893,45 @@ mod tests {
         assert_eq!(lamp.specular, 0.65);
         assert_eq!(lamp.roughness, 0.2);
         assert_eq!(lamp.opacity, 0.72);
+        assert_eq!(lamp.normal_texture, None);
+        assert_eq!(lamp.orm_texture, None);
+        assert_eq!(lamp.emissive_texture, None);
+        assert_eq!(lamp.metallic, 0.0);
+        assert_eq!(lamp.normal_scale, 1.0);
+        assert_eq!(lamp.occlusion_strength, 1.0);
+    }
+
+    #[test]
+    fn material_catalog_parses_complete_pbr_surface() {
+        let catalog = VisualMaterialCatalog::parse(
+            "clinic_wall wall_color 214 220 205 0.18 24 18 12 0.04 0.2 1 0.84 1 wall_normal wall_orm wall_emissive 0.08 1.35 0.72\n",
+        )
+        .unwrap();
+        let wall = catalog.find("clinic_wall").unwrap();
+
+        assert_eq!(wall.normal_texture.as_deref(), Some("wall_normal"));
+        assert_eq!(wall.orm_texture.as_deref(), Some("wall_orm"));
+        assert_eq!(wall.emissive_texture.as_deref(), Some("wall_emissive"));
+        assert_eq!(wall.metallic, 0.08);
+        assert_eq!(wall.normal_scale, 1.35);
+        assert_eq!(wall.occlusion_strength, 0.72);
+    }
+
+    #[test]
+    fn material_catalog_accepts_each_backward_compatible_record_length() {
+        let complete = "surface base 255 255 255 0.2 0 0 0 0 0 1 0.7 1 normal orm emit 0.1 1.2 0.8";
+        let fields: Vec<_> = complete.split_whitespace().collect();
+
+        for field_count in [11, 13, 14, 15, 16, 17, 18, 19, 20] {
+            let record = fields[..field_count].join(" ");
+            assert!(
+                VisualMaterialCatalog::parse(&record).is_ok(),
+                "{field_count}-field material record should parse"
+            );
+        }
+
+        assert!(VisualMaterialCatalog::parse(&fields[..12].join(" ")).is_err());
+        assert!(VisualMaterialCatalog::parse(&format!("{} extra", fields.join(" "))).is_err());
     }
 
     #[test]
@@ -713,6 +942,9 @@ mod tests {
         assert_eq!(stone.specular, 0.0);
         assert_eq!(stone.roughness, 0.75);
         assert_eq!(stone.opacity, 1.0);
+        assert_eq!(stone.metallic, 0.0);
+        assert_eq!(stone.normal_scale, 1.0);
+        assert_eq!(stone.occlusion_strength, 1.0);
     }
 
     #[test]
@@ -798,6 +1030,149 @@ mod tests {
     }
 
     #[test]
+    fn software_visual_material_builder_ignores_native_only_pbr_maps() {
+        let manifest = VisualManifest::parse("wall cube fallback 80 82 76 1 1 1\n").unwrap();
+        let catalog = VisualAssetCatalog::from_manifest(&manifest, "").unwrap();
+        let asset = catalog.find("wall").unwrap();
+        let materials = VisualMaterialCatalog::parse(
+            "wall base 220 210 190 0.18 40 25 16 0.12 0.3 1 0.64 0.92 missing_normal missing_orm missing_emit 0.06 1.4 0.75\n",
+        )
+        .unwrap();
+        let mut textures = AssetRegistry::default();
+        textures.insert_texture("base", TextureAsset::solid(1, 1, Color::WHITE));
+
+        let material =
+            build_visual_material(asset, &materials, &textures, VisualRenderConfig::default())
+                .unwrap();
+
+        assert_eq!(material.texture.unwrap().width, 1);
+        assert_eq!(material.albedo, Color::rgb(220, 210, 190));
+        assert_eq!(material.specular, 1.0);
+        assert_eq!(material.roughness, 0.64);
+        assert_eq!(material.opacity, 0.92);
+    }
+
+    #[test]
+    fn visual_graphics_material_builder_resolves_all_pbr_textures() {
+        let manifest = VisualManifest::parse("wall cube fallback 80 82 76 1 1 1\n").unwrap();
+        let catalog = VisualAssetCatalog::from_manifest(&manifest, "").unwrap();
+        let asset = catalog.find("wall").unwrap();
+        let materials = VisualMaterialCatalog::parse(
+            "wall base 220 210 190 0.18 40 25 16 0.12 0.3 1 0.64 0.92 normal orm emit 0.06 1.4 0.75\n",
+        )
+        .unwrap();
+        let mut resources = GraphicsResources::new();
+        let base = resources
+            .insert_texture(TextureAsset::solid(1, 1, Color::WHITE))
+            .unwrap();
+        let normal = resources
+            .insert_texture(TextureAsset::solid(1, 1, Color::rgb(128, 128, 255)))
+            .unwrap();
+        let orm = resources
+            .insert_texture(TextureAsset::solid(1, 1, Color::rgb(255, 180, 12)))
+            .unwrap();
+        let emit = resources
+            .insert_texture(TextureAsset::solid(1, 1, Color::rgb(200, 120, 80)))
+            .unwrap();
+
+        let material = build_visual_graphics_material(
+            asset,
+            &materials,
+            &resources,
+            TextureFilter::Nearest,
+            |id| match id {
+                "base" => Some(base),
+                "normal" => Some(normal),
+                "orm" => Some(orm),
+                "emit" => Some(emit),
+                _ => None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(material.texture, Some(base));
+        assert_eq!(material.normal_texture, Some(normal));
+        assert_eq!(material.orm_texture, Some(orm));
+        assert_eq!(material.emissive_texture, Some(emit));
+        assert_eq!(material.texture_filter, TextureFilter::Nearest);
+        assert_eq!(material.albedo, Color::rgb(220, 210, 190));
+        assert_eq!(material.roughness, 0.64);
+        assert_eq!(material.metallic, 0.06);
+        assert_eq!(material.normal_scale, 1.4);
+        assert_eq!(material.occlusion_strength, 0.75);
+        assert!(resources.insert_material(material).is_ok());
+    }
+
+    #[test]
+    fn visual_graphics_material_builder_rejects_unresolved_and_foreign_handles() {
+        let manifest = VisualManifest::parse("wall cube base 80 82 76 1 1 1\n").unwrap();
+        let catalog = VisualAssetCatalog::from_manifest(&manifest, "").unwrap();
+        let asset = catalog.find("wall").unwrap();
+        let materials = VisualMaterialCatalog::parse("").unwrap();
+        let mut resources = GraphicsResources::new();
+
+        let unresolved = build_visual_graphics_material(
+            asset,
+            &materials,
+            &resources,
+            TextureFilter::Linear,
+            |_| None,
+        )
+        .unwrap_err();
+        assert!(unresolved.contains("has no graphics binding"));
+
+        let stale = resources
+            .insert_texture(TextureAsset::solid(1, 1, Color::WHITE))
+            .unwrap();
+        resources.remove_texture(stale).unwrap();
+        let invalid = build_visual_graphics_material(
+            asset,
+            &materials,
+            &resources,
+            TextureFilter::Linear,
+            |_| Some(stale),
+        )
+        .unwrap_err();
+        assert!(invalid.contains("resolved to invalid texture"));
+
+        let mut foreign_resources = GraphicsResources::new();
+        let foreign = foreign_resources
+            .insert_texture(TextureAsset::solid(1, 1, Color::WHITE))
+            .unwrap();
+        let invalid = build_visual_graphics_material(
+            asset,
+            &materials,
+            &resources,
+            TextureFilter::Linear,
+            |_| Some(foreign),
+        )
+        .unwrap_err();
+        assert!(invalid.contains("resolved to invalid texture"));
+    }
+
+    #[test]
+    fn visual_graphics_material_builder_rejects_invalid_authored_scalars() {
+        let manifest = VisualManifest::parse("wall cube - 80 82 76 1 1 1\n").unwrap();
+        let catalog = VisualAssetCatalog::from_manifest(&manifest, "").unwrap();
+        let asset = catalog.find("wall").unwrap();
+        let materials = VisualMaterialCatalog::parse(
+            "wall - 255 255 255 0.2 0 0 0 0 0 1 0.7 1 - - - 1.2 1 1\n",
+        )
+        .unwrap();
+
+        let error = build_visual_graphics_material(
+            asset,
+            &materials,
+            &GraphicsResources::new(),
+            TextureFilter::Linear,
+            |_| None,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("metallic outside 0..1"));
+    }
+
+    #[test]
     fn visual_instance_and_batch_apply_asset_scale() {
         let manifest = VisualManifest::parse("post cube - 80 60 40 0.25 2 0.25\n").unwrap();
         let catalog = VisualAssetCatalog::from_manifest(&manifest, "").unwrap();
@@ -848,6 +1223,57 @@ mod tests {
                 .errors
                 .iter()
                 .any(|error| error.contains("no material"))
+        );
+    }
+
+    #[test]
+    fn diagnostics_cover_pbr_dependencies_and_non_finite_fields() {
+        let visuals = VisualManifest::parse("wall cube base 80 80 80 1 1 1\n").unwrap();
+        let materials = VisualMaterialCatalog::parse(
+            "wall base 255 255 255 NaN 0 0 0 0 0 1 0.7 1 normal orm emit 0.2 inf -0.1\n",
+        )
+        .unwrap();
+        let diagnostics = validate_visual_catalogs(&visuals, &materials, &["base"]);
+
+        assert_eq!(
+            diagnostics
+                .errors
+                .iter()
+                .filter(|error| error.contains("missing texture"))
+                .count(),
+            3
+        );
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("non-finite ambient"))
+        );
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("non-finite normal scale"))
+        );
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("occlusion strength outside 0..1"))
+        );
+    }
+
+    #[test]
+    fn diagnostics_reject_non_finite_visual_scale() {
+        let visuals = VisualManifest::parse("wall cube - 80 80 80 NaN 1 1\n").unwrap();
+        let materials = VisualMaterialCatalog::parse("wall - 255 255 255 0.2 0 0 0 0 0\n").unwrap();
+        let diagnostics = validate_visual_catalogs(&visuals, &materials, &[]);
+
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("non-finite scale"))
         );
     }
 }
