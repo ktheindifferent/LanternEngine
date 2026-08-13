@@ -27,6 +27,36 @@ pub enum GraphicsOverlayResolution {
     Drawable,
 }
 
+/// Requested multisample anti-aliasing quality for native 3D scene packets.
+///
+/// Lantern chooses the requested count when both the swapchain color format
+/// and scene depth format support it. If an adapter cannot provide that exact
+/// count, the native backend falls back through the lower levels instead of
+/// preventing the game from starting. Software rendering and the CPU overlay
+/// are unaffected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NativeMultisampling {
+    /// One raster sample per pixel. This disables multisample anti-aliasing.
+    Off,
+    /// Two raster samples per pixel. This is Lantern's conservative default.
+    #[default]
+    X2,
+    /// Four raster samples per pixel for cleaner geometric edges at a higher
+    /// color, depth, and fragment-shading cost.
+    X4,
+}
+
+impl NativeMultisampling {
+    /// Returns the requested raster samples per pixel.
+    pub const fn samples(self) -> u8 {
+        match self {
+            Self::Off => 1,
+            Self::X2 => 2,
+            Self::X4 => 4,
+        }
+    }
+}
+
 pub struct EngineConfig {
     pub title: String,
     pub width: usize,
@@ -51,6 +81,13 @@ pub struct EngineConfig {
     /// Values are clamped to the portable 1x..=16x range; non-finite values
     /// disable anisotropy while retaining mipmapped trilinear filtering.
     pub texture_anisotropy: f32,
+    /// Multisample anti-aliasing requested for native 3D scene packets.
+    ///
+    /// The native backend resolves the multisampled scene once before its CPU
+    /// overlay or capture presentation pass. Unsupported counts gracefully
+    /// fall back to a lower count. This setting has no effect on the software
+    /// renderer or headless framebuffer tests.
+    pub native_multisampling: NativeMultisampling,
     pub capture_mouse: bool,
     pub audio_volume: f32,
     pub log_path: Option<String>,
@@ -76,6 +113,7 @@ impl EngineConfig {
             high_pixel_density: false,
             graphics_overlay_resolution: GraphicsOverlayResolution::Logical,
             texture_anisotropy: 8.0,
+            native_multisampling: NativeMultisampling::default(),
             capture_mouse: true,
             audio_volume: 0.7,
             log_path: None,
@@ -89,7 +127,9 @@ impl EngineConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{EngineConfig, GraphicsBackendKind, GraphicsOverlayResolution};
+    use super::{
+        EngineConfig, GraphicsBackendKind, GraphicsOverlayResolution, NativeMultisampling,
+    };
 
     #[test]
     fn engine_config_uses_automatic_graphics_selection_by_default() {
@@ -102,5 +142,13 @@ mod tests {
             GraphicsOverlayResolution::Logical
         );
         assert_eq!(config.texture_anisotropy, 8.0);
+        assert_eq!(config.native_multisampling, NativeMultisampling::X2);
+    }
+
+    #[test]
+    fn native_multisampling_reports_raster_sample_counts() {
+        assert_eq!(NativeMultisampling::Off.samples(), 1);
+        assert_eq!(NativeMultisampling::X2.samples(), 2);
+        assert_eq!(NativeMultisampling::X4.samples(), 4);
     }
 }

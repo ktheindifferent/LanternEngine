@@ -18,9 +18,14 @@ use crate::gpu_shader::{
     SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT, SCENE_METAL_SOURCE, SCENE_NORMAL_ATTRIBUTE,
     SCENE_POSITION_ATTRIBUTE,
 };
-use crate::{Mat4, ModelHandle, ModelPrimitiveAsset, ResourceRevision, SceneModelDraw};
+use crate::{
+    Mat4, ModelHandle, ModelPrimitiveAsset, NativeMultisampling, ResourceRevision, SceneModelDraw,
+};
 
-use super::{as_bytes, create_shadow_shader, last_error, push_vertex_uniform, upload_gpu_buffer};
+use super::{
+    as_bytes, create_shadow_shader, last_error, push_vertex_uniform, sdl_sample_count,
+    upload_gpu_buffer,
+};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct PrimitiveKey {
@@ -82,6 +87,7 @@ pub(super) struct NativeModelRenderer {
     shadow_depth_pipeline: *mut SDL_GPUGraphicsPipeline,
     color_format: SDL_GPUTextureFormat,
     depth_format: SDL_GPUTextureFormat,
+    multisampling: NativeMultisampling,
     shadow_depth_format: SDL_GPUTextureFormat,
     primitives: HashMap<PrimitiveKey, NativeModelPrimitive>,
     transient_deformations: Vec<*mut SDL_GPUBuffer>,
@@ -97,6 +103,7 @@ impl Default for NativeModelRenderer {
             shadow_depth_pipeline: null_mut(),
             color_format: SDL_GPUTextureFormat::INVALID,
             depth_format: SDL_GPUTextureFormat::INVALID,
+            multisampling: NativeMultisampling::Off,
             shadow_depth_format: SDL_GPUTextureFormat::INVALID,
             primitives: HashMap::new(),
             transient_deformations: Vec::new(),
@@ -110,20 +117,37 @@ impl NativeModelRenderer {
         device: *mut SDL_GPUDevice,
         color_format: SDL_GPUTextureFormat,
         depth_format: SDL_GPUTextureFormat,
+        multisampling: NativeMultisampling,
         shadows: bool,
     ) -> Result<(), String> {
-        if self.color_format != color_format || self.depth_format != depth_format {
-            let normal = create_model_color_pipelines(device, color_format, depth_format, false)?;
+        if self.color_format != color_format
+            || self.depth_format != depth_format
+            || self.multisampling != multisampling
+        {
+            let normal = create_model_color_pipelines(
+                device,
+                color_format,
+                depth_format,
+                multisampling,
+                false,
+            )?;
             self.release_color_pipelines(device);
             self.opaque_pipeline = normal.opaque;
             self.alpha_pipeline = normal.alpha;
             self.color_format = color_format;
             self.depth_format = depth_format;
+            self.multisampling = multisampling;
         }
         if shadows
             && (self.shadow_opaque_pipeline.is_null() || self.shadow_alpha_pipeline.is_null())
         {
-            let pipelines = create_model_color_pipelines(device, color_format, depth_format, true)?;
+            let pipelines = create_model_color_pipelines(
+                device,
+                color_format,
+                depth_format,
+                multisampling,
+                true,
+            )?;
             unsafe {
                 if !self.shadow_opaque_pipeline.is_null() {
                     SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_opaque_pipeline);
@@ -431,6 +455,7 @@ fn create_model_color_pipelines(
     device: *mut SDL_GPUDevice,
     color_format: SDL_GPUTextureFormat,
     depth_format: SDL_GPUTextureFormat,
+    multisampling: NativeMultisampling,
     shadows: bool,
 ) -> Result<ModelPipelines, String> {
     let vertex = create_model_shader(
@@ -446,17 +471,30 @@ fn create_model_color_pipelines(
         }
     };
     let result = (|| {
-        let opaque =
-            create_model_pipeline(device, vertex, fragment, color_format, depth_format, false)?;
-        let alpha =
-            match create_model_pipeline(device, vertex, fragment, color_format, depth_format, true)
-            {
-                Ok(pipeline) => pipeline,
-                Err(error) => {
-                    unsafe { SDL_ReleaseGPUGraphicsPipeline(device, opaque) };
-                    return Err(error);
-                }
-            };
+        let opaque = create_model_pipeline(
+            device,
+            vertex,
+            fragment,
+            color_format,
+            depth_format,
+            multisampling,
+            false,
+        )?;
+        let alpha = match create_model_pipeline(
+            device,
+            vertex,
+            fragment,
+            color_format,
+            depth_format,
+            multisampling,
+            true,
+        ) {
+            Ok(pipeline) => pipeline,
+            Err(error) => {
+                unsafe { SDL_ReleaseGPUGraphicsPipeline(device, opaque) };
+                return Err(error);
+            }
+        };
         Ok(ModelPipelines { opaque, alpha })
     })();
     unsafe {
@@ -585,6 +623,7 @@ fn create_model_pipeline(
     fragment_shader: *mut SDL_GPUShader,
     color_format: SDL_GPUTextureFormat,
     depth_format: SDL_GPUTextureFormat,
+    multisampling: NativeMultisampling,
     blend: bool,
 ) -> Result<*mut SDL_GPUGraphicsPipeline, String> {
     let (vertex_buffer, attributes) = model_vertex_input();
@@ -624,7 +663,7 @@ fn create_model_pipeline(
             ..Default::default()
         },
         multisample_state: SDL_GPUMultisampleState {
-            sample_count: SDL_GPU_SAMPLECOUNT_1,
+            sample_count: sdl_sample_count(multisampling),
             ..Default::default()
         },
         depth_stencil_state: SDL_GPUDepthStencilState {

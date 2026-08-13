@@ -347,7 +347,7 @@ impl Engine {
     pub fn from_config(config: EngineConfig) -> Result<Self, String> {
         let mut log = Log::new(config.log_path.as_deref());
         log.info(&format!(
-            "starting SDL title='{}' size={}x{} scale={} fullscreen={} high_pixel_density={} overlay_resolution={:?} capture_mouse={}",
+            "starting SDL title='{}' size={}x{} scale={} fullscreen={} high_pixel_density={} overlay_resolution={:?} native_multisampling={:?} capture_mouse={}",
             config.title,
             config.width,
             config.height,
@@ -355,6 +355,7 @@ impl Engine {
             config.fullscreen,
             config.high_pixel_density,
             config.graphics_overlay_resolution,
+            config.native_multisampling,
             config.capture_mouse
         ));
         let mut sdl = match sdl::SdlApp::new(
@@ -381,12 +382,17 @@ impl Engine {
         let (gpu, graphics_backend) = match config.graphics_backend {
             GraphicsBackendKind::Software => (None, GraphicsBackendKind::Software),
             GraphicsBackendKind::Auto => {
-                match gpu::SdlGpuContext::new(sdl.raw_window(), config.texture_anisotropy) {
+                match gpu::SdlGpuContext::new(
+                    sdl.raw_window(),
+                    config.texture_anisotropy,
+                    config.native_multisampling,
+                ) {
                     Ok(gpu) => {
                         log.info(&format!(
-                            "SDL GPU initialized backend='{}' shaders={:?}",
+                            "SDL GPU initialized backend='{}' shaders={:?} multisampling={:?}",
                             gpu.adapter_info().backend,
-                            gpu.adapter_info().shader_formats
+                            gpu.adapter_info().shader_formats,
+                            gpu.adapter_info().multisampling,
                         ));
                         (Some(gpu), GraphicsBackendKind::SdlGpu)
                     }
@@ -400,11 +406,16 @@ impl Engine {
                 }
             }
             GraphicsBackendKind::SdlGpu => {
-                let gpu = gpu::SdlGpuContext::new(sdl.raw_window(), config.texture_anisotropy)?;
+                let gpu = gpu::SdlGpuContext::new(
+                    sdl.raw_window(),
+                    config.texture_anisotropy,
+                    config.native_multisampling,
+                )?;
                 log.info(&format!(
-                    "SDL GPU initialized backend='{}' shaders={:?}",
+                    "SDL GPU initialized backend='{}' shaders={:?} multisampling={:?}",
                     gpu.adapter_info().backend,
-                    gpu.adapter_info().shader_formats
+                    gpu.adapter_info().shader_formats,
+                    gpu.adapter_info().multisampling,
                 ));
                 (Some(gpu), GraphicsBackendKind::SdlGpu)
             }

@@ -39,6 +39,23 @@ rather than assuming the configured logical size. A minimized or zero-sized
 drawable temporarily falls back to the logical extent. Software rendering
 always remains logical regardless of this setting.
 
+Native scene anti-aliasing is configured with
+`EngineConfig::native_multisampling` and `NativeMultisampling::{Off, X2, X4}`.
+The conservative default requests `X2`; use `X4` for cleaner mesh silhouettes,
+or `Off` for the lowest color/depth bandwidth and memory cost. Lantern checks
+the active swapchain color and scene depth formats together and falls back from
+4x to 2x to off when an adapter cannot provide the requested count.
+`Engine::gpu_adapter_info().multisampling` reports the effective level.
+
+The handwritten native 3D pass uses matching multisampled color and depth
+attachments for static meshes, animated models, opaque/cutout materials,
+translucent materials, and shadow-aware lighting pipelines. It resolves once
+into the single-sample swapchain or capture target before the CPU overlay.
+Shadow maps deliberately remain single-sampled because they are sampled depth
+textures and their edge quality is controlled independently by shadow-map
+resolution and PCF. Software rendering and deterministic headless frames ignore
+the native multisampling setting.
+
 The native backend is deliberately low-level. SDL_GPU supplies the device,
 swapchain, and command submission API, while Lantern owns its shader source,
 binding layouts, pipelines, uploads, and render passes. It does not depend on
@@ -91,6 +108,9 @@ Run the native animated-model example with:
 ```sh
 cargo run --release --example native_model
 ```
+
+The example explicitly requests 4x native multisampling, exercising the same
+resolved color/depth path for its skinned, morphed, shadowed model.
 
 Games opt into direct indexed drawing by implementing
 `Game::graphics_submission` and returning a `GraphicsSubmission` that pairs a

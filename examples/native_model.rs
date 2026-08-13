@@ -207,6 +207,7 @@ fn main() -> Result<(), String> {
     config.scale = 1;
     config.graphics_backend = GraphicsBackendKind::SdlGpu;
     config.high_pixel_density = true;
+    config.native_multisampling = NativeMultisampling::X4;
     config.fixed_timestep = Some(1.0 / 60.0);
     config.target_fps = Some(120);
     let mut engine = Engine::from_config(config)?;

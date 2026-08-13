@@ -12,7 +12,7 @@ use std::ptr::{copy_nonoverlapping, null, null_mut};
 
 use sdl3_sys::everything::*;
 
-use crate::{Frame, FrameCapture, GraphicsResources, ScenePacket};
+use crate::{Frame, FrameCapture, GraphicsResources, NativeMultisampling, ScenePacket};
 
 #[path = "gpu_scene.rs"]
 mod scene;
@@ -51,6 +51,8 @@ pub enum NativeShaderFormat {
 pub struct GpuAdapterInfo {
     pub backend: String,
     pub shader_formats: Vec<NativeShaderFormat>,
+    /// Effective native scene multisampling after adapter fallback.
+    pub multisampling: NativeMultisampling,
 }
 
 /// Owns an SDL GPU device claimed against Lantern's native window.
@@ -73,7 +75,11 @@ pub(crate) struct SdlGpuContext {
 }
 
 impl SdlGpuContext {
-    pub(crate) fn new(window: *mut c_void, texture_anisotropy: f32) -> Result<Self, String> {
+    pub(crate) fn new(
+        window: *mut c_void,
+        texture_anisotropy: f32,
+        native_multisampling: NativeMultisampling,
+    ) -> Result<Self, String> {
         if window.is_null() {
             return Err("SDL GPU requires a valid native window".to_string());
         }
@@ -104,6 +110,7 @@ impl SdlGpuContext {
         let info = GpuAdapterInfo {
             backend,
             shader_formats: shader_formats(formats),
+            multisampling: NativeMultisampling::Off,
         };
 
         let mut context = Self {
@@ -122,9 +129,13 @@ impl SdlGpuContext {
         };
         context.create_present_pipeline()?;
         context.create_present_sampler()?;
-        context
-            .scene
-            .initialize(context.device, context.swapchain_format, texture_anisotropy)?;
+        context.scene.initialize(
+            context.device,
+            context.swapchain_format,
+            texture_anisotropy,
+            native_multisampling,
+        )?;
+        context.info.multisampling = context.scene.multisampling();
         Ok(context)
     }
 
@@ -141,9 +152,11 @@ impl SdlGpuContext {
         packet: &ScenePacket,
         resources: &GraphicsResources,
     ) -> Result<(), String> {
-        self.scene
-            .present(self.device, self.window, packet, resources, None, None)
-            .map(|_| ())
+        let result = self
+            .scene
+            .present(self.device, self.window, packet, resources, None, None);
+        self.info.multisampling = self.scene.multisampling();
+        result.map(|_| ())
     }
 
     /// Renders a native scene and composites a transparent CPU frame over it.
@@ -193,14 +206,16 @@ impl SdlGpuContext {
             pipeline: self.present_pipeline,
             sampler: self.present_sampler,
         });
-        self.scene.present(
+        let result = self.scene.present(
             self.device,
             self.window,
             packet,
             resources,
             overlay,
             presentation,
-        )
+        );
+        self.info.multisampling = self.scene.multisampling();
+        result
     }
 
     /// Uploads and displays a software frame through the native GPU swapchain.
@@ -660,8 +675,8 @@ fn last_error(context: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        NativeShaderFormat, PRESENT_METAL, SdlGpuContext, frame_byte_len, frame_has_visible_pixels,
-        last_error, shader_formats, straight_alpha_blend_state,
+        NativeMultisampling, NativeShaderFormat, PRESENT_METAL, SdlGpuContext, frame_byte_len,
+        frame_has_visible_pixels, last_error, shader_formats, straight_alpha_blend_state,
     };
     use sdl3_sys::everything::{
         SDL_CreateWindow, SDL_DestroyWindow, SDL_GPU_BLENDFACTOR_ONE,
@@ -757,7 +772,7 @@ mod tests {
         );
 
         let result = (|| -> Result<(), String> {
-            let mut gpu = SdlGpuContext::new(window.cast(), 8.0)?;
+            let mut gpu = SdlGpuContext::new(window.cast(), 8.0, NativeMultisampling::X4)?;
             let mut resources = GraphicsResources::new();
             let mesh = resources
                 .insert_mesh(Mesh::cube(1.0, Color::WHITE))

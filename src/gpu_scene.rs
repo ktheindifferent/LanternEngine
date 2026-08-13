@@ -23,9 +23,9 @@ use crate::gpu_shader::{
     SHADOW_METAL_SOURCE, SHADOW_VERTEX_UNIFORM_BUFFER_COUNT,
 };
 use crate::{
-    FrameCapture, GraphicsMaterial, GraphicsResources, Mesh, MeshHandle, PbrAlphaMode,
-    PbrTextureBinding, ResourceRevision, SceneDraw, SceneModelDraw, ScenePacket, TextureAsset,
-    TextureFilter, TextureHandle,
+    FrameCapture, GraphicsMaterial, GraphicsResources, Mesh, MeshHandle, NativeMultisampling,
+    PbrAlphaMode, PbrTextureBinding, ResourceRevision, SceneDraw, SceneModelDraw, ScenePacket,
+    TextureAsset, TextureFilter, TextureHandle,
 };
 
 use super::{SdlSceneOverlay, SdlScenePresentation, last_error};
@@ -168,6 +168,10 @@ pub(super) struct SdlSceneRenderer {
     trilinear_sampler: *mut SDL_GPUSampler,
     shadow_sampler: *mut SDL_GPUSampler,
     white_texture: *mut SDL_GPUTexture,
+    multisample_color_texture: *mut SDL_GPUTexture,
+    multisample_color_width: u32,
+    multisample_color_height: u32,
+    multisample_color_format: SDL_GPUTextureFormat,
     depth_texture: *mut SDL_GPUTexture,
     depth_width: u32,
     depth_height: u32,
@@ -176,6 +180,9 @@ pub(super) struct SdlSceneRenderer {
     shadow_resolution: u32,
     shadow_depth_format: SDL_GPUTextureFormat,
     swapchain_format: SDL_GPUTextureFormat,
+    requested_multisampling: NativeMultisampling,
+    multisampling: NativeMultisampling,
+    pipeline_multisampling: NativeMultisampling,
     model: NativeModelRenderer,
     capture_texture: *mut SDL_GPUTexture,
     capture_download: *mut SDL_GPUTransferBuffer,
@@ -199,6 +206,10 @@ impl Default for SdlSceneRenderer {
             trilinear_sampler: null_mut(),
             shadow_sampler: null_mut(),
             white_texture: null_mut(),
+            multisample_color_texture: null_mut(),
+            multisample_color_width: 0,
+            multisample_color_height: 0,
+            multisample_color_format: SDL_GPUTextureFormat::INVALID,
             depth_texture: null_mut(),
             depth_width: 0,
             depth_height: 0,
@@ -207,6 +218,9 @@ impl Default for SdlSceneRenderer {
             shadow_resolution: 0,
             shadow_depth_format: SDL_GPUTextureFormat::INVALID,
             swapchain_format: SDL_GPUTextureFormat::INVALID,
+            requested_multisampling: NativeMultisampling::Off,
+            multisampling: NativeMultisampling::Off,
+            pipeline_multisampling: NativeMultisampling::Off,
             model: NativeModelRenderer::default(),
             capture_texture: null_mut(),
             capture_download: null_mut(),
@@ -225,8 +239,11 @@ impl SdlSceneRenderer {
         device: *mut SDL_GPUDevice,
         swapchain_format: SDL_GPUTextureFormat,
         texture_anisotropy: f32,
+        native_multisampling: NativeMultisampling,
     ) -> Result<(), String> {
-        self.depth_format = choose_depth_format(device)?;
+        self.requested_multisampling = native_multisampling;
+        self.depth_format =
+            choose_depth_format(device, swapchain_format, self.requested_multisampling)?;
         let samplers = create_scene_samplers(device, texture_anisotropy)?;
         self.nearest_sampler = samplers.nearest;
         self.linear_sampler = samplers.linear;
@@ -241,6 +258,10 @@ impl SdlSceneRenderer {
             false,
         )?;
         self.ensure_pipelines(device, swapchain_format)
+    }
+
+    pub(super) fn multisampling(&self) -> NativeMultisampling {
+        self.multisampling
     }
 
     pub(super) fn present(
@@ -272,6 +293,7 @@ impl SdlSceneRenderer {
                 device,
                 swapchain_format,
                 self.depth_format,
+                self.multisampling,
                 packet.shadow().is_some(),
             )?;
             if packet.shadow().is_some() {
@@ -340,6 +362,14 @@ impl SdlSceneRenderer {
             return Ok(None);
         }
         if let Err(err) = self.ensure_depth_target(device, width, height) {
+            return Err(submit_after_acquire(command_buffer, err));
+        }
+        let multisample_target = if self.multisampling == NativeMultisampling::Off {
+            Ok(())
+        } else {
+            self.ensure_multisample_color_target(device, width, height, swapchain_format)
+        };
+        if let Err(err) = multisample_target {
             return Err(submit_after_acquire(command_buffer, err));
         }
         let capture_layout = if capture.is_some() {
@@ -462,18 +492,18 @@ impl SdlSceneRenderer {
         push_fragment_uniform(command_buffer, 0, &frame_uniform);
 
         let clear = packet.environment().clear_color;
-        let color_target = SDL_GPUColorTargetInfo {
-            texture: render_target,
-            clear_color: SDL_FColor {
-                r: f32::from(clear.r()) / 255.0,
-                g: f32::from(clear.g()) / 255.0,
-                b: f32::from(clear.b()) / 255.0,
-                a: 1.0,
-            },
-            load_op: SDL_GPU_LOADOP_CLEAR,
-            store_op: SDL_GPU_STOREOP_STORE,
-            ..Default::default()
+        let clear_color = SDL_FColor {
+            r: f32::from(clear.r()) / 255.0,
+            g: f32::from(clear.g()) / 255.0,
+            b: f32::from(clear.b()) / 255.0,
+            a: 1.0,
         };
+        let color_target = scene_color_target(
+            self.multisample_color_texture,
+            render_target,
+            clear_color,
+            self.multisampling,
+        );
         let depth_target = SDL_GPUDepthStencilTargetInfo {
             texture: self.depth_texture,
             clear_depth: 1.0,
@@ -1153,7 +1183,7 @@ impl SdlSceneRenderer {
             height,
             layer_count_or_depth: 1,
             num_levels: 1,
-            sample_count: SDL_GPU_SAMPLECOUNT_1,
+            sample_count: sdl_sample_count(self.multisampling),
             ..Default::default()
         };
         let texture = unsafe { SDL_CreateGPUTexture(device, &info) };
@@ -1166,6 +1196,49 @@ impl SdlSceneRenderer {
         self.depth_texture = texture;
         self.depth_width = width;
         self.depth_height = height;
+        Ok(())
+    }
+
+    fn ensure_multisample_color_target(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        width: u32,
+        height: u32,
+        format: SDL_GPUTextureFormat,
+    ) -> Result<(), String> {
+        debug_assert_ne!(self.multisampling, NativeMultisampling::Off);
+        if !self.multisample_color_texture.is_null()
+            && self.multisample_color_width == width
+            && self.multisample_color_height == height
+            && self.multisample_color_format == format
+        {
+            return Ok(());
+        }
+        let info = SDL_GPUTextureCreateInfo {
+            r#type: SDL_GPU_TEXTURETYPE_2D,
+            format,
+            usage: SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
+            width,
+            height,
+            layer_count_or_depth: 1,
+            num_levels: 1,
+            sample_count: sdl_sample_count(self.multisampling),
+            ..Default::default()
+        };
+        let texture = unsafe { SDL_CreateGPUTexture(device, &info) };
+        if texture.is_null() {
+            return Err(last_error(&format!(
+                "SDL GPU {}x multisample color-target creation failed",
+                self.multisampling.samples()
+            )));
+        }
+        if !self.multisample_color_texture.is_null() {
+            unsafe { SDL_ReleaseGPUTexture(device, self.multisample_color_texture) };
+        }
+        self.multisample_color_texture = texture;
+        self.multisample_color_width = width;
+        self.multisample_color_height = height;
+        self.multisample_color_format = format;
         Ok(())
     }
 
@@ -1275,13 +1348,45 @@ impl SdlSceneRenderer {
         device: *mut SDL_GPUDevice,
         swapchain_format: SDL_GPUTextureFormat,
     ) -> Result<(), String> {
+        let multisampling = choose_supported_multisampling(self.requested_multisampling, |level| {
+            let sample_count = sdl_sample_count(level);
+            unsafe {
+                SDL_GPUTextureSupportsSampleCount(device, swapchain_format, sample_count)
+                    && SDL_GPUTextureSupportsSampleCount(device, self.depth_format, sample_count)
+            }
+        });
+        if self.multisampling != multisampling {
+            self.multisampling = multisampling;
+            unsafe {
+                if !self.depth_texture.is_null() {
+                    SDL_ReleaseGPUTexture(device, self.depth_texture);
+                    self.depth_texture = null_mut();
+                }
+                if !self.multisample_color_texture.is_null() {
+                    SDL_ReleaseGPUTexture(device, self.multisample_color_texture);
+                    self.multisample_color_texture = null_mut();
+                }
+            }
+            self.depth_width = 0;
+            self.depth_height = 0;
+            self.multisample_color_width = 0;
+            self.multisample_color_height = 0;
+            self.multisample_color_format = SDL_GPUTextureFormat::INVALID;
+        }
         if self.swapchain_format == swapchain_format
+            && self.pipeline_multisampling == self.multisampling
             && !self.opaque_pipeline.is_null()
             && !self.alpha_pipeline.is_null()
         {
             return Ok(());
         }
-        let pipelines = create_scene_pipelines(device, swapchain_format, self.depth_format, false)?;
+        let pipelines = create_scene_pipelines(
+            device,
+            swapchain_format,
+            self.depth_format,
+            self.multisampling,
+            false,
+        )?;
         unsafe {
             if !self.shadow_alpha_pipeline.is_null() {
                 SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_alpha_pipeline);
@@ -1301,6 +1406,7 @@ impl SdlSceneRenderer {
         self.opaque_pipeline = pipelines.opaque;
         self.alpha_pipeline = pipelines.alpha;
         self.swapchain_format = swapchain_format;
+        self.pipeline_multisampling = self.multisampling;
         Ok(())
     }
 
@@ -1331,19 +1437,24 @@ impl SdlSceneRenderer {
             self.shadow_depth_pipeline = pipeline;
         }
         if self.shadow_opaque_pipeline.is_null() || self.shadow_alpha_pipeline.is_null() {
-            let pipelines =
-                match create_scene_pipelines(device, swapchain_format, self.depth_format, true) {
-                    Ok(pipelines) => pipelines,
-                    Err(err) => {
-                        unsafe {
-                            SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_depth_pipeline);
-                            SDL_ReleaseGPUSampler(device, self.shadow_sampler);
-                        }
-                        self.shadow_depth_pipeline = null_mut();
-                        self.shadow_sampler = null_mut();
-                        return Err(err);
+            let pipelines = match create_scene_pipelines(
+                device,
+                swapchain_format,
+                self.depth_format,
+                self.multisampling,
+                true,
+            ) {
+                Ok(pipelines) => pipelines,
+                Err(err) => {
+                    unsafe {
+                        SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_depth_pipeline);
+                        SDL_ReleaseGPUSampler(device, self.shadow_sampler);
                     }
-                };
+                    self.shadow_depth_pipeline = null_mut();
+                    self.shadow_sampler = null_mut();
+                    return Err(err);
+                }
+            };
             self.shadow_opaque_pipeline = pipelines.opaque;
             self.shadow_alpha_pipeline = pipelines.alpha;
         }
@@ -1359,6 +1470,10 @@ impl SdlSceneRenderer {
             }
             for (_, texture) in self.textures.drain() {
                 SDL_ReleaseGPUTexture(device, texture.texture);
+            }
+            if !self.multisample_color_texture.is_null() {
+                SDL_ReleaseGPUTexture(device, self.multisample_color_texture);
+                self.multisample_color_texture = null_mut();
             }
             if !self.depth_texture.is_null() {
                 SDL_ReleaseGPUTexture(device, self.depth_texture);
@@ -1542,24 +1657,48 @@ fn create_shadow_sampler(device: *mut SDL_GPUDevice) -> Result<*mut SDL_GPUSampl
     }
 }
 
-fn choose_depth_format(device: *mut SDL_GPUDevice) -> Result<SDL_GPUTextureFormat, String> {
-    for format in [
+fn choose_depth_format(
+    device: *mut SDL_GPUDevice,
+    color_format: SDL_GPUTextureFormat,
+    requested_multisampling: NativeMultisampling,
+) -> Result<SDL_GPUTextureFormat, String> {
+    let formats: Vec<_> = [
         SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
         SDL_GPU_TEXTUREFORMAT_D24_UNORM,
         SDL_GPU_TEXTUREFORMAT_D16_UNORM,
-    ] {
-        if unsafe {
-            SDL_GPUTextureSupportsFormat(
-                device,
-                format,
-                SDL_GPU_TEXTURETYPE_2D,
-                SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
-            )
-        } {
+    ]
+    .into_iter()
+    .filter(|format| unsafe {
+        SDL_GPUTextureSupportsFormat(
+            device,
+            *format,
+            SDL_GPU_TEXTURETYPE_2D,
+            SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
+        )
+    })
+    .collect();
+    if formats.is_empty() {
+        return Err("SDL GPU adapter supports no Lantern scene depth format".to_string());
+    }
+
+    for multisampling in multisampling_candidates(requested_multisampling)
+        .iter()
+        .copied()
+    {
+        if multisampling == NativeMultisampling::Off {
+            break;
+        }
+        let sample_count = sdl_sample_count(multisampling);
+        if !unsafe { SDL_GPUTextureSupportsSampleCount(device, color_format, sample_count) } {
+            continue;
+        }
+        if let Some(format) = formats.iter().copied().find(|format| unsafe {
+            SDL_GPUTextureSupportsSampleCount(device, *format, sample_count)
+        }) {
             return Ok(format);
         }
     }
-    Err("SDL GPU adapter supports no Lantern scene depth format".to_string())
+    Ok(formats[0])
 }
 
 fn choose_shadow_depth_format(device: *mut SDL_GPUDevice) -> Result<SDL_GPUTextureFormat, String> {
@@ -1576,6 +1715,65 @@ fn choose_shadow_depth_format(device: *mut SDL_GPUDevice) -> Result<SDL_GPUTextu
     Err("SDL GPU adapter supports no sampleable Lantern shadow depth format".to_string())
 }
 
+fn choose_supported_multisampling(
+    requested: NativeMultisampling,
+    mut supports: impl FnMut(NativeMultisampling) -> bool,
+) -> NativeMultisampling {
+    multisampling_candidates(requested)
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == NativeMultisampling::Off || supports(*candidate))
+        .unwrap_or(NativeMultisampling::Off)
+}
+
+fn multisampling_candidates(requested: NativeMultisampling) -> &'static [NativeMultisampling] {
+    match requested {
+        NativeMultisampling::Off => &[NativeMultisampling::Off],
+        NativeMultisampling::X2 => &[NativeMultisampling::X2, NativeMultisampling::Off],
+        NativeMultisampling::X4 => &[
+            NativeMultisampling::X4,
+            NativeMultisampling::X2,
+            NativeMultisampling::Off,
+        ],
+    }
+}
+
+fn sdl_sample_count(multisampling: NativeMultisampling) -> SDL_GPUSampleCount {
+    match multisampling {
+        NativeMultisampling::Off => SDL_GPU_SAMPLECOUNT_1,
+        NativeMultisampling::X2 => SDL_GPU_SAMPLECOUNT_2,
+        NativeMultisampling::X4 => SDL_GPU_SAMPLECOUNT_4,
+    }
+}
+
+fn scene_color_target(
+    multisample_texture: *mut SDL_GPUTexture,
+    resolve_texture: *mut SDL_GPUTexture,
+    clear_color: SDL_FColor,
+    multisampling: NativeMultisampling,
+) -> SDL_GPUColorTargetInfo {
+    if multisampling == NativeMultisampling::Off {
+        SDL_GPUColorTargetInfo {
+            texture: resolve_texture,
+            clear_color,
+            load_op: SDL_GPU_LOADOP_CLEAR,
+            store_op: SDL_GPU_STOREOP_STORE,
+            ..Default::default()
+        }
+    } else {
+        debug_assert!(!multisample_texture.is_null());
+        SDL_GPUColorTargetInfo {
+            texture: multisample_texture,
+            clear_color,
+            load_op: SDL_GPU_LOADOP_CLEAR,
+            store_op: SDL_GPU_STOREOP_RESOLVE,
+            resolve_texture,
+            cycle: true,
+            ..Default::default()
+        }
+    }
+}
+
 struct ScenePipelines {
     opaque: *mut SDL_GPUGraphicsPipeline,
     alpha: *mut SDL_GPUGraphicsPipeline,
@@ -1585,6 +1783,7 @@ fn create_scene_pipelines(
     device: *mut SDL_GPUDevice,
     color_format: SDL_GPUTextureFormat,
     depth_format: SDL_GPUTextureFormat,
+    multisampling: NativeMultisampling,
     shadows: bool,
 ) -> Result<ScenePipelines, String> {
     let vertex = create_scene_shader(device, SDL_GPU_SHADERSTAGE_VERTEX, false)?;
@@ -1596,17 +1795,30 @@ fn create_scene_pipelines(
         }
     };
     let pipelines = (|| {
-        let opaque =
-            create_scene_pipeline(device, vertex, fragment, color_format, depth_format, false)?;
-        let alpha =
-            match create_scene_pipeline(device, vertex, fragment, color_format, depth_format, true)
-            {
-                Ok(pipeline) => pipeline,
-                Err(err) => {
-                    unsafe { SDL_ReleaseGPUGraphicsPipeline(device, opaque) };
-                    return Err(err);
-                }
-            };
+        let opaque = create_scene_pipeline(
+            device,
+            vertex,
+            fragment,
+            color_format,
+            depth_format,
+            multisampling,
+            false,
+        )?;
+        let alpha = match create_scene_pipeline(
+            device,
+            vertex,
+            fragment,
+            color_format,
+            depth_format,
+            multisampling,
+            true,
+        ) {
+            Ok(pipeline) => pipeline,
+            Err(err) => {
+                unsafe { SDL_ReleaseGPUGraphicsPipeline(device, opaque) };
+                return Err(err);
+            }
+        };
         Ok(ScenePipelines { opaque, alpha })
     })();
     unsafe {
@@ -1787,6 +1999,7 @@ fn create_scene_pipeline(
     fragment_shader: *mut SDL_GPUShader,
     color_format: SDL_GPUTextureFormat,
     depth_format: SDL_GPUTextureFormat,
+    multisampling: NativeMultisampling,
     blend: bool,
 ) -> Result<*mut SDL_GPUGraphicsPipeline, String> {
     let vertex_buffer = SDL_GPUVertexBufferDescription {
@@ -1857,7 +2070,7 @@ fn create_scene_pipeline(
             ..Default::default()
         },
         multisample_state: SDL_GPUMultisampleState {
-            sample_count: SDL_GPU_SAMPLECOUNT_1,
+            sample_count: sdl_sample_count(multisampling),
             ..Default::default()
         },
         depth_stencil_state: SDL_GPUDepthStencilState {
@@ -2543,15 +2756,74 @@ fn submit_after_acquire(command_buffer: *mut SDL_GPUCommandBuffer, original: Str
 
 #[cfg(test)]
 mod tests {
-    use crate::{Color, GraphicsMaterial, GraphicsResources, TextureAsset, TextureFilter};
+    use crate::{
+        Color, GraphicsMaterial, GraphicsResources, NativeMultisampling, TextureAsset,
+        TextureFilter,
+    };
 
     use super::{
         CaptureChannelOrder, CaptureLayout, MAX_TEXTURE_MIP_LOD, MeshCacheKey, TextureCacheKey,
-        TextureColorSpace, build_texture_mip_upload, material_needs_blending,
-        mesh_cache_key_is_current, scene_sampler_descriptors, texture_byte_len,
+        TextureColorSpace, build_texture_mip_upload, choose_supported_multisampling,
+        material_needs_blending, mesh_cache_key_is_current, scene_color_target,
+        scene_sampler_descriptors, sdl_sample_count, texture_byte_len,
         texture_cache_key_is_current, texture_mip_chain_byte_len, texture_mip_level_count,
         texture_rgba_bytes,
     };
+
+    #[test]
+    fn multisampling_falls_back_through_supported_quality_levels() {
+        assert_eq!(
+            choose_supported_multisampling(NativeMultisampling::X4, |level| {
+                level == NativeMultisampling::X2
+            }),
+            NativeMultisampling::X2
+        );
+        assert_eq!(
+            choose_supported_multisampling(NativeMultisampling::X4, |_| false),
+            NativeMultisampling::Off
+        );
+        assert_eq!(
+            choose_supported_multisampling(NativeMultisampling::X2, |level| {
+                level == NativeMultisampling::X2
+            }),
+            NativeMultisampling::X2
+        );
+        assert_eq!(
+            choose_supported_multisampling(NativeMultisampling::Off, |_| {
+                panic!("disabled multisampling must not query adapter support")
+            }),
+            NativeMultisampling::Off
+        );
+        assert!(sdl_sample_count(NativeMultisampling::X4) == super::SDL_GPU_SAMPLECOUNT_4);
+    }
+
+    #[test]
+    fn multisample_scene_target_resolves_once_into_single_sample_output() {
+        let multisample = std::ptr::dangling_mut::<super::SDL_GPUTexture>();
+        let resolved = std::ptr::without_provenance_mut::<super::SDL_GPUTexture>(2);
+        let clear = super::SDL_FColor {
+            r: 0.1,
+            g: 0.2,
+            b: 0.3,
+            a: 1.0,
+        };
+
+        let target = scene_color_target(multisample, resolved, clear, NativeMultisampling::X4);
+        assert_eq!(target.texture, multisample);
+        assert_eq!(target.resolve_texture, resolved);
+        assert!(target.store_op == super::SDL_GPU_STOREOP_RESOLVE);
+        assert!(target.cycle);
+
+        let target = scene_color_target(
+            std::ptr::null_mut(),
+            resolved,
+            clear,
+            NativeMultisampling::Off,
+        );
+        assert_eq!(target.texture, resolved);
+        assert!(target.resolve_texture.is_null());
+        assert!(target.store_op == super::SDL_GPU_STOREOP_STORE);
+    }
 
     #[test]
     fn capture_rows_use_cross_backend_alignment_without_repacking_pixels() {
