@@ -20,6 +20,7 @@ pub mod math;
 pub mod mesh;
 pub mod model;
 pub mod model_animation;
+pub mod model_graphics;
 pub mod prelude;
 pub mod registry;
 pub mod render3d;
@@ -76,6 +77,10 @@ pub use model_animation::{
     AnimationChannel, AnimationClip, AnimationInterpolation, AnimationPlayer,
     AnimationValidationDiagnostics, ModelAnimationError, ModelPose, MorphWeightAnimationTrack,
     PlaybackMode, QuatAnimationTrack, SkinPalette, Vec3AnimationTrack,
+};
+pub use model_graphics::{
+    ModelGraphicsBindings, ModelGraphicsError, PbrMaterialBinding, PbrTextureBinding,
+    PbrTextureSlot, PreparedModelDraw, prepare_model_draws, prepare_validated_model_draws,
 };
 pub use registry::{AssetLoadDiagnostics, AssetRegistry};
 pub use render3d::{

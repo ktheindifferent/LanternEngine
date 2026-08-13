@@ -48,10 +48,12 @@ pub use crate::{
 pub use crate::{
     AnimationChannel, AnimationClip, AnimationInterpolation, AnimationPlayer,
     AnimationValidationDiagnostics, MODEL_VERTEX_INFLUENCES, ModelAnimationError, ModelAsset,
-    ModelMeshAsset, ModelNodeAsset, ModelPose, ModelPrimitiveAsset, ModelValidationDiagnostics,
-    ModelVertex, MorphTargetAsset, MorphWeightAnimationTrack, PbrAlphaMode, PbrMaterialAsset,
-    PbrTextureRef, PlaybackMode, Quat, QuatAnimationTrack, SkinAsset, SkinPalette, TransformTrs,
-    Vec3AnimationTrack,
+    ModelGraphicsBindings, ModelGraphicsError, ModelMeshAsset, ModelNodeAsset, ModelPose,
+    ModelPrimitiveAsset, ModelValidationDiagnostics, ModelVertex, MorphTargetAsset,
+    MorphWeightAnimationTrack, PbrAlphaMode, PbrMaterialAsset, PbrMaterialBinding,
+    PbrTextureBinding, PbrTextureRef, PbrTextureSlot, PlaybackMode, PreparedModelDraw, Quat,
+    QuatAnimationTrack, SkinAsset, SkinPalette, TransformTrs, Vec3AnimationTrack,
+    prepare_model_draws, prepare_validated_model_draws,
 };
 
 pub use crate::text::{
