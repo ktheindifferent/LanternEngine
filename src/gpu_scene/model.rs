@@ -4,7 +4,7 @@
 //! shader and raw upload helpers without exposing SDL GPU objects publicly.
 
 use std::collections::HashMap;
-use std::ptr::null_mut;
+use std::ptr::{copy_nonoverlapping, null_mut};
 
 use sdl3_sys::everything::*;
 
@@ -140,7 +140,14 @@ pub(super) struct NativeModelRenderer {
     multisampling: NativeMultisampling,
     shadow_depth_format: SDL_GPUTextureFormat,
     primitives: HashMap<PrimitiveKey, NativeModelPrimitive>,
-    transient_deformations: Vec<*mut SDL_GPUBuffer>,
+    deformation_slots: Vec<DeformationBufferSlot>,
+    deformation_slots_used: usize,
+}
+
+struct DeformationBufferSlot {
+    buffer: *mut SDL_GPUBuffer,
+    upload: *mut SDL_GPUTransferBuffer,
+    capacity: u32,
 }
 
 impl Default for NativeModelRenderer {
@@ -154,7 +161,8 @@ impl Default for NativeModelRenderer {
             multisampling: NativeMultisampling::Off,
             shadow_depth_format: SDL_GPUTextureFormat::INVALID,
             primitives: HashMap::new(),
-            transient_deformations: Vec::new(),
+            deformation_slots: Vec::new(),
+            deformation_slots_used: 0,
         }
     }
 }
@@ -239,16 +247,19 @@ impl NativeModelRenderer {
         self.shadow_depth_pipelines.pipeline(face_mode)
     }
 
-    pub(super) fn begin_frame(&mut self, device: *mut SDL_GPUDevice) {
-        for buffer in self.transient_deformations.drain(..) {
-            unsafe { SDL_ReleaseGPUBuffer(device, buffer) };
-        }
+    pub(super) fn begin_frame(&mut self) {
+        // Deformation storage is persistent. Mapping and uploading with `cycle`
+        // below lets SDL select backing memory that is not referenced by an
+        // older in-flight frame, without allocating and destroying Vulkan
+        // buffers on every animation sample.
+        self.deformation_slots_used = 0;
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_geometry(
         &mut self,
         device: *mut SDL_GPUDevice,
+        command_buffer: *mut SDL_GPUCommandBuffer,
         draw: &SceneModelDraw,
         primitive: &ModelPrimitiveAsset,
         uv_set: u8,
@@ -263,7 +274,8 @@ impl NativeModelRenderer {
             primitive,
         )?;
         debug_assert_eq!(primitive.morph_count as usize, draw.morph_weights.len());
-        let deformation_buffer = self.ensure_deformation(device, draw, frame_deformations)?;
+        let deformation_buffer =
+            self.ensure_deformation(device, command_buffer, draw, frame_deformations)?;
         let deformation_uniform = GpuModelDeformationUniform::new(
             draw.skin_palette.as_deref().map_or(0, <[Mat4]>::len),
             draw.morph_weights.len(),
@@ -296,7 +308,10 @@ impl NativeModelRenderer {
     }
 
     pub(super) fn release(&mut self, device: *mut SDL_GPUDevice) {
-        self.begin_frame(device);
+        for slot in self.deformation_slots.drain(..) {
+            release_deformation_slot(device, slot);
+        }
+        self.deformation_slots_used = 0;
         for (_, primitive) in self.primitives.drain() {
             release_primitive(device, primitive);
         }
@@ -414,6 +429,7 @@ impl NativeModelRenderer {
     fn ensure_deformation(
         &mut self,
         device: *mut SDL_GPUDevice,
+        command_buffer: *mut SDL_GPUCommandBuffer,
         draw: &SceneModelDraw,
         frame_cache: &mut HashMap<DeformationIdentity, *mut SDL_GPUBuffer>,
     ) -> Result<*mut SDL_GPUBuffer, String> {
@@ -428,38 +444,164 @@ impl NativeModelRenderer {
         if let Some(buffer) = frame_cache.get(&identity).copied() {
             return Ok(buffer);
         }
-        let mut packed = Vec::<[f32; 4]>::with_capacity(
-            palette
-                .len()
-                .saturating_mul(4)
-                .saturating_add(weights.len().div_ceil(4))
-                .max(1),
-        );
-        for matrix in palette.iter().copied() {
-            packed.extend_from_slice(&GpuMatrix4::from(matrix).columns);
+        let packed = pack_deformation(palette, weights)?;
+        let bytes = as_bytes(&packed);
+        let required = u32::try_from(bytes.len())
+            .map_err(|_| "model deformation upload exceeds SDL GPU limits".to_string())?;
+        let slot_index = self.ensure_deformation_slot(device, required)?;
+        let slot = &self.deformation_slots[slot_index];
+
+        let mapped = unsafe { SDL_MapGPUTransferBuffer(device, slot.upload, true) };
+        if mapped.is_null() {
+            return Err(last_error(
+                "SDL GPU model-deformation upload mapping failed",
+            ));
         }
-        for chunk in weights.chunks(4) {
-            let mut values = [0.0; 4];
-            values[..chunk.len()].copy_from_slice(chunk);
-            packed.push(values);
+        unsafe {
+            copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len());
+            SDL_UnmapGPUTransferBuffer(device, slot.upload);
         }
-        if packed.is_empty() {
-            packed.push([0.0; 4]);
+
+        let copy_pass = unsafe { SDL_BeginGPUCopyPass(command_buffer) };
+        if copy_pass.is_null() {
+            return Err(last_error(
+                "SDL GPU model-deformation upload copy-pass creation failed",
+            ));
         }
-        let buffer = upload_gpu_buffer(
-            device,
-            as_bytes(&packed),
-            SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-            "model deformation",
-        )?;
+        let source = SDL_GPUTransferBufferLocation {
+            transfer_buffer: slot.upload,
+            offset: 0,
+        };
+        let destination = SDL_GPUBufferRegion {
+            buffer: slot.buffer,
+            offset: 0,
+            size: required,
+        };
+        unsafe {
+            SDL_UploadToGPUBuffer(copy_pass, &source, &destination, true);
+            SDL_EndGPUCopyPass(copy_pass);
+        }
+
+        let buffer = slot.buffer;
         frame_cache.insert(identity, buffer);
-        self.transient_deformations.push(buffer);
         Ok(buffer)
+    }
+
+    fn ensure_deformation_slot(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        required: u32,
+    ) -> Result<usize, String> {
+        let next = self.deformation_slots_used;
+        if let Some(reusable) =
+            reusable_deformation_slot_index(&self.deformation_slots, next, required)
+        {
+            self.deformation_slots.swap(next, reusable);
+            self.deformation_slots_used += 1;
+            return Ok(next);
+        }
+
+        let capacity = deformation_slot_capacity(required)?;
+        let replacement = create_deformation_slot(device, capacity)?;
+        if next < self.deformation_slots.len() {
+            let stale = std::mem::replace(&mut self.deformation_slots[next], replacement);
+            release_deformation_slot(device, stale);
+        } else {
+            self.deformation_slots.push(replacement);
+        }
+        self.deformation_slots_used += 1;
+        Ok(next)
     }
 
     fn release_color_pipelines(&mut self, device: *mut SDL_GPUDevice) {
         self.color_pipelines.release(device);
         self.shadow_color_pipelines.release(device);
+    }
+}
+
+fn pack_deformation(palette: &[Mat4], weights: &[f32]) -> Result<Vec<[f32; 4]>, String> {
+    let matrix_vectors = palette
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| "model deformation palette is too large".to_string())?;
+    let capacity = matrix_vectors
+        .checked_add(weights.len().div_ceil(4))
+        .ok_or_else(|| "model deformation data is too large".to_string())?
+        .max(1);
+    let mut packed = Vec::with_capacity(capacity);
+    for matrix in palette.iter().copied() {
+        packed.extend_from_slice(&GpuMatrix4::from(matrix).columns);
+    }
+    for chunk in weights.chunks(4) {
+        let mut values = [0.0; 4];
+        values[..chunk.len()].copy_from_slice(chunk);
+        packed.push(values);
+    }
+    if packed.is_empty() {
+        packed.push([0.0; 4]);
+    }
+    Ok(packed)
+}
+
+fn reusable_deformation_slot_index(
+    slots: &[DeformationBufferSlot],
+    first_unused: usize,
+    required: u32,
+) -> Option<usize> {
+    slots
+        .iter()
+        .enumerate()
+        .skip(first_unused)
+        .filter(|(_, slot)| slot.capacity >= required)
+        .min_by_key(|(_, slot)| slot.capacity)
+        .map(|(index, _)| index)
+}
+
+fn deformation_slot_capacity(required: u32) -> Result<u32, String> {
+    required
+        .max(256)
+        .checked_next_power_of_two()
+        .ok_or_else(|| "model deformation buffer size exceeds SDL GPU limits".to_string())
+}
+
+fn create_deformation_slot(
+    device: *mut SDL_GPUDevice,
+    capacity: u32,
+) -> Result<DeformationBufferSlot, String> {
+    let buffer_info = SDL_GPUBufferCreateInfo {
+        usage: SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+        size: capacity,
+        ..Default::default()
+    };
+    let buffer = unsafe { SDL_CreateGPUBuffer(device, &buffer_info) };
+    if buffer.is_null() {
+        return Err(last_error(
+            "SDL GPU persistent model-deformation buffer creation failed",
+        ));
+    }
+    let upload_info = SDL_GPUTransferBufferCreateInfo {
+        usage: SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+        size: capacity,
+        ..Default::default()
+    };
+    let upload = unsafe { SDL_CreateGPUTransferBuffer(device, &upload_info) };
+    if upload.is_null() {
+        unsafe { SDL_ReleaseGPUBuffer(device, buffer) };
+        return Err(last_error(
+            "SDL GPU persistent model-deformation upload creation failed",
+        ));
+    }
+    Ok(DeformationBufferSlot {
+        buffer,
+        upload,
+        capacity,
+    })
+}
+
+fn release_deformation_slot(device: *mut SDL_GPUDevice, slot: DeformationBufferSlot) {
+    unsafe {
+        SDL_ReleaseGPUTransferBuffer(device, slot.upload);
+        SDL_ReleaseGPUBuffer(device, slot.buffer);
     }
 }
 
@@ -918,7 +1060,10 @@ fn create_model_shadow_depth_pipeline(
 mod tests {
     use crate::{Mat4, Vec3};
 
-    use super::{ModelFaceMode, ModelPipelines, model_face_mode, model_rasterizer_state};
+    use super::{
+        DeformationBufferSlot, ModelFaceMode, ModelPipelines, deformation_slot_capacity,
+        model_face_mode, model_rasterizer_state, pack_deformation, reusable_deformation_slot_index,
+    };
 
     #[test]
     fn model_face_mode_preserves_authored_fronts_for_mirrored_instances() {
@@ -996,5 +1141,35 @@ mod tests {
                 .addr(),
             8
         );
+    }
+
+    #[test]
+    fn deformation_packing_preserves_full_matrices_and_morph_weights() {
+        let translated = Mat4::translation(Vec3::new(3.0, -2.0, 7.0));
+        let packed = pack_deformation(&[Mat4::IDENTITY, translated], &[0.1, 0.2, 0.3, 0.4, 0.5])
+            .expect("valid deformation");
+
+        assert_eq!(packed.len(), 10);
+        assert_eq!(packed[0], [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(packed[7], [3.0, -2.0, 7.0, 1.0]);
+        assert_eq!(packed[8], [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(packed[9], [0.5, 0.0, 0.0, 0.0]);
+        assert_eq!(pack_deformation(&[], &[]).unwrap(), vec![[0.0; 4]]);
+    }
+
+    #[test]
+    fn deformation_slots_reuse_best_fit_after_each_frame() {
+        let slot = |capacity| DeformationBufferSlot {
+            buffer: std::ptr::null_mut(),
+            upload: std::ptr::null_mut(),
+            capacity,
+        };
+        let slots = [slot(4096), slot(512), slot(2048)];
+
+        assert_eq!(reusable_deformation_slot_index(&slots, 0, 500), Some(1));
+        assert_eq!(reusable_deformation_slot_index(&slots, 1, 1500), Some(2));
+        assert_eq!(reusable_deformation_slot_index(&slots, 2, 4097), None);
+        assert_eq!(deformation_slot_capacity(3840).unwrap(), 4096);
+        assert_eq!(deformation_slot_capacity(16).unwrap(), 256);
     }
 }

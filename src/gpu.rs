@@ -86,8 +86,8 @@ pub(super) struct SdlScenePresentation {
     pub(super) sampler: *mut SDL_GPUSampler,
 }
 
-/// A swapchain image acquired before input polling so the camera sample used
-/// to render it cannot become stale behind a later presentation wait.
+/// A swapchain image acquired without blocking after input and simulation have
+/// advanced for the current engine iteration.
 ///
 /// SDL forbids cancelling a command buffer after it has acquired a swapchain
 /// texture. The drop fallback therefore submits an otherwise-empty frame on
@@ -147,6 +147,15 @@ pub enum NativeShaderFormat {
     MetalLibrary,
 }
 
+/// Swapchain presentation policy selected for the native window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativePresentMode {
+    /// Tear-free first-in-first-out presentation. Universally supported.
+    Vsync,
+    /// Tear-free latest-frame presentation with lower visual latency.
+    Mailbox,
+}
+
 /// Information reported by the active SDL GPU device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuAdapterInfo {
@@ -154,6 +163,8 @@ pub struct GpuAdapterInfo {
     pub shader_formats: Vec<NativeShaderFormat>,
     /// Effective native scene multisampling after adapter fallback.
     pub multisampling: NativeMultisampling,
+    /// Effective swapchain presentation policy after platform fallback.
+    pub present_mode: NativePresentMode,
 }
 
 /// Owns an SDL GPU device claimed against Lantern's native window.
@@ -203,10 +214,20 @@ impl SdlGpuContext {
             unsafe { SDL_DestroyGPUDevice(device) };
             return Err(last_error("SDL GPU could not claim the window"));
         }
+        let present_mode = match configure_present_mode(device, window) {
+            Ok(mode) => mode,
+            Err(err) => {
+                unsafe {
+                    SDL_ReleaseWindowFromGPUDevice(device, window);
+                    SDL_DestroyGPUDevice(device);
+                }
+                return Err(err);
+            }
+        };
         // Keep one frame of CPU/GPU overlap so a dense scene does not serialize
-        // command encoding behind the previous GPU submission. Input is still
-        // sampled only after acquiring the image it will render, limiting the
-        // queue to one older frame while preserving steady throughput.
+        // command encoding behind the previous GPU submission. The engine polls
+        // input before trying to acquire an image, while MAILBOX presents the
+        // newest completed frame and this bound prevents an unbounded queue.
         if !unsafe { SDL_SetGPUAllowedFramesInFlight(device, 2) } {
             unsafe {
                 SDL_ReleaseWindowFromGPUDevice(device, window);
@@ -230,6 +251,7 @@ impl SdlGpuContext {
             backend,
             shader_formats: shader_formats(formats),
             multisampling: NativeMultisampling::Off,
+            present_mode,
         };
 
         let mut context = Self {
@@ -261,7 +283,13 @@ impl SdlGpuContext {
         Ok(context)
     }
 
-    pub(crate) fn begin_present_frame(&mut self) -> Result<(), String> {
+    /// Attempts to acquire a swapchain image without blocking the event loop.
+    ///
+    /// A successful call can still return `false` when the compositor or GPU
+    /// has no image ready. The caller should skip rendering that iteration and
+    /// retry after yielding briefly; input and simulation remain responsive in
+    /// the meantime.
+    pub(crate) fn try_begin_present_frame(&mut self) -> Result<bool, String> {
         if self.pending_frame.is_some() {
             return Err("SDL GPU already has a pending presentation frame".to_string());
         }
@@ -275,7 +303,7 @@ impl SdlGpuContext {
         let mut width = 0;
         let mut height = 0;
         if !unsafe {
-            SDL_WaitAndAcquireGPUSwapchainTexture(
+            SDL_AcquireGPUSwapchainTexture(
                 command_buffer,
                 self.window,
                 &mut target,
@@ -286,26 +314,26 @@ impl SdlGpuContext {
             unsafe { SDL_CancelGPUCommandBuffer(command_buffer) };
             return Err(last_error("SDL GPU swapchain acquisition failed"));
         }
+        if target.is_null() {
+            // SDL explicitly permits cancelling when nonblocking acquisition
+            // returns no texture. No swapchain image was attached to this
+            // command buffer, so there is nothing to submit or present.
+            unsafe { SDL_CancelGPUCommandBuffer(command_buffer) };
+            return Ok(false);
+        }
         self.pending_frame = Some(PendingSwapchainFrame {
             command_buffer,
             target,
             width,
             height,
         });
-        Ok(())
+        Ok(true)
     }
 
     fn take_pending_frame(&mut self) -> Result<PendingSwapchainFrame, String> {
         self.pending_frame
             .take()
             .ok_or_else(|| "SDL GPU has no pending presentation frame".to_string())
-    }
-
-    pub(crate) fn finish_pending_frame(&mut self) -> Result<(), String> {
-        if let Some(frame) = self.pending_frame.take() {
-            frame.submit("abandoned presentation frame")?;
-        }
-        Ok(())
     }
 
     pub(crate) fn adapter_info(&self) -> &GpuAdapterInfo {
@@ -831,6 +859,55 @@ fn frame_has_visible_pixels(frame: &Frame) -> bool {
     frame.pixels().iter().any(|pixel| pixel >> 24 != 0)
 }
 
+const fn preferred_present_mode(mailbox_supported: bool) -> NativePresentMode {
+    if mailbox_supported {
+        NativePresentMode::Mailbox
+    } else {
+        NativePresentMode::Vsync
+    }
+}
+
+fn configure_present_mode(
+    device: *mut SDL_GPUDevice,
+    window: *mut SDL_Window,
+) -> Result<NativePresentMode, String> {
+    let mailbox_supported =
+        unsafe { SDL_WindowSupportsGPUPresentMode(device, window, SDL_GPU_PRESENTMODE_MAILBOX) };
+    let preferred = preferred_present_mode(mailbox_supported);
+    if preferred == NativePresentMode::Vsync {
+        // Claiming an SDL GPU window selects SDR VSYNC by default.
+        return Ok(NativePresentMode::Vsync);
+    }
+    if unsafe {
+        SDL_SetGPUSwapchainParameters(
+            device,
+            window,
+            SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+            SDL_GPU_PRESENTMODE_MAILBOX,
+        )
+    } {
+        return Ok(NativePresentMode::Mailbox);
+    }
+
+    // Support can change while a native surface is being configured. Restore
+    // SDL's universally supported tear-free mode instead of failing device
+    // creation or falling through to immediate/tearing presentation.
+    if unsafe {
+        SDL_SetGPUSwapchainParameters(
+            device,
+            window,
+            SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+            SDL_GPU_PRESENTMODE_VSYNC,
+        )
+    } {
+        Ok(NativePresentMode::Vsync)
+    } else {
+        Err(last_error(
+            "SDL GPU could not restore VSYNC swapchain presentation",
+        ))
+    }
+}
+
 fn straight_alpha_blend_state() -> SDL_GPUColorTargetBlendState {
     SDL_GPUColorTargetBlendState {
         src_color_blendfactor: SDL_GPU_BLENDFACTOR_SRC_ALPHA,
@@ -876,9 +953,9 @@ fn last_error(context: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        NativeShaderBackend, NativeShaderFormat, PRESENT_FRAGMENT_SPIRV, PRESENT_METAL,
-        PRESENT_VERTEX_SPIRV, frame_byte_len, frame_has_visible_pixels, shader_formats,
-        straight_alpha_blend_state,
+        NativePresentMode, NativeShaderBackend, NativeShaderFormat, PRESENT_FRAGMENT_SPIRV,
+        PRESENT_METAL, PRESENT_VERTEX_SPIRV, frame_byte_len, frame_has_visible_pixels,
+        preferred_present_mode, shader_formats, straight_alpha_blend_state,
     };
     use sdl3_sys::everything::{
         SDL_GPU_BLENDFACTOR_ONE, SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
@@ -914,6 +991,12 @@ mod tests {
                 NativeShaderFormat::MetalLibrary,
             ]
         );
+    }
+
+    #[test]
+    fn mailbox_is_preferred_with_tear_free_vsync_fallback() {
+        assert_eq!(preferred_present_mode(true), NativePresentMode::Mailbox);
+        assert_eq!(preferred_present_mode(false), NativePresentMode::Vsync);
     }
 
     #[test]
@@ -1049,7 +1132,9 @@ mod tests {
             let packet = encoder.finish().map_err(|err| err.to_string())?;
             // Exercise the legacy no-shadow packet first, then use the same
             // cached meshes/textures through the depth pass and PCF pipeline.
-            gpu.begin_present_frame()?;
+            while !gpu.try_begin_present_frame()? {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             gpu.present_scene(&packet, &resources)?;
             let light_view_projection = Mat4::perspective(65.0_f32.to_radians(), 1.0, 0.1, 20.0)
                 * Mat4::look_at(Vec3::new(4.0, 6.0, 3.0), Vec3::ZERO, Vec3::Y);
@@ -1070,12 +1155,16 @@ mod tests {
                     * Mat4::scale(Vec3::new(0.75, 0.75, 0.75)),
             );
             let shadow_packet = shadow_encoder.finish().map_err(|err| err.to_string())?;
-            gpu.begin_present_frame()?;
+            while !gpu.try_begin_present_frame()? {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             gpu.present_scene(&shadow_packet, &resources)?;
             let mut overlay = Frame::new(480, 320);
             overlay.clear_transparent();
             overlay.rect(8, 8, 48, 32, Color::rgb(255, 0, 255));
-            gpu.begin_present_frame()?;
+            while !gpu.try_begin_present_frame()? {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
             let capture = gpu
                 .present_scene_with_overlay_capture(&shadow_packet, &resources, &overlay, true)?
                 .ok_or_else(|| "interactive Metal capture produced no drawable".to_string())?;

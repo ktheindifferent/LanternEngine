@@ -64,7 +64,7 @@ pub use devtools::{
 pub use engine::{Diagnostics, DrawableExtent, Engine, EngineControl, Game, GraphicsSubmission};
 pub use frame::{Bloom, ColorGrade, Frame, Fxaa};
 pub use frustum::{Frustum, Plane};
-pub use gpu::{GpuAdapterInfo, NativeShaderFormat};
+pub use gpu::{GpuAdapterInfo, NativePresentMode, NativeShaderFormat};
 pub use graphics::{
     GraphicsMaterial, GraphicsResourceError, GraphicsResources, MAX_SHADOW_MAP_RESOLUTION,
     MIN_SHADOW_MAP_RESOLUTION, MaterialHandle, MeshHandle, ModelHandle, ResourceRevision,

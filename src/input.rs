@@ -128,12 +128,14 @@ pub enum MouseButton {
     X2 = 5,
 }
 
-/// Input sampled during one presented engine frame.
+/// Input sampled during one engine-loop iteration for the next presentation.
 ///
 /// Fixed-step games can render more often than they simulate. Relative mouse
 /// motion lives here as well as in the simulation [`Input`] accumulator so a
-/// game can update its camera once per presentation instead of freezing until
-/// the next fixed tick and applying several frames of motion at once.
+/// game can update its camera after every event poll instead of freezing until
+/// the next fixed tick and applying several samples of motion at once. Native
+/// rendering can skip an iteration when no swapchain image is ready; the
+/// updated camera state then appears in the next available image.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PresentationInput {
     pub mouse_dx: f32,

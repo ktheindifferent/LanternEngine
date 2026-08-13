@@ -344,7 +344,8 @@ impl SdlSceneRenderer {
                     .submit_after_error(format!("native scene uniform packing failed: {err}")));
             }
         };
-        let prepared = match self.prepare_draws(device, packet, resources) {
+        let command_buffer = pending_frame.command_buffer();
+        let prepared = match self.prepare_draws(device, command_buffer, packet, resources) {
             Ok(prepared) => prepared,
             Err(err) => return Err(pending_frame.submit_after_error(err)),
         };
@@ -393,8 +394,6 @@ impl SdlSceneRenderer {
                 return Err(pending_frame.submit_after_error(err));
             }
         }
-
-        let command_buffer = pending_frame.command_buffer();
 
         if let Some(overlay) = overlay {
             let copy_pass = unsafe { SDL_BeginGPUCopyPass(command_buffer) };
@@ -826,10 +825,11 @@ impl SdlSceneRenderer {
     fn prepare_draws(
         &mut self,
         device: *mut SDL_GPUDevice,
+        command_buffer: *mut SDL_GPUCommandBuffer,
         packet: &ScenePacket,
         resources: &GraphicsResources,
     ) -> Result<Vec<PreparedDraw>, String> {
-        self.model.begin_frame(device);
+        self.model.begin_frame();
         self.model
             .prune(device, |handle| resources.model_revision(handle));
         self.prune_stale_resources(device, resources);
@@ -924,6 +924,7 @@ impl SdlSceneRenderer {
             };
             let geometry = self.model.prepare_geometry(
                 device,
+                command_buffer,
                 draw,
                 primitive,
                 uv_set,

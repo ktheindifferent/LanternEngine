@@ -49,15 +49,33 @@ pub struct Diagnostics {
 }
 
 pub trait Game {
-    /// Applies input that should affect the frame being presented now.
+    /// Applies input that should affect the next frame presented.
     ///
     /// Lantern calls this exactly once after polling events and before any
-    /// fixed simulation updates. Fixed-step games should handle camera look
-    /// here with [`PresentationInput`] so frames without a simulation tick do
-    /// not freeze and later apply accumulated mouse motion as one jump.
+    /// fixed simulation updates. A native compositor can temporarily have no
+    /// swapchain image ready; Lantern still calls this hook while retrying so
+    /// event processing and camera state never wait behind a GPU fence.
+    /// Fixed-step games should handle relative camera look here with
+    /// [`PresentationInput`] so iterations without a simulation tick do not
+    /// accumulate mouse motion into a later jump.
     /// Relative mouse motion remains available on [`Input`] for compatibility;
     /// a game that consumes it here must not apply it again in [`Self::update`].
     fn update_frame(&mut self, _input: &PresentationInput, _control: &mut EngineControl) {}
+
+    /// Applies presentation-rate input with access to held keyboard state.
+    ///
+    /// This additive hook preserves the original [`Self::update_frame`]
+    /// contract while allowing camera controls such as held arrow keys to run
+    /// independently of a fixed simulation tick. Its default implementation
+    /// delegates to `update_frame`, so existing games continue to work.
+    fn update_frame_with_input(
+        &mut self,
+        _input: &Input,
+        presentation_input: &PresentationInput,
+        control: &mut EngineControl,
+    ) {
+        self.update_frame(presentation_input, control);
+    }
 
     fn update(&mut self, input: &Input, audio: &mut Audio, control: &mut EngineControl, dt: f32);
     fn render(&mut self, frame: &mut Frame);
@@ -197,6 +215,31 @@ impl EngineControl {
     }
 }
 
+#[derive(Default)]
+struct PendingCaptureRequests {
+    path: Option<String>,
+    pixels: bool,
+}
+
+impl PendingCaptureRequests {
+    fn absorb(&mut self, control: &mut EngineControl) {
+        if let Some(path) = control.requested_capture.take() {
+            self.path = Some(path);
+        }
+        self.pixels |= control.requested_capture_pixels;
+        control.requested_capture_pixels = false;
+    }
+
+    fn requested(&self, startup_path: Option<&str>) -> bool {
+        self.path.is_some() || self.pixels || startup_path.is_some()
+    }
+
+    fn clear(&mut self) {
+        self.path = None;
+        self.pixels = false;
+    }
+}
+
 pub struct Engine {
     // GPU resources must be released before the SDL window in `sdl`.
     gpu: Option<gpu::SdlGpuContext>,
@@ -218,6 +261,7 @@ pub struct Engine {
     graphics_backend: GraphicsBackendKind,
     drawable_extent: DrawableExtent,
     startup_capture_path: Option<String>,
+    pending_capture: PendingCaptureRequests,
 }
 
 struct RunClock {
@@ -334,7 +378,7 @@ fn update_game_for_presentation<G: Game>(
     max_fixed_updates_per_frame: u32,
     fixed_accumulator: &mut f64,
 ) -> u32 {
-    game.update_frame(presentation_input, control);
+    game.update_frame_with_input(input, presentation_input, control);
     if control.quit {
         return 0;
     }
@@ -446,10 +490,11 @@ impl Engine {
                 ) {
                     Ok(gpu) => {
                         log.info(&format!(
-                            "SDL GPU initialized backend='{}' shaders={:?} multisampling={:?}",
+                            "SDL GPU initialized backend='{}' shaders={:?} multisampling={:?} present={:?}",
                             gpu.adapter_info().backend,
                             gpu.adapter_info().shader_formats,
                             gpu.adapter_info().multisampling,
+                            gpu.adapter_info().present_mode,
                         ));
                         (Some(gpu), GraphicsBackendKind::SdlGpu)
                     }
@@ -469,10 +514,11 @@ impl Engine {
                     config.native_multisampling,
                 )?;
                 log.info(&format!(
-                    "SDL GPU initialized backend='{}' shaders={:?} multisampling={:?}",
+                    "SDL GPU initialized backend='{}' shaders={:?} multisampling={:?} present={:?}",
                     gpu.adapter_info().backend,
                     gpu.adapter_info().shader_formats,
                     gpu.adapter_info().multisampling,
+                    gpu.adapter_info().present_mode,
                 ));
                 (Some(gpu), GraphicsBackendKind::SdlGpu)
             }
@@ -516,6 +562,7 @@ impl Engine {
             graphics_backend,
             drawable_extent,
             startup_capture_path: config.startup_capture_path,
+            pending_capture: PendingCaptureRequests::default(),
         };
         engine.log.info("engine initialized");
         engine.log.info("audio initialized");
@@ -535,11 +582,6 @@ impl Engine {
     }
 
     fn run_frame<G: Game>(&mut self, game: &mut G, clock: &mut RunClock) -> Result<(), String> {
-        // Acquire before polling so any GPU/compositor wait happens before the
-        // camera sample that will be encoded into this exact swapchain image.
-        if let Some(gpu) = &mut self.gpu {
-            gpu.begin_present_frame()?;
-        }
         // Variable-step input is frame-scoped. Fixed-step input remains
         // pending across presentation frames until a simulation tick consumes
         // it, preventing clicks and key presses from disappearing when the
@@ -578,12 +620,11 @@ impl Engine {
             self.max_fixed_updates_per_frame,
             &mut self.fixed_accumulator,
         );
+        // A nonblocking swapchain retry can skip presentation after the game
+        // requested a one-shot capture. Retain it until an image is actually
+        // rendered instead of silently dropping the request.
+        self.pending_capture.absorb(&mut control);
         if let Some(fullscreen) = control.requested_fullscreen {
-            // A fullscreen transition can recreate the swapchain. Submit the
-            // already-acquired image first, then acquire from the new one.
-            if let Some(gpu) = &mut self.gpu {
-                gpu.finish_pending_frame()?;
-            }
             if let Err(err) = self.sdl.set_fullscreen(fullscreen) {
                 self.log.warn(&format!("fullscreen change failed: {err}"));
                 return Err(err);
@@ -593,9 +634,6 @@ impl Engine {
             } else {
                 "fullscreen disabled"
             });
-            if let Some(gpu) = &mut self.gpu {
-                gpu.begin_present_frame()?;
-            }
         }
         if let Some(captured) = control.requested_mouse_capture {
             if captured != self.sdl.mouse_captured() {
@@ -622,9 +660,24 @@ impl Engine {
             return Err(err);
         }
         self.audio.clear_queue();
-        let capture_requested = control.requested_capture.is_some()
-            || clock.capture_path.is_some()
-            || control.requested_capture_pixels;
+        let capture_requested = self
+            .pending_capture
+            .requested(clock.capture_path.as_deref());
+
+        // Never put event polling or game updates behind a compositor/GPU
+        // fence. SDL's nonblocking acquire reports an unavailable image with a
+        // null texture; skip this render and retry after a short yield while
+        // continuing to poll and simulate on subsequent iterations.
+        if let Some(gpu) = &mut self.gpu
+            && !gpu.try_begin_present_frame()?
+        {
+            #[cfg(not(target_os = "emscripten"))]
+            if !self.input.quit {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            return Ok(());
+        }
+
         let mut rendered_software = false;
         let mut rendered_native_scene = false;
         let mut captured_frame = None;
@@ -669,7 +722,7 @@ impl Engine {
             );
         }
         for path in [
-            control.requested_capture.as_deref(),
+            self.pending_capture.path.as_deref(),
             clock.capture_path.as_deref(),
         ]
         .into_iter()
@@ -681,12 +734,13 @@ impl Engine {
                 capture.write_ppm(path).map_err(|err| err.to_string())?;
             }
         }
-        if control.requested_capture_pixels {
+        if self.pending_capture.pixels {
             let capture = captured_frame
                 .take()
                 .unwrap_or_else(|| FrameCapture::from_frame(&self.frame));
             game.frame_captured(capture);
         }
+        self.pending_capture.clear();
         if clock.capture_path.is_some() {
             self.input.quit = true;
         }
@@ -747,8 +801,9 @@ mod tests {
     };
 
     use super::{
-        DrawableExtent, GraphicsSubmission, RunClock, accumulate_fixed_steps,
-        graphics_overlay_extent, resize_frame_if_needed, update_game_for_presentation,
+        DrawableExtent, GraphicsSubmission, PendingCaptureRequests, RunClock,
+        accumulate_fixed_steps, graphics_overlay_extent, resize_frame_if_needed,
+        update_game_for_presentation,
     };
 
     struct SoftwareOnlyGame;
@@ -772,14 +827,21 @@ mod tests {
     struct PresentationLookGame {
         yaw: f32,
         presented_yaw: Vec<f32>,
+        held_right_frames: u32,
         fixed_updates: u32,
         fixed_mouse_total: f32,
     }
 
     impl Game for PresentationLookGame {
-        fn update_frame(&mut self, input: &PresentationInput, _control: &mut EngineControl) {
-            self.yaw += input.mouse_dx;
+        fn update_frame_with_input(
+            &mut self,
+            input: &Input,
+            presentation_input: &PresentationInput,
+            _control: &mut EngineControl,
+        ) {
+            self.yaw += presentation_input.mouse_dx;
             self.presented_yaw.push(self.yaw);
+            self.held_right_frames += u32::from(input.down(crate::Key::Right));
         }
 
         fn update(
@@ -817,6 +879,30 @@ mod tests {
 
         assert!(control.requested_capture_pixels);
         assert!(control.requested_capture.is_none());
+    }
+
+    #[test]
+    fn capture_requests_survive_a_skipped_gpu_presentation() {
+        let mut pending = PendingCaptureRequests::default();
+        let mut requested = EngineControl::new(Default::default());
+        requested.capture_frame("target/qa/deferred.ppm");
+        requested.capture_frame_pixels();
+
+        pending.absorb(&mut requested);
+        assert!(pending.requested(None));
+        assert_eq!(pending.path.as_deref(), Some("target/qa/deferred.ppm"));
+        assert!(pending.pixels);
+
+        // Absorbing a later update with no capture request models an
+        // unavailable swapchain retry and must not discard the pending work.
+        let mut retry = EngineControl::new(Default::default());
+        pending.absorb(&mut retry);
+        assert!(pending.requested(None));
+        assert_eq!(pending.path.as_deref(), Some("target/qa/deferred.ppm"));
+        assert!(pending.pixels);
+
+        pending.clear();
+        assert!(!pending.requested(None));
     }
 
     #[test]
@@ -914,6 +1000,7 @@ mod tests {
     fn presentation_mouse_look_advances_on_frames_without_a_fixed_update() {
         let mut game = PresentationLookGame::default();
         let mut input = Input::default();
+        input.set_key_down(crate::Key::Right, true);
         let mut audio = Audio::new(44_100, 0.0);
         let mut control = EngineControl::new(Default::default());
         let mut accumulator = 0.0;
@@ -940,6 +1027,7 @@ mod tests {
         }
 
         assert_eq!(game.presented_yaw, vec![0.5, 1.0, 1.5, 2.0]);
+        assert_eq!(game.held_right_frames, 4);
         assert_eq!(game.fixed_updates, 2);
         assert_eq!(game.fixed_mouse_total, 2.0);
     }
