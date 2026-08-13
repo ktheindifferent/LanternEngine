@@ -1,0 +1,777 @@
+//! Stable CPU-to-shader layouts for Lantern's native indexed-scene pipeline.
+//!
+//! The layouts in this module deliberately contain only scalar arrays and
+//! other `#[repr(C)]` types. SDL's pushed uniforms follow std140 alignment, so
+//! every uniform structure and field starts on a 16-byte boundary. The matching
+//! handwritten Metal declarations live in `assets/shaders/scene.metal`.
+//!
+//! [`Mat4`] stores rows and multiplies column vectors, while Metal stores matrix
+//! columns. [`GpuMatrix4`] performs that transpose while packing, keeping the
+//! engine's existing camera and transform conventions unchanged.
+
+use std::error::Error;
+use std::fmt;
+use std::mem::{offset_of, size_of};
+
+use crate::{
+    Color, DirectionalLight, Fog, GraphicsMaterial, HemisphereLight, Mat4, PointLight, SceneDraw,
+    ScenePacket, SpotLight, Vec3, Vertex,
+};
+
+/// Handwritten MSL source for the indexed scene pipeline.
+pub const SCENE_METAL_SOURCE: &[u8] = include_bytes!("../assets/shaders/scene.metal");
+pub const SCENE_VERTEX_ENTRY: &str = "lantern_scene_vertex";
+pub const SCENE_FRAGMENT_ENTRY: &str = "lantern_scene_fragment";
+
+/// SDL GPU resource slots used by both shader stages.
+pub const SCENE_FRAME_UNIFORM_SLOT: u32 = 0;
+pub const SCENE_DRAW_UNIFORM_SLOT: u32 = 1;
+pub const SCENE_BASE_COLOR_TEXTURE_SLOT: u32 = 0;
+pub const SCENE_BASE_COLOR_SAMPLER_SLOT: u32 = 0;
+pub const SCENE_VERTEX_BUFFER_SLOT: u32 = 0;
+pub const SCENE_VERTEX_UNIFORM_BUFFER_COUNT: u32 = 2;
+pub const SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT: u32 = 2;
+pub const SCENE_FRAGMENT_SAMPLER_COUNT: u32 = 1;
+
+/// Vertex attribute locations consumed by `lantern_scene_vertex`.
+pub const SCENE_POSITION_ATTRIBUTE: u32 = 0;
+pub const SCENE_NORMAL_ATTRIBUTE: u32 = 1;
+pub const SCENE_UV_ATTRIBUTE: u32 = 2;
+pub const SCENE_COLOR_ATTRIBUTE: u32 = 3;
+
+/// Fixed light-array capacities in [`GpuFrameUniform`].
+///
+/// Keeping the arrays bounded makes the uniform ABI portable and keeps one
+/// frame block comfortably below SDL GPU's pushed-uniform limits.
+pub const SCENE_MAX_POINT_LIGHTS: usize = 16;
+pub const SCENE_MAX_SPOT_LIGHTS: usize = 8;
+
+/// Metal-column-major representation of a Lantern matrix.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuMatrix4 {
+    pub columns: [[f32; 4]; 4],
+}
+
+impl GpuMatrix4 {
+    pub const ZERO: Self = Self {
+        columns: [[0.0; 4]; 4],
+    };
+
+    pub const IDENTITY: Self = Self {
+        columns: [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    };
+
+    /// Packs Lantern's row-major array as Metal matrix columns.
+    pub const fn from_mat4(matrix: Mat4) -> Self {
+        Self {
+            columns: [
+                [
+                    matrix.m[0][0],
+                    matrix.m[1][0],
+                    matrix.m[2][0],
+                    matrix.m[3][0],
+                ],
+                [
+                    matrix.m[0][1],
+                    matrix.m[1][1],
+                    matrix.m[2][1],
+                    matrix.m[3][1],
+                ],
+                [
+                    matrix.m[0][2],
+                    matrix.m[1][2],
+                    matrix.m[2][2],
+                    matrix.m[3][2],
+                ],
+                [
+                    matrix.m[0][3],
+                    matrix.m[1][3],
+                    matrix.m[2][3],
+                    matrix.m[3][3],
+                ],
+            ],
+        }
+    }
+
+    /// Builds the inverse-transpose matrix used to transform surface normals.
+    ///
+    /// Singular transforms fall back to the model's upper-left matrix, matching
+    /// the software renderer's finite fallback once the shader normalizes the
+    /// transformed vector.
+    pub fn normal_from_mat4(matrix: Mat4) -> Self {
+        let [a, b, c] = [matrix.m[0][0], matrix.m[0][1], matrix.m[0][2]];
+        let [d, e, f] = [matrix.m[1][0], matrix.m[1][1], matrix.m[1][2]];
+        let [g, h, i] = [matrix.m[2][0], matrix.m[2][1], matrix.m[2][2]];
+        let determinant = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+        let normal = if determinant.abs() <= 0.000_001 {
+            Mat4 {
+                m: [
+                    [a, b, c, 0.0],
+                    [d, e, f, 0.0],
+                    [g, h, i, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+            }
+        } else {
+            let inverse = determinant.recip();
+            Mat4 {
+                m: [
+                    [
+                        (e * i - f * h) * inverse,
+                        (f * g - d * i) * inverse,
+                        (d * h - e * g) * inverse,
+                        0.0,
+                    ],
+                    [
+                        (c * h - b * i) * inverse,
+                        (a * i - c * g) * inverse,
+                        (b * g - a * h) * inverse,
+                        0.0,
+                    ],
+                    [
+                        (b * f - c * e) * inverse,
+                        (c * d - a * f) * inverse,
+                        (a * e - b * d) * inverse,
+                        0.0,
+                    ],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+            }
+        };
+        Self::from_mat4(normal)
+    }
+}
+
+impl Default for GpuMatrix4 {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl From<Mat4> for GpuMatrix4 {
+    fn from(value: Mat4) -> Self {
+        Self::from_mat4(value)
+    }
+}
+
+/// Interleaved vertex consumed by the native indexed-mesh pipeline.
+///
+/// Configure one SDL GPU vertex buffer with `SCENE_VERTEX_STRIDE` and four
+/// `FLOAT3`, `FLOAT3`, `FLOAT2`, and `FLOAT4` attributes at the exported
+/// offsets below. Mesh indices are uploaded separately as `u32` values.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+}
+
+impl From<Vertex> for GpuVertex {
+    fn from(vertex: Vertex) -> Self {
+        Self {
+            position: [vertex.pos.x, vertex.pos.y, vertex.pos.z],
+            normal: [vertex.normal.x, vertex.normal.y, vertex.normal.z],
+            uv: [vertex.uv.x, vertex.uv.y],
+            color: color4(vertex.color, 1.0),
+        }
+    }
+}
+
+pub const SCENE_VERTEX_STRIDE: usize = size_of::<GpuVertex>();
+pub const SCENE_POSITION_OFFSET: usize = offset_of!(GpuVertex, position);
+pub const SCENE_NORMAL_OFFSET: usize = offset_of!(GpuVertex, normal);
+pub const SCENE_UV_OFFSET: usize = offset_of!(GpuVertex, uv);
+pub const SCENE_COLOR_OFFSET: usize = offset_of!(GpuVertex, color);
+
+/// Directional-light std140 block: xyz direction + intensity, then RGB color
+/// + enabled flag.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuDirectionalLight {
+    pub direction_intensity: [f32; 4],
+    pub color_enabled: [f32; 4],
+}
+
+impl GpuDirectionalLight {
+    fn from_light(light: DirectionalLight) -> Self {
+        Self {
+            direction_intensity: vec3(light.direction.normalized(), light.intensity),
+            color_enabled: color4(light.color, 1.0),
+        }
+    }
+}
+
+/// Hemisphere-light std140 block. Alpha components hold intensity and enabled.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuHemisphereLight {
+    pub sky_color_intensity: [f32; 4],
+    pub ground_color_enabled: [f32; 4],
+}
+
+impl GpuHemisphereLight {
+    fn from_light(light: HemisphereLight) -> Self {
+        Self {
+            sky_color_intensity: color4(light.sky_color, light.intensity),
+            ground_color_enabled: color4(light.ground_color, 1.0),
+        }
+    }
+}
+
+/// Fog std140 block. `range` stores start, end, and reciprocal range.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuFog {
+    pub color_enabled: [f32; 4],
+    pub range: [f32; 4],
+}
+
+impl GpuFog {
+    fn from_fog(fog: Fog) -> Self {
+        Self {
+            color_enabled: color4(fog.color, 1.0),
+            range: [fog.start, fog.end, (fog.end - fog.start).recip(), 0.0],
+        }
+    }
+}
+
+/// Point-light std140 block.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuPointLight {
+    pub position_radius: [f32; 4],
+    pub color_intensity: [f32; 4],
+}
+
+impl From<PointLight> for GpuPointLight {
+    fn from(light: PointLight) -> Self {
+        Self {
+            position_radius: vec3(light.position, light.radius),
+            color_intensity: color4(light.color, light.intensity),
+        }
+    }
+}
+
+/// Spotlight std140 block. Cone half-angles are packed as cosines so fragments
+/// avoid per-light trigonometry.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuSpotLight {
+    pub position_radius: [f32; 4],
+    pub direction_inner_cos: [f32; 4],
+    pub color_intensity: [f32; 4],
+    pub outer_cos: [f32; 4],
+}
+
+impl From<SpotLight> for GpuSpotLight {
+    fn from(light: SpotLight) -> Self {
+        Self {
+            position_radius: vec3(light.position, light.radius),
+            direction_inner_cos: vec3(light.direction.normalized(), light.inner_angle.cos()),
+            color_intensity: color4(light.color, light.intensity),
+            outer_cos: [light.outer_angle.cos(), 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// Frame-wide std140 data bound at [`SCENE_FRAME_UNIFORM_SLOT`] in both shader
+/// stages.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuFrameUniform {
+    pub view_projection: GpuMatrix4,
+    /// xyz view position; w is one when the packet supplied a view position.
+    pub view_position_enabled: [f32; 4],
+    pub directional_light: GpuDirectionalLight,
+    pub hemisphere_light: GpuHemisphereLight,
+    pub fog: GpuFog,
+    /// x point count, y spot count; remaining components are reserved.
+    pub light_counts: [u32; 4],
+    pub point_lights: [GpuPointLight; SCENE_MAX_POINT_LIGHTS],
+    pub spot_lights: [GpuSpotLight; SCENE_MAX_SPOT_LIGHTS],
+}
+
+impl Default for GpuFrameUniform {
+    fn default() -> Self {
+        Self {
+            view_projection: GpuMatrix4::IDENTITY,
+            view_position_enabled: [0.0; 4],
+            directional_light: GpuDirectionalLight::default(),
+            hemisphere_light: GpuHemisphereLight::default(),
+            fog: GpuFog::default(),
+            light_counts: [0; 4],
+            point_lights: [GpuPointLight::default(); SCENE_MAX_POINT_LIGHTS],
+            spot_lights: [GpuSpotLight::default(); SCENE_MAX_SPOT_LIGHTS],
+        }
+    }
+}
+
+impl GpuFrameUniform {
+    /// Packs the frame and rejects light counts that cannot fit the stable ABI.
+    /// Light ordering is preserved exactly.
+    pub fn from_scene_packet(packet: &ScenePacket) -> Result<Self, GpuShaderLayoutError> {
+        let environment = packet.environment();
+        if environment.point_lights.len() > SCENE_MAX_POINT_LIGHTS {
+            return Err(GpuShaderLayoutError::TooManyPointLights {
+                actual: environment.point_lights.len(),
+                maximum: SCENE_MAX_POINT_LIGHTS,
+            });
+        }
+        if environment.spot_lights.len() > SCENE_MAX_SPOT_LIGHTS {
+            return Err(GpuShaderLayoutError::TooManySpotLights {
+                actual: environment.spot_lights.len(),
+                maximum: SCENE_MAX_SPOT_LIGHTS,
+            });
+        }
+
+        let mut packed = Self {
+            view_projection: packet.view_projection().into(),
+            ..Self::default()
+        };
+        if let Some(position) = packet.view_position() {
+            packed.view_position_enabled = vec3(position, 1.0);
+        }
+        if let Some(light) = environment.directional_light {
+            packed.directional_light = GpuDirectionalLight::from_light(light);
+        }
+        if let Some(light) = environment.ambient_light {
+            packed.hemisphere_light = GpuHemisphereLight::from_light(light);
+        }
+        if let Some(fog) = environment.fog {
+            packed.fog = GpuFog::from_fog(fog);
+        }
+        packed.light_counts = [
+            environment.point_lights.len() as u32,
+            environment.spot_lights.len() as u32,
+            0,
+            0,
+        ];
+        for (target, light) in packed
+            .point_lights
+            .iter_mut()
+            .zip(environment.point_lights.iter().copied())
+        {
+            *target = light.into();
+        }
+        for (target, light) in packed
+            .spot_lights
+            .iter_mut()
+            .zip(environment.spot_lights.iter().copied())
+        {
+            *target = light.into();
+        }
+        Ok(packed)
+    }
+}
+
+impl TryFrom<&ScenePacket> for GpuFrameUniform {
+    type Error = GpuShaderLayoutError;
+
+    fn try_from(value: &ScenePacket) -> Result<Self, Self::Error> {
+        Self::from_scene_packet(value)
+    }
+}
+
+/// Per-draw std140 data bound at [`SCENE_DRAW_UNIFORM_SLOT`] in both stages.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuDrawUniform {
+    pub model: GpuMatrix4,
+    pub normal_matrix: GpuMatrix4,
+    pub base_color: [f32; 4],
+    /// RGB emissive color and emissive intensity in w.
+    pub emissive_color_intensity: [f32; 4],
+    /// Ambient, alpha cutoff, opacity, and specular strength.
+    pub surface_parameters: [f32; 4],
+    /// Roughness, textured flag, explicit-alpha flag, and one reserved value.
+    pub roughness_texture_flags: [f32; 4],
+}
+
+impl Default for GpuDrawUniform {
+    fn default() -> Self {
+        Self {
+            model: GpuMatrix4::IDENTITY,
+            normal_matrix: GpuMatrix4::IDENTITY,
+            base_color: [1.0; 4],
+            emissive_color_intensity: [0.0; 4],
+            surface_parameters: [0.24, 0.0, 1.0, 0.0],
+            roughness_texture_flags: [0.75, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+impl GpuDrawUniform {
+    /// Packs a validated scene draw and its resolved material.
+    ///
+    /// `texture_has_alpha` must describe the resolved texture asset. Backends
+    /// should pass false for an untextured material and bind a one-pixel white
+    /// fallback texture because the shader interface always declares slot zero.
+    pub fn from_scene_draw(
+        draw: &SceneDraw,
+        material: &GraphicsMaterial,
+        texture_has_alpha: bool,
+    ) -> Self {
+        let textured = material.texture.is_some();
+        Self {
+            model: draw.transform.into(),
+            normal_matrix: GpuMatrix4::normal_from_mat4(draw.transform),
+            base_color: color4(material.albedo, 1.0),
+            emissive_color_intensity: color4(material.emissive, material.emissive_intensity),
+            surface_parameters: [
+                material.ambient,
+                material.alpha_cutoff,
+                material.opacity,
+                material.specular,
+            ],
+            roughness_texture_flags: [
+                material.roughness,
+                if textured { 1.0 } else { 0.0 },
+                if textured && texture_has_alpha {
+                    1.0
+                } else {
+                    0.0
+                },
+                0.0,
+            ],
+        }
+    }
+}
+
+/// A packet cannot be represented by the shader's fixed uniform arrays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuShaderLayoutError {
+    TooManyPointLights { actual: usize, maximum: usize },
+    TooManySpotLights { actual: usize, maximum: usize },
+}
+
+impl fmt::Display for GpuShaderLayoutError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManyPointLights { actual, maximum } => write!(
+                formatter,
+                "scene has {actual} point lights; native shader supports at most {maximum}"
+            ),
+            Self::TooManySpotLights { actual, maximum } => write!(
+                formatter,
+                "scene has {actual} spotlights; native shader supports at most {maximum}"
+            ),
+        }
+    }
+}
+
+impl Error for GpuShaderLayoutError {}
+
+fn vec3(value: Vec3, w: f32) -> [f32; 4] {
+    [value.x, value.y, value.z, w]
+}
+
+fn color4(value: Color, alpha: f32) -> [f32; 4] {
+    const SCALE: f32 = 1.0 / 255.0;
+    [
+        f32::from(value.r()) * SCALE,
+        f32::from(value.g()) * SCALE,
+        f32::from(value.b()) * SCALE,
+        alpha,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::{align_of, offset_of, size_of};
+
+    use crate::{
+        Color, Fog, GraphicsMaterial, GraphicsResources, HemisphereLight, Mat4, PointLight,
+        SceneEncoder, SpotLight, Vec2, Vec3, Vertex,
+    };
+
+    use super::{
+        GpuDirectionalLight, GpuDrawUniform, GpuFog, GpuFrameUniform, GpuHemisphereLight,
+        GpuMatrix4, GpuPointLight, GpuShaderLayoutError, GpuSpotLight, GpuVertex,
+        SCENE_COLOR_OFFSET, SCENE_MAX_POINT_LIGHTS, SCENE_MAX_SPOT_LIGHTS, SCENE_METAL_SOURCE,
+        SCENE_NORMAL_OFFSET, SCENE_POSITION_OFFSET, SCENE_UV_OFFSET, SCENE_VERTEX_STRIDE,
+    };
+
+    #[test]
+    fn vertex_layout_is_stable() {
+        assert_eq!(align_of::<GpuVertex>(), 4);
+        assert_eq!(size_of::<GpuVertex>(), 48);
+        assert_eq!(SCENE_VERTEX_STRIDE, 48);
+        assert_eq!(SCENE_POSITION_OFFSET, 0);
+        assert_eq!(SCENE_NORMAL_OFFSET, 12);
+        assert_eq!(SCENE_UV_OFFSET, 24);
+        assert_eq!(SCENE_COLOR_OFFSET, 32);
+    }
+
+    #[test]
+    fn uniform_layouts_match_metal_std140_declarations() {
+        assert_eq!(
+            (align_of::<GpuMatrix4>(), size_of::<GpuMatrix4>()),
+            (16, 64)
+        );
+        assert_eq!(
+            (
+                align_of::<GpuDirectionalLight>(),
+                size_of::<GpuDirectionalLight>()
+            ),
+            (16, 32)
+        );
+        assert_eq!(size_of::<GpuHemisphereLight>(), 32);
+        assert_eq!(size_of::<GpuFog>(), 32);
+        assert_eq!(size_of::<GpuPointLight>(), 32);
+        assert_eq!(size_of::<GpuSpotLight>(), 64);
+
+        assert_eq!(align_of::<GpuFrameUniform>(), 16);
+        assert_eq!(size_of::<GpuFrameUniform>(), 1_216);
+        assert_eq!(offset_of!(GpuFrameUniform, view_projection), 0);
+        assert_eq!(offset_of!(GpuFrameUniform, view_position_enabled), 64);
+        assert_eq!(offset_of!(GpuFrameUniform, directional_light), 80);
+        assert_eq!(offset_of!(GpuFrameUniform, hemisphere_light), 112);
+        assert_eq!(offset_of!(GpuFrameUniform, fog), 144);
+        assert_eq!(offset_of!(GpuFrameUniform, light_counts), 176);
+        assert_eq!(offset_of!(GpuFrameUniform, point_lights), 192);
+        assert_eq!(offset_of!(GpuFrameUniform, spot_lights), 704);
+
+        assert_eq!(align_of::<GpuDrawUniform>(), 16);
+        assert_eq!(size_of::<GpuDrawUniform>(), 192);
+        assert_eq!(offset_of!(GpuDrawUniform, model), 0);
+        assert_eq!(offset_of!(GpuDrawUniform, normal_matrix), 64);
+        assert_eq!(offset_of!(GpuDrawUniform, base_color), 128);
+        assert_eq!(offset_of!(GpuDrawUniform, emissive_color_intensity), 144);
+        assert_eq!(offset_of!(GpuDrawUniform, surface_parameters), 160);
+        assert_eq!(offset_of!(GpuDrawUniform, roughness_texture_flags), 176);
+        assert!(size_of::<GpuFrameUniform>() < 4_096);
+    }
+
+    #[test]
+    fn matrix_packing_preserves_lantern_multiplication() {
+        let matrix = Mat4::translation(Vec3::new(4.0, -2.0, 7.0))
+            * Mat4::rotation_y(0.6)
+            * Mat4::scale(Vec3::new(2.0, 3.0, 0.5));
+        let point = Vec3::new(0.25, -1.0, 2.0);
+        let expected = matrix.transform_point(point);
+        let packed = GpuMatrix4::from_mat4(matrix);
+        let actual = multiply_columns(packed, [point.x, point.y, point.z, 1.0]);
+        assert_array_near(actual, expected);
+    }
+
+    #[test]
+    fn normal_matrix_matches_software_under_non_uniform_scale() {
+        let transform = Mat4::rotation_y(0.7) * Mat4::scale(Vec3::new(3.0, 0.5, 2.0));
+        let normal = Vec3::new(-1.0, 1.0, 0.0).normalized();
+        let expected = transform.transform_normal(normal);
+        let packed = GpuMatrix4::normal_from_mat4(transform);
+        let vector = multiply_columns(packed, [normal.x, normal.y, normal.z, 0.0]);
+        let actual = Vec3::new(vector[0], vector[1], vector[2]).normalized();
+        assert!((actual - expected).len() < 0.0001);
+    }
+
+    #[test]
+    fn vertex_and_draw_pack_engine_values() {
+        let vertex = GpuVertex::from(Vertex::with_normal_uv(
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::Y,
+            Vec2::new(0.25, 0.75),
+            Color::rgb(64, 128, 255),
+        ));
+        assert_eq!(vertex.position, [1.0, 2.0, 3.0]);
+        assert_eq!(vertex.normal, [0.0, 1.0, 0.0]);
+        assert_eq!(vertex.uv, [0.25, 0.75]);
+        assert!((vertex.color[0] - 64.0 / 255.0).abs() < 0.0001);
+        assert_eq!(vertex.color[3], 1.0);
+
+        let mut resources = GraphicsResources::new();
+        let texture = resources
+            .insert_texture(crate::TextureAsset::solid(1, 1, Color::WHITE))
+            .unwrap();
+        let material = GraphicsMaterial {
+            albedo: Color::rgb(200, 100, 50),
+            texture: Some(texture),
+            ambient: 0.3,
+            emissive: Color::rgb(12, 24, 48),
+            emissive_intensity: 2.0,
+            alpha_cutoff: 0.4,
+            opacity: 0.8,
+            specular: 0.7,
+            roughness: 0.2,
+            ..GraphicsMaterial::default()
+        };
+        let mesh = resources
+            .insert_mesh(crate::Mesh::cube(1.0, Color::WHITE))
+            .unwrap();
+        let material_handle = resources.insert_material(material.clone()).unwrap();
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder.draw(
+            mesh,
+            material_handle,
+            Mat4::translation(Vec3::new(2.0, 0.0, 0.0)),
+        );
+        let packet = encoder.finish().unwrap();
+        let packed = GpuDrawUniform::from_scene_draw(&packet.draws()[0], &material, true);
+        assert_eq!(packed.surface_parameters, [0.3, 0.4, 0.8, 0.7]);
+        assert_eq!(packed.roughness_texture_flags, [0.2, 1.0, 1.0, 0.0]);
+        assert_eq!(packed.emissive_color_intensity[3], 2.0);
+    }
+
+    #[test]
+    fn frame_packing_preserves_light_order_and_features() {
+        let resources = GraphicsResources::new();
+        let point_lights = [
+            PointLight {
+                position: Vec3::new(1.0, 2.0, 3.0),
+                color: Color::rgb(255, 64, 32),
+                intensity: 2.0,
+                radius: 10.0,
+            },
+            PointLight {
+                position: Vec3::new(4.0, 5.0, 6.0),
+                color: Color::WHITE,
+                intensity: 0.5,
+                radius: 3.0,
+            },
+        ];
+        let spot_lights = [SpotLight {
+            position: Vec3::new(7.0, 8.0, 9.0),
+            direction: Vec3::new(0.0, -2.0, 0.0),
+            color: Color::rgb(10, 20, 30),
+            intensity: 4.0,
+            radius: 12.0,
+            inner_angle: 0.2,
+            outer_angle: 0.5,
+        }];
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder
+            .set_view(Mat4::IDENTITY, Some(Vec3::new(3.0, 4.0, 5.0)))
+            .set_ambient_light(Some(HemisphereLight {
+                sky_color: Color::rgb(40, 80, 120),
+                ground_color: Color::rgb(20, 10, 5),
+                intensity: 0.6,
+            }))
+            .set_fog(Some(Fog {
+                color: Color::rgb(90, 100, 110),
+                start: 10.0,
+                end: 50.0,
+            }))
+            .set_point_lights(&point_lights)
+            .set_spot_lights(&spot_lights);
+        let packet = encoder.finish().unwrap();
+        let packed = GpuFrameUniform::from_scene_packet(&packet).unwrap();
+        assert_eq!(packed.light_counts, [2, 1, 0, 0]);
+        assert_eq!(packed.view_position_enabled, [3.0, 4.0, 5.0, 1.0]);
+        assert_eq!(
+            packed.point_lights[0].position_radius,
+            [1.0, 2.0, 3.0, 10.0]
+        );
+        assert_eq!(packed.point_lights[1].position_radius, [4.0, 5.0, 6.0, 3.0]);
+        assert_eq!(
+            packed.spot_lights[0].direction_inner_cos[0..3],
+            [0.0, -1.0, 0.0]
+        );
+        assert!((packed.fog.range[2] - 0.025).abs() < 0.0001);
+    }
+
+    #[test]
+    fn frame_packing_rejects_over_capacity_light_arrays() {
+        let resources = GraphicsResources::new();
+        let point = PointLight {
+            position: Vec3::ZERO,
+            color: Color::WHITE,
+            intensity: 1.0,
+            radius: 1.0,
+        };
+        let points = vec![point; SCENE_MAX_POINT_LIGHTS + 1];
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder.set_point_lights(&points);
+        let packet = encoder.finish().unwrap();
+        assert_eq!(
+            GpuFrameUniform::from_scene_packet(&packet),
+            Err(GpuShaderLayoutError::TooManyPointLights {
+                actual: SCENE_MAX_POINT_LIGHTS + 1,
+                maximum: SCENE_MAX_POINT_LIGHTS,
+            })
+        );
+
+        let spot = SpotLight {
+            position: Vec3::ZERO,
+            direction: Vec3::Z,
+            color: Color::WHITE,
+            intensity: 1.0,
+            radius: 1.0,
+            inner_angle: 0.1,
+            outer_angle: 0.2,
+        };
+        let spots = vec![spot; SCENE_MAX_SPOT_LIGHTS + 1];
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder.set_spot_lights(&spots);
+        let packet = encoder.finish().unwrap();
+        assert_eq!(
+            GpuFrameUniform::from_scene_packet(&packet),
+            Err(GpuShaderLayoutError::TooManySpotLights {
+                actual: SCENE_MAX_SPOT_LIGHTS + 1,
+                maximum: SCENE_MAX_SPOT_LIGHTS,
+            })
+        );
+    }
+
+    #[test]
+    fn shader_source_carries_the_same_abi_and_required_features() {
+        let source = std::str::from_utf8(SCENE_METAL_SOURCE).unwrap();
+        for declaration in [
+            "#define LANTERN_MAX_POINT_LIGHTS 16",
+            "#define LANTERN_MAX_SPOT_LIGHTS 8",
+            "struct LanternFrameUniform",
+            "struct LanternDrawUniform",
+            "[[attribute(0)]]",
+            "[[attribute(3)]]",
+            "[[buffer(0)]]",
+            "[[buffer(1)]]",
+            "[[texture(0)]]",
+            "[[sampler(0)]]",
+            "lantern_scene_vertex",
+            "lantern_scene_fragment",
+            "discard_fragment",
+        ] {
+            assert!(source.contains(declaration), "missing {declaration}");
+        }
+        assert!(
+            source.contains("0.5 * (clip_position.z + clip_position.w)"),
+            "shader must remap Lantern -w..w clip depth to SDL GPU 0..w"
+        );
+        assert!(
+            source.contains("output.uv = input.uv;"),
+            "shader must preserve Lantern's top-left texture coordinates"
+        );
+    }
+
+    #[test]
+    fn upload_types_are_send_sync_and_static() {
+        fn assert_upload<T: Copy + Send + Sync + 'static>() {}
+        assert_upload::<GpuVertex>();
+        assert_upload::<GpuFrameUniform>();
+        assert_upload::<GpuDrawUniform>();
+    }
+
+    fn multiply_columns(matrix: GpuMatrix4, vector: [f32; 4]) -> [f32; 4] {
+        let mut result = [0.0; 4];
+        for (row, value) in result.iter_mut().enumerate() {
+            *value = matrix.columns[0][row] * vector[0]
+                + matrix.columns[1][row] * vector[1]
+                + matrix.columns[2][row] * vector[2]
+                + matrix.columns[3][row] * vector[3];
+        }
+        result
+    }
+
+    fn assert_array_near(actual: [f32; 4], expected: [f32; 4]) {
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 0.0001, "{actual} != {expected}");
+        }
+    }
+}

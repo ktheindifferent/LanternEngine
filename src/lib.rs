@@ -13,6 +13,7 @@ pub mod engine;
 pub mod frame;
 pub mod frustum;
 pub mod gpu;
+pub mod gpu_shader;
 pub mod graphics;
 pub mod input;
 pub mod log;
