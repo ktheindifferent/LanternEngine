@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use crate::{
     Audio, EngineConfig, Frame, FrameCapture, GpuAdapterInfo, GraphicsBackendKind,
-    GraphicsResources, Input, Log, ScenePacket, SceneValidationReport, gpu, sdl,
+    GraphicsOverlayResolution, GraphicsResources, Input, Log, ScenePacket, SceneValidationReport,
+    gpu, sdl,
 };
 
 /// Physical pixel extent of the native window drawable.
@@ -55,6 +56,9 @@ pub trait Game {
     ///
     /// Lantern clears `frame` to transparent black before calling this hook,
     /// then uploads and straight-alpha composites it over the native scene.
+    /// Its dimensions are the configured logical framebuffer by default, or
+    /// the current physical drawable when
+    /// [`EngineConfig::graphics_overlay_resolution`] requests it.
     /// Existing games need not implement it. Software and headless backends
     /// continue to call only [`Self::render`], where the game should draw its
     /// complete scene and interface as before.
@@ -188,7 +192,12 @@ pub struct Engine {
     gpu: Option<gpu::SdlGpuContext>,
     sdl: sdl::SdlApp,
     input: Input,
+    // `frame` always keeps the logical software-renderer extent. Native scene
+    // overlays have independent sizing so a GPU game that declines to submit
+    // a scene on one frame still receives the established logical render frame.
     frame: Frame,
+    graphics_overlay_frame: Frame,
+    graphics_overlay_resolution: GraphicsOverlayResolution,
     audio: Audio,
     log: Log,
     #[cfg_attr(target_os = "emscripten", allow(dead_code))]
@@ -255,6 +264,31 @@ impl RunClock {
     }
 }
 
+fn graphics_overlay_extent(
+    resolution: GraphicsOverlayResolution,
+    backend: GraphicsBackendKind,
+    logical_extent: (usize, usize),
+    drawable_extent: DrawableExtent,
+) -> (usize, usize) {
+    if resolution == GraphicsOverlayResolution::Drawable
+        && backend == GraphicsBackendKind::SdlGpu
+        && !drawable_extent.is_empty()
+    {
+        (
+            drawable_extent.width as usize,
+            drawable_extent.height as usize,
+        )
+    } else {
+        logical_extent
+    }
+}
+
+fn resize_frame_if_needed(frame: &mut Frame, extent: (usize, usize)) {
+    if (frame.width(), frame.height()) != extent {
+        *frame = Frame::new(extent.0, extent.1);
+    }
+}
+
 fn accumulate_fixed_steps(
     accumulator: &mut f64,
     elapsed: f32,
@@ -313,13 +347,14 @@ impl Engine {
     pub fn from_config(config: EngineConfig) -> Result<Self, String> {
         let mut log = Log::new(config.log_path.as_deref());
         log.info(&format!(
-            "starting SDL title='{}' size={}x{} scale={} fullscreen={} high_pixel_density={} capture_mouse={}",
+            "starting SDL title='{}' size={}x{} scale={} fullscreen={} high_pixel_density={} overlay_resolution={:?} capture_mouse={}",
             config.title,
             config.width,
             config.height,
             config.scale,
             config.fullscreen,
             config.high_pixel_density,
+            config.graphics_overlay_resolution,
             config.capture_mouse
         ));
         let mut sdl = match sdl::SdlApp::new(
@@ -386,11 +421,24 @@ impl Engine {
             "native drawable extent={}x{}",
             drawable_width, drawable_height
         ));
+        let logical_frame_extent = (config.width, config.height);
+        let drawable_extent = DrawableExtent::new(drawable_width, drawable_height);
+        let graphics_overlay_extent = graphics_overlay_extent(
+            config.graphics_overlay_resolution,
+            graphics_backend,
+            logical_frame_extent,
+            drawable_extent,
+        );
         let mut engine = Self {
             gpu,
             sdl,
             input: Input::default(),
-            frame: Frame::new(config.width, config.height),
+            frame: Frame::new(logical_frame_extent.0, logical_frame_extent.1),
+            graphics_overlay_frame: Frame::new(
+                graphics_overlay_extent.0,
+                graphics_overlay_extent.1,
+            ),
+            graphics_overlay_resolution: config.graphics_overlay_resolution,
             audio: Audio::new(sample_rate, config.audio_volume),
             log,
             target_frame,
@@ -398,7 +446,7 @@ impl Engine {
             max_fixed_updates_per_frame: config.max_fixed_updates_per_frame.max(1),
             fixed_accumulator: 0.0,
             graphics_backend,
-            drawable_extent: DrawableExtent::new(drawable_width, drawable_height),
+            drawable_extent,
         };
         engine.log.info("engine initialized");
         engine.log.info("audio initialized");
@@ -499,18 +547,25 @@ impl Engine {
         let mut rendered_software = false;
         let mut rendered_native_scene = false;
         let mut captured_frame = None;
+        let graphics_overlay_extent = graphics_overlay_extent(
+            self.graphics_overlay_resolution,
+            self.graphics_backend,
+            (self.frame.width(), self.frame.height()),
+            self.drawable_extent,
+        );
+        resize_frame_if_needed(&mut self.graphics_overlay_frame, graphics_overlay_extent);
         if let Some(gpu) = &mut self.gpu {
             // Build the owned CPU overlay before borrowing game resources for
             // the native submission. This ordering keeps the API safe for
             // games that store their GraphicsResources internally.
-            self.frame.clear_transparent();
-            game.render_graphics_overlay(&mut self.frame);
+            self.graphics_overlay_frame.clear_transparent();
+            game.render_graphics_overlay(&mut self.graphics_overlay_frame);
             if let Some(submission) = game.graphics_submission()? {
                 rendered_native_scene = true;
                 captured_frame = gpu.present_scene_with_overlay_capture(
                     submission.packet(),
                     submission.resources(),
-                    &self.frame,
+                    &self.graphics_overlay_frame,
                     capture_requested,
                 )?;
             } else {
@@ -604,11 +659,14 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Audio, Color, EngineControl, Frame, Game, GraphicsMaterial, GraphicsResources, Input, Mat4,
-        Mesh, SceneEncoder,
+        Audio, Color, EngineControl, Frame, Game, GraphicsBackendKind, GraphicsMaterial,
+        GraphicsOverlayResolution, GraphicsResources, Input, Mat4, Mesh, SceneEncoder,
     };
 
-    use super::{DrawableExtent, GraphicsSubmission, accumulate_fixed_steps};
+    use super::{
+        DrawableExtent, GraphicsSubmission, accumulate_fixed_steps, graphics_overlay_extent,
+        resize_frame_if_needed,
+    };
 
     struct SoftwareOnlyGame;
 
@@ -660,6 +718,57 @@ mod tests {
 
         assert!(DrawableExtent::new(1280, 0).is_empty());
         assert_eq!(DrawableExtent::new(1280, 0).aspect_ratio(), None);
+    }
+
+    #[test]
+    fn graphics_overlay_defaults_to_logical_extent() {
+        let extent = graphics_overlay_extent(
+            GraphicsOverlayResolution::Logical,
+            GraphicsBackendKind::SdlGpu,
+            (640, 360),
+            DrawableExtent::new(1280, 720),
+        );
+
+        assert_eq!(extent, (640, 360));
+    }
+
+    #[test]
+    fn drawable_overlay_tracks_physical_gpu_extent_only() {
+        let physical = graphics_overlay_extent(
+            GraphicsOverlayResolution::Drawable,
+            GraphicsBackendKind::SdlGpu,
+            (640, 360),
+            DrawableExtent::new(1280, 720),
+        );
+        let software = graphics_overlay_extent(
+            GraphicsOverlayResolution::Drawable,
+            GraphicsBackendKind::Software,
+            (640, 360),
+            DrawableExtent::new(1280, 720),
+        );
+        let minimized = graphics_overlay_extent(
+            GraphicsOverlayResolution::Drawable,
+            GraphicsBackendKind::SdlGpu,
+            (640, 360),
+            DrawableExtent::new(0, 0),
+        );
+
+        assert_eq!(physical, (1280, 720));
+        assert_eq!(software, (640, 360));
+        assert_eq!(minimized, (640, 360));
+    }
+
+    #[test]
+    fn native_overlay_frame_reallocates_only_when_extent_changes() {
+        let mut frame = Frame::new(640, 360);
+        frame.rect(0, 0, 1, 1, Color::WHITE);
+
+        resize_frame_if_needed(&mut frame, (640, 360));
+        assert_eq!(frame.pixels()[0], Color::WHITE.argb());
+
+        resize_frame_if_needed(&mut frame, (1280, 720));
+        assert_eq!((frame.width(), frame.height()), (1280, 720));
+        assert!(frame.pixels().iter().all(|pixel| *pixel == 0));
     }
 
     #[test]

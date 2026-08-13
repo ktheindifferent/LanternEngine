@@ -29,9 +29,15 @@ software presentation path and framebuffer dimensions do not change.
 each update, while `Engine::drawable_extent()` provides the same backend-neutral
 query outside the game callback. `DrawableExtent::aspect_ratio()` returns the
 physical drawable aspect safely, including zero-sized/minimized windows.
-The transparent CPU overlay remains at the configured logical resolution and is
-scaled over the native scene; this preserves existing HUD layouts, while games
-that require subpixel-native text should eventually submit GPU-native UI.
+The transparent CPU overlay remains at the configured logical resolution by
+default and is scaled over the native scene, preserving existing HUD layouts.
+Set `EngineConfig::graphics_overlay_resolution` to
+`GraphicsOverlayResolution::Drawable` to author it at the current physical
+drawable extent instead. This produces crisp CPU-rendered text and line art on
+HiDPI displays; HUD layout code should use the `Frame` dimensions it receives
+rather than assuming the configured logical size. A minimized or zero-sized
+drawable temporarily falls back to the logical extent. Software rendering
+always remains logical regardless of this setting.
 
 The native backend is deliberately low-level. SDL_GPU supplies the device,
 swapchain, and command submission API, while Lantern owns its shader source,
@@ -77,8 +83,12 @@ Native games can keep their existing CPU text, sprite, and HUD code by moving
 it into `Game::render_graphics_overlay`. Lantern clears that frame to
 transparent black, uploads its straight-alpha ARGB pixels, and blends it after
 the indexed 3D pass on the same swapchain image. Empty overlays skip the upload
-and pass entirely. The hook defaults to a no-op and is not used by the software
-path, where `Game::render` remains the complete frame renderer.
+and pass entirely. Its dimensions follow
+`EngineConfig::graphics_overlay_resolution`: the backward-compatible
+`Logical` default uses `width` by `height`, while `Drawable` follows physical
+swapchain pixels and reallocates after window/display changes. The hook defaults
+to a no-op and is not used by the software path, where `Game::render` remains
+the complete logical-resolution frame renderer.
 
 Frame capture is explicit and one-shot. `EngineControl::capture_frame(path)`
 writes the frame that is actually presented: native scene games are rendered

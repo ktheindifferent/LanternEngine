@@ -51,7 +51,7 @@ pub use capture::{
     write_ppm_pixels,
 };
 pub use collision3d::{Aabb, Ray3, resolve_aabb_move};
-pub use config::{EngineConfig, GraphicsBackendKind};
+pub use config::{EngineConfig, GraphicsBackendKind, GraphicsOverlayResolution};
 pub use controller3d::FirstPersonController;
 pub use devtools::{
     DeveloperConsole, DeveloperConsoleConfig, DeveloperConsoleStats, FileWatcher,

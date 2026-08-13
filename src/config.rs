@@ -11,6 +11,22 @@ pub enum GraphicsBackendKind {
     Software,
 }
 
+/// Selects the pixel extent used by [`crate::Game::render_graphics_overlay`].
+///
+/// This affects only the CPU overlay composited over a native GPU scene. The
+/// software renderer always uses the logical `width` and `height` configured
+/// on [`EngineConfig`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GraphicsOverlayResolution {
+    /// Keeps HUD coordinates and pixel cost tied to the configured logical
+    /// framebuffer size. This preserves the behavior of existing games.
+    #[default]
+    Logical,
+    /// Authors the overlay at the native window drawable's physical pixel
+    /// extent, allowing crisp CPU text and line art on HiDPI displays.
+    Drawable,
+}
+
 pub struct EngineConfig {
     pub title: String,
     pub width: usize,
@@ -24,6 +40,13 @@ pub struct EngineConfig {
     /// pixels than the logical window. This is opt-in so existing games and
     /// the explicit software presenter keep their current sizing behavior.
     pub high_pixel_density: bool,
+    /// Pixel extent used by the CPU overlay over native GPU scene packets.
+    ///
+    /// [`GraphicsOverlayResolution::Logical`] is the backward-compatible
+    /// default. [`GraphicsOverlayResolution::Drawable`] tracks the current
+    /// physical drawable size in GPU mode. The explicit software backend and
+    /// automatic GPU fallback continue to use the logical framebuffer size.
+    pub graphics_overlay_resolution: GraphicsOverlayResolution,
     /// Maximum anisotropy requested for native trilinear texture sampling.
     /// Values are clamped to the portable 1x..=16x range; non-finite values
     /// disable anisotropy while retaining mipmapped trilinear filtering.
@@ -51,6 +74,7 @@ impl EngineConfig {
             scale: 4,
             fullscreen: false,
             high_pixel_density: false,
+            graphics_overlay_resolution: GraphicsOverlayResolution::Logical,
             texture_anisotropy: 8.0,
             capture_mouse: true,
             audio_volume: 0.7,
@@ -65,7 +89,7 @@ impl EngineConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{EngineConfig, GraphicsBackendKind};
+    use super::{EngineConfig, GraphicsBackendKind, GraphicsOverlayResolution};
 
     #[test]
     fn engine_config_uses_automatic_graphics_selection_by_default() {
@@ -73,6 +97,10 @@ mod tests {
 
         assert_eq!(config.graphics_backend, GraphicsBackendKind::Auto);
         assert!(!config.high_pixel_density);
+        assert_eq!(
+            config.graphics_overlay_resolution,
+            GraphicsOverlayResolution::Logical
+        );
         assert_eq!(config.texture_anisotropy, 8.0);
     }
 }
