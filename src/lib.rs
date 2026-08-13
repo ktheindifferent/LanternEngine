@@ -22,6 +22,7 @@ pub mod math;
 pub mod mesh;
 pub mod model;
 pub mod model_animation;
+pub mod model_asset_pack;
 pub mod model_graphics;
 pub mod prelude;
 pub mod registry;
@@ -75,14 +76,20 @@ pub use manifest::{AssetEntry, AssetManifest};
 pub use math::{Color, Mat4, Quat, Vec2, Vec3};
 pub use mesh::{Mesh, Vertex};
 pub use model::{
-    MODEL_VERTEX_INFLUENCES, ModelAsset, ModelMeshAsset, ModelNodeAsset, ModelPrimitiveAsset,
-    ModelValidationDiagnostics, ModelVertex, MorphTargetAsset, PbrAlphaMode, PbrMaterialAsset,
-    PbrTextureRef, SkinAsset, TransformTrs,
+    MODEL_VALIDATION_ERROR_LIMIT, MODEL_VERTEX_INFLUENCES, ModelAsset, ModelMeshAsset,
+    ModelNodeAsset, ModelPrimitiveAsset, ModelValidationDiagnostics, ModelVertex, MorphTargetAsset,
+    PbrAlphaMode, PbrMaterialAsset, PbrTextureRef, SkinAsset, TransformTrs,
 };
 pub use model_animation::{
     AnimationChannel, AnimationClip, AnimationInterpolation, AnimationPlayer,
     AnimationValidationDiagnostics, ModelAnimationError, ModelPose, MorphWeightAnimationTrack,
     PlaybackMode, QuatAnimationTrack, SkinPalette, Vec3AnimationTrack,
+};
+pub use model_asset_pack::{
+    MODEL_ASSET_PACK_EXTENSION, MODEL_ASSET_PACK_VERSION, ModelAssetPackError,
+    ModelAssetPackLimits, decode_model_asset_pack, decode_model_asset_pack_with_limits,
+    encode_model_asset_pack, encode_model_asset_pack_with_limits, load_model_asset_pack,
+    load_model_asset_pack_with_limits, write_model_asset_pack, write_model_asset_pack_with_limits,
 };
 pub use model_graphics::{
     ModelGraphicsBindings, ModelGraphicsError, PbrMaterialBinding, PbrTextureBinding,

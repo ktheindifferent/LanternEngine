@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
-use crate::model::{ModelAsset, TransformTrs};
+use crate::model::{MODEL_VALIDATION_ERROR_LIMIT, ModelAsset, TransformTrs};
 use crate::{Mat4, Quat, Vec3};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -171,7 +171,17 @@ impl AnimationClip {
             diagnostics.errors.push("clip has no channels".to_string());
         }
         let mut targets = HashSet::new();
+        if targets.try_reserve(self.channels.len()).is_err() {
+            diagnostics
+                .errors
+                .push("animation validation could not allocate channel target state".to_string());
+            return diagnostics;
+        }
         for (channel_index, channel) in self.channels.iter().enumerate() {
+            if diagnostics.errors.len() >= MODEL_VALIDATION_ERROR_LIMIT {
+                diagnostics.errors.truncate(MODEL_VALIDATION_ERROR_LIMIT);
+                break;
+            }
             let node = channel.node();
             let label = format!("channel {channel_index} {}", channel.kind());
             if node >= node_count {
@@ -197,6 +207,7 @@ impl AnimationClip {
                     validate_morph_track(&label, track, self.duration, &mut diagnostics.errors)
                 }
             }
+            diagnostics.errors.truncate(MODEL_VALIDATION_ERROR_LIMIT);
         }
         diagnostics
     }
@@ -204,6 +215,10 @@ impl AnimationClip {
     pub fn validate_for_model(&self, model: &ModelAsset) -> AnimationValidationDiagnostics {
         let mut diagnostics = self.validate(model.nodes.len());
         for (channel_index, channel) in self.channels.iter().enumerate() {
+            if diagnostics.errors.len() >= MODEL_VALIDATION_ERROR_LIMIT {
+                diagnostics.errors.truncate(MODEL_VALIDATION_ERROR_LIMIT);
+                break;
+            }
             let AnimationChannel::MorphWeights { node, track } = channel else {
                 continue;
             };
@@ -225,6 +240,7 @@ impl AnimationClip {
                     "channel {channel_index} morph weights for node {node} must contain {expected} values per key"
                 ));
             }
+            diagnostics.errors.truncate(MODEL_VALIDATION_ERROR_LIMIT);
         }
         diagnostics
     }

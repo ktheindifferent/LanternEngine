@@ -51,13 +51,17 @@ pub use crate::{
 
 pub use crate::{
     AnimationChannel, AnimationClip, AnimationInterpolation, AnimationPlayer,
-    AnimationValidationDiagnostics, MODEL_VERTEX_INFLUENCES, ModelAnimationError, ModelAsset,
-    ModelGraphicsBindings, ModelGraphicsError, ModelMeshAsset, ModelNodeAsset, ModelPose,
-    ModelPrimitiveAsset, ModelValidationDiagnostics, ModelVertex, MorphTargetAsset,
-    MorphWeightAnimationTrack, PbrAlphaMode, PbrMaterialAsset, PbrMaterialBinding,
-    PbrTextureBinding, PbrTextureRef, PbrTextureSlot, PlaybackMode, PreparedModelDraw, Quat,
-    QuatAnimationTrack, SkinAsset, SkinPalette, TransformTrs, Vec3AnimationTrack,
-    prepare_model_draws, prepare_validated_model_draws,
+    AnimationValidationDiagnostics, MODEL_ASSET_PACK_EXTENSION, MODEL_ASSET_PACK_VERSION,
+    MODEL_VALIDATION_ERROR_LIMIT, MODEL_VERTEX_INFLUENCES, ModelAnimationError, ModelAsset,
+    ModelAssetPackError, ModelAssetPackLimits, ModelGraphicsBindings, ModelGraphicsError,
+    ModelMeshAsset, ModelNodeAsset, ModelPose, ModelPrimitiveAsset, ModelValidationDiagnostics,
+    ModelVertex, MorphTargetAsset, MorphWeightAnimationTrack, PbrAlphaMode, PbrMaterialAsset,
+    PbrMaterialBinding, PbrTextureBinding, PbrTextureRef, PbrTextureSlot, PlaybackMode,
+    PreparedModelDraw, Quat, QuatAnimationTrack, SkinAsset, SkinPalette, TransformTrs,
+    Vec3AnimationTrack, decode_model_asset_pack, decode_model_asset_pack_with_limits,
+    encode_model_asset_pack, encode_model_asset_pack_with_limits, load_model_asset_pack,
+    load_model_asset_pack_with_limits, prepare_model_draws, prepare_validated_model_draws,
+    write_model_asset_pack, write_model_asset_pack_with_limits,
 };
 
 pub use crate::text::{

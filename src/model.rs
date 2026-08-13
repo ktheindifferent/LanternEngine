@@ -3,6 +3,11 @@ use crate::{Aabb, Mat4, Quat, Vec2, Vec3};
 
 pub const MODEL_VERTEX_INFLUENCES: usize = 4;
 
+/// Maximum number of semantic diagnostics returned from one model validation.
+/// Validation stops after this budget so malformed offline assets cannot
+/// allocate an error string for every vertex, index, or animation channel.
+pub const MODEL_VALIDATION_ERROR_LIMIT: usize = 256;
+
 /// Renderer-neutral vertex layout for authored PBR models.
 ///
 /// Tangent xyz is the surface tangent and tangent w is the bitangent sign.
@@ -100,6 +105,11 @@ pub struct PbrMaterialAsset {
     pub emissive_texture: Option<PbrTextureRef>,
     pub emissive_strength: f32,
     pub alpha_mode: PbrAlphaMode,
+    /// Draws both authored face orientations when true.
+    ///
+    /// The native model backend disables face culling and flips shading
+    /// normals for back faces. False uses back-face culling; mirrored instance
+    /// transforms automatically reverse the native front-face convention.
     pub double_sided: bool,
 }
 
@@ -257,6 +267,8 @@ pub struct ModelAsset {
     pub animations: Vec<AnimationClip>,
 }
 
+/// Bounded semantic diagnostics. At most
+/// [`MODEL_VALIDATION_ERROR_LIMIT`] messages are retained.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelValidationDiagnostics {
     pub errors: Vec<String>,
@@ -287,26 +299,45 @@ impl ModelAsset {
         }
 
         for (material_index, material) in self.materials.iter().enumerate() {
+            if diagnostics.errors.len() >= MODEL_VALIDATION_ERROR_LIMIT {
+                break;
+            }
             validate_material(material_index, material, &mut diagnostics.errors);
         }
         for (mesh_index, mesh) in self.meshes.iter().enumerate() {
+            if diagnostics.errors.len() >= MODEL_VALIDATION_ERROR_LIMIT {
+                break;
+            }
             validate_mesh(self, mesh_index, mesh, &mut diagnostics.errors);
         }
-        validate_nodes(self, &mut diagnostics.errors);
+        if diagnostics.errors.len() < MODEL_VALIDATION_ERROR_LIMIT {
+            validate_nodes(self, &mut diagnostics.errors);
+        }
         for (skin_index, skin) in self.skins.iter().enumerate() {
+            if diagnostics.errors.len() >= MODEL_VALIDATION_ERROR_LIMIT {
+                break;
+            }
             validate_skin(self, skin_index, skin, &mut diagnostics.errors);
         }
-        validate_skinned_nodes(self, &mut diagnostics.errors);
+        if diagnostics.errors.len() < MODEL_VALIDATION_ERROR_LIMIT {
+            validate_skinned_nodes(self, &mut diagnostics.errors);
+        }
 
         for (clip_index, clip) in self.animations.iter().enumerate() {
+            let remaining = MODEL_VALIDATION_ERROR_LIMIT.saturating_sub(diagnostics.errors.len());
+            if remaining == 0 {
+                break;
+            }
             let animation_diagnostics = clip.validate_for_model(self);
             diagnostics.errors.extend(
                 animation_diagnostics
                     .errors
                     .into_iter()
+                    .take(remaining)
                     .map(|error| format!("animation {clip_index}: {error}")),
             );
         }
+        cap_validation_errors(&mut diagnostics.errors);
         diagnostics
     }
 
@@ -411,6 +442,9 @@ fn validate_mesh(
         ));
     }
     for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
+        if errors.len() >= MODEL_VALIDATION_ERROR_LIMIT {
+            return;
+        }
         let label = format!("mesh {mesh_index} primitive {primitive_index}");
         if primitive.vertices.is_empty() {
             errors.push(format!("{label} has no vertices"));
@@ -442,9 +476,15 @@ fn validate_mesh(
             errors.push(format!("{label} references a missing material"));
         }
         for (vertex_index, vertex) in primitive.vertices.iter().copied().enumerate() {
+            if errors.len() >= MODEL_VALIDATION_ERROR_LIMIT {
+                return;
+            }
             validate_vertex(&label, vertex_index, vertex, errors);
         }
         for (target_index, target) in primitive.morph_targets.iter().enumerate() {
+            if errors.len() >= MODEL_VALIDATION_ERROR_LIMIT {
+                return;
+            }
             validate_morph_target(
                 &label,
                 target_index,
@@ -533,6 +573,9 @@ fn validate_morph_target(
 
 fn validate_nodes(model: &ModelAsset, errors: &mut Vec<String>) {
     for (index, node) in model.nodes.iter().enumerate() {
+        if errors.len() >= MODEL_VALIDATION_ERROR_LIMIT {
+            return;
+        }
         if !node.local_transform.is_finite() {
             errors.push(format!("node {index} has an invalid local transform"));
         }
@@ -570,30 +613,56 @@ fn validate_nodes(model: &ModelAsset, errors: &mut Vec<String>) {
         }
     }
 
-    let mut states = vec![0_u8; model.nodes.len()];
-    for index in 0..model.nodes.len() {
-        visit_node(index, model, &mut states, errors);
+    // Walk parent chains iteratively. Imported/offline packs may contain very
+    // deep but valid skeletons; validation must not consume one call-stack
+    // frame per node or allow hostile hierarchy depth to overflow the stack.
+    let mut states = Vec::new();
+    if states.try_reserve_exact(model.nodes.len()).is_err() {
+        errors.push("model hierarchy validation could not allocate scratch state".to_string());
+        return;
     }
-}
-
-fn visit_node(index: usize, model: &ModelAsset, states: &mut [u8], errors: &mut Vec<String>) {
-    match states[index] {
-        1 => {
-            errors.push(format!(
-                "model node hierarchy contains a cycle at node {index}"
-            ));
+    states.resize(model.nodes.len(), 0_u8);
+    let mut path = Vec::new();
+    if path.try_reserve_exact(model.nodes.len()).is_err() {
+        errors.push("model hierarchy validation could not allocate its traversal path".to_string());
+        return;
+    }
+    for start in 0..model.nodes.len() {
+        if errors.len() >= MODEL_VALIDATION_ERROR_LIMIT {
             return;
         }
-        2 => return,
-        _ => {}
+        if states[start] == 2 {
+            continue;
+        }
+        path.clear();
+        let mut node = start;
+        loop {
+            match states[node] {
+                0 => {
+                    states[node] = 1;
+                    path.push(node);
+                    let Some(parent) = model.nodes[node].parent else {
+                        break;
+                    };
+                    if parent >= model.nodes.len() {
+                        break;
+                    }
+                    node = parent;
+                }
+                1 => {
+                    errors.push(format!(
+                        "model node hierarchy contains a cycle at node {node}"
+                    ));
+                    break;
+                }
+                2 => break,
+                _ => unreachable!("model hierarchy state is internal"),
+            }
+        }
+        for node in path.drain(..) {
+            states[node] = 2;
+        }
     }
-    states[index] = 1;
-    if let Some(parent) = model.nodes[index].parent
-        && parent < model.nodes.len()
-    {
-        visit_node(parent, model, states, errors);
-    }
-    states[index] = 2;
 }
 
 fn validate_skin(model: &ModelAsset, index: usize, skin: &SkinAsset, errors: &mut Vec<String>) {
@@ -608,7 +677,16 @@ fn validate_skin(model: &ModelAsset, index: usize, skin: &SkinAsset, errors: &mu
         ));
     }
     let mut unique = std::collections::HashSet::new();
+    if unique.try_reserve(skin.joints.len()).is_err() {
+        errors.push(format!(
+            "skin {index} validation could not allocate duplicate-joint scratch state"
+        ));
+        return;
+    }
     for joint in skin.joints.iter().copied() {
+        if errors.len() >= MODEL_VALIDATION_ERROR_LIMIT {
+            return;
+        }
         if joint >= model.nodes.len() {
             errors.push(format!(
                 "skin {index} references missing joint node {joint}"
@@ -635,6 +713,9 @@ fn validate_skin(model: &ModelAsset, index: usize, skin: &SkinAsset, errors: &mu
 
 fn validate_skinned_nodes(model: &ModelAsset, errors: &mut Vec<String>) {
     for (node_index, node) in model.nodes.iter().enumerate() {
+        if errors.len() >= MODEL_VALIDATION_ERROR_LIMIT {
+            return;
+        }
         let Some(mesh_index) = node.mesh else {
             continue;
         };
@@ -666,10 +747,23 @@ fn validate_skinned_nodes(model: &ModelAsset, errors: &mut Vec<String>) {
                             "node {node_index} mesh primitive {primitive_index} vertex {vertex_index} references missing skin joint {}",
                             vertex.joints[influence]
                         ));
+                        if errors.len() >= MODEL_VALIDATION_ERROR_LIMIT {
+                            return;
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+fn cap_validation_errors(errors: &mut Vec<String>) {
+    if errors.len() > MODEL_VALIDATION_ERROR_LIMIT {
+        errors.truncate(MODEL_VALIDATION_ERROR_LIMIT - 1);
+        errors.push(format!(
+            "additional model validation errors omitted after {} diagnostics",
+            MODEL_VALIDATION_ERROR_LIMIT - 1
+        ));
     }
 }
 
@@ -887,5 +981,21 @@ mod tests {
                 .iter()
                 .any(|error| error.contains("repeats joint"))
         );
+    }
+
+    #[test]
+    fn validation_handles_deep_authored_hierarchies_without_recursion() {
+        let mut model = minimal_model();
+        model.nodes = (0_usize..20_000)
+            .map(|index| ModelNodeAsset {
+                parent: index.checked_sub(1),
+                mesh: (index == 0).then_some(0),
+                ..ModelNodeAsset::default()
+            })
+            .collect();
+
+        let diagnostics = model.validate();
+
+        assert!(diagnostics.is_ok(), "{:?}", diagnostics.errors);
     }
 }
