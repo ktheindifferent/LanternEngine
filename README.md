@@ -220,7 +220,11 @@ four-influence vertex weights, skins, and `AnimationClip`s. Register a model
 with `GraphicsResources::insert_model`, resolve its fixed PBR texture slots
 once with `ModelGraphicsBindings`, sample a `ModelPose`, and submit it through
 `SceneEncoder::draw_model`. The native Metal path applies morph deltas before
-four-weight skinning and includes deformed models in color and shadow passes.
+normalized four-weight skinning and includes deformed models in color and
+shadow passes. Model `Opaque`, `Mask`, and `Blend` alpha modes compose base
+factor, vertex, and base-color texture alpha consistently in both passes;
+`Opaque` deliberately ignores those alpha channels, as the PBR contract
+requires.
 Geometry, palettes, material bindings, and revisions remain backend-neutral.
 
 Run the focused native model example with:

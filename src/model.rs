@@ -776,6 +776,35 @@ mod tests {
     }
 
     #[test]
+    fn validation_accepts_small_quantized_skin_weight_error() {
+        let mut model = minimal_model();
+        model.nodes.push(ModelNodeAsset {
+            name: "joint".to_string(),
+            ..ModelNodeAsset::default()
+        });
+        model.nodes[0].skin = Some(0);
+        model.skins.push(SkinAsset {
+            joints: vec![1],
+            inverse_bind_matrices: vec![Mat4::IDENTITY],
+            ..SkinAsset::default()
+        });
+        for vertex in &mut model.meshes[0].primitives[0].vertices {
+            vertex.weights = [0.995, 0.0, 0.0, 0.0];
+        }
+
+        assert!(model.validate().is_ok(), "{:?}", model.validate().errors);
+
+        model.meshes[0].primitives[0].vertices[0].weights[0] = 0.98;
+        assert!(
+            model
+                .validate()
+                .errors
+                .iter()
+                .any(|error| error.contains("weights sum"))
+        );
+    }
+
+    #[test]
     fn validation_reports_geometry_material_and_morph_failures_together() {
         let mut model = minimal_model();
         let primitive = &mut model.meshes[0].primitives[0];

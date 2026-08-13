@@ -558,10 +558,14 @@ impl GpuShadowFrameUniform {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuShadowDrawUniform {
     pub model: GpuMatrix4,
-    /// Alpha cutoff, opacity, textured flag, and explicit-alpha flag.
+    /// Alpha cutoff, opacity/factor alpha, textured flag, and explicit-alpha
+    /// flag. Model draws use the material's base-color factor alpha in `y`.
     pub alpha_parameters: [f32; 4],
     /// Composed U/V texture tiling followed by two reserved values.
     pub uv_scale_parameters: [f32; 4],
+    /// Model-material flag and [`PbrAlphaMode`] code followed by reserved values.
+    /// Static scene draws leave this block zeroed.
+    pub model_parameters: [f32; 4],
 }
 
 impl GpuShadowDrawUniform {
@@ -589,6 +593,7 @@ impl GpuShadowDrawUniform {
                 0.0,
                 0.0,
             ],
+            model_parameters: [0.0; 4],
         }
     }
 
@@ -597,13 +602,13 @@ impl GpuShadowDrawUniform {
         material: Option<&PbrMaterialAsset>,
         texture_has_alpha: bool,
     ) -> Self {
-        let (alpha_cutoff, opacity) = model_alpha(material);
+        let (alpha_cutoff, factor_alpha, alpha_mode) = model_alpha(material);
         let textured = draw.material_binding.base_color.is_some();
         Self {
             model: draw.transform.into(),
             alpha_parameters: [
                 alpha_cutoff,
-                opacity,
+                factor_alpha,
                 if textured { 1.0 } else { 0.0 },
                 if textured && texture_has_alpha {
                     1.0
@@ -612,6 +617,7 @@ impl GpuShadowDrawUniform {
                 },
             ],
             uv_scale_parameters: [1.0, 1.0, 0.0, 0.0],
+            model_parameters: [1.0, alpha_mode, 0.0, 0.0],
         }
     }
 }
@@ -633,6 +639,10 @@ pub struct GpuDrawUniform {
     pub material_texture_flags: [f32; 4],
     /// Normal scale, occlusion strength, and composed U/V texture tiling.
     pub pbr_factors: [f32; 4],
+    /// Model-material flag and [`PbrAlphaMode`] code followed by reserved values.
+    /// The first flag also tells the shared fragment shader that model color
+    /// factors are already linear rather than authored `Color` sRGB values.
+    pub model_parameters: [f32; 4],
 }
 
 impl Default for GpuDrawUniform {
@@ -646,6 +656,7 @@ impl Default for GpuDrawUniform {
             roughness_texture_flags: [0.75, 0.0, 0.0, 0.0],
             material_texture_flags: [0.0; 4],
             pbr_factors: [1.0, 1.0, 1.0, 1.0],
+            model_parameters: [0.0; 4],
         }
     }
 }
@@ -707,6 +718,7 @@ impl GpuDrawUniform {
                 material.uv_scale.x * draw.uv_scale.x,
                 material.uv_scale.y * draw.uv_scale.y,
             ],
+            model_parameters: [0.0; 4],
         }
     }
 
@@ -719,7 +731,7 @@ impl GpuDrawUniform {
         let fallback = PbrMaterialAsset::default();
         let material = material.unwrap_or(&fallback);
         let textured = draw.material_binding.base_color.is_some();
-        let (alpha_cutoff, opacity) = model_alpha(Some(material));
+        let (alpha_cutoff, _factor_alpha, alpha_mode) = model_alpha(Some(material));
         let has_metallic_roughness = draw.material_binding.metallic_roughness.is_some();
         let has_occlusion = draw.material_binding.occlusion.is_some();
         Self {
@@ -732,7 +744,9 @@ impl GpuDrawUniform {
                 material.emissive_factor.z,
                 material.emissive_strength,
             ],
-            surface_parameters: [0.24, alpha_cutoff, opacity, 1.0],
+            // Model factor alpha lives in `base_color[3]` and is composed with
+            // vertex/texture alpha in the shader. Keep legacy opacity neutral.
+            surface_parameters: [0.24, alpha_cutoff, 1.0, 1.0],
             roughness_texture_flags: [
                 material.roughness_factor,
                 if textured { 1.0 } else { 0.0 },
@@ -759,7 +773,7 @@ impl GpuDrawUniform {
                 } else {
                     0.0
                 },
-                1.0,
+                0.0,
             ],
             pbr_factors: [
                 material.normal_scale,
@@ -771,18 +785,19 @@ impl GpuDrawUniform {
                 1.0,
                 1.0,
             ],
+            model_parameters: [1.0, alpha_mode, 0.0, 0.0],
         }
     }
 }
 
-fn model_alpha(material: Option<&PbrMaterialAsset>) -> (f32, f32) {
+fn model_alpha(material: Option<&PbrMaterialAsset>) -> (f32, f32, f32) {
     let Some(material) = material else {
-        return (0.0, 1.0);
+        return (0.0, 1.0, 0.0);
     };
     match material.alpha_mode {
-        PbrAlphaMode::Opaque => (0.0, 1.0),
-        PbrAlphaMode::Mask { cutoff } => (cutoff, material.base_color_factor[3]),
-        PbrAlphaMode::Blend => (0.0, material.base_color_factor[3]),
+        PbrAlphaMode::Opaque => (0.0, material.base_color_factor[3], 0.0),
+        PbrAlphaMode::Mask { cutoff } => (cutoff, material.base_color_factor[3], 1.0),
+        PbrAlphaMode::Blend => (0.0, material.base_color_factor[3], 2.0),
     }
 }
 
@@ -829,9 +844,10 @@ mod tests {
     use std::mem::{align_of, offset_of, size_of};
 
     use crate::{
-        Color, Fog, GraphicsMaterial, GraphicsResources, HemisphereLight, Mat4, MorphTargetAsset,
-        PointLight, SceneEncoder, SceneShadow, ShadowLight, ShadowMapSettings, SpotLight, Vec2,
-        Vec3, Vertex,
+        Color, Fog, GraphicsMaterial, GraphicsResources, HemisphereLight, Mat4, ModelAsset,
+        ModelGraphicsBindings, ModelMeshAsset, ModelNodeAsset, ModelPose, ModelPrimitiveAsset,
+        ModelVertex, MorphTargetAsset, PbrAlphaMode, PbrMaterialAsset, PointLight, SceneEncoder,
+        SceneShadow, ShadowLight, ShadowMapSettings, SpotLight, Vec2, Vec3, Vertex,
     };
 
     use super::{
@@ -848,6 +864,7 @@ mod tests {
         SCENE_NORMAL_TEXTURE_SLOT, SCENE_ORM_SAMPLER_SLOT, SCENE_ORM_TEXTURE_SLOT,
         SCENE_POSITION_OFFSET, SCENE_SHADOW_FRAGMENT_SAMPLER_COUNT, SCENE_SHADOW_SAMPLER_SLOT,
         SCENE_SHADOW_TEXTURE_SLOT, SCENE_UV_OFFSET, SCENE_VERTEX_STRIDE, SHADOW_METAL_SOURCE,
+        model_alpha,
     };
 
     #[test]
@@ -886,6 +903,14 @@ mod tests {
         assert!(source.contains("lantern_model_shadow_vertex"));
         assert!(source.contains("target * vertex_count + vertex_id"));
         assert!(source.contains("influence < 4"));
+        assert!(source.contains("skin *= 1.0 / valid_weight_sum"));
+        assert!(source.contains("lantern_model_transform_normal"));
+        assert!(source.contains("cofactor_x * normal.x"));
+        assert!(source.contains("cofactor_y * normal.y"));
+        assert!(source.contains("cofactor_z * normal.z"));
+        assert!(source.contains("model_direction * deformed.tangent"));
+        assert!(source.contains("lantern_model_orientation_sign(model_direction)"));
+        assert!(source.contains("output.vertex_alpha = input.color.a"));
         assert!(source.contains("[[buffer(3)]]"));
         assert!(source.contains("[[buffer(4)]]"));
         assert!(!source.to_ascii_lowercase().contains("wgsl"));
@@ -969,13 +994,14 @@ mod tests {
         assert_eq!(align_of::<GpuShadowFrameUniform>(), 16);
         assert_eq!(size_of::<GpuShadowFrameUniform>(), 64);
         assert_eq!(align_of::<GpuShadowDrawUniform>(), 16);
-        assert_eq!(size_of::<GpuShadowDrawUniform>(), 96);
+        assert_eq!(size_of::<GpuShadowDrawUniform>(), 112);
         assert_eq!(offset_of!(GpuShadowDrawUniform, model), 0);
         assert_eq!(offset_of!(GpuShadowDrawUniform, alpha_parameters), 64);
         assert_eq!(offset_of!(GpuShadowDrawUniform, uv_scale_parameters), 80);
+        assert_eq!(offset_of!(GpuShadowDrawUniform, model_parameters), 96);
 
         assert_eq!(align_of::<GpuDrawUniform>(), 16);
-        assert_eq!(size_of::<GpuDrawUniform>(), 224);
+        assert_eq!(size_of::<GpuDrawUniform>(), 240);
         assert_eq!(offset_of!(GpuDrawUniform, model), 0);
         assert_eq!(offset_of!(GpuDrawUniform, normal_matrix), 64);
         assert_eq!(offset_of!(GpuDrawUniform, base_color), 128);
@@ -984,12 +1010,14 @@ mod tests {
         assert_eq!(offset_of!(GpuDrawUniform, roughness_texture_flags), 176);
         assert_eq!(offset_of!(GpuDrawUniform, material_texture_flags), 192);
         assert_eq!(offset_of!(GpuDrawUniform, pbr_factors), 208);
+        assert_eq!(offset_of!(GpuDrawUniform, model_parameters), 224);
         assert_eq!(
             GpuDrawUniform::default().roughness_texture_flags,
             [0.75, 0.0, 0.0, 0.0]
         );
         assert_eq!(GpuDrawUniform::default().material_texture_flags, [0.0; 4]);
         assert_eq!(GpuDrawUniform::default().pbr_factors, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(GpuDrawUniform::default().model_parameters, [0.0; 4]);
         assert!(size_of::<GpuFrameUniform>() < 4_096);
     }
 
@@ -1081,8 +1109,79 @@ mod tests {
         assert_eq!(packed.roughness_texture_flags, [0.2, 1.0, 1.0, 0.6]);
         assert_eq!(packed.material_texture_flags, [1.0, 1.0, 1.0, 0.0]);
         assert_eq!(packed.pbr_factors, [0.8, 0.4, 8.0, 15.0]);
+        assert_eq!(packed.model_parameters, [0.0; 4]);
         assert_eq!(shadow_packed.uv_scale_parameters, [8.0, 15.0, 0.0, 0.0]);
+        assert_eq!(shadow_packed.model_parameters, [0.0; 4]);
         assert_eq!(packed.emissive_color_intensity[3], 2.0);
+    }
+
+    #[test]
+    fn model_alpha_modes_pack_factor_alpha_separately_from_mode() {
+        let mut material = PbrMaterialAsset {
+            base_color_factor: [0.25, 0.5, 0.75, 0.35],
+            ..PbrMaterialAsset::default()
+        };
+
+        material.alpha_mode = PbrAlphaMode::Opaque;
+        assert_eq!(model_alpha(Some(&material)), (0.0, 0.35, 0.0));
+        material.alpha_mode = PbrAlphaMode::Mask { cutoff: 0.42 };
+        assert_eq!(model_alpha(Some(&material)), (0.42, 0.35, 1.0));
+        material.alpha_mode = PbrAlphaMode::Blend;
+        assert_eq!(model_alpha(Some(&material)), (0.0, 0.35, 2.0));
+        assert_eq!(model_alpha(None), (0.0, 1.0, 0.0));
+    }
+
+    #[test]
+    fn model_draw_uniforms_preserve_mask_factor_for_color_and_shadow() {
+        let mut vertices = vec![
+            ModelVertex::new(Vec3::ZERO, Vec3::Z, Vec2::new(0.0, 0.0)),
+            ModelVertex::new(Vec3::X, Vec3::Z, Vec2::new(1.0, 0.0)),
+            ModelVertex::new(Vec3::Y, Vec3::Z, Vec2::new(0.0, 1.0)),
+        ];
+        vertices[0].color[3] = 0.4;
+        assert_eq!(GpuModelVertex::from(vertices[0]).color[3], 0.4);
+        let model_asset = ModelAsset {
+            nodes: vec![ModelNodeAsset {
+                mesh: Some(0),
+                ..ModelNodeAsset::default()
+            }],
+            meshes: vec![ModelMeshAsset {
+                primitives: vec![ModelPrimitiveAsset {
+                    vertices,
+                    indices: vec![0, 1, 2],
+                    material: Some(0),
+                    ..ModelPrimitiveAsset::default()
+                }],
+                ..ModelMeshAsset::default()
+            }],
+            materials: vec![PbrMaterialAsset {
+                base_color_factor: [0.25, 0.5, 0.75, 0.35],
+                alpha_mode: PbrAlphaMode::Mask { cutoff: 0.42 },
+                ..PbrMaterialAsset::default()
+            }],
+            ..ModelAsset::default()
+        };
+        let mut resources = GraphicsResources::new();
+        let model = resources.insert_model(model_asset).unwrap();
+        let bindings =
+            ModelGraphicsBindings::resolve(resources.model(model).unwrap(), &resources, |_| None)
+                .unwrap();
+        let pose = ModelPose::from_bind_pose(resources.model(model).unwrap());
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder
+            .draw_model(model, &bindings, &pose, Mat4::IDENTITY)
+            .unwrap();
+        let packet = encoder.finish().unwrap();
+        let draw = &packet.model_draws()[0];
+        let material = &resources.model(model).unwrap().materials[0];
+
+        let color = GpuDrawUniform::from_model_draw(draw, Some(material), false);
+        let shadow = GpuShadowDrawUniform::from_model_draw(draw, Some(material), false);
+        assert_eq!(color.base_color[3], 0.35);
+        assert_eq!(color.surface_parameters[1..3], [0.42, 1.0]);
+        assert_eq!(color.model_parameters, [1.0, 1.0, 0.0, 0.0]);
+        assert_eq!(shadow.alpha_parameters, [0.42, 0.35, 0.0, 0.0]);
+        assert_eq!(shadow.model_parameters, [1.0, 1.0, 0.0, 0.0]);
     }
 
     #[test]
@@ -1252,6 +1351,10 @@ mod tests {
             "lantern_srgb_to_linear",
             "lantern_linear_to_srgb",
             "lantern_tangent_space_normal",
+            "lantern_resolve_alpha",
+            "composed_alpha = clamp(draw.base_color.a",
+            "* clamp(vertex_alpha, 0.0, 1.0)",
+            "draw.model_parameters.y",
             "lantern_direct_brdf",
             "lantern_ggx_distribution",
             "lantern_smith_visibility",
@@ -1290,6 +1393,9 @@ mod tests {
             "[[buffer(1)]]",
             "[[texture(0)]]",
             "discard_fragment",
+            "composed_alpha = clamp(draw.alpha_parameters.y",
+            "* clamp(input.vertex_alpha, 0.0, 1.0)",
+            "draw.model_parameters.y",
         ] {
             assert!(source.contains(declaration), "missing {declaration}");
         }

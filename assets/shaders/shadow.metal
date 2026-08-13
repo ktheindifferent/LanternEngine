@@ -11,10 +11,12 @@ struct LanternShadowFrameUniform {
 
 struct LanternShadowDrawUniform {
     float4x4 model;
-    // x alpha cutoff, y opacity, z textured, w texture has explicit alpha.
+    // x alpha cutoff, y opacity/factor alpha, z textured, w explicit alpha.
     float4 alpha_parameters;
     // xy texture UV tiling, zw reserved.
     float4 uv_scale_parameters;
+    // x model material flag, y alpha mode (0 opaque, 1 mask, 2 blend).
+    float4 model_parameters;
 };
 
 struct LanternShadowVertex {
@@ -25,6 +27,7 @@ struct LanternShadowVertex {
 struct LanternShadowVaryings {
     float4 position [[position]];
     float2 uv;
+    float vertex_alpha;
 };
 
 vertex LanternShadowVaryings lantern_shadow_vertex(
@@ -40,6 +43,7 @@ vertex LanternShadowVaryings lantern_shadow_vertex(
         0.5 * (clip_position.z + clip_position.w),
         clip_position.w);
     output.uv = input.uv * draw.uv_scale_parameters.xy;
+    output.vertex_alpha = 1.0;
     return output;
 }
 
@@ -51,9 +55,33 @@ fragment void lantern_shadow_fragment(
     constant LanternShadowDrawUniform& draw [[buffer(0)]],
     texture2d<float> base_color_texture [[texture(0)]],
     sampler base_color_sampler [[sampler(0)]]) {
+    bool textured = draw.alpha_parameters.z > 0.5;
+    if (draw.model_parameters.x > 0.5) {
+        float texture_alpha = textured
+            ? base_color_texture.sample(base_color_sampler, input.uv).a
+            : 1.0;
+        float composed_alpha = clamp(draw.alpha_parameters.y, 0.0, 1.0)
+            * clamp(input.vertex_alpha, 0.0, 1.0)
+            * clamp(texture_alpha, 0.0, 1.0);
+        float alpha_mode = draw.model_parameters.y;
+        if (alpha_mode < 0.5) {
+            // PBR OPAQUE casts regardless of authored alpha channels.
+            return;
+        }
+        if (alpha_mode < 1.5) {
+            if (composed_alpha < clamp(draw.alpha_parameters.x, 0.0, 1.0)) {
+                discard_fragment();
+            }
+            return;
+        }
+        if (composed_alpha <= 0.0) {
+            discard_fragment();
+        }
+        return;
+    }
+
     float alpha_cutoff = clamp(draw.alpha_parameters.x, 0.0, 1.0);
     float opacity = clamp(draw.alpha_parameters.y, 0.0, 1.0);
-    bool textured = draw.alpha_parameters.z > 0.5;
     bool texture_has_alpha = draw.alpha_parameters.w > 0.5;
     if (opacity <= 0.0) {
         discard_fragment();

@@ -57,6 +57,7 @@ struct LanternDrawUniform {
     float4 roughness_texture_flags;
     float4 material_texture_flags;
     float4 pbr_factors;
+    float4 model_parameters;
 };
 
 struct LanternModelDeformationUniform {
@@ -99,6 +100,7 @@ struct LanternDeformedVertex {
     float3 position;
     float3 normal;
     float3 tangent;
+    float tangent_orientation;
 };
 
 float3 lantern_model_safe_normalize(float3 value) {
@@ -108,6 +110,28 @@ float3 lantern_model_safe_normalize(float3 value) {
     }
     float3 scaled = value / largest;
     return scaled * rsqrt(max(dot(scaled, scaled), 0.000000000001));
+}
+
+float lantern_model_determinant(float3x3 matrix) {
+    return dot(matrix[0], cross(matrix[1], matrix[2]));
+}
+
+float lantern_model_orientation_sign(float3x3 matrix) {
+    float value = lantern_model_determinant(matrix);
+    return isfinite(value) && value < -0.00000001 ? -1.0 : 1.0;
+}
+
+float3 lantern_model_transform_normal(float3x3 matrix, float3 normal) {
+    float3 cofactor_x = cross(matrix[1], matrix[2]);
+    float3 cofactor_y = cross(matrix[2], matrix[0]);
+    float3 cofactor_z = cross(matrix[0], matrix[1]);
+    float value = dot(matrix[0], cofactor_x);
+    if (!isfinite(value) || abs(value) <= 0.00000001) {
+        return matrix * normal;
+    }
+    return (cofactor_x * normal.x
+        + cofactor_y * normal.y
+        + cofactor_z * normal.z) / value;
 }
 
 float lantern_model_morph_weight(
@@ -139,6 +163,7 @@ LanternDeformedVertex lantern_deform_model_vertex(
     result.position = input.position;
     result.normal = input.normal;
     result.tangent = input.tangent.xyz;
+    result.tangent_orientation = 1.0;
 
     uint morph_count = deformation.counts.y;
     uint vertex_count = deformation.counts.z;
@@ -155,23 +180,31 @@ LanternDeformedVertex lantern_deform_model_vertex(
         result.tangent += delta.tangent.xyz * weight;
     }
 
-    float weight_sum = input.weights.x + input.weights.y
-        + input.weights.z + input.weights.w;
-    if (deformation.counts.x > 0 && weight_sum > 0.000001) {
+    if (deformation.counts.x > 0) {
         float4x4 skin = float4x4(0.0);
+        float valid_weight_sum = 0.0;
         for (uint influence = 0; influence < 4; ++influence) {
             float weight = input.weights[influence];
             uint joint = uint(input.joints[influence]);
             if (weight > 0.0 && joint < deformation.counts.x) {
                 skin += lantern_model_joint_matrix(joint, deformation_data)
                     * weight;
+                valid_weight_sum += weight;
             }
         }
-        result.position = (skin * float4(result.position, 1.0)).xyz;
-        float3x3 skin_direction = float3x3(
-            skin[0].xyz, skin[1].xyz, skin[2].xyz);
-        result.normal = skin_direction * result.normal;
-        result.tangent = skin_direction * result.tangent;
+        if (valid_weight_sum > 0.000001) {
+            // Model validation permits small quantization error around one.
+            // Normalize accepted weights so that error never scales positions.
+            skin *= 1.0 / valid_weight_sum;
+            result.position = (skin * float4(result.position, 1.0)).xyz;
+            float3x3 skin_direction = float3x3(
+                skin[0].xyz, skin[1].xyz, skin[2].xyz);
+            result.normal = lantern_model_transform_normal(
+                skin_direction, result.normal);
+            result.tangent = skin_direction * result.tangent;
+            result.tangent_orientation *= lantern_model_orientation_sign(
+                skin_direction);
+        }
     }
     return result;
 }
@@ -198,12 +231,18 @@ vertex LanternSceneVaryings lantern_model_vertex(
         draw.normal_matrix[0].xyz,
         draw.normal_matrix[1].xyz,
         draw.normal_matrix[2].xyz);
+    float3x3 model_direction = float3x3(
+        draw.model[0].xyz,
+        draw.model[1].xyz,
+        draw.model[2].xyz);
     output.world_position = world_position.xyz / max(abs(world_position.w), 0.000001);
     output.world_normal = lantern_model_safe_normalize(
         normal_matrix * deformed.normal);
     output.world_tangent = lantern_model_safe_normalize(
-        normal_matrix * deformed.tangent);
-    output.tangent_sign = input.tangent.w;
+        model_direction * deformed.tangent);
+    output.tangent_sign = input.tangent.w
+        * deformed.tangent_orientation
+        * lantern_model_orientation_sign(model_direction);
     output.uv = (deformation.counts.w == 1 ? input.uv1 : input.uv0)
         * draw.pbr_factors.zw;
     output.color = input.color;
@@ -220,11 +259,13 @@ struct LanternShadowDrawUniform {
     float4x4 model;
     float4 alpha_parameters;
     float4 uv_scale_parameters;
+    float4 model_parameters;
 };
 
 struct LanternShadowVaryings {
     float4 position [[position]];
     float2 uv;
+    float vertex_alpha;
 };
 
 vertex LanternShadowVaryings lantern_model_shadow_vertex(
@@ -247,5 +288,6 @@ vertex LanternShadowVaryings lantern_model_shadow_vertex(
         clip_position.w);
     output.uv = (deformation.counts.w == 1 ? input.uv1 : input.uv0)
         * draw.uv_scale_parameters.xy;
+    output.vertex_alpha = input.color.a;
     return output;
 }

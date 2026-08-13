@@ -64,6 +64,9 @@ struct LanternDrawUniform {
     float4 material_texture_flags;
     // x normal scale, y occlusion strength, zw texture UV tiling.
     float4 pbr_factors;
+    // x model material/linear-factor flag, y alpha mode (0 opaque, 1 mask,
+    // 2 blend), zw reserved.
+    float4 model_parameters;
 };
 
 struct LanternSceneVertex {
@@ -87,6 +90,11 @@ struct LanternSceneVaryings {
 
 struct LanternShadingResult {
     float4 color;
+    bool discarded;
+};
+
+struct LanternAlphaResult {
+    float alpha;
     bool discarded;
 };
 
@@ -204,6 +212,63 @@ float3 lantern_tangent_space_normal(
     return dot(mapped_normal, mapped_normal) <= 0.000000000001
         ? geometric_normal
         : mapped_normal;
+}
+
+LanternAlphaResult lantern_resolve_alpha(
+    constant LanternDrawUniform& draw,
+    float vertex_alpha,
+    float4 base_color_sample,
+    bool base_color_textured,
+    bool texture_has_alpha) {
+    LanternAlphaResult result;
+    result.alpha = 1.0;
+    result.discarded = false;
+
+    if (draw.model_parameters.x > 0.5) {
+        float texture_alpha = base_color_textured
+            ? clamp(base_color_sample.a, 0.0, 1.0)
+            : 1.0;
+        float composed_alpha = clamp(draw.base_color.a, 0.0, 1.0)
+            * clamp(vertex_alpha, 0.0, 1.0)
+            * texture_alpha;
+        float alpha_mode = draw.model_parameters.y;
+        if (alpha_mode < 0.5) {
+            // PBR OPAQUE explicitly ignores factor, vertex, and texture alpha.
+            return result;
+        }
+        if (alpha_mode < 1.5) {
+            result.discarded = composed_alpha < clamp(
+                draw.surface_parameters.y, 0.0, 1.0);
+            return result;
+        }
+        result.alpha = composed_alpha;
+        result.discarded = composed_alpha <= 0.0;
+        return result;
+    }
+
+    // Preserve the legacy GraphicsMaterial alpha contract for static meshes.
+    float alpha_cutoff = clamp(draw.surface_parameters.y, 0.0, 1.0);
+    float opacity = clamp(draw.surface_parameters.z, 0.0, 1.0);
+    float texture_alpha = base_color_textured ? base_color_sample.a : 1.0;
+    if (opacity <= 0.0) {
+        result.discarded = true;
+        return result;
+    }
+    if (base_color_textured && alpha_cutoff > 0.0) {
+        float cutoff_sample = texture_has_alpha
+            ? base_color_sample.a
+            : dot(base_color_sample.rgb, float3(0.2126, 0.7152, 0.0722));
+        if (cutoff_sample < alpha_cutoff) {
+            result.discarded = true;
+            return result;
+        }
+        texture_alpha = 1.0;
+    } else if (texture_alpha <= 0.0) {
+        result.discarded = true;
+        return result;
+    }
+    result.alpha = opacity * texture_alpha;
+    return result;
 }
 
 float lantern_ggx_distribution(float normal_dot_half, float roughness) {
@@ -381,31 +446,20 @@ LanternShadingResult lantern_shade_scene(
         normal_textured,
         front_facing);
 
-    float alpha_cutoff = clamp(draw.surface_parameters.y, 0.0, 1.0);
-    float opacity = clamp(draw.surface_parameters.z, 0.0, 1.0);
-    float texture_alpha = base_color_textured ? base_color_sample.a : 1.0;
-    if (opacity <= 0.0) {
-        output.discarded = true;
-        return output;
-    }
-    if (base_color_textured && alpha_cutoff > 0.0) {
-        float cutoff_sample = texture_has_alpha
-            ? base_color_sample.a
-            : dot(base_color_sample.rgb, float3(0.2126, 0.7152, 0.0722));
-        if (cutoff_sample < alpha_cutoff) {
-            output.discarded = true;
-            return output;
-        }
-        texture_alpha = 1.0;
-    } else if (texture_alpha <= 0.0) {
+    LanternAlphaResult alpha = lantern_resolve_alpha(
+        draw,
+        input.color.a,
+        base_color_sample,
+        base_color_textured,
+        texture_has_alpha);
+    if (alpha.discarded) {
         output.discarded = true;
         return output;
     }
 
-    float final_alpha = opacity * texture_alpha;
     // Base-color and emissive textures use an sRGB GPU format, so filtering
     // occurs in linear space. Authored Color factors still need decoding.
-    bool linear_model_factors = draw.material_texture_flags.w > 0.5;
+    bool linear_model_factors = draw.model_parameters.x > 0.5;
     float3 base_factor = linear_model_factors
         ? draw.base_color.rgb
         : lantern_srgb_to_linear(draw.base_color.rgb);
@@ -565,7 +619,7 @@ LanternShadingResult lantern_shade_scene(
 
     output.color = float4(
         lantern_linear_to_srgb(clamp(lit, 0.0, 1.0)),
-        final_alpha);
+        alpha.alpha);
     return output;
 }
 
