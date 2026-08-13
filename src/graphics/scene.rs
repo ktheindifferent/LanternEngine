@@ -1,9 +1,16 @@
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 
-use crate::{Color, DirectionalLight, Fog, HemisphereLight, Mat4, PointLight, SpotLight, Vec3};
+use crate::{
+    Color, DirectionalLight, Fog, HemisphereLight, Mat4, ModelGraphicsBindings, ModelGraphicsError,
+    ModelPose, PbrMaterialBinding, PbrTextureRef, PbrTextureSlot, PointLight, SpotLight, Vec3,
+    prepare_validated_model_draws,
+};
 
-use super::{GraphicsResources, MaterialHandle, MeshHandle, ResourceRevision, TextureHandle};
+use super::{
+    GraphicsResources, MaterialHandle, MeshHandle, ModelHandle, ResourceRevision, TextureHandle,
+};
 
 /// Smallest shadow-map edge accepted by [`ShadowMapSettings`].
 pub const MIN_SHADOW_MAP_RESOLUTION: u32 = 64;
@@ -139,6 +146,32 @@ pub struct SceneDraw {
     pub emissive_texture_revision: Option<ResourceRevision>,
 }
 
+/// One animated model primitive captured in a scene packet.
+///
+/// Immutable geometry and material factors remain in the revisioned
+/// [`crate::ModelAsset`] registered under `model`. Per-frame deformation data
+/// is owned through [`Arc`] so queued packets never borrow a transient pose.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneModelDraw {
+    pub model: ModelHandle,
+    pub model_revision: ResourceRevision,
+    pub node: usize,
+    pub mesh: usize,
+    pub primitive: usize,
+    pub material: Option<usize>,
+    pub material_binding: PbrMaterialBinding,
+    pub transform: Mat4,
+    pub skin_palette: Option<Arc<[Mat4]>>,
+    pub morph_weights: Arc<[f32]>,
+    pub submission_index: u64,
+}
+
+impl SceneModelDraw {
+    pub fn is_skinned(&self) -> bool {
+        self.skin_palette.is_some()
+    }
+}
+
 /// An owned, validated, deterministic list of scene draws.
 ///
 /// A packet contains handles rather than copied mesh and texture data. Keep its
@@ -152,6 +185,7 @@ pub struct ScenePacket {
     environment: SceneEnvironment,
     shadow: Option<SceneShadow>,
     draws: Vec<SceneDraw>,
+    model_draws: Vec<SceneModelDraw>,
 }
 
 impl ScenePacket {
@@ -176,12 +210,20 @@ impl ScenePacket {
         &self.draws
     }
 
+    /// Returns animated model primitives in model-encoding order.
+    ///
+    /// Use each draw's `submission_index` when interleaving these with legacy
+    /// [`SceneDraw`] records in a backend.
+    pub fn model_draws(&self) -> &[SceneModelDraw] {
+        &self.model_draws
+    }
+
     pub fn len(&self) -> usize {
-        self.draws.len()
+        self.draws.len() + self.model_draws.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.draws.is_empty()
+        self.draws.is_empty() && self.model_draws.is_empty()
     }
 
     /// Revalidates this packet against a resource registry.
@@ -284,6 +326,10 @@ impl ScenePacket {
             }
         }
 
+        for (model_draw_index, draw) in self.model_draws.iter().enumerate() {
+            validate_model_draw(model_draw_index, draw, resources, &mut errors);
+        }
+
         if errors.is_empty() {
             Ok(())
         } else {
@@ -300,6 +346,7 @@ impl ScenePacket {
 pub struct SceneEncoder<'a> {
     resources: &'a GraphicsResources,
     packet: ScenePacket,
+    next_submission_index: u64,
 }
 
 impl<'a> SceneEncoder<'a> {
@@ -316,7 +363,9 @@ impl<'a> SceneEncoder<'a> {
                 environment: SceneEnvironment::default(),
                 shadow: None,
                 draws: Vec::with_capacity(draw_capacity),
+                model_draws: Vec::new(),
             },
+            next_submission_index: 0,
         }
     }
 
@@ -386,7 +435,7 @@ impl<'a> SceneEncoder<'a> {
             material,
             transform,
             uv_scale: crate::Vec2::new(1.0, 1.0),
-            submission_index: self.packet.draws.len() as u64,
+            submission_index: self.next_submission_index,
             mesh_revision: self
                 .resources
                 .mesh_revision(mesh)
@@ -416,7 +465,54 @@ impl<'a> SceneEncoder<'a> {
                 .and_then(|material| material.emissive_texture)
                 .and_then(|texture| self.resources.texture_revision(texture)),
         });
+        self.next_submission_index = self.next_submission_index.saturating_add(1);
         self
+    }
+
+    /// Captures every primitive of one animated model instance.
+    ///
+    /// Model geometry is retained by revisioned handle. Skin palettes and
+    /// morph weights are sampled from `pose` now and owned by the packet, so a
+    /// caller may immediately advance or replace the pose after this returns.
+    pub fn draw_model(
+        &mut self,
+        model: ModelHandle,
+        bindings: &ModelGraphicsBindings,
+        pose: &ModelPose,
+        world_transform: Mat4,
+    ) -> Result<&mut Self, ModelGraphicsError> {
+        let asset = self
+            .resources
+            .model(model)
+            .ok_or(ModelGraphicsError::InvalidModelHandle(model))?;
+        let revision = self
+            .resources
+            .model_revision(model)
+            .ok_or(ModelGraphicsError::InvalidModelHandle(model))?;
+        bindings.validate_for_model(asset, self.resources)?;
+        let prepared = prepare_validated_model_draws(asset, pose, world_transform)?;
+        self.packet.model_draws.reserve(prepared.len());
+        for draw in prepared {
+            let material_binding = draw
+                .material
+                .and_then(|material| bindings.material(material))
+                .unwrap_or_default();
+            self.packet.model_draws.push(SceneModelDraw {
+                model,
+                model_revision: revision,
+                node: draw.node,
+                mesh: draw.mesh,
+                primitive: draw.primitive,
+                material: draw.material,
+                material_binding,
+                transform: draw.transform,
+                skin_palette: draw.skin_palette,
+                morph_weights: draw.morph_weights,
+                submission_index: self.next_submission_index,
+            });
+            self.next_submission_index = self.next_submission_index.saturating_add(1);
+        }
+        Ok(self)
     }
 
     /// Records one draw with an additional per-instance UV multiplier.
@@ -494,6 +590,42 @@ pub enum SceneValidationError {
     MissingMesh {
         draw_index: usize,
         handle: MeshHandle,
+    },
+    MissingModel {
+        model_draw_index: usize,
+        handle: ModelHandle,
+    },
+    StaleModel {
+        model_draw_index: usize,
+        handle: ModelHandle,
+        encoded: ResourceRevision,
+        current: ResourceRevision,
+    },
+    InvalidModelPrimitive {
+        model_draw_index: usize,
+    },
+    InvalidModelDeformation {
+        model_draw_index: usize,
+        field: &'static str,
+    },
+    InvalidModelTextureBinding {
+        model_draw_index: usize,
+        material: usize,
+        slot: PbrTextureSlot,
+    },
+    MissingModelTexture {
+        model_draw_index: usize,
+        material: usize,
+        slot: PbrTextureSlot,
+        texture: TextureHandle,
+    },
+    StaleModelTexture {
+        model_draw_index: usize,
+        material: usize,
+        slot: PbrTextureSlot,
+        texture: TextureHandle,
+        encoded: ResourceRevision,
+        current: ResourceRevision,
     },
     MissingMaterial {
         draw_index: usize,
@@ -573,6 +705,68 @@ impl fmt::Display for SceneValidationError {
             Self::MissingMesh { draw_index, handle } => {
                 write!(formatter, "draw {draw_index} references missing {handle}")
             }
+            Self::MissingModel {
+                model_draw_index,
+                handle,
+            } => write!(
+                formatter,
+                "model draw {model_draw_index} references missing {handle}"
+            ),
+            Self::StaleModel {
+                model_draw_index,
+                handle,
+                encoded,
+                current,
+            } => write!(
+                formatter,
+                "model draw {model_draw_index} {handle} changed from revision {} to {}",
+                encoded.get(),
+                current.get()
+            ),
+            Self::InvalidModelPrimitive { model_draw_index } => write!(
+                formatter,
+                "model draw {model_draw_index} no longer identifies its encoded primitive"
+            ),
+            Self::InvalidModelDeformation {
+                model_draw_index,
+                field,
+            } => write!(
+                formatter,
+                "model draw {model_draw_index} has invalid {field} deformation data"
+            ),
+            Self::InvalidModelTextureBinding {
+                model_draw_index,
+                material,
+                slot,
+            } => write!(
+                formatter,
+                "model draw {model_draw_index} material {material} has an invalid {} binding",
+                slot.label()
+            ),
+            Self::MissingModelTexture {
+                model_draw_index,
+                material,
+                slot,
+                texture,
+            } => write!(
+                formatter,
+                "model draw {model_draw_index} material {material} {} binding references missing {texture}",
+                slot.label()
+            ),
+            Self::StaleModelTexture {
+                model_draw_index,
+                material,
+                slot,
+                texture,
+                encoded,
+                current,
+            } => write!(
+                formatter,
+                "model draw {model_draw_index} material {material} {} {texture} changed from revision {} to {}",
+                slot.label(),
+                encoded.get(),
+                current.get()
+            ),
             Self::MissingMaterial { draw_index, handle } => {
                 write!(formatter, "draw {draw_index} references missing {handle}")
             }
@@ -658,6 +852,162 @@ impl fmt::Display for SceneValidationReport {
 }
 
 impl Error for SceneValidationReport {}
+
+fn validate_model_draw(
+    model_draw_index: usize,
+    draw: &SceneModelDraw,
+    resources: &GraphicsResources,
+    errors: &mut Vec<SceneValidationError>,
+) {
+    let Some(current_revision) = resources.model_revision(draw.model) else {
+        errors.push(SceneValidationError::MissingModel {
+            model_draw_index,
+            handle: draw.model,
+        });
+        return;
+    };
+    if current_revision != draw.model_revision {
+        errors.push(SceneValidationError::StaleModel {
+            model_draw_index,
+            handle: draw.model,
+            encoded: draw.model_revision,
+            current: current_revision,
+        });
+        return;
+    }
+    let Some(model) = resources.model(draw.model) else {
+        errors.push(SceneValidationError::MissingModel {
+            model_draw_index,
+            handle: draw.model,
+        });
+        return;
+    };
+    let Some(node) = model.nodes.get(draw.node) else {
+        errors.push(SceneValidationError::InvalidModelPrimitive { model_draw_index });
+        return;
+    };
+    let Some(primitive) = model
+        .meshes
+        .get(draw.mesh)
+        .and_then(|mesh| mesh.primitives.get(draw.primitive))
+    else {
+        errors.push(SceneValidationError::InvalidModelPrimitive { model_draw_index });
+        return;
+    };
+    if node.mesh != Some(draw.mesh) || primitive.material != draw.material {
+        errors.push(SceneValidationError::InvalidModelPrimitive { model_draw_index });
+        return;
+    }
+
+    if !mat4_finite(draw.transform) {
+        errors.push(SceneValidationError::InvalidModelDeformation {
+            model_draw_index,
+            field: "transform",
+        });
+    }
+    match (node.skin, draw.skin_palette.as_deref()) {
+        (Some(skin), Some(palette)) => {
+            let expected = model.skins.get(skin).map_or(0, |skin| skin.joints.len());
+            if palette.len() != expected || palette.iter().any(|matrix| !matrix.is_finite()) {
+                errors.push(SceneValidationError::InvalidModelDeformation {
+                    model_draw_index,
+                    field: "skin palette",
+                });
+            }
+        }
+        (None, None) => {}
+        _ => errors.push(SceneValidationError::InvalidModelDeformation {
+            model_draw_index,
+            field: "skin palette",
+        }),
+    }
+    if draw.morph_weights.len() != primitive.morph_targets.len()
+        || draw.morph_weights.iter().any(|weight| !weight.is_finite())
+    {
+        errors.push(SceneValidationError::InvalidModelDeformation {
+            model_draw_index,
+            field: "morph weights",
+        });
+    }
+
+    let Some(material_index) = draw.material else {
+        if draw.material_binding != PbrMaterialBinding::default() {
+            errors.push(SceneValidationError::InvalidModelPrimitive { model_draw_index });
+        }
+        return;
+    };
+    let Some(material) = model.materials.get(material_index) else {
+        errors.push(SceneValidationError::InvalidModelPrimitive { model_draw_index });
+        return;
+    };
+    for slot in PbrTextureSlot::ALL {
+        let expected = match slot {
+            PbrTextureSlot::BaseColor => material.base_color_texture.as_ref(),
+            PbrTextureSlot::MetallicRoughness => material.metallic_roughness_texture.as_ref(),
+            PbrTextureSlot::Normal => material.normal_texture.as_ref(),
+            PbrTextureSlot::Occlusion => material.occlusion_texture.as_ref(),
+            PbrTextureSlot::Emissive => material.emissive_texture.as_ref(),
+        };
+        validate_model_texture_binding(
+            model_draw_index,
+            material_index,
+            slot,
+            expected,
+            draw.material_binding.texture(slot),
+            resources,
+            errors,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_model_texture_binding(
+    model_draw_index: usize,
+    material: usize,
+    slot: PbrTextureSlot,
+    expected: Option<&PbrTextureRef>,
+    binding: Option<crate::PbrTextureBinding>,
+    resources: &GraphicsResources,
+    errors: &mut Vec<SceneValidationError>,
+) {
+    let Some(binding) = binding else {
+        if expected.is_some() {
+            errors.push(SceneValidationError::InvalidModelTextureBinding {
+                model_draw_index,
+                material,
+                slot,
+            });
+        }
+        return;
+    };
+    if expected.is_none_or(|texture| texture.tex_coord != binding.tex_coord) {
+        errors.push(SceneValidationError::InvalidModelTextureBinding {
+            model_draw_index,
+            material,
+            slot,
+        });
+        return;
+    }
+    match resources.texture_revision(binding.texture) {
+        None => errors.push(SceneValidationError::MissingModelTexture {
+            model_draw_index,
+            material,
+            slot,
+            texture: binding.texture,
+        }),
+        Some(current) if current != binding.revision => {
+            errors.push(SceneValidationError::StaleModelTexture {
+                model_draw_index,
+                material,
+                slot,
+                texture: binding.texture,
+                encoded: binding.revision,
+                current,
+            });
+        }
+        Some(_) => {}
+    }
+}
 
 fn validate_view(packet: &ScenePacket, errors: &mut Vec<SceneValidationError>) {
     if !mat4_finite(packet.view_projection) {
@@ -828,7 +1178,11 @@ fn positive_finite(value: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GraphicsMaterial, Mesh};
+    use crate::{
+        GraphicsMaterial, Mesh, ModelAsset, ModelMeshAsset, ModelNodeAsset, ModelPose,
+        ModelPrimitiveAsset, ModelVertex, MorphTargetAsset, PbrMaterialAsset, PbrTextureRef,
+        SkinAsset, TextureAsset, Vec2,
+    };
 
     fn resources() -> (GraphicsResources, MeshHandle, MaterialHandle) {
         let mut resources = GraphicsResources::new();
@@ -839,6 +1193,50 @@ mod tests {
             .insert_material(GraphicsMaterial::default())
             .unwrap();
         (resources, mesh, material)
+    }
+
+    fn animated_model() -> ModelAsset {
+        let mut vertices = vec![
+            ModelVertex::new(Vec3::ZERO, Vec3::Z, Vec2::new(0.0, 0.0)),
+            ModelVertex::new(Vec3::X, Vec3::Z, Vec2::new(1.0, 0.0)),
+            ModelVertex::new(Vec3::Y, Vec3::Z, Vec2::new(0.0, 1.0)),
+        ];
+        for vertex in &mut vertices {
+            vertex.weights = [1.0, 0.0, 0.0, 0.0];
+        }
+        ModelAsset {
+            nodes: vec![
+                ModelNodeAsset {
+                    mesh: Some(0),
+                    skin: Some(0),
+                    morph_weights: vec![0.25],
+                    ..ModelNodeAsset::default()
+                },
+                ModelNodeAsset::default(),
+            ],
+            meshes: vec![ModelMeshAsset {
+                primitives: vec![ModelPrimitiveAsset {
+                    vertices,
+                    indices: vec![0, 1, 2],
+                    material: Some(0),
+                    morph_targets: vec![MorphTargetAsset {
+                        position_deltas: vec![Vec3::Y; 3],
+                        ..MorphTargetAsset::default()
+                    }],
+                }],
+                ..ModelMeshAsset::default()
+            }],
+            materials: vec![PbrMaterialAsset {
+                base_color_texture: Some(PbrTextureRef::new("skin")),
+                ..PbrMaterialAsset::default()
+            }],
+            skins: vec![SkinAsset {
+                joints: vec![1],
+                inverse_bind_matrices: vec![Mat4::IDENTITY],
+                ..SkinAsset::default()
+            }],
+            ..ModelAsset::default()
+        }
     }
 
     #[test]
@@ -869,6 +1267,80 @@ mod tests {
         assert_eq!(first.draws()[0].transform, transforms[0]);
         assert_eq!(first.draws()[1].transform, transforms[1]);
         assert_eq!(first.draws()[2].transform, transforms[2]);
+    }
+
+    #[test]
+    fn animated_model_draws_are_owned_interleaved_and_revision_checked() {
+        let (mut resources, mesh, material) = resources();
+        let texture = resources
+            .insert_texture(TextureAsset::solid(1, 1, Color::WHITE))
+            .unwrap();
+        let model = resources.insert_model(animated_model()).unwrap();
+        let bindings = ModelGraphicsBindings::resolve(
+            resources.model(model).unwrap(),
+            &resources,
+            |asset_id| (asset_id == "skin").then_some(texture),
+        )
+        .unwrap();
+        let mut pose = ModelPose::from_bind_pose(resources.model(model).unwrap());
+
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder.draw(mesh, material, Mat4::IDENTITY);
+        encoder
+            .draw_model(model, &bindings, &pose, Mat4::IDENTITY)
+            .unwrap();
+        encoder.draw(mesh, material, Mat4::IDENTITY);
+        let packet = encoder.finish().unwrap();
+
+        pose.morph_weights_mut(0).unwrap()[0] = 0.9;
+        assert_eq!(packet.len(), 3);
+        assert_eq!(packet.draws()[0].submission_index, 0);
+        assert_eq!(packet.model_draws()[0].submission_index, 1);
+        assert_eq!(packet.draws()[1].submission_index, 2);
+        assert_eq!(packet.model_draws()[0].morph_weights.as_ref(), &[0.25]);
+        assert_eq!(
+            packet.model_draws()[0].skin_palette.as_ref().unwrap().len(),
+            1
+        );
+        assert!(packet.validate(&resources).is_ok());
+
+        resources.replace_model(model, animated_model()).unwrap();
+        assert!(matches!(
+            packet.validate(&resources).unwrap_err().errors(),
+            [SceneValidationError::StaleModel { handle, .. }] if *handle == model
+        ));
+    }
+
+    #[test]
+    fn animated_model_packets_detect_texture_replacement() {
+        let mut resources = GraphicsResources::new();
+        let texture = resources
+            .insert_texture(TextureAsset::solid(1, 1, Color::WHITE))
+            .unwrap();
+        let model = resources.insert_model(animated_model()).unwrap();
+        let bindings =
+            ModelGraphicsBindings::resolve(resources.model(model).unwrap(), &resources, |_| {
+                Some(texture)
+            })
+            .unwrap();
+        let pose = ModelPose::from_bind_pose(resources.model(model).unwrap());
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder
+            .draw_model(model, &bindings, &pose, Mat4::IDENTITY)
+            .unwrap();
+        let packet = encoder.finish().unwrap();
+
+        resources
+            .replace_texture(texture, TextureAsset::solid(1, 1, Color::BLACK))
+            .unwrap();
+        assert!(matches!(
+            packet.validate(&resources).unwrap_err().errors(),
+            [SceneValidationError::StaleModelTexture {
+                texture: found,
+                slot: PbrTextureSlot::BaseColor,
+                ..
+            }] if *found == texture
+        ));
     }
 
     #[test]

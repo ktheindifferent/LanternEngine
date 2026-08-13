@@ -12,10 +12,10 @@ mod scene;
 
 pub use resources::{
     GraphicsMaterial, GraphicsResourceError, GraphicsResources, MaterialHandle, MeshHandle,
-    ResourceRevision, TextureHandle,
+    ModelHandle, ResourceRevision, TextureHandle,
 };
 pub use scene::{
     MAX_SHADOW_MAP_RESOLUTION, MIN_SHADOW_MAP_RESOLUTION, SceneDraw, SceneEncoder,
-    SceneEnvironment, ScenePacket, SceneShadow, SceneValidationError, SceneValidationReport,
-    ShadowLight, ShadowMapSettings,
+    SceneEnvironment, SceneModelDraw, ScenePacket, SceneShadow, SceneValidationError,
+    SceneValidationReport, ShadowLight, ShadowMapSettings,
 };

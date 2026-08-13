@@ -2,7 +2,7 @@ use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{Color, Mesh, TextureAsset, TextureFilter};
+use crate::{Color, Mesh, ModelAsset, TextureAsset, TextureFilter};
 
 macro_rules! define_handle {
     ($name:ident, $label:literal) => {
@@ -68,6 +68,7 @@ struct RawHandle {
 }
 
 define_handle!(MeshHandle, "mesh");
+define_handle!(ModelHandle, "model");
 define_handle!(TextureHandle, "texture");
 define_handle!(MaterialHandle, "material");
 
@@ -192,6 +193,7 @@ pub enum GraphicsResourceError {
         vertex: usize,
         attribute: &'static str,
     },
+    InvalidModel(String),
     EmptyTexture,
     TextureTooLarge {
         width: usize,
@@ -222,6 +224,7 @@ pub enum GraphicsResourceError {
         texture: TextureHandle,
     },
     InvalidMeshHandle(MeshHandle),
+    InvalidModelHandle(ModelHandle),
     InvalidTextureHandle(TextureHandle),
     InvalidMaterialHandle(MaterialHandle),
     TextureInUse {
@@ -261,6 +264,7 @@ impl fmt::Display for GraphicsResourceError {
             Self::NonFiniteMeshVertex { vertex, attribute } => {
                 write!(formatter, "mesh vertex {vertex} has non-finite {attribute}")
             }
+            Self::InvalidModel(reason) => write!(formatter, "invalid model: {reason}"),
             Self::EmptyTexture => write!(formatter, "texture dimensions must be non-zero"),
             Self::TextureTooLarge { width, height } => write!(
                 formatter,
@@ -302,6 +306,7 @@ impl fmt::Display for GraphicsResourceError {
                 write!(formatter, "material references missing {texture}")
             }
             Self::InvalidMeshHandle(handle) => write!(formatter, "invalid {handle}"),
+            Self::InvalidModelHandle(handle) => write!(formatter, "invalid {handle}"),
             Self::InvalidTextureHandle(handle) => write!(formatter, "invalid {handle}"),
             Self::InvalidMaterialHandle(handle) => write!(formatter, "invalid {handle}"),
             Self::TextureInUse { texture, material } => {
@@ -452,6 +457,7 @@ enum ArenaReplaceError {
 pub struct GraphicsResources {
     domain: u64,
     meshes: Arena<Mesh>,
+    models: Arena<ModelAsset>,
     textures: Arena<TextureAsset>,
     materials: Arena<GraphicsMaterial>,
 }
@@ -464,6 +470,7 @@ impl Default for GraphicsResources {
         Self {
             domain,
             meshes: Arena::default(),
+            models: Arena::default(),
             textures: Arena::default(),
             materials: Arena::default(),
         }
@@ -533,6 +540,73 @@ impl GraphicsResources {
 
     pub fn mesh_count(&self) -> usize {
         self.meshes.len()
+    }
+
+    /// Registers a validated renderer-neutral model for persistent backend use.
+    pub fn insert_model(
+        &mut self,
+        model: ModelAsset,
+    ) -> Result<ModelHandle, GraphicsResourceError> {
+        model
+            .require_valid()
+            .map_err(GraphicsResourceError::InvalidModel)?;
+        self.models
+            .insert(model)
+            .map(|handle| ModelHandle::from_raw(self.domain, handle))
+    }
+
+    pub fn model(&self, handle: ModelHandle) -> Option<&ModelAsset> {
+        self.owns_model(handle)
+            .then(|| self.models.get(handle.raw()))
+            .flatten()
+    }
+
+    pub fn model_revision(&self, handle: ModelHandle) -> Option<ResourceRevision> {
+        self.owns_model(handle)
+            .then(|| self.models.revision(handle.raw()))
+            .flatten()
+    }
+
+    pub fn replace_model(
+        &mut self,
+        handle: ModelHandle,
+        model: ModelAsset,
+    ) -> Result<ModelAsset, GraphicsResourceError> {
+        model
+            .require_valid()
+            .map_err(GraphicsResourceError::InvalidModel)?;
+        if !self.owns_model(handle) {
+            return Err(GraphicsResourceError::InvalidModelHandle(handle));
+        }
+        self.models.replace(handle.raw(), model).map_err(|err| {
+            map_replace_error(err, "model", handle.slot, || {
+                GraphicsResourceError::InvalidModelHandle(handle)
+            })
+        })
+    }
+
+    pub fn remove_model(
+        &mut self,
+        handle: ModelHandle,
+    ) -> Result<ModelAsset, GraphicsResourceError> {
+        if !self.owns_model(handle) {
+            return Err(GraphicsResourceError::InvalidModelHandle(handle));
+        }
+        self.models
+            .remove(handle.raw())
+            .ok_or(GraphicsResourceError::InvalidModelHandle(handle))
+    }
+
+    pub fn models(
+        &self,
+    ) -> impl Iterator<Item = (ModelHandle, ResourceRevision, &ModelAsset)> + '_ {
+        self.models.iter().map(|(handle, revision, model)| {
+            (ModelHandle::from_raw(self.domain, handle), revision, model)
+        })
+    }
+
+    pub fn model_count(&self) -> usize {
+        self.models.len()
     }
 
     pub fn insert_texture(
@@ -689,6 +763,10 @@ impl GraphicsResources {
     }
 
     fn owns_mesh(&self, handle: MeshHandle) -> bool {
+        handle.domain == self.domain
+    }
+
+    fn owns_model(&self, handle: ModelHandle) -> bool {
         handle.domain == self.domain
     }
 
@@ -854,7 +932,31 @@ fn vec3_finite(vector: crate::Vec3) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Mesh, Vec3};
+    use crate::{
+        Mesh, ModelMeshAsset, ModelNodeAsset, ModelPrimitiveAsset, ModelVertex, Vec2, Vec3,
+    };
+
+    fn simple_model(scale: f32) -> ModelAsset {
+        ModelAsset {
+            nodes: vec![ModelNodeAsset {
+                mesh: Some(0),
+                ..ModelNodeAsset::default()
+            }],
+            meshes: vec![ModelMeshAsset {
+                primitives: vec![ModelPrimitiveAsset {
+                    vertices: vec![
+                        ModelVertex::new(Vec3::ZERO, Vec3::Z, Vec2::new(0.0, 0.0)),
+                        ModelVertex::new(Vec3::new(scale, 0.0, 0.0), Vec3::Z, Vec2::new(1.0, 0.0)),
+                        ModelVertex::new(Vec3::new(0.0, scale, 0.0), Vec3::Z, Vec2::new(0.0, 1.0)),
+                    ],
+                    indices: vec![0, 1, 2],
+                    ..ModelPrimitiveAsset::default()
+                }],
+                ..ModelMeshAsset::default()
+            }],
+            ..ModelAsset::default()
+        }
+    }
 
     #[test]
     fn removed_handles_never_alias_reused_slots() {
@@ -887,6 +989,25 @@ mod tests {
 
         assert_eq!(resources.texture(handle).unwrap().width, 4);
         assert!(resources.texture_revision(handle).unwrap() > before);
+    }
+
+    #[test]
+    fn models_are_validated_and_revisioned_like_other_gpu_resources() {
+        let mut resources = GraphicsResources::new();
+        assert!(matches!(
+            resources.insert_model(ModelAsset::default()),
+            Err(GraphicsResourceError::InvalidModel(_))
+        ));
+
+        let model = resources.insert_model(simple_model(1.0)).unwrap();
+        let before = resources.model_revision(model).unwrap();
+        resources.replace_model(model, simple_model(2.0)).unwrap();
+        assert!(resources.model_revision(model).unwrap() > before);
+        assert_eq!(resources.model_count(), 1);
+        assert_eq!(resources.models().next().unwrap().0, model);
+
+        resources.remove_model(model).unwrap();
+        assert!(resources.model(model).is_none());
     }
 
     #[test]

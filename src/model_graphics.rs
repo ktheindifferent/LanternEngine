@@ -4,8 +4,8 @@ use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 
 use crate::{
-    GraphicsResources, Mat4, ModelAnimationError, ModelAsset, ModelPose, PbrTextureRef,
-    ResourceRevision, TextureHandle,
+    GraphicsResources, Mat4, ModelAnimationError, ModelAsset, ModelHandle, ModelPose,
+    PbrTextureRef, ResourceRevision, TextureHandle,
 };
 
 /// Stable texture positions used by a metallic-roughness model shader.
@@ -175,6 +175,21 @@ impl ModelGraphicsBindings {
         }
         Ok(())
     }
+
+    /// Revalidates both the material-to-binding shape and texture revisions.
+    pub fn validate_for_model(
+        &self,
+        model: &ModelAsset,
+        resources: &GraphicsResources,
+    ) -> Result<(), ModelGraphicsError> {
+        if self.materials.len() != model.materials.len() {
+            return Err(ModelGraphicsError::MaterialBindingCountMismatch {
+                expected: model.materials.len(),
+                actual: self.materials.len(),
+            });
+        }
+        self.validate(resources)
+    }
 }
 
 /// One backend-ready model primitive submission.
@@ -293,6 +308,11 @@ pub fn prepare_validated_model_draws(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelGraphicsError {
     InvalidModel(String),
+    InvalidModelHandle(ModelHandle),
+    MaterialBindingCountMismatch {
+        expected: usize,
+        actual: usize,
+    },
     MissingTextureBinding {
         material: usize,
         slot: PbrTextureSlot,
@@ -324,6 +344,11 @@ impl Display for ModelGraphicsError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidModel(reason) => write!(formatter, "invalid model: {reason}"),
+            Self::InvalidModelHandle(handle) => write!(formatter, "invalid {handle}"),
+            Self::MaterialBindingCountMismatch { expected, actual } => write!(
+                formatter,
+                "model has {expected} materials but graphics bindings contain {actual}"
+            ),
             Self::MissingTextureBinding {
                 material,
                 slot,

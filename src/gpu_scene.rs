@@ -23,11 +23,16 @@ use crate::gpu_shader::{
     SHADOW_METAL_SOURCE, SHADOW_VERTEX_UNIFORM_BUFFER_COUNT,
 };
 use crate::{
-    FrameCapture, GraphicsMaterial, GraphicsResources, Mesh, MeshHandle, ResourceRevision,
-    SceneDraw, ScenePacket, TextureAsset, TextureFilter, TextureHandle,
+    FrameCapture, GraphicsMaterial, GraphicsResources, Mesh, MeshHandle, PbrAlphaMode,
+    PbrTextureBinding, ResourceRevision, SceneDraw, SceneModelDraw, ScenePacket, TextureAsset,
+    TextureFilter, TextureHandle,
 };
 
 use super::{SdlSceneOverlay, SdlScenePresentation, last_error};
+
+#[path = "gpu_scene/model.rs"]
+mod model;
+use model::{DeformationIdentity, NativeModelGeometry, NativeModelRenderer};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct MeshCacheKey {
@@ -93,15 +98,59 @@ struct PreparedMaterialTextures {
     normal: CachedTexture,
     orm: CachedTexture,
     emissive: CachedTexture,
+    occlusion: CachedTexture,
+}
+
+enum PreparedGeometry {
+    Static(CachedMesh),
+    Model(NativeModelGeometry),
+}
+
+impl PreparedGeometry {
+    fn vertex_buffer(&self) -> *mut SDL_GPUBuffer {
+        match self {
+            Self::Static(mesh) => mesh.vertex_buffer,
+            Self::Model(model) => model.primitive.vertex_buffer,
+        }
+    }
+
+    fn index_buffer(&self) -> *mut SDL_GPUBuffer {
+        match self {
+            Self::Static(mesh) => mesh.index_buffer,
+            Self::Model(model) => model.primitive.index_buffer,
+        }
+    }
+
+    fn index_count(&self) -> u32 {
+        match self {
+            Self::Static(mesh) => mesh.index_count,
+            Self::Model(model) => model.primitive.index_count,
+        }
+    }
+
+    fn is_model(&self) -> bool {
+        matches!(self, Self::Model(_))
+    }
+
+    fn bind_deformation(
+        &self,
+        command_buffer: *mut SDL_GPUCommandBuffer,
+        pass: *mut SDL_GPURenderPass,
+    ) {
+        if let Self::Model(model) = self {
+            model.bind(command_buffer, pass);
+        }
+    }
 }
 
 struct PreparedDraw {
-    mesh: CachedMesh,
+    geometry: PreparedGeometry,
     textures: PreparedMaterialTextures,
     sampler: *mut SDL_GPUSampler,
     uniform: GpuDrawUniform,
     shadow_uniform: GpuShadowDrawUniform,
     blend: bool,
+    submission_index: u64,
 }
 
 /// Raw resource state owned by [`super::SdlGpuContext`].
@@ -127,6 +176,7 @@ pub(super) struct SdlSceneRenderer {
     shadow_resolution: u32,
     shadow_depth_format: SDL_GPUTextureFormat,
     swapchain_format: SDL_GPUTextureFormat,
+    model: NativeModelRenderer,
     capture_texture: *mut SDL_GPUTexture,
     capture_download: *mut SDL_GPUTransferBuffer,
     capture_width: u32,
@@ -157,6 +207,7 @@ impl Default for SdlSceneRenderer {
             shadow_resolution: 0,
             shadow_depth_format: SDL_GPUTextureFormat::INVALID,
             swapchain_format: SDL_GPUTextureFormat::INVALID,
+            model: NativeModelRenderer::default(),
             capture_texture: null_mut(),
             capture_download: null_mut(),
             capture_width: 0,
@@ -215,6 +266,18 @@ impl SdlSceneRenderer {
         self.ensure_pipelines(device, swapchain_format)?;
         if packet.shadow().is_some() {
             self.ensure_shadow_support(device, swapchain_format)?;
+        }
+        if !packet.model_draws().is_empty() {
+            self.model.ensure_color_pipelines(
+                device,
+                swapchain_format,
+                self.depth_format,
+                packet.shadow().is_some(),
+            )?;
+            if packet.shadow().is_some() {
+                self.model
+                    .ensure_shadow_depth_pipeline(device, self.shadow_depth_format)?;
+            }
         }
 
         let command_buffer = unsafe { SDL_AcquireGPUCommandBuffer(device) };
@@ -328,14 +391,24 @@ impl SdlSceneRenderer {
                     let err = last_error("SDL GPU shadow render-pass creation failed");
                     return Err(submit_after_acquire(command_buffer, err));
                 }
-                unsafe { SDL_BindGPUGraphicsPipeline(shadow_pass, self.shadow_depth_pipeline) };
+                let mut bound_model = None;
                 for draw in &prepared {
+                    let is_model = draw.geometry.is_model();
+                    if bound_model != Some(is_model) {
+                        let pipeline = if is_model {
+                            self.model.shadow_depth_pipeline()
+                        } else {
+                            self.shadow_depth_pipeline
+                        };
+                        unsafe { SDL_BindGPUGraphicsPipeline(shadow_pass, pipeline) };
+                        bound_model = Some(is_model);
+                    }
                     let vertex_binding = SDL_GPUBufferBinding {
-                        buffer: draw.mesh.vertex_buffer,
+                        buffer: draw.geometry.vertex_buffer(),
                         offset: 0,
                     };
                     let index_binding = SDL_GPUBufferBinding {
-                        buffer: draw.mesh.index_buffer,
+                        buffer: draw.geometry.index_buffer(),
                         offset: 0,
                     };
                     let texture_binding = SDL_GPUTextureSamplerBinding {
@@ -352,6 +425,7 @@ impl SdlSceneRenderer {
                         SHADOW_FRAGMENT_DRAW_UNIFORM_SLOT,
                         &draw.shadow_uniform,
                     );
+                    draw.geometry.bind_deformation(command_buffer, shadow_pass);
                     unsafe {
                         SDL_BindGPUVertexBuffers(
                             shadow_pass,
@@ -372,7 +446,7 @@ impl SdlSceneRenderer {
                         );
                         SDL_DrawGPUIndexedPrimitives(
                             shadow_pass,
-                            draw.mesh.index_count,
+                            draw.geometry.index_count(),
                             1,
                             0,
                             0,
@@ -417,32 +491,34 @@ impl SdlSceneRenderer {
             return Err(submit_after_acquire(command_buffer, err));
         }
 
-        let mut bound_blend = None;
+        let mut bound_pipeline = None;
         for draw in &prepared {
-            if bound_blend != Some(draw.blend) {
-                let pipeline = if draw.blend {
+            let pipeline_key = (draw.geometry.is_model(), draw.blend);
+            if bound_pipeline != Some(pipeline_key) {
+                let pipeline = if draw.geometry.is_model() {
+                    self.model
+                        .color_pipeline(draw.blend, shadow_frame.is_some())
+                } else if draw.blend {
                     if shadow_frame.is_some() {
                         self.shadow_alpha_pipeline
                     } else {
                         self.alpha_pipeline
                     }
+                } else if shadow_frame.is_some() {
+                    self.shadow_opaque_pipeline
                 } else {
-                    if shadow_frame.is_some() {
-                        self.shadow_opaque_pipeline
-                    } else {
-                        self.opaque_pipeline
-                    }
+                    self.opaque_pipeline
                 };
                 unsafe { SDL_BindGPUGraphicsPipeline(pass, pipeline) };
-                bound_blend = Some(draw.blend);
+                bound_pipeline = Some(pipeline_key);
             }
 
             let vertex_binding = SDL_GPUBufferBinding {
-                buffer: draw.mesh.vertex_buffer,
+                buffer: draw.geometry.vertex_buffer(),
                 offset: 0,
             };
             let index_binding = SDL_GPUBufferBinding {
-                buffer: draw.mesh.index_buffer,
+                buffer: draw.geometry.index_buffer(),
                 offset: 0,
             };
             let material_bindings = [
@@ -462,9 +538,14 @@ impl SdlSceneRenderer {
                     texture: draw.textures.emissive.texture,
                     sampler: draw.sampler,
                 },
+                SDL_GPUTextureSamplerBinding {
+                    texture: draw.textures.occlusion.texture,
+                    sampler: draw.sampler,
+                },
             ];
             push_vertex_uniform(command_buffer, SCENE_DRAW_UNIFORM_SLOT, &draw.uniform);
             push_fragment_uniform(command_buffer, SCENE_DRAW_UNIFORM_SLOT, &draw.uniform);
+            draw.geometry.bind_deformation(command_buffer, pass);
             unsafe {
                 SDL_BindGPUVertexBuffers(pass, SCENE_VERTEX_BUFFER_SLOT, &vertex_binding, 1);
                 SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
@@ -472,7 +553,7 @@ impl SdlSceneRenderer {
                     pass,
                     SCENE_BASE_COLOR_TEXTURE_SLOT,
                     material_bindings.as_ptr(),
-                    material_bindings.len() as u32,
+                    if draw.geometry.is_model() { 5 } else { 4 },
                 );
                 if shadow_frame.is_some() {
                     let shadow_binding = SDL_GPUTextureSamplerBinding {
@@ -481,12 +562,16 @@ impl SdlSceneRenderer {
                     };
                     SDL_BindGPUFragmentSamplers(
                         pass,
-                        SCENE_SHADOW_SAMPLER_SLOT,
+                        if draw.geometry.is_model() {
+                            5
+                        } else {
+                            SCENE_SHADOW_SAMPLER_SLOT
+                        },
                         &shadow_binding,
                         1,
                     );
                 }
-                SDL_DrawGPUIndexedPrimitives(pass, draw.mesh.index_count, 1, 0, 0, 0);
+                SDL_DrawGPUIndexedPrimitives(pass, draw.geometry.index_count(), 1, 0, 0, 0);
             }
         }
 
@@ -595,8 +680,13 @@ impl SdlSceneRenderer {
         packet: &ScenePacket,
         resources: &GraphicsResources,
     ) -> Result<Vec<PreparedDraw>, String> {
+        self.model.begin_frame(device);
+        self.model
+            .prune(device, |handle| resources.model_revision(handle));
         self.prune_stale_resources(device, resources);
         let mut prepared = Vec::with_capacity(packet.len());
+        let mut frame_deformations: HashMap<DeformationIdentity, *mut SDL_GPUBuffer> =
+            HashMap::new();
         for (draw_index, draw) in packet.draws().iter().enumerate() {
             let mesh = resources.mesh(draw.mesh).ok_or_else(|| {
                 format!(
@@ -633,7 +723,7 @@ impl SdlSceneRenderer {
                 TextureFilter::Trilinear => self.trilinear_sampler,
             };
             prepared.push(PreparedDraw {
-                mesh,
+                geometry: PreparedGeometry::Static(mesh),
                 textures,
                 sampler,
                 uniform: GpuDrawUniform::from_scene_draw(
@@ -647,9 +737,162 @@ impl SdlSceneRenderer {
                     textures.base_color.has_alpha,
                 ),
                 blend: material_needs_blending(material, textures.base_color.has_translucency),
+                submission_index: draw.submission_index,
             });
         }
+        for (draw_index, draw) in packet.model_draws().iter().enumerate() {
+            let model = resources.model(draw.model).ok_or_else(|| {
+                format!(
+                    "model draw {draw_index} lost {} after scene validation",
+                    draw.model
+                )
+            })?;
+            let primitive = model
+                .meshes
+                .get(draw.mesh)
+                .and_then(|mesh| mesh.primitives.get(draw.primitive))
+                .ok_or_else(|| format!("model draw {draw_index} lost its primitive"))?;
+            let uv_set = model_draw_uv_set(draw_index, draw)?;
+            let material = draw.material.and_then(|index| model.materials.get(index));
+            let base_has_alpha = draw
+                .material_binding
+                .base_color
+                .and_then(|binding| resources.texture(binding.texture))
+                .is_some_and(TextureAsset::has_alpha);
+            let texture_filter = effective_texture_filter(TextureFilter::Trilinear, base_has_alpha);
+            let textures = self.resolve_model_material_textures(
+                device,
+                draw_index,
+                draw,
+                texture_filter,
+                resources,
+            )?;
+            let sampler = match texture_filter {
+                TextureFilter::Nearest => self.nearest_sampler,
+                TextureFilter::Linear => self.linear_sampler,
+                TextureFilter::Trilinear => self.trilinear_sampler,
+            };
+            let geometry = self.model.prepare_geometry(
+                device,
+                draw,
+                primitive,
+                uv_set,
+                &mut frame_deformations,
+            )?;
+            prepared.push(PreparedDraw {
+                geometry: PreparedGeometry::Model(geometry),
+                textures,
+                sampler,
+                uniform: GpuDrawUniform::from_model_draw(
+                    draw,
+                    material,
+                    textures.base_color.has_alpha,
+                ),
+                shadow_uniform: GpuShadowDrawUniform::from_model_draw(
+                    draw,
+                    material,
+                    textures.base_color.has_alpha,
+                ),
+                blend: material
+                    .is_some_and(|material| matches!(material.alpha_mode, PbrAlphaMode::Blend)),
+                submission_index: draw.submission_index,
+            });
+        }
+        prepared.sort_by_key(|draw| draw.submission_index);
         Ok(prepared)
+    }
+
+    fn resolve_model_material_textures(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        draw_index: usize,
+        draw: &SceneModelDraw,
+        texture_filter: TextureFilter,
+        resources: &GraphicsResources,
+    ) -> Result<PreparedMaterialTextures, String> {
+        let mipmapped = texture_filter == TextureFilter::Trilinear;
+        let binding = draw.material_binding;
+        Ok(PreparedMaterialTextures {
+            base_color: self.resolve_model_texture(
+                device,
+                draw_index,
+                "base-color",
+                binding.base_color,
+                TextureColorSpace::Srgb,
+                mipmapped,
+                resources,
+            )?,
+            normal: self.resolve_model_texture(
+                device,
+                draw_index,
+                "normal",
+                binding.normal,
+                TextureColorSpace::Linear,
+                mipmapped,
+                resources,
+            )?,
+            orm: self.resolve_model_texture(
+                device,
+                draw_index,
+                "metallic-roughness",
+                binding.metallic_roughness,
+                TextureColorSpace::Linear,
+                mipmapped,
+                resources,
+            )?,
+            emissive: self.resolve_model_texture(
+                device,
+                draw_index,
+                "emissive",
+                binding.emissive,
+                TextureColorSpace::Srgb,
+                mipmapped,
+                resources,
+            )?,
+            occlusion: self.resolve_model_texture(
+                device,
+                draw_index,
+                "occlusion",
+                binding.occlusion,
+                TextureColorSpace::Linear,
+                mipmapped,
+                resources,
+            )?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_model_texture(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        draw_index: usize,
+        slot_name: &str,
+        binding: Option<PbrTextureBinding>,
+        color_space: TextureColorSpace,
+        mipmapped: bool,
+        resources: &GraphicsResources,
+    ) -> Result<CachedTexture, String> {
+        let Some(binding) = binding else {
+            return Ok(CachedTexture {
+                texture: self.white_texture,
+                has_alpha: false,
+                has_translucency: false,
+            });
+        };
+        let texture = resources.texture(binding.texture).ok_or_else(|| {
+            format!(
+                "model draw {draw_index} lost {slot_name} {} after scene validation",
+                binding.texture
+            )
+        })?;
+        self.ensure_texture(
+            device,
+            binding.texture,
+            binding.revision,
+            color_space,
+            mipmapped,
+            texture,
+        )
     }
 
     fn resolve_material_textures(
@@ -703,6 +946,11 @@ impl SdlSceneRenderer {
                 mipmapped,
                 resources,
             )?,
+            occlusion: CachedTexture {
+                texture: self.white_texture,
+                has_alpha: false,
+                has_translucency: false,
+            },
         })
     }
 
@@ -1103,6 +1351,7 @@ impl SdlSceneRenderer {
     }
 
     pub(super) fn release(&mut self, device: *mut SDL_GPUDevice) {
+        self.model.release(device);
         unsafe {
             for (_, mesh) in self.meshes.drain() {
                 SDL_ReleaseGPUBuffer(device, mesh.index_buffer);
@@ -2105,6 +2354,19 @@ fn texture_byte_len(width: u32, height: u32) -> Result<u32, String> {
 
 fn material_needs_blending(material: &GraphicsMaterial, texture_translucent: bool) -> bool {
     material.opacity < 1.0 || (texture_translucent && material.alpha_cutoff <= 0.0)
+}
+
+fn model_draw_uv_set(draw_index: usize, draw: &SceneModelDraw) -> Result<u8, String> {
+    let mut bindings = draw.material_binding.textures();
+    let Some((_, first)) = bindings.next() else {
+        return Ok(0);
+    };
+    if bindings.any(|(_, binding)| binding.tex_coord != first.tex_coord) {
+        return Err(format!(
+            "model draw {draw_index} mixes UV sets within one material; the native PBR pass requires one UV set per primitive"
+        ));
+    }
+    Ok(first.tex_coord)
 }
 
 fn effective_texture_filter(filter: TextureFilter, base_has_alpha: bool) -> TextureFilter {

@@ -63,15 +63,34 @@ cannot trigger several gameplay interactions.
 
 Backend-neutral 3D submission is split into two reusable pieces:
 
-- `GraphicsResources` owns immutable meshes, textures, and `GraphicsMaterial`
-  values. Typed handles include a registry domain, arena generation, and a
+- `GraphicsResources` owns immutable meshes, animated `ModelAsset`s, textures,
+  and `GraphicsMaterial` values. Typed handles include a registry domain, arena generation, and a
   separately queryable revision, so GPU upload caches cannot mistake a removed,
   replaced, or foreign resource for the original.
-- `SceneEncoder` captures camera/environment state and mesh draws in exact
+- `SceneEncoder` captures camera/environment state, static mesh draws, and
+  packet-owned animated-model deformation state in exact
   submission order. `finish` validates finite transforms and lighting, every
   resource dependency, and the resource revisions captured by each draw. The
   resulting owned `ScenePacket` can be validated again immediately before a
   backend submits it.
+
+Animated models use the same revision contract. Register a validated
+`ModelAsset` with `GraphicsResources::insert_model`, resolve its authored PBR
+texture IDs once with `ModelGraphicsBindings::resolve`, sample an animation
+into `ModelPose`, then call `SceneEncoder::draw_model`. The packet owns the
+sampled morph weights and skin palette; the native backend retains immutable
+primitive/morph buffers by `ModelHandle` and revision, applies every authored
+morph target, then performs four-influence skinning in handwritten Metal.
+Base-color, normal, metallic-roughness, occlusion, and emissive model textures
+feed the shared PBR lighting path. All populated textures on one primitive must
+currently select the same UV set (0 or 1); mixed per-slot UV sets fail with a
+diagnostic instead of rendering incorrectly.
+
+Run the native animated-model example with:
+
+```sh
+cargo run --release --example native_model
+```
 
 Games opt into direct indexed drawing by implementing
 `Game::graphics_submission` and returning a `GraphicsSubmission` that pairs a
@@ -164,7 +183,7 @@ SDR swapchain blends translucent draws after output encoding; a future linear
 HDR/intermediate target will be needed for fully linear translucent compositing.
 
 Resources are read-only after registration. Hot reload uses `replace_mesh`,
-`replace_texture`, or `replace_material`; these preserve the handle and advance
+`replace_model`, `replace_texture`, or `replace_material`; these preserve the handle and advance
 its revision. Removing and reinserting an asset advances the handle generation.
 This explicit mutation model keeps both software rendering and SDL GPU resource
 caches coherent without exposing backend objects to game code.
@@ -195,13 +214,31 @@ scripts/sdl3_smoke.sh
 
 Texture manifests can reference `.ppm` or `.png` files.
 
+Lantern includes reusable renderer-neutral model and animation assets.
+`ModelAsset` owns indexed PBR primitives, node hierarchies, morph targets,
+four-influence vertex weights, skins, and `AnimationClip`s. Register a model
+with `GraphicsResources::insert_model`, resolve its fixed PBR texture slots
+once with `ModelGraphicsBindings`, sample a `ModelPose`, and submit it through
+`SceneEncoder::draw_model`. The native Metal path applies morph deltas before
+four-weight skinning and includes deformed models in color and shadow passes.
+Geometry, palettes, material bindings, and revisions remain backend-neutral.
+
+Run the focused native model example with:
+
+```sh
+cargo run --example native_model --release
+```
+
+Its MSL is handwritten in `assets/shaders/model.metal`; this path does not use
+WGSL or a runtime shader translator.
+
 Lantern also includes reusable rigid-part animation primitives. `TransformRig`
 validates a named, parent-first joint hierarchy, `TransformPose` stores its
 local transforms, and pose composition produces model matrices beneath an
 arbitrary character or prop root. Pose blending takes the shortest path around
 Euler rotation axes, while exponential pose smoothing remains stable across
 different frame rates. These APIs support procedural articulated characters
-today and provide a shared pose target for future keyframed clips or skinning.
+and compatibility fallbacks beside the skinned model path.
 
 Lantern also includes a small manifest-driven 3D world layer. It supports
 `entity`, `use_prefab`, `spawn`, `light`, and `collider` records, plus helpers

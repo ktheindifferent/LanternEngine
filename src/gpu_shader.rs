@@ -16,7 +16,8 @@ use std::fmt;
 use std::mem::{offset_of, size_of};
 
 use crate::{
-    Color, DirectionalLight, Fog, GraphicsMaterial, HemisphereLight, Mat4, PointLight, SceneDraw,
+    Color, DirectionalLight, Fog, GraphicsMaterial, HemisphereLight, Mat4, ModelVertex,
+    MorphTargetAsset, PbrAlphaMode, PbrMaterialAsset, PointLight, SceneDraw, SceneModelDraw,
     ScenePacket, ShadowLight, SpotLight, Vec3, Vertex,
 };
 
@@ -60,11 +61,29 @@ pub const SHADOW_VERTEX_UNIFORM_BUFFER_COUNT: u32 = 2;
 pub const SHADOW_FRAGMENT_UNIFORM_BUFFER_COUNT: u32 = 1;
 pub const SHADOW_FRAGMENT_SAMPLER_COUNT: u32 = 1;
 
+/// Handwritten MSL source for morphing and four-influence skinning.
+pub const MODEL_METAL_SOURCE: &[u8] = include_bytes!("../assets/shaders/model.metal");
+pub const MODEL_VERTEX_ENTRY: &str = "lantern_model_vertex";
+pub const MODEL_SHADOW_VERTEX_ENTRY: &str = "lantern_model_shadow_vertex";
+pub const MODEL_DEFORMATION_UNIFORM_SLOT: u32 = 2;
+pub const MODEL_VERTEX_UNIFORM_BUFFER_COUNT: u32 = 3;
+pub const MODEL_VERTEX_STORAGE_BUFFER_COUNT: u32 = 2;
+pub const MODEL_DEFORMATION_STORAGE_SLOT: u32 = 0;
+pub const MODEL_MORPH_STORAGE_SLOT: u32 = 1;
+
 /// Vertex attribute locations consumed by `lantern_scene_vertex`.
 pub const SCENE_POSITION_ATTRIBUTE: u32 = 0;
 pub const SCENE_NORMAL_ATTRIBUTE: u32 = 1;
 pub const SCENE_UV_ATTRIBUTE: u32 = 2;
 pub const SCENE_COLOR_ATTRIBUTE: u32 = 3;
+
+/// Additional vertex attributes in the animated-model pipeline.
+pub const MODEL_TANGENT_ATTRIBUTE: u32 = 2;
+pub const MODEL_UV0_ATTRIBUTE: u32 = 3;
+pub const MODEL_UV1_ATTRIBUTE: u32 = 4;
+pub const MODEL_COLOR_ATTRIBUTE: u32 = 5;
+pub const MODEL_JOINTS_ATTRIBUTE: u32 = 6;
+pub const MODEL_WEIGHTS_ATTRIBUTE: u32 = 7;
 
 /// Fixed light-array capacities in [`GpuFrameUniform`].
 ///
@@ -217,6 +236,95 @@ pub const SCENE_POSITION_OFFSET: usize = offset_of!(GpuVertex, position);
 pub const SCENE_NORMAL_OFFSET: usize = offset_of!(GpuVertex, normal);
 pub const SCENE_UV_OFFSET: usize = offset_of!(GpuVertex, uv);
 pub const SCENE_COLOR_OFFSET: usize = offset_of!(GpuVertex, color);
+
+/// Full authored vertex consumed by the native animated-model pipeline.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuModelVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub tangent: [f32; 4],
+    pub uv0: [f32; 2],
+    pub uv1: [f32; 2],
+    pub color: [f32; 4],
+    pub joints: [u16; 4],
+    pub weights: [f32; 4],
+}
+
+impl From<ModelVertex> for GpuModelVertex {
+    fn from(vertex: ModelVertex) -> Self {
+        Self {
+            position: [vertex.position.x, vertex.position.y, vertex.position.z],
+            normal: [vertex.normal.x, vertex.normal.y, vertex.normal.z],
+            tangent: vertex.tangent,
+            uv0: [vertex.tex_coord_0.x, vertex.tex_coord_0.y],
+            uv1: [vertex.tex_coord_1.x, vertex.tex_coord_1.y],
+            color: vertex.color,
+            joints: vertex.joints,
+            weights: vertex.weights,
+        }
+    }
+}
+
+pub const MODEL_VERTEX_STRIDE: usize = size_of::<GpuModelVertex>();
+pub const MODEL_POSITION_OFFSET: usize = offset_of!(GpuModelVertex, position);
+pub const MODEL_NORMAL_OFFSET: usize = offset_of!(GpuModelVertex, normal);
+pub const MODEL_TANGENT_OFFSET: usize = offset_of!(GpuModelVertex, tangent);
+pub const MODEL_UV0_OFFSET: usize = offset_of!(GpuModelVertex, uv0);
+pub const MODEL_UV1_OFFSET: usize = offset_of!(GpuModelVertex, uv1);
+pub const MODEL_COLOR_OFFSET: usize = offset_of!(GpuModelVertex, color);
+pub const MODEL_JOINTS_OFFSET: usize = offset_of!(GpuModelVertex, joints);
+pub const MODEL_WEIGHTS_OFFSET: usize = offset_of!(GpuModelVertex, weights);
+
+/// One target/vertex deformation record in target-major order.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuModelMorphDelta {
+    pub position: [f32; 4],
+    pub normal: [f32; 4],
+    pub tangent: [f32; 4],
+}
+
+impl GpuModelMorphDelta {
+    pub fn from_target_vertex(target: &MorphTargetAsset, vertex: usize) -> Self {
+        fn delta(values: &[Vec3], vertex: usize) -> [f32; 4] {
+            values
+                .get(vertex)
+                .map_or([0.0; 4], |value| [value.x, value.y, value.z, 0.0])
+        }
+        Self {
+            position: delta(&target.position_deltas, vertex),
+            normal: delta(&target.normal_deltas, vertex),
+            tangent: delta(&target.tangent_deltas, vertex),
+        }
+    }
+}
+
+/// Per-primitive deformation metadata. Palette matrices occupy four `float4`
+/// records each in storage buffer zero; packed morph weights follow them.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuModelDeformationUniform {
+    /// Joint count, morph count, vertex count, and selected UV set.
+    pub counts: [u32; 4],
+    /// Morph-weight `float4` offset followed by reserved values.
+    pub layout: [u32; 4],
+}
+
+impl GpuModelDeformationUniform {
+    pub fn new(joints: usize, morphs: usize, vertices: usize, uv_set: u8) -> Result<Self, String> {
+        let joints = u32::try_from(joints)
+            .map_err(|_| "model skin palette exceeds native u32 limits".to_string())?;
+        let morphs = u32::try_from(morphs)
+            .map_err(|_| "model morph count exceeds native u32 limits".to_string())?;
+        let vertices = u32::try_from(vertices)
+            .map_err(|_| "model vertex count exceeds native u32 limits".to_string())?;
+        Ok(Self {
+            counts: [joints, morphs, vertices, u32::from(uv_set)],
+            layout: [joints.saturating_mul(4), 0, 0, 0],
+        })
+    }
+}
 
 /// Directional-light std140 block: xyz direction + intensity, then RGB color
 /// + enabled flag.
@@ -483,6 +591,29 @@ impl GpuShadowDrawUniform {
             ],
         }
     }
+
+    pub fn from_model_draw(
+        draw: &SceneModelDraw,
+        material: Option<&PbrMaterialAsset>,
+        texture_has_alpha: bool,
+    ) -> Self {
+        let (alpha_cutoff, opacity) = model_alpha(material);
+        let textured = draw.material_binding.base_color.is_some();
+        Self {
+            model: draw.transform.into(),
+            alpha_parameters: [
+                alpha_cutoff,
+                opacity,
+                if textured { 1.0 } else { 0.0 },
+                if textured && texture_has_alpha {
+                    1.0
+                } else {
+                    0.0
+                },
+            ],
+            uv_scale_parameters: [1.0, 1.0, 0.0, 0.0],
+        }
+    }
 }
 
 /// Per-draw std140 data bound at [`SCENE_DRAW_UNIFORM_SLOT`] in both stages.
@@ -578,6 +709,81 @@ impl GpuDrawUniform {
             ],
         }
     }
+
+    /// Packs one renderer-neutral metallic-roughness model material.
+    pub fn from_model_draw(
+        draw: &SceneModelDraw,
+        material: Option<&PbrMaterialAsset>,
+        texture_has_alpha: bool,
+    ) -> Self {
+        let fallback = PbrMaterialAsset::default();
+        let material = material.unwrap_or(&fallback);
+        let textured = draw.material_binding.base_color.is_some();
+        let (alpha_cutoff, opacity) = model_alpha(Some(material));
+        let has_metallic_roughness = draw.material_binding.metallic_roughness.is_some();
+        let has_occlusion = draw.material_binding.occlusion.is_some();
+        Self {
+            model: draw.transform.into(),
+            normal_matrix: GpuMatrix4::normal_from_mat4(draw.transform),
+            base_color: material.base_color_factor,
+            emissive_color_intensity: [
+                material.emissive_factor.x,
+                material.emissive_factor.y,
+                material.emissive_factor.z,
+                material.emissive_strength,
+            ],
+            surface_parameters: [0.24, alpha_cutoff, opacity, 1.0],
+            roughness_texture_flags: [
+                material.roughness_factor,
+                if textured { 1.0 } else { 0.0 },
+                if textured && texture_has_alpha {
+                    1.0
+                } else {
+                    0.0
+                },
+                material.metallic_factor,
+            ],
+            material_texture_flags: [
+                if draw.material_binding.normal.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
+                if has_metallic_roughness || has_occlusion {
+                    1.0
+                } else {
+                    0.0
+                },
+                if draw.material_binding.emissive.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
+                1.0,
+            ],
+            pbr_factors: [
+                material.normal_scale,
+                if has_occlusion {
+                    material.occlusion_strength
+                } else {
+                    0.0
+                },
+                1.0,
+                1.0,
+            ],
+        }
+    }
+}
+
+fn model_alpha(material: Option<&PbrMaterialAsset>) -> (f32, f32) {
+    let Some(material) = material else {
+        return (0.0, 1.0);
+    };
+    match material.alpha_mode {
+        PbrAlphaMode::Opaque => (0.0, 1.0),
+        PbrAlphaMode::Mask { cutoff } => (cutoff, material.base_color_factor[3]),
+        PbrAlphaMode::Blend => (0.0, material.base_color_factor[3]),
+    }
 }
 
 /// A packet cannot be represented by the shader's fixed uniform arrays.
@@ -623,17 +829,22 @@ mod tests {
     use std::mem::{align_of, offset_of, size_of};
 
     use crate::{
-        Color, Fog, GraphicsMaterial, GraphicsResources, HemisphereLight, Mat4, PointLight,
-        SceneEncoder, SceneShadow, ShadowLight, ShadowMapSettings, SpotLight, Vec2, Vec3, Vertex,
+        Color, Fog, GraphicsMaterial, GraphicsResources, HemisphereLight, Mat4, MorphTargetAsset,
+        PointLight, SceneEncoder, SceneShadow, ShadowLight, ShadowMapSettings, SpotLight, Vec2,
+        Vec3, Vertex,
     };
 
     use super::{
         GpuDirectionalLight, GpuDrawUniform, GpuFog, GpuFrameUniform, GpuHemisphereLight,
-        GpuMatrix4, GpuPointLight, GpuShaderLayoutError, GpuShadowDrawUniform,
-        GpuShadowFrameUniform, GpuSpotLight, GpuVertex, SCENE_BASE_COLOR_SAMPLER_SLOT,
-        SCENE_BASE_COLOR_TEXTURE_SLOT, SCENE_COLOR_OFFSET, SCENE_EMISSIVE_SAMPLER_SLOT,
-        SCENE_EMISSIVE_TEXTURE_SLOT, SCENE_FRAGMENT_SAMPLER_COUNT, SCENE_MAX_POINT_LIGHTS,
-        SCENE_MAX_SPOT_LIGHTS, SCENE_METAL_SOURCE, SCENE_NORMAL_OFFSET, SCENE_NORMAL_SAMPLER_SLOT,
+        GpuMatrix4, GpuModelDeformationUniform, GpuModelMorphDelta, GpuModelVertex, GpuPointLight,
+        GpuShaderLayoutError, GpuShadowDrawUniform, GpuShadowFrameUniform, GpuSpotLight, GpuVertex,
+        MODEL_COLOR_OFFSET, MODEL_JOINTS_OFFSET, MODEL_METAL_SOURCE, MODEL_NORMAL_OFFSET,
+        MODEL_POSITION_OFFSET, MODEL_TANGENT_OFFSET, MODEL_UV0_OFFSET, MODEL_UV1_OFFSET,
+        MODEL_VERTEX_STORAGE_BUFFER_COUNT, MODEL_VERTEX_STRIDE, MODEL_VERTEX_UNIFORM_BUFFER_COUNT,
+        MODEL_WEIGHTS_OFFSET, SCENE_BASE_COLOR_SAMPLER_SLOT, SCENE_BASE_COLOR_TEXTURE_SLOT,
+        SCENE_COLOR_OFFSET, SCENE_EMISSIVE_SAMPLER_SLOT, SCENE_EMISSIVE_TEXTURE_SLOT,
+        SCENE_FRAGMENT_SAMPLER_COUNT, SCENE_MAX_POINT_LIGHTS, SCENE_MAX_SPOT_LIGHTS,
+        SCENE_METAL_SOURCE, SCENE_NORMAL_OFFSET, SCENE_NORMAL_SAMPLER_SLOT,
         SCENE_NORMAL_TEXTURE_SLOT, SCENE_ORM_SAMPLER_SLOT, SCENE_ORM_TEXTURE_SLOT,
         SCENE_POSITION_OFFSET, SCENE_SHADOW_FRAGMENT_SAMPLER_COUNT, SCENE_SHADOW_SAMPLER_SLOT,
         SCENE_SHADOW_TEXTURE_SLOT, SCENE_UV_OFFSET, SCENE_VERTEX_STRIDE, SHADOW_METAL_SOURCE,
@@ -648,6 +859,53 @@ mod tests {
         assert_eq!(SCENE_NORMAL_OFFSET, 12);
         assert_eq!(SCENE_UV_OFFSET, 24);
         assert_eq!(SCENE_COLOR_OFFSET, 32);
+    }
+
+    #[test]
+    fn animated_model_layout_matches_handwritten_metal_abi() {
+        assert_eq!(align_of::<GpuModelVertex>(), 4);
+        assert_eq!(size_of::<GpuModelVertex>(), 96);
+        assert_eq!(MODEL_VERTEX_STRIDE, 96);
+        assert_eq!(MODEL_POSITION_OFFSET, 0);
+        assert_eq!(MODEL_NORMAL_OFFSET, 12);
+        assert_eq!(MODEL_TANGENT_OFFSET, 24);
+        assert_eq!(MODEL_UV0_OFFSET, 40);
+        assert_eq!(MODEL_UV1_OFFSET, 48);
+        assert_eq!(MODEL_COLOR_OFFSET, 56);
+        assert_eq!(MODEL_JOINTS_OFFSET, 72);
+        assert_eq!(MODEL_WEIGHTS_OFFSET, 80);
+        assert_eq!(align_of::<GpuModelMorphDelta>(), 16);
+        assert_eq!(size_of::<GpuModelMorphDelta>(), 48);
+        assert_eq!(align_of::<GpuModelDeformationUniform>(), 16);
+        assert_eq!(size_of::<GpuModelDeformationUniform>(), 32);
+        assert_eq!(MODEL_VERTEX_UNIFORM_BUFFER_COUNT, 3);
+        assert_eq!(MODEL_VERTEX_STORAGE_BUFFER_COUNT, 2);
+
+        let source = std::str::from_utf8(MODEL_METAL_SOURCE).expect("model Metal source is UTF-8");
+        assert!(source.contains("lantern_model_vertex"));
+        assert!(source.contains("lantern_model_shadow_vertex"));
+        assert!(source.contains("target * vertex_count + vertex_id"));
+        assert!(source.contains("influence < 4"));
+        assert!(source.contains("[[buffer(3)]]"));
+        assert!(source.contains("[[buffer(4)]]"));
+        assert!(!source.to_ascii_lowercase().contains("wgsl"));
+    }
+
+    #[test]
+    fn model_morph_records_zero_fill_unauthored_channels() {
+        let target = MorphTargetAsset {
+            position_deltas: vec![Vec3::new(1.0, 2.0, 3.0)],
+            tangent_deltas: vec![Vec3::new(4.0, 5.0, 6.0)],
+            ..MorphTargetAsset::default()
+        };
+        let delta = GpuModelMorphDelta::from_target_vertex(&target, 0);
+        assert_eq!(delta.position, [1.0, 2.0, 3.0, 0.0]);
+        assert_eq!(delta.normal, [0.0; 4]);
+        assert_eq!(delta.tangent, [4.0, 5.0, 6.0, 0.0]);
+
+        let deformation = GpuModelDeformationUniform::new(3, 5, 17, 1).unwrap();
+        assert_eq!(deformation.counts, [3, 5, 17, 1]);
+        assert_eq!(deformation.layout[0], 12);
     }
 
     #[test]

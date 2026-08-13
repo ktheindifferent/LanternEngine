@@ -77,6 +77,8 @@ struct LanternSceneVaryings {
     float4 position [[position]];
     float3 world_position;
     float3 world_normal;
+    float3 world_tangent;
+    float tangent_sign;
     float2 uv;
     float4 color;
     float view_depth;
@@ -150,6 +152,21 @@ float3 lantern_tangent_space_normal(
         input, front_facing, dpdx, dpdy);
     if (!normal_textured) {
         return geometric_normal;
+    }
+
+    float3 authored_tangent = input.world_tangent
+        - geometric_normal * dot(geometric_normal, input.world_tangent);
+    authored_tangent = lantern_safe_normalize(authored_tangent);
+    if (dot(authored_tangent, authored_tangent) > 0.000000000001) {
+        float3 tangent_normal = normal_sample * 2.0 - 1.0;
+        tangent_normal.xy *= max(normal_scale, 0.0);
+        tangent_normal = lantern_safe_normalize(tangent_normal);
+        float3 authored_bitangent = cross(geometric_normal, authored_tangent)
+            * (input.tangent_sign < 0.0 ? -1.0 : 1.0);
+        return lantern_safe_normalize(
+            authored_tangent * tangent_normal.x
+            + authored_bitangent * tangent_normal.y
+            + geometric_normal * tangent_normal.z);
     }
 
     float determinant = duvdx.x * duvdy.y - duvdx.y * duvdy.x;
@@ -268,6 +285,8 @@ vertex LanternSceneVaryings lantern_scene_vertex(
         draw.normal_matrix[2].xyz);
     output.world_position = world_position.xyz / max(abs(world_position.w), 0.000001);
     output.world_normal = lantern_safe_normalize(normal_matrix * input.normal);
+    output.world_tangent = float3(0.0);
+    output.tangent_sign = 1.0;
     // Lantern TextureAsset and SDL GPU both use top-left texture coordinates.
     output.uv = input.uv * draw.pbr_factors.zw;
     output.color = input.color;
@@ -386,8 +405,15 @@ LanternShadingResult lantern_shade_scene(
     float final_alpha = opacity * texture_alpha;
     // Base-color and emissive textures use an sRGB GPU format, so filtering
     // occurs in linear space. Authored Color factors still need decoding.
-    float3 base_color = lantern_srgb_to_linear(draw.base_color.rgb)
-        * lantern_srgb_to_linear(input.color.rgb)
+    bool linear_model_factors = draw.material_texture_flags.w > 0.5;
+    float3 base_factor = linear_model_factors
+        ? draw.base_color.rgb
+        : lantern_srgb_to_linear(draw.base_color.rgb);
+    float3 vertex_factor = linear_model_factors
+        ? input.color.rgb
+        : lantern_srgb_to_linear(input.color.rgb);
+    float3 base_color = base_factor
+        * vertex_factor
         * base_color_sample.rgb;
     float ambient = max(draw.surface_parameters.x, 0.0);
     float dielectric_specular = clamp(draw.surface_parameters.w, 0.0, 1.0);
@@ -519,7 +545,10 @@ LanternShadingResult lantern_shade_scene(
         }
     }
 
-    lit += lantern_srgb_to_linear(draw.emissive_color_intensity.rgb)
+    float3 emissive_factor = linear_model_factors
+        ? draw.emissive_color_intensity.rgb
+        : lantern_srgb_to_linear(draw.emissive_color_intensity.rgb);
+    lit += emissive_factor
         * (emissive_textured ? emissive_sample : float3(1.0))
         * max(draw.emissive_color_intensity.w, 0.0);
 
@@ -569,6 +598,44 @@ fragment float4 lantern_scene_fragment(
     return result.color;
 }
 
+// Imported metallic-roughness models may author occlusion as an independent
+// texture. Their dedicated fragment entry composes glTF-style G/B metallic-
+// roughness with occlusion R before entering the shared PBR implementation.
+fragment float4 lantern_model_fragment(
+    LanternSceneVaryings input [[stage_in]],
+    constant LanternFrameUniform& frame [[buffer(0)]],
+    constant LanternDrawUniform& draw [[buffer(1)]],
+    texture2d<float> base_color_texture [[texture(0)]],
+    texture2d<float> normal_texture [[texture(1)]],
+    texture2d<float> metallic_roughness_texture [[texture(2)]],
+    texture2d<float> emissive_texture [[texture(3)]],
+    texture2d<float> occlusion_texture [[texture(4)]],
+    sampler base_color_sampler [[sampler(0)]],
+    sampler normal_sampler [[sampler(1)]],
+    sampler metallic_roughness_sampler [[sampler(2)]],
+    sampler emissive_sampler [[sampler(3)]],
+    sampler occlusion_sampler [[sampler(4)]],
+    bool front_facing [[front_facing]]) {
+    float3 metallic_roughness = metallic_roughness_texture.sample(
+        metallic_roughness_sampler, input.uv).rgb;
+    float occlusion = occlusion_texture.sample(
+        occlusion_sampler, input.uv).r;
+    LanternShadingResult result = lantern_shade_scene(
+        input,
+        frame,
+        draw,
+        base_color_texture.sample(base_color_sampler, input.uv),
+        normal_texture.sample(normal_sampler, input.uv).rgb,
+        float3(occlusion, metallic_roughness.g, metallic_roughness.b),
+        emissive_texture.sample(emissive_sampler, input.uv).rgb,
+        1.0,
+        front_facing);
+    if (result.discarded) {
+        discard_fragment();
+    }
+    return result.color;
+}
+
 fragment float4 lantern_scene_shadow_fragment(
     LanternSceneVaryings input [[stage_in]],
     constant LanternFrameUniform& frame [[buffer(0)]],
@@ -596,6 +663,45 @@ fragment float4 lantern_scene_shadow_fragment(
         base_color_texture.sample(base_color_sampler, input.uv),
         normal_texture.sample(normal_sampler, input.uv).rgb,
         orm_texture.sample(orm_sampler, input.uv).rgb,
+        emissive_texture.sample(emissive_sampler, input.uv).rgb,
+        visibility,
+        front_facing);
+    if (result.discarded) {
+        discard_fragment();
+    }
+    return result.color;
+}
+
+fragment float4 lantern_model_shadow_fragment(
+    LanternSceneVaryings input [[stage_in]],
+    constant LanternFrameUniform& frame [[buffer(0)]],
+    constant LanternDrawUniform& draw [[buffer(1)]],
+    texture2d<float> base_color_texture [[texture(0)]],
+    texture2d<float> normal_texture [[texture(1)]],
+    texture2d<float> metallic_roughness_texture [[texture(2)]],
+    texture2d<float> emissive_texture [[texture(3)]],
+    texture2d<float> occlusion_texture [[texture(4)]],
+    depth2d<float> shadow_texture [[texture(5)]],
+    sampler base_color_sampler [[sampler(0)]],
+    sampler normal_sampler [[sampler(1)]],
+    sampler metallic_roughness_sampler [[sampler(2)]],
+    sampler emissive_sampler [[sampler(3)]],
+    sampler occlusion_sampler [[sampler(4)]],
+    sampler shadow_sampler [[sampler(5)]],
+    bool front_facing [[front_facing]]) {
+    float visibility = lantern_shadow_visibility(
+        input, frame, shadow_texture, shadow_sampler);
+    float3 metallic_roughness = metallic_roughness_texture.sample(
+        metallic_roughness_sampler, input.uv).rgb;
+    float occlusion = occlusion_texture.sample(
+        occlusion_sampler, input.uv).r;
+    LanternShadingResult result = lantern_shade_scene(
+        input,
+        frame,
+        draw,
+        base_color_texture.sample(base_color_sampler, input.uv),
+        normal_texture.sample(normal_sampler, input.uv).rgb,
+        float3(occlusion, metallic_roughness.g, metallic_roughness.b),
         emissive_texture.sample(emissive_sampler, input.uv).rgb,
         visibility,
         front_facing);
