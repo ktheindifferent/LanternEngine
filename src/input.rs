@@ -128,6 +128,29 @@ pub enum MouseButton {
     X2 = 5,
 }
 
+/// Input sampled during one presented engine frame.
+///
+/// Fixed-step games can render more often than they simulate. Relative mouse
+/// motion lives here as well as in the simulation [`Input`] accumulator so a
+/// game can update its camera once per presentation instead of freezing until
+/// the next fixed tick and applying several frames of motion at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PresentationInput {
+    pub mouse_dx: f32,
+    pub mouse_dy: f32,
+}
+
+impl PresentationInput {
+    pub(crate) fn add_mouse_motion(&mut self, dx: f32, dy: f32) {
+        if dx.is_finite() {
+            self.mouse_dx += dx;
+        }
+        if dy.is_finite() {
+            self.mouse_dy += dy;
+        }
+    }
+}
+
 pub struct Input {
     pub(crate) keys: [bool; KEY_COUNT],
     pub(crate) pressed: [bool; KEY_COUNT],
@@ -137,14 +160,15 @@ pub struct Input {
     pub(crate) mouse_dragged: [bool; MOUSE_BUTTON_COUNT],
     mouse_pressed_pos: [Option<(i32, i32)>; MOUSE_BUTTON_COUNT],
     mouse_released_pos: [Option<(i32, i32)>; MOUSE_BUTTON_COUNT],
-    /// Frame-relative horizontal mouse motion in SDL motion units.
+    /// Relative horizontal mouse motion pending for the next simulation update.
     ///
     /// SDL3 reports relative motion as floating point values, particularly on
     /// Wayland and high-resolution pointing devices. Keeping the fractional
-    /// component prevents slow motion from being truncated into intermittent
-    /// whole-pixel jumps.
+    /// component prevents slow motion from being truncated. In fixed-step
+    /// games this value can aggregate across presentation frames; use
+    /// [`PresentationInput`] for once-per-presented-frame camera look.
     pub mouse_dx: f32,
-    /// Frame-relative vertical mouse motion in SDL motion units.
+    /// Relative vertical mouse motion pending for the next simulation update.
     pub mouse_dy: f32,
     pub mouse_wheel_x: i32,
     pub mouse_wheel_y: i32,
@@ -286,10 +310,14 @@ impl Input {
         self.mouse_dragged = [false; MOUSE_BUTTON_COUNT];
         self.mouse_pressed_pos = [None; MOUSE_BUTTON_COUNT];
         self.mouse_released_pos = [None; MOUSE_BUTTON_COUNT];
-        self.mouse_dx = 0.0;
-        self.mouse_dy = 0.0;
+        self.consume_mouse_motion();
         self.mouse_wheel_x = 0;
         self.mouse_wheel_y = 0;
+    }
+
+    pub(crate) fn consume_mouse_motion(&mut self) {
+        self.mouse_dx = 0.0;
+        self.mouse_dy = 0.0;
     }
 }
 

@@ -2,7 +2,7 @@ mod native {
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::ptr::null;
 
-    use crate::{Frame, GraphicsBackendKind, Input, KEY_COUNT};
+    use crate::{Frame, GraphicsBackendKind, Input, KEY_COUNT, PresentationInput};
 
     const SDL_INIT_VIDEO: u32 = 0x0000_0020;
     const SDL_INIT_AUDIO: u32 = 0x0000_0010;
@@ -401,7 +401,8 @@ mod native {
             self.sample_rate
         }
 
-        pub fn poll(&mut self, input: &mut Input) {
+        pub fn poll(&mut self, input: &mut Input) -> PresentationInput {
+            let mut presentation_input = PresentationInput::default();
             unsafe {
                 let mut event = SDL_Event { padding: [0; 128] };
                 while SDL_PollEvent(&mut event) {
@@ -419,7 +420,14 @@ mod native {
                         }
                         SDL_EVENT_MOUSE_MOTION => {
                             let motion = event.motion;
-                            apply_mouse_motion(input, motion.x, motion.y, motion.xrel, motion.yrel);
+                            apply_mouse_motion(
+                                input,
+                                &mut presentation_input,
+                                motion.x,
+                                motion.y,
+                                motion.xrel,
+                                motion.yrel,
+                            );
                         }
                         SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
                             let button_event = event.button;
@@ -443,6 +451,7 @@ mod native {
                     }
                 }
             }
+            presentation_input
         }
 
         pub fn present(&mut self, frame: &Frame) -> Result<(), String> {
@@ -529,11 +538,23 @@ mod native {
         flags
     }
 
-    fn apply_mouse_motion(input: &mut Input, x: f32, y: f32, xrel: f32, yrel: f32) {
+    fn apply_mouse_motion(
+        input: &mut Input,
+        presentation_input: &mut PresentationInput,
+        x: f32,
+        y: f32,
+        xrel: f32,
+        yrel: f32,
+    ) {
         input.mouse_x = x as i32;
         input.mouse_y = y as i32;
-        input.mouse_dx += xrel;
-        input.mouse_dy += yrel;
+        if xrel.is_finite() {
+            input.mouse_dx += xrel;
+        }
+        if yrel.is_finite() {
+            input.mouse_dy += yrel;
+        }
+        presentation_input.add_mouse_motion(xrel, yrel);
         input.update_drag_state(input.mouse_x, input.mouse_y);
     }
 
@@ -544,17 +565,29 @@ mod native {
             SDL_MouseWheelEvent, SDL_WINDOW_FULLSCREEN, SDL_WINDOW_HIGH_PIXEL_DENSITY,
             apply_mouse_motion, window_flags,
         };
-        use crate::{GraphicsBackendKind, Input};
+        use crate::{GraphicsBackendKind, Input, PresentationInput};
 
         #[test]
         fn fractional_relative_mouse_motion_is_preserved() {
             let mut input = Input::default();
+            let mut presentation_input = PresentationInput::default();
 
-            apply_mouse_motion(&mut input, 40.25, 22.75, 0.25, -0.375);
-            apply_mouse_motion(&mut input, 40.75, 22.25, 0.5, -0.5);
+            apply_mouse_motion(
+                &mut input,
+                &mut presentation_input,
+                40.25,
+                22.75,
+                0.25,
+                -0.375,
+            );
+            apply_mouse_motion(&mut input, &mut presentation_input, 40.75, 22.25, 0.5, -0.5);
 
             assert_eq!((input.mouse_x, input.mouse_y), (40, 22));
             assert_eq!((input.mouse_dx, input.mouse_dy), (0.75, -0.875));
+            assert_eq!(
+                (presentation_input.mouse_dx, presentation_input.mouse_dy),
+                (0.75, -0.875)
+            );
         }
 
         #[test]

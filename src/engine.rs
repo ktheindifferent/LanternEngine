@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use crate::{
     Audio, EngineConfig, Frame, FrameCapture, GpuAdapterInfo, GraphicsBackendKind,
-    GraphicsOverlayResolution, GraphicsResources, Input, Log, ScenePacket, SceneValidationReport,
-    gpu, sdl,
+    GraphicsOverlayResolution, GraphicsResources, Input, Log, PresentationInput, ScenePacket,
+    SceneValidationReport, gpu, sdl,
 };
 
 /// Physical pixel extent of the native window drawable.
@@ -49,6 +49,16 @@ pub struct Diagnostics {
 }
 
 pub trait Game {
+    /// Applies input that should affect the frame being presented now.
+    ///
+    /// Lantern calls this exactly once after polling events and before any
+    /// fixed simulation updates. Fixed-step games should handle camera look
+    /// here with [`PresentationInput`] so frames without a simulation tick do
+    /// not freeze and later apply accumulated mouse motion as one jump.
+    /// Relative mouse motion remains available on [`Input`] for compatibility;
+    /// a game that consumes it here must not apply it again in [`Self::update`].
+    fn update_frame(&mut self, _input: &PresentationInput, _control: &mut EngineControl) {}
+
     fn update(&mut self, input: &Input, audio: &mut Audio, control: &mut EngineControl, dt: f32);
     fn render(&mut self, frame: &mut Frame);
 
@@ -313,6 +323,43 @@ fn accumulate_fixed_steps(
     updates
 }
 
+fn update_game_for_presentation<G: Game>(
+    game: &mut G,
+    input: &mut Input,
+    presentation_input: &PresentationInput,
+    audio: &mut Audio,
+    control: &mut EngineControl,
+    elapsed: f32,
+    fixed_timestep: Option<f32>,
+    max_fixed_updates_per_frame: u32,
+    fixed_accumulator: &mut f64,
+) -> u32 {
+    game.update_frame(presentation_input, control);
+    if control.quit {
+        return 0;
+    }
+
+    if let Some(fixed_dt) = fixed_timestep {
+        let max_updates = max_fixed_updates_per_frame.max(1);
+        let updates = accumulate_fixed_steps(fixed_accumulator, elapsed, fixed_dt, max_updates);
+        let mut completed = 0;
+        for _ in 0..updates {
+            if control.quit {
+                break;
+            }
+            game.update(input, audio, control, fixed_dt);
+            completed += 1;
+            // Edge-triggered input and relative mouse/wheel motion belong
+            // only to the first catch-up tick. Held state remains visible.
+            input.consume_transient();
+        }
+        completed
+    } else {
+        game.update(input, audio, control, elapsed.min(0.05));
+        1
+    }
+}
+
 #[cfg(target_os = "emscripten")]
 struct BrowserRunLoop<G: Game> {
     engine: Engine,
@@ -486,7 +533,7 @@ impl Engine {
         if self.fixed_timestep.is_none() {
             self.input.begin_frame();
         }
-        self.sdl.poll(&mut self.input);
+        let presentation_input = self.sdl.poll(&mut self.input);
 
         #[cfg(not(target_os = "emscripten"))]
         let frame_start = self.sdl.now_ticks();
@@ -506,23 +553,17 @@ impl Engine {
             graphics_backend: self.graphics_backend,
             drawable_extent: self.drawable_extent,
         });
-        if let Some(fixed_dt) = self.fixed_timestep {
-            let max_updates = self.max_fixed_updates_per_frame.max(1);
-            let updates =
-                accumulate_fixed_steps(&mut self.fixed_accumulator, dt, fixed_dt, max_updates);
-
-            for _ in 0..updates {
-                if control.quit {
-                    break;
-                }
-                game.update(&self.input, &mut self.audio, &mut control, fixed_dt);
-                // Edge-triggered input and relative mouse/wheel motion belong
-                // only to the first catch-up tick. Held state remains visible.
-                self.input.consume_transient();
-            }
-        } else {
-            game.update(&self.input, &mut self.audio, &mut control, dt.min(0.05));
-        }
+        update_game_for_presentation(
+            game,
+            &mut self.input,
+            &presentation_input,
+            &mut self.audio,
+            &mut control,
+            dt,
+            self.fixed_timestep,
+            self.max_fixed_updates_per_frame,
+            &mut self.fixed_accumulator,
+        );
         if let Some(fullscreen) = control.requested_fullscreen {
             if let Err(err) = self.sdl.set_fullscreen(fullscreen) {
                 self.log.warn(&format!("fullscreen change failed: {err}"));
@@ -535,16 +576,21 @@ impl Engine {
             });
         }
         if let Some(captured) = control.requested_mouse_capture {
-            if let Err(err) = self.sdl.set_mouse_capture(captured) {
-                self.log
-                    .warn(&format!("mouse capture change failed: {err}"));
-                return Err(err);
+            if captured != self.sdl.mouse_captured() {
+                if let Err(err) = self.sdl.set_mouse_capture(captured) {
+                    self.log
+                        .warn(&format!("mouse capture change failed: {err}"));
+                    return Err(err);
+                }
+                // Motion sampled in the old cursor mode must never become the
+                // first relative-camera delta after a capture transition.
+                self.input.consume_mouse_motion();
+                self.log.info(if captured {
+                    "mouse captured"
+                } else {
+                    "mouse released"
+                });
             }
-            self.log.info(if captured {
-                "mouse captured"
-            } else {
-                "mouse released"
-            });
         }
         if control.quit {
             self.input.quit = true;
@@ -674,12 +720,13 @@ impl Engine {
 mod tests {
     use crate::{
         Audio, Color, EngineControl, Frame, Game, GraphicsBackendKind, GraphicsMaterial,
-        GraphicsOverlayResolution, GraphicsResources, Input, Mat4, Mesh, SceneEncoder,
+        GraphicsOverlayResolution, GraphicsResources, Input, Mat4, Mesh, PresentationInput,
+        SceneEncoder,
     };
 
     use super::{
         DrawableExtent, GraphicsSubmission, RunClock, accumulate_fixed_steps,
-        graphics_overlay_extent, resize_frame_if_needed,
+        graphics_overlay_extent, resize_frame_if_needed, update_game_for_presentation,
     };
 
     struct SoftwareOnlyGame;
@@ -697,6 +744,34 @@ mod tests {
         fn render(&mut self, frame: &mut Frame) {
             frame.clear(Color::rgb(23, 47, 89));
         }
+    }
+
+    #[derive(Default)]
+    struct PresentationLookGame {
+        yaw: f32,
+        presented_yaw: Vec<f32>,
+        fixed_updates: u32,
+        fixed_mouse_total: f32,
+    }
+
+    impl Game for PresentationLookGame {
+        fn update_frame(&mut self, input: &PresentationInput, _control: &mut EngineControl) {
+            self.yaw += input.mouse_dx;
+            self.presented_yaw.push(self.yaw);
+        }
+
+        fn update(
+            &mut self,
+            input: &Input,
+            _audio: &mut Audio,
+            _control: &mut EngineControl,
+            _dt: f32,
+        ) {
+            self.fixed_updates += 1;
+            self.fixed_mouse_total += input.mouse_dx;
+        }
+
+        fn render(&mut self, _frame: &mut Frame) {}
     }
 
     #[test]
@@ -811,6 +886,40 @@ mod tests {
             1
         );
         assert!(accumulator < step as f64);
+    }
+
+    #[test]
+    fn presentation_mouse_look_advances_on_frames_without_a_fixed_update() {
+        let mut game = PresentationLookGame::default();
+        let mut input = Input::default();
+        let mut audio = Audio::new(44_100, 0.0);
+        let mut control = EngineControl::new(Default::default());
+        let mut accumulator = 0.0;
+
+        for _ in 0..4 {
+            let frame_input = PresentationInput {
+                mouse_dx: 0.5,
+                mouse_dy: 0.0,
+            };
+            // SDL retains this aggregate for fixed-step compatibility while
+            // exposing only the fresh half-count to update_frame.
+            input.mouse_dx += frame_input.mouse_dx;
+            update_game_for_presentation(
+                &mut game,
+                &mut input,
+                &frame_input,
+                &mut audio,
+                &mut control,
+                1.0 / 120.0,
+                Some(1.0 / 60.0),
+                8,
+                &mut accumulator,
+            );
+        }
+
+        assert_eq!(game.presented_yaw, vec![0.5, 1.0, 1.5, 2.0]);
+        assert_eq!(game.fixed_updates, 2);
+        assert_eq!(game.fixed_mouse_total, 2.0);
     }
 
     #[test]

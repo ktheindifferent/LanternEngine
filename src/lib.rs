@@ -72,7 +72,7 @@ pub use graphics::{
     SceneShadow, SceneValidationError, SceneValidationReport, ShadowLight, ShadowMapSettings,
     TextureHandle, ToneMapper,
 };
-pub use input::{Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton};
+pub use input::{Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton, PresentationInput};
 pub use log::Log;
 pub use manifest::{AssetEntry, AssetManifest};
 pub use math::{Color, Mat4, Quat, Vec2, Vec3};
