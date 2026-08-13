@@ -455,8 +455,22 @@ fn smoothstep(start: f32, end: f32, value: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::{TextureAsset, TextureMipChain};
     use crate::Color;
+
+    fn test_asset_path(name: &str) -> PathBuf {
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-data")
+            .join("assets");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = std::path::Path::new(name);
+        let stem = path.file_stem().and_then(|value| value.to_str()).unwrap();
+        let extension = path.extension().and_then(|value| value.to_str()).unwrap();
+        directory.join(format!("{stem}-{}.{extension}", std::process::id()))
+    }
 
     #[test]
     fn checkerboard_alternates_cells() {
@@ -528,8 +542,8 @@ mod tests {
 
     #[test]
     fn png_loader_decodes_rgba_pixels() {
-        let path = "/tmp/lantern_texture_test.png";
-        let file = std::fs::File::create(path).unwrap();
+        let path = test_asset_path("lantern-texture-test.png");
+        let file = std::fs::File::create(&path).unwrap();
         let mut encoder = png::Encoder::new(file, 2, 1);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
@@ -539,7 +553,7 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
 
-        let texture = TextureAsset::load(path).unwrap();
+        let texture = TextureAsset::load(&path.to_string_lossy()).unwrap();
 
         assert_eq!(texture.width, 2);
         assert_eq!(texture.height, 1);
@@ -548,14 +562,15 @@ mod tests {
         assert_eq!(texture.sample_alpha_nearest(0.0, 0.0), 255);
         assert_eq!(texture.sample_alpha_nearest(0.75, 0.0), 128);
         assert!(texture.has_alpha());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn ascii_ppm_loader_decodes_pixels() {
-        let path = "/tmp/lantern_texture_test_ascii.ppm";
-        std::fs::write(path, "P3\n2 1\n255\n255 0 0\n0 255 0\n").unwrap();
+        let path = test_asset_path("lantern-texture-test-ascii.ppm");
+        std::fs::write(&path, "P3\n2 1\n255\n255 0 0\n0 255 0\n").unwrap();
 
-        let texture = TextureAsset::load(path).unwrap();
+        let texture = TextureAsset::load(&path.to_string_lossy()).unwrap();
 
         assert_eq!(texture.width, 2);
         assert_eq!(texture.height, 1);

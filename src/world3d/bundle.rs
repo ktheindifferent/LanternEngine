@@ -893,11 +893,15 @@ floor_tile missing_tex 255 255 255 0.24 0 0 0 0 0
         name: &str,
         texture_manifest: &str,
     ) -> (std::path::PathBuf, WorldAssetBundlePaths) {
-        let dir = std::env::temp_dir().join(format!(
-            "lantern_{name}_{}_{}",
-            std::process::id(),
-            unique_suffix()
-        ));
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-data")
+            .join("world-bundles")
+            .join(format!(
+                "lantern-{name}-{}-{}",
+                std::process::id(),
+                unique_suffix()
+            ));
         let textures = dir.join("textures");
         create_dir_all(&textures).unwrap();
         write(

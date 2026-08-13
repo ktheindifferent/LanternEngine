@@ -154,11 +154,15 @@ mod tests {
 
     #[test]
     fn file_watcher_reports_changes() {
-        let path = std::env::temp_dir().join(format!(
-            "lantern_watch_{}_{}.txt",
-            std::process::id(),
-            unique_suffix()
-        ));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-data")
+            .join(format!(
+                "lantern_watch_{}_{}.txt",
+                std::process::id(),
+                unique_suffix()
+            ));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         write(&path, "a").unwrap();
         let mut watcher = FileWatcher::new(&path).unwrap();
         assert!(!watcher.check_changed().unwrap());

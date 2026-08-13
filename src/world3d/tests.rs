@@ -19,6 +19,14 @@ use std::fs::{remove_file, write};
 use std::thread::sleep;
 use std::time::Duration;
 
+fn stable_test_dir(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-data")
+        .join("world3d")
+        .join(format!("{name}-{}-{}", std::process::id(), unique_suffix()))
+}
+
 #[test]
 fn world_manifest_parses_records() {
     let world = World3D::parse(
@@ -68,11 +76,7 @@ trigger entry -1 0 -1 1 2 1 once play_sound wake
 
 #[test]
 fn world_load_supports_includes_and_tags() {
-    let dir = std::env::temp_dir().join(format!(
-        "lantern_world_include_{}_{}",
-        std::process::id(),
-        unique_suffix()
-    ));
+    let dir = stable_test_dir("world-include");
     create_dir_all(&dir).unwrap();
     write(
         dir.join("props.txt"),
@@ -626,7 +630,7 @@ fn runtime_reload_world_preserves_compatible_snapshot_records() {
 
 #[test]
 fn world_save_store_persists_slots() {
-    let root = std::env::temp_dir().join(format!("lantern_save_store_{}", std::process::id()));
+    let root = stable_test_dir("save-store");
     let _ = remove_dir_all(&root);
     let store = WorldSaveStore::new(&root);
     let mut snapshot = WorldRuntimeSnapshot::default();
@@ -656,18 +660,19 @@ fn world_save_store_persists_slots() {
 
 #[test]
 fn storage_paths_resolve_world_save_dir() {
-    let paths = StoragePaths::with_data_dir("LanternTest", "/tmp/lantern_test_data");
+    let data_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-data")
+        .join("lantern-world-storage-paths");
+    let paths = StoragePaths::with_data_dir("LanternTest", &data_dir);
 
     assert_eq!(paths.app_id(), "LanternTest");
-    assert_eq!(
-        paths.world_save_dir(),
-        std::path::Path::new("/tmp/lantern_test_data").join("world_saves")
-    );
+    assert_eq!(paths.world_save_dir(), data_dir.join("world_saves"));
 }
 
 #[test]
 fn world_save_store_rejects_unsafe_slot_ids() {
-    let root = std::env::temp_dir().join(format!("lantern_save_bad_slot_{}", std::process::id()));
+    let root = stable_test_dir("save-bad-slot");
     let store = WorldSaveStore::new(root);
     let err = store
         .save_slot("../bad", "Bad", &WorldRuntimeSnapshot::default())
@@ -1065,11 +1070,8 @@ trigger entry -1 0 -1 1 1 1 once set_light_intensity missing_light 1
 
 #[test]
 fn world_reload_reports_changed_files() {
-    let path = std::env::temp_dir().join(format!(
-        "lantern_world_reload_{}_{}.txt",
-        std::process::id(),
-        unique_suffix()
-    ));
+    let path = stable_test_dir("world-reload").with_extension("txt");
+    create_dir_all(path.parent().unwrap()).unwrap();
     let path_str = path.to_str().unwrap();
     write(
         &path,
@@ -1104,11 +1106,8 @@ fn world_reload_reports_changed_files() {
 
 #[test]
 fn world_load_validated_returns_diagnostics() {
-    let path = std::env::temp_dir().join(format!(
-        "lantern_world_invalid_{}_{}.txt",
-        std::process::id(),
-        unique_suffix()
-    ));
+    let path = stable_test_dir("world-invalid").with_extension("txt");
+    create_dir_all(path.parent().unwrap()).unwrap();
     let path_str = path.to_str().unwrap();
     write(&path, "entity crate missing 0 0 0 0 0 0 1 1 1\n").unwrap();
     let visuals = VisualAssetCatalog::default();

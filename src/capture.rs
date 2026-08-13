@@ -318,6 +318,15 @@ pub fn write_ppm_pixels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_path(name: &str) -> std::path::PathBuf {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-data")
+            .join("capture");
+        std::fs::create_dir_all(&directory).unwrap();
+        directory.join(name)
+    }
     use crate::{Color, Frame};
 
     #[test]
@@ -363,7 +372,7 @@ mod tests {
 
     #[test]
     fn owned_capture_writes_rgb_channels_without_reordering() {
-        let path = std::env::temp_dir().join("lantern_owned_frame_capture.ppm");
+        let path = test_path("lantern-owned-frame-capture.ppm");
         let capture = FrameCapture::from_rgba(1, 1, vec![9, 27, 81, 123]).unwrap();
 
         capture.write_ppm(&path).expect("write owned capture");
@@ -378,7 +387,7 @@ mod tests {
 
     #[test]
     fn ppm_roundtrip_preserves_frame_pixels() {
-        let path = std::env::temp_dir().join("lantern_capture_roundtrip.ppm");
+        let path = test_path("lantern-capture-roundtrip.ppm");
         let mut frame = Frame::new(3, 2);
         frame.clear(Color::rgb(12, 34, 56));
         frame.set(1, 1, Color::rgb(90, 80, 70));
@@ -395,7 +404,7 @@ mod tests {
 
     #[test]
     fn contact_sheet_combines_sorted_ppm_captures() {
-        let dir = std::env::temp_dir().join("lantern_contact_sheet_test");
+        let dir = test_path("lantern-contact-sheet-test");
         let output = dir.join("sheet.ppm");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create dir");

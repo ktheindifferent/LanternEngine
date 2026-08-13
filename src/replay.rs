@@ -190,7 +190,18 @@ impl InputReplay {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::{InputFrame, InputReplay};
+
+    fn test_path(name: &str) -> PathBuf {
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-data")
+            .join("replay");
+        std::fs::create_dir_all(&directory).unwrap();
+        directory.join(format!("{name}-{}.txt", std::process::id()))
+    }
 
     #[test]
     fn replay_advances_and_rewinds() {
@@ -207,7 +218,7 @@ mod tests {
 
     #[test]
     fn replay_saves_and_loads_text_format() {
-        let path = "/tmp/lantern_replay_test.txt";
+        let path = test_path("lantern-replay");
         let mut replay = InputReplay::default();
         replay.record(InputFrame {
             mouse_dx: 4,
@@ -223,8 +234,8 @@ mod tests {
             quit: true,
         });
 
-        replay.save(path).unwrap();
-        let loaded = InputReplay::load(path).unwrap();
+        replay.save(&path.to_string_lossy()).unwrap();
+        let loaded = InputReplay::load(&path.to_string_lossy()).unwrap();
 
         assert_eq!(loaded.frames()[0].mouse_dx, 4);
         assert_eq!(loaded.frames()[0].mouse_dy, -2);
@@ -237,14 +248,15 @@ mod tests {
         assert_eq!(loaded.frames()[0].mouse_buttons, 2);
         assert_eq!(loaded.frames()[0].mouse_pressed, 2);
         assert!(loaded.frames()[0].quit);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn replay_loads_legacy_text_format() {
-        let path = "/tmp/lantern_replay_legacy_test.txt";
-        std::fs::write(path, "4 -2 1 7 2\n").unwrap();
+        let path = test_path("lantern-replay-legacy");
+        std::fs::write(&path, "4 -2 1 7 2\n").unwrap();
 
-        let loaded = InputReplay::load(path).unwrap();
+        let loaded = InputReplay::load(&path.to_string_lossy()).unwrap();
 
         assert_eq!(loaded.frames()[0].mouse_dx, 4);
         assert_eq!(loaded.frames()[0].mouse_dy, -2);
@@ -252,5 +264,6 @@ mod tests {
         assert_eq!(loaded.frames()[0].keys, 7);
         assert_eq!(loaded.frames()[0].pressed, 2);
         assert_eq!(loaded.frames()[0].mouse_buttons, 0);
+        std::fs::remove_file(path).unwrap();
     }
 }

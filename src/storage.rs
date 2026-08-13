@@ -1056,21 +1056,16 @@ mod tests {
 
     #[test]
     fn storage_paths_derive_scope_dirs_from_data_dir() {
-        let paths = StoragePaths::with_data_dir("LanternTest", "/tmp/lantern_test_data");
+        let data_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-data")
+            .join("lantern-storage-paths");
+        let paths = StoragePaths::with_data_dir("LanternTest", &data_dir);
 
         assert_eq!(paths.app_id(), "LanternTest");
-        assert_eq!(
-            paths.world_save_dir(),
-            Path::new("/tmp/lantern_test_data").join("world_saves")
-        );
-        assert_eq!(
-            paths.config_dir(),
-            Path::new("/tmp/lantern_test_data").join("config")
-        );
-        assert_eq!(
-            paths.cache_dir(),
-            Path::new("/tmp/lantern_test_data").join("cache")
-        );
+        assert_eq!(paths.world_save_dir(), data_dir.join("world_saves"));
+        assert_eq!(paths.config_dir(), data_dir.join("config"));
+        assert_eq!(paths.cache_dir(), data_dir.join("cache"));
     }
 
     #[test]
@@ -1088,7 +1083,10 @@ mod tests {
 
     #[test]
     fn file_storage_writes_lists_reads_and_deletes_keys() {
-        let root = env::temp_dir().join(format!("lantern_file_storage_{}", std::process::id()));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-data")
+            .join(format!("lantern-file-storage-{}", std::process::id()));
         let store = FileStorage::new(&root);
 
         store.write_string("saves/quick.txt", "snapshot").unwrap();
@@ -1115,7 +1113,12 @@ mod tests {
 
     #[test]
     fn file_storage_rejects_unsafe_keys() {
-        let store = FileStorage::new("/tmp/lantern_storage_rejects");
+        let store = FileStorage::new(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("test-data")
+                .join("lantern-storage-rejects"),
+        );
 
         assert!(
             store
@@ -1125,7 +1128,7 @@ mod tests {
         );
         assert!(
             store
-                .write_string("/tmp/bad", "x")
+                .write_string("/absolute/bad", "x")
                 .unwrap_err()
                 .contains("relative")
         );
