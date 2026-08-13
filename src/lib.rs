@@ -12,6 +12,7 @@ pub mod draw;
 pub mod engine;
 pub mod frame;
 pub mod frustum;
+pub mod graphics;
 pub mod input;
 pub mod log;
 pub mod manifest;
@@ -45,7 +46,7 @@ pub use capture::{
     write_ppm_pixels,
 };
 pub use collision3d::{Aabb, Ray3, resolve_aabb_move};
-pub use config::EngineConfig;
+pub use config::{EngineConfig, GraphicsBackendKind};
 pub use controller3d::FirstPersonController;
 pub use devtools::{
     DeveloperConsole, DeveloperConsoleConfig, DeveloperConsoleStats, FileWatcher,
@@ -54,6 +55,11 @@ pub use devtools::{
 pub use engine::{Diagnostics, Engine, EngineControl, Game};
 pub use frame::{Bloom, ColorGrade, Frame, Fxaa};
 pub use frustum::{Frustum, Plane};
+pub use graphics::{
+    GraphicsMaterial, GraphicsResourceError, GraphicsResources, MaterialHandle, MeshHandle,
+    ResourceRevision, SceneDraw, SceneEncoder, SceneEnvironment, ScenePacket, SceneValidationError,
+    SceneValidationReport, TextureHandle,
+};
 pub use input::{Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton};
 pub use log::Log;
 pub use manifest::{AssetEntry, AssetManifest};

@@ -1,0 +1,805 @@
+use std::error::Error;
+use std::fmt;
+
+use crate::{Color, DirectionalLight, Fog, HemisphereLight, Mat4, PointLight, SpotLight, Vec3};
+
+use super::{GraphicsResources, MaterialHandle, MeshHandle, ResourceRevision, TextureHandle};
+
+/// Frame-wide render state shared by every draw in a [`ScenePacket`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneEnvironment {
+    pub clear_color: Color,
+    pub directional_light: Option<DirectionalLight>,
+    pub ambient_light: Option<HemisphereLight>,
+    pub fog: Option<Fog>,
+    pub point_lights: Vec<PointLight>,
+    pub spot_lights: Vec<SpotLight>,
+}
+
+impl Default for SceneEnvironment {
+    fn default() -> Self {
+        Self {
+            clear_color: Color::BLACK,
+            directional_light: Some(DirectionalLight::default()),
+            ambient_light: None,
+            fog: None,
+            point_lights: Vec::new(),
+            spot_lights: Vec::new(),
+        }
+    }
+}
+
+/// One indexed-mesh submission in a scene packet.
+///
+/// `submission_index` is assigned monotonically by [`SceneEncoder`]. Backends
+/// must preserve packet order unless a later API explicitly marks a group as
+/// order-independent; even opaque coplanar draws can depend on submission
+/// order with a strict depth comparison.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneDraw {
+    pub mesh: MeshHandle,
+    pub material: MaterialHandle,
+    pub transform: Mat4,
+    pub submission_index: u64,
+    pub mesh_revision: ResourceRevision,
+    pub material_revision: ResourceRevision,
+    pub texture_revision: Option<ResourceRevision>,
+}
+
+/// An owned, validated, deterministic list of scene draws.
+///
+/// A packet contains handles rather than copied mesh and texture data. Keep its
+/// corresponding [`GraphicsResources`] alive until the backend has encoded the
+/// packet, and call [`Self::validate`] if resources may have changed since the
+/// packet was built.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScenePacket {
+    view_projection: Mat4,
+    view_position: Option<Vec3>,
+    environment: SceneEnvironment,
+    draws: Vec<SceneDraw>,
+}
+
+impl ScenePacket {
+    pub fn view_projection(&self) -> Mat4 {
+        self.view_projection
+    }
+
+    pub fn view_position(&self) -> Option<Vec3> {
+        self.view_position
+    }
+
+    pub fn environment(&self) -> &SceneEnvironment {
+        &self.environment
+    }
+
+    /// Returns draws in their original submission order.
+    pub fn draws(&self) -> &[SceneDraw] {
+        &self.draws
+    }
+
+    pub fn len(&self) -> usize {
+        self.draws.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.draws.is_empty()
+    }
+
+    /// Revalidates this packet against a resource registry.
+    ///
+    /// Handles are scoped to the registry that created them. Validation also
+    /// catches resources removed after the packet was encoded.
+    pub fn validate(&self, resources: &GraphicsResources) -> Result<(), SceneValidationReport> {
+        let mut errors = Vec::new();
+        validate_view(self, &mut errors);
+        validate_environment(&self.environment, &mut errors);
+
+        for (draw_index, draw) in self.draws.iter().enumerate() {
+            if !mat4_finite(draw.transform) {
+                errors.push(SceneValidationError::NonFiniteTransform { draw_index });
+            }
+            match resources.mesh_revision(draw.mesh) {
+                None => errors.push(SceneValidationError::MissingMesh {
+                    draw_index,
+                    handle: draw.mesh,
+                }),
+                Some(current) if current != draw.mesh_revision => {
+                    errors.push(SceneValidationError::StaleMesh {
+                        draw_index,
+                        handle: draw.mesh,
+                        encoded: draw.mesh_revision,
+                        current,
+                    });
+                }
+                Some(_) => {}
+            }
+            let Some(current_material_revision) = resources.material_revision(draw.material) else {
+                errors.push(SceneValidationError::MissingMaterial {
+                    draw_index,
+                    handle: draw.material,
+                });
+                continue;
+            };
+            if current_material_revision != draw.material_revision {
+                errors.push(SceneValidationError::StaleMaterial {
+                    draw_index,
+                    handle: draw.material,
+                    encoded: draw.material_revision,
+                    current: current_material_revision,
+                });
+                continue;
+            }
+            let Some(material) = resources.material(draw.material) else {
+                errors.push(SceneValidationError::MissingMaterial {
+                    draw_index,
+                    handle: draw.material,
+                });
+                continue;
+            };
+            if let Some(texture) = material.texture {
+                match resources.texture_revision(texture) {
+                    None => errors.push(SceneValidationError::MissingTexture {
+                        draw_index,
+                        material: draw.material,
+                        texture,
+                    }),
+                    Some(current) if Some(current) != draw.texture_revision => {
+                        errors.push(SceneValidationError::StaleTexture {
+                            draw_index,
+                            handle: texture,
+                            encoded: draw.texture_revision.unwrap_or(ResourceRevision::INVALID),
+                            current,
+                        });
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(SceneValidationReport { errors })
+        }
+    }
+}
+
+/// Builds a [`ScenePacket`] without exposing backend-specific command objects.
+///
+/// Draw methods intentionally do not fail immediately. [`Self::finish`]
+/// validates the complete packet and returns every error in deterministic
+/// field/draw order, which makes asset diagnostics useful in tools and tests.
+pub struct SceneEncoder<'a> {
+    resources: &'a GraphicsResources,
+    packet: ScenePacket,
+}
+
+impl<'a> SceneEncoder<'a> {
+    pub fn new(resources: &'a GraphicsResources) -> Self {
+        Self::with_capacity(resources, 0)
+    }
+
+    pub fn with_capacity(resources: &'a GraphicsResources, draw_capacity: usize) -> Self {
+        Self {
+            resources,
+            packet: ScenePacket {
+                view_projection: Mat4::IDENTITY,
+                view_position: None,
+                environment: SceneEnvironment::default(),
+                draws: Vec::with_capacity(draw_capacity),
+            },
+        }
+    }
+
+    pub fn set_view(&mut self, view_projection: Mat4, view_position: Option<Vec3>) -> &mut Self {
+        self.packet.view_projection = view_projection;
+        self.packet.view_position = view_position;
+        self
+    }
+
+    pub fn set_environment(&mut self, environment: SceneEnvironment) -> &mut Self {
+        self.packet.environment = environment;
+        self
+    }
+
+    pub fn set_clear_color(&mut self, color: Color) -> &mut Self {
+        self.packet.environment.clear_color = color;
+        self
+    }
+
+    pub fn set_directional_light(&mut self, light: Option<DirectionalLight>) -> &mut Self {
+        self.packet.environment.directional_light = light;
+        self
+    }
+
+    pub fn set_ambient_light(&mut self, light: Option<HemisphereLight>) -> &mut Self {
+        self.packet.environment.ambient_light = light;
+        self
+    }
+
+    pub fn set_fog(&mut self, fog: Option<Fog>) -> &mut Self {
+        self.packet.environment.fog = fog;
+        self
+    }
+
+    pub fn set_point_lights(&mut self, lights: &[PointLight]) -> &mut Self {
+        self.packet.environment.point_lights.clear();
+        self.packet
+            .environment
+            .point_lights
+            .extend_from_slice(lights);
+        self
+    }
+
+    pub fn set_spot_lights(&mut self, lights: &[SpotLight]) -> &mut Self {
+        self.packet.environment.spot_lights.clear();
+        self.packet
+            .environment
+            .spot_lights
+            .extend_from_slice(lights);
+        self
+    }
+
+    pub fn draw(
+        &mut self,
+        mesh: MeshHandle,
+        material: MaterialHandle,
+        transform: Mat4,
+    ) -> &mut Self {
+        self.packet.draws.push(SceneDraw {
+            mesh,
+            material,
+            transform,
+            submission_index: self.packet.draws.len() as u64,
+            mesh_revision: self
+                .resources
+                .mesh_revision(mesh)
+                .unwrap_or(ResourceRevision::INVALID),
+            material_revision: self
+                .resources
+                .material_revision(material)
+                .unwrap_or(ResourceRevision::INVALID),
+            texture_revision: self
+                .resources
+                .material(material)
+                .and_then(|material| material.texture)
+                .and_then(|texture| self.resources.texture_revision(texture)),
+        });
+        self
+    }
+
+    pub fn draw_batch(
+        &mut self,
+        mesh: MeshHandle,
+        material: MaterialHandle,
+        transforms: impl IntoIterator<Item = Mat4>,
+    ) -> &mut Self {
+        for transform in transforms {
+            self.draw(mesh, material, transform);
+        }
+        self
+    }
+
+    pub fn finish(self) -> Result<ScenePacket, SceneValidationReport> {
+        self.packet.validate(self.resources)?;
+        Ok(self.packet)
+    }
+}
+
+/// One validation failure at a stable scene or draw location.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SceneValidationError {
+    NonFiniteViewProjection,
+    NonFiniteViewPosition,
+    InvalidDirectionalLight {
+        field: &'static str,
+    },
+    InvalidAmbientLight {
+        field: &'static str,
+    },
+    InvalidFog {
+        field: &'static str,
+    },
+    InvalidPointLight {
+        light_index: usize,
+        field: &'static str,
+    },
+    InvalidSpotLight {
+        light_index: usize,
+        field: &'static str,
+    },
+    NonFiniteTransform {
+        draw_index: usize,
+    },
+    MissingMesh {
+        draw_index: usize,
+        handle: MeshHandle,
+    },
+    MissingMaterial {
+        draw_index: usize,
+        handle: MaterialHandle,
+    },
+    MissingTexture {
+        draw_index: usize,
+        material: MaterialHandle,
+        texture: TextureHandle,
+    },
+    StaleMesh {
+        draw_index: usize,
+        handle: MeshHandle,
+        encoded: ResourceRevision,
+        current: ResourceRevision,
+    },
+    StaleMaterial {
+        draw_index: usize,
+        handle: MaterialHandle,
+        encoded: ResourceRevision,
+        current: ResourceRevision,
+    },
+    StaleTexture {
+        draw_index: usize,
+        handle: TextureHandle,
+        encoded: ResourceRevision,
+        current: ResourceRevision,
+    },
+}
+
+impl fmt::Display for SceneValidationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonFiniteViewProjection => write!(formatter, "view-projection is not finite"),
+            Self::NonFiniteViewPosition => write!(formatter, "view position is not finite"),
+            Self::InvalidDirectionalLight { field } => {
+                write!(formatter, "directional light has invalid {field}")
+            }
+            Self::InvalidAmbientLight { field } => {
+                write!(formatter, "ambient light has invalid {field}")
+            }
+            Self::InvalidFog { field } => write!(formatter, "fog has invalid {field}"),
+            Self::InvalidPointLight { light_index, field } => {
+                write!(formatter, "point light {light_index} has invalid {field}")
+            }
+            Self::InvalidSpotLight { light_index, field } => {
+                write!(formatter, "spot light {light_index} has invalid {field}")
+            }
+            Self::NonFiniteTransform { draw_index } => {
+                write!(formatter, "draw {draw_index} transform is not finite")
+            }
+            Self::MissingMesh { draw_index, handle } => {
+                write!(formatter, "draw {draw_index} references missing {handle}")
+            }
+            Self::MissingMaterial { draw_index, handle } => {
+                write!(formatter, "draw {draw_index} references missing {handle}")
+            }
+            Self::MissingTexture {
+                draw_index,
+                material,
+                texture,
+            } => write!(
+                formatter,
+                "draw {draw_index} {material} references missing {texture}"
+            ),
+            Self::StaleMesh {
+                draw_index,
+                handle,
+                encoded,
+                current,
+            } => write!(
+                formatter,
+                "draw {draw_index} {handle} changed from revision {} to {}",
+                encoded.get(),
+                current.get()
+            ),
+            Self::StaleMaterial {
+                draw_index,
+                handle,
+                encoded,
+                current,
+            } => write!(
+                formatter,
+                "draw {draw_index} {handle} changed from revision {} to {}",
+                encoded.get(),
+                current.get()
+            ),
+            Self::StaleTexture {
+                draw_index,
+                handle,
+                encoded,
+                current,
+            } => write!(
+                formatter,
+                "draw {draw_index} {handle} changed from revision {} to {}",
+                encoded.get(),
+                current.get()
+            ),
+        }
+    }
+}
+
+/// All errors found while validating a scene packet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneValidationReport {
+    errors: Vec<SceneValidationError>,
+}
+
+impl SceneValidationReport {
+    pub fn errors(&self) -> &[SceneValidationError] {
+        &self.errors
+    }
+
+    pub fn into_errors(self) -> Vec<SceneValidationError> {
+        self.errors
+    }
+
+    pub fn len(&self) -> usize {
+        self.errors.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+impl fmt::Display for SceneValidationReport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, error) in self.errors.iter().enumerate() {
+            if index > 0 {
+                formatter.write_str("; ")?;
+            }
+            error.fmt(formatter)?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for SceneValidationReport {}
+
+fn validate_view(packet: &ScenePacket, errors: &mut Vec<SceneValidationError>) {
+    if !mat4_finite(packet.view_projection) {
+        errors.push(SceneValidationError::NonFiniteViewProjection);
+    }
+    if packet
+        .view_position
+        .is_some_and(|position| !vec3_finite(position))
+    {
+        errors.push(SceneValidationError::NonFiniteViewPosition);
+    }
+}
+
+fn validate_environment(environment: &SceneEnvironment, errors: &mut Vec<SceneValidationError>) {
+    if let Some(light) = environment.directional_light {
+        if !valid_direction(light.direction) {
+            errors.push(SceneValidationError::InvalidDirectionalLight { field: "direction" });
+        }
+        if !nonnegative_finite(light.intensity) {
+            errors.push(SceneValidationError::InvalidDirectionalLight { field: "intensity" });
+        }
+    }
+    if let Some(light) = environment.ambient_light
+        && !nonnegative_finite(light.intensity)
+    {
+        errors.push(SceneValidationError::InvalidAmbientLight { field: "intensity" });
+    }
+    if let Some(fog) = environment.fog {
+        if !fog.start.is_finite() {
+            errors.push(SceneValidationError::InvalidFog { field: "start" });
+        }
+        if !fog.end.is_finite() {
+            errors.push(SceneValidationError::InvalidFog { field: "end" });
+        } else if fog.start.is_finite() && fog.end <= fog.start {
+            errors.push(SceneValidationError::InvalidFog { field: "range" });
+        }
+    }
+    for (light_index, light) in environment.point_lights.iter().copied().enumerate() {
+        if !vec3_finite(light.position) {
+            errors.push(SceneValidationError::InvalidPointLight {
+                light_index,
+                field: "position",
+            });
+        }
+        if !nonnegative_finite(light.intensity) {
+            errors.push(SceneValidationError::InvalidPointLight {
+                light_index,
+                field: "intensity",
+            });
+        }
+        if !positive_finite(light.radius) {
+            errors.push(SceneValidationError::InvalidPointLight {
+                light_index,
+                field: "radius",
+            });
+        }
+    }
+    for (light_index, light) in environment.spot_lights.iter().copied().enumerate() {
+        if !vec3_finite(light.position) {
+            errors.push(SceneValidationError::InvalidSpotLight {
+                light_index,
+                field: "position",
+            });
+        }
+        if !valid_direction(light.direction) {
+            errors.push(SceneValidationError::InvalidSpotLight {
+                light_index,
+                field: "direction",
+            });
+        }
+        if !nonnegative_finite(light.intensity) {
+            errors.push(SceneValidationError::InvalidSpotLight {
+                light_index,
+                field: "intensity",
+            });
+        }
+        if !positive_finite(light.radius) {
+            errors.push(SceneValidationError::InvalidSpotLight {
+                light_index,
+                field: "radius",
+            });
+        }
+        if !light.inner_angle.is_finite()
+            || !light.outer_angle.is_finite()
+            || light.inner_angle < 0.0
+            || light.outer_angle < light.inner_angle
+            || light.outer_angle > std::f32::consts::PI
+        {
+            errors.push(SceneValidationError::InvalidSpotLight {
+                light_index,
+                field: "cone angles",
+            });
+        }
+    }
+}
+
+fn mat4_finite(matrix: Mat4) -> bool {
+    matrix.m.iter().flatten().all(|value| value.is_finite())
+}
+
+fn vec3_finite(vector: Vec3) -> bool {
+    vector.x.is_finite() && vector.y.is_finite() && vector.z.is_finite()
+}
+
+fn valid_direction(vector: Vec3) -> bool {
+    if !vec3_finite(vector) {
+        return false;
+    }
+    let length = vector.len();
+    length.is_finite() && length > 0.0001
+}
+
+fn nonnegative_finite(value: f32) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+fn positive_finite(value: f32) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{GraphicsMaterial, Mesh};
+
+    fn resources() -> (GraphicsResources, MeshHandle, MaterialHandle) {
+        let mut resources = GraphicsResources::new();
+        let mesh = resources
+            .insert_mesh(Mesh::cube(1.0, Color::WHITE))
+            .unwrap();
+        let material = resources
+            .insert_material(GraphicsMaterial::default())
+            .unwrap();
+        (resources, mesh, material)
+    }
+
+    #[test]
+    fn packet_preserves_deterministic_submission_order() {
+        let (resources, mesh, material) = resources();
+        let transforms = [
+            Mat4::translation(Vec3::new(3.0, 0.0, 0.0)),
+            Mat4::translation(Vec3::new(1.0, 0.0, 0.0)),
+            Mat4::translation(Vec3::new(2.0, 0.0, 0.0)),
+        ];
+        let build = || {
+            let mut encoder = SceneEncoder::with_capacity(&resources, transforms.len());
+            encoder.draw_batch(mesh, material, transforms);
+            encoder.finish().unwrap()
+        };
+
+        let first = build();
+        let second = build();
+        assert_eq!(first, second);
+        assert_eq!(
+            first
+                .draws()
+                .iter()
+                .map(|draw| draw.submission_index)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(first.draws()[0].transform, transforms[0]);
+        assert_eq!(first.draws()[1].transform, transforms[1]);
+        assert_eq!(first.draws()[2].transform, transforms[2]);
+    }
+
+    #[test]
+    fn packets_are_owned_send_sync_values() {
+        fn assert_owned_packet<T: Send + Sync + 'static>() {}
+
+        assert_owned_packet::<ScenePacket>();
+    }
+
+    #[test]
+    fn finish_reports_scene_errors_in_stable_order() {
+        let (resources, mesh, material) = resources();
+        let mut invalid_view = Mat4::IDENTITY;
+        invalid_view.m[0][0] = f32::NAN;
+        let mut invalid_transform = Mat4::IDENTITY;
+        invalid_transform.m[2][3] = f32::INFINITY;
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder
+            .set_view(invalid_view, Some(Vec3::new(f32::NAN, 0.0, 0.0)))
+            .draw(mesh, material, invalid_transform);
+
+        let report = encoder.finish().unwrap_err();
+        assert_eq!(
+            report.errors(),
+            &[
+                SceneValidationError::NonFiniteViewProjection,
+                SceneValidationError::NonFiniteViewPosition,
+                SceneValidationError::NonFiniteTransform { draw_index: 0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn packet_detects_resources_removed_after_encoding() {
+        let (mut resources, mesh, material) = resources();
+        let packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.draw(mesh, material, Mat4::IDENTITY);
+            encoder.finish().unwrap()
+        };
+        resources.remove_mesh(mesh).unwrap();
+
+        let report = packet.validate(&resources).unwrap_err();
+        assert_eq!(
+            report.errors(),
+            &[SceneValidationError::MissingMesh {
+                draw_index: 0,
+                handle: mesh,
+            }]
+        );
+    }
+
+    #[test]
+    fn packet_detects_resources_replaced_after_encoding() {
+        let mut resources = GraphicsResources::new();
+        let mesh = resources
+            .insert_mesh(Mesh::cube(1.0, Color::WHITE))
+            .unwrap();
+        let texture = resources
+            .insert_texture(crate::TextureAsset::solid(2, 2, Color::WHITE))
+            .unwrap();
+        let material = resources
+            .insert_material(GraphicsMaterial {
+                texture: Some(texture),
+                ..GraphicsMaterial::default()
+            })
+            .unwrap();
+        let packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.draw(mesh, material, Mat4::IDENTITY);
+            encoder.finish().unwrap()
+        };
+        let encoded_texture_revision = packet.draws()[0].texture_revision.unwrap();
+        resources
+            .replace_texture(texture, crate::TextureAsset::solid(2, 2, Color::BLACK))
+            .unwrap();
+        let current_texture_revision = resources.texture_revision(texture).unwrap();
+
+        let report = packet.validate(&resources).unwrap_err();
+        assert_eq!(
+            report.errors(),
+            &[SceneValidationError::StaleTexture {
+                draw_index: 0,
+                handle: texture,
+                encoded: encoded_texture_revision,
+                current: current_texture_revision,
+            }]
+        );
+
+        let packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.draw(mesh, material, Mat4::IDENTITY);
+            encoder.finish().unwrap()
+        };
+        let encoded_mesh_revision = packet.draws()[0].mesh_revision;
+        resources
+            .replace_mesh(mesh, Mesh::cube(2.0, Color::WHITE))
+            .unwrap();
+        let current_mesh_revision = resources.mesh_revision(mesh).unwrap();
+
+        let report = packet.validate(&resources).unwrap_err();
+        assert_eq!(
+            report.errors(),
+            &[SceneValidationError::StaleMesh {
+                draw_index: 0,
+                handle: mesh,
+                encoded: encoded_mesh_revision,
+                current: current_mesh_revision,
+            }]
+        );
+
+        let packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.draw(mesh, material, Mat4::IDENTITY);
+            encoder.finish().unwrap()
+        };
+        let encoded_material_revision = packet.draws()[0].material_revision;
+        resources
+            .replace_material(
+                material,
+                GraphicsMaterial {
+                    albedo: Color::BLACK,
+                    texture: Some(texture),
+                    ..GraphicsMaterial::default()
+                },
+            )
+            .unwrap();
+        let current_material_revision = resources.material_revision(material).unwrap();
+
+        let report = packet.validate(&resources).unwrap_err();
+        assert_eq!(
+            report.errors(),
+            &[SceneValidationError::StaleMaterial {
+                draw_index: 0,
+                handle: material,
+                encoded: encoded_material_revision,
+                current: current_material_revision,
+            }]
+        );
+    }
+
+    #[test]
+    fn environment_validation_rejects_invalid_light_and_fog_state() {
+        let (resources, _, _) = resources();
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder
+            .set_directional_light(Some(DirectionalLight {
+                direction: Vec3::ZERO,
+                color: Color::WHITE,
+                intensity: -1.0,
+            }))
+            .set_fog(Some(Fog {
+                color: Color::WHITE,
+                start: 10.0,
+                end: 5.0,
+            }));
+
+        let report = encoder.finish().unwrap_err();
+        assert_eq!(
+            report.errors(),
+            &[
+                SceneValidationError::InvalidDirectionalLight { field: "direction" },
+                SceneValidationError::InvalidDirectionalLight { field: "intensity" },
+                SceneValidationError::InvalidFog { field: "range" },
+            ]
+        );
+    }
+
+    #[test]
+    fn environment_rejects_direction_lengths_that_overflow() {
+        let (resources, _, _) = resources();
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder.set_directional_light(Some(DirectionalLight {
+            direction: Vec3::new(f32::MAX, f32::MAX, f32::MAX),
+            color: Color::WHITE,
+            intensity: 1.0,
+        }));
+
+        let report = encoder.finish().unwrap_err();
+        assert_eq!(
+            report.errors(),
+            &[SceneValidationError::InvalidDirectionalLight { field: "direction" }]
+        );
+    }
+}

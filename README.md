@@ -12,6 +12,31 @@ counters for route pressure and repeated-area telemetry.
 
 Lantern uses SDL3 for native window, audio, and input plumbing.
 
+## Graphics backends and scene packets
+
+`EngineConfig::graphics_backend` accepts `GraphicsBackendKind::Auto`,
+`SdlGpu`, or `Software`. `Auto` is the normal application setting: it allows
+Lantern to prefer the SDL GPU renderer while retaining the software path for
+unsupported machines and deterministic headless tests.
+
+Backend-neutral 3D submission is split into two reusable pieces:
+
+- `GraphicsResources` owns immutable meshes, textures, and `GraphicsMaterial`
+  values. Typed handles include a registry domain, arena generation, and a
+  separately queryable revision, so GPU upload caches cannot mistake a removed,
+  replaced, or foreign resource for the original.
+- `SceneEncoder` captures camera/environment state and mesh draws in exact
+  submission order. `finish` validates finite transforms and lighting, every
+  resource dependency, and the resource revisions captured by each draw. The
+  resulting owned `ScenePacket` can be validated again immediately before a
+  backend submits it.
+
+Resources are read-only after registration. Hot reload uses `replace_mesh`,
+`replace_texture`, or `replace_material`; these preserve the handle and advance
+its revision. Removing and reinserting an asset advances the handle generation.
+This explicit mutation model keeps both software rendering and SDL GPU resource
+caches coherent without exposing backend objects to game code.
+
 Run the desktop demo with:
 
 ```sh

@@ -1,3 +1,16 @@
+/// Selects the graphics implementation requested by an [`EngineConfig`].
+///
+/// `Auto` allows the engine to prefer SDL GPU and fall back to the software
+/// renderer when hardware initialization is unavailable. Selecting `SdlGpu`
+/// explicitly lets applications treat that initialization failure as fatal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GraphicsBackendKind {
+    #[default]
+    Auto,
+    SdlGpu,
+    Software,
+}
+
 pub struct EngineConfig {
     pub title: String,
     pub width: usize,
@@ -9,6 +22,7 @@ pub struct EngineConfig {
     pub log_path: Option<String>,
     pub target_fps: Option<u32>,
     pub fixed_timestep: Option<f32>,
+    pub graphics_backend: GraphicsBackendKind,
 }
 
 impl EngineConfig {
@@ -24,6 +38,19 @@ impl EngineConfig {
             log_path: None,
             target_fps: Some(500),
             fixed_timestep: None,
+            graphics_backend: GraphicsBackendKind::Auto,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EngineConfig, GraphicsBackendKind};
+
+    #[test]
+    fn engine_config_uses_automatic_graphics_selection_by_default() {
+        let config = EngineConfig::new("test", 320, 180);
+
+        assert_eq!(config.graphics_backend, GraphicsBackendKind::Auto);
     }
 }
