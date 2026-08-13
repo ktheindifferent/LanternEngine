@@ -258,7 +258,11 @@ impl Mesh {
                 Vertex::with_normal_uv(Vec3::new(h, 0.0, h), Vec3::Y, Vec2::new(1.0, 1.0), color),
                 Vertex::with_normal_uv(Vec3::new(-h, 0.0, h), Vec3::Y, Vec2::new(0.0, 1.0), color),
             ],
-            vec![0, 1, 2, 0, 2, 3],
+            // Viewed from above, +X crossed with -Z points toward +Y. Keep
+            // triangle winding consistent with the authored +Y normals so a
+            // two-sided GPU material does not mistake the floor for a
+            // backface and flip its lighting normal downward.
+            vec![0, 2, 1, 0, 3, 2],
         )
     }
 
@@ -322,7 +326,10 @@ impl Mesh {
                     color,
                 ),
             ],
-            vec![0, 1, 2, 0, 2, 3],
+            // These vertices are authored with a -Z normal. Reverse the
+            // default XY quad winding so front-face classification and the
+            // stored normal agree in native renderers.
+            vec![0, 2, 1, 0, 3, 2],
         )
     }
 
@@ -378,7 +385,7 @@ impl Mesh {
                 color,
             ),
         ];
-        Self::new(vertices, vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7])
+        Self::new(vertices, vec![0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7])
     }
 
     pub fn tapered_cylinder(
@@ -389,14 +396,29 @@ impl Mesh {
         color: Color,
     ) -> Self {
         let sides = sides.max(3);
-        let mut vertices = Vec::with_capacity(sides * 4 + 2);
+        let ring_vertices = sides + 1;
+        let mut vertices = Vec::with_capacity(ring_vertices * 4 + 2);
         let mut indices = Vec::with_capacity(sides * 12);
 
-        for i in 0..sides {
+        // A frustum's side normal is not purely radial unless both radii are
+        // equal. Include the surface slope so cones and tapered trunks catch
+        // light along their actual silhouette instead of shading as straight
+        // cylinders. Near-zero height cannot define a meaningful slope, so
+        // retain a finite radial fallback for that degenerate input.
+        let side_slope = if height.abs() > 0.000_001 {
+            (bottom_radius - top_radius) / height
+        } else {
+            0.0
+        };
+
+        // Duplicate the final side pair at U=1.0. Sharing the U=0 vertices at
+        // the wrap would interpolate almost the entire texture across the
+        // seam and destabilize derivative-based normal mapping.
+        for i in 0..=sides {
             let t = i as f32 / sides as f32;
             let angle = t * std::f32::consts::TAU;
             let (sin, cos) = angle.sin_cos();
-            let normal = Vec3::new(cos, 0.0, sin).normalized();
+            let normal = Vec3::new(cos, side_slope, sin).normalized();
             vertices.push(Vertex::with_normal_uv(
                 Vec3::new(cos * bottom_radius, 0.0, sin * bottom_radius),
                 normal,
@@ -412,12 +434,18 @@ impl Mesh {
         }
 
         for i in 0..sides {
-            let next = (i + 1) % sides;
             let a = i * 2;
-            let b = next * 2;
-            indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+            let b = (i + 1) * 2;
+            // Counter-clockwise when viewed from outside the frustum. This
+            // must agree with the authored radial/slope normals because the
+            // native renderer uses front-face classification for two-sided
+            // normal orientation.
+            indices.extend_from_slice(&[a, a + 1, b, a + 1, b + 1, b]);
         }
 
+        // Caps need independent rim vertices: sharing the sloped side normals
+        // would round a nominally hard edge and can even point a cap vertex
+        // against its triangle winding on steep cones.
         let bottom_center = vertices.len();
         vertices.push(Vertex::with_normal_uv(
             Vec3::new(0.0, 0.0, 0.0),
@@ -433,12 +461,32 @@ impl Mesh {
             color,
         ));
 
+        let bottom_ring = vertices.len();
+        for i in 0..=sides {
+            let angle = i as f32 / sides as f32 * std::f32::consts::TAU;
+            let (sin, cos) = angle.sin_cos();
+            vertices.push(Vertex::with_normal_uv(
+                Vec3::new(cos * bottom_radius, 0.0, sin * bottom_radius),
+                Vec3::Y * -1.0,
+                Vec2::new(cos * 0.5 + 0.5, sin * 0.5 + 0.5),
+                color,
+            ));
+        }
+        let top_ring = vertices.len();
+        for i in 0..=sides {
+            let angle = i as f32 / sides as f32 * std::f32::consts::TAU;
+            let (sin, cos) = angle.sin_cos();
+            vertices.push(Vertex::with_normal_uv(
+                Vec3::new(cos * top_radius, height, sin * top_radius),
+                Vec3::Y,
+                Vec2::new(cos * 0.5 + 0.5, sin * 0.5 + 0.5),
+                color,
+            ));
+        }
+
         for i in 0..sides {
-            let next = (i + 1) % sides;
-            let a = i * 2;
-            let b = next * 2;
-            indices.extend_from_slice(&[bottom_center, a, b]);
-            indices.extend_from_slice(&[top_center, b + 1, a + 1]);
+            indices.extend_from_slice(&[bottom_center, bottom_ring + i, bottom_ring + i + 1]);
+            indices.extend_from_slice(&[top_center, top_ring + i + 1, top_ring + i]);
         }
 
         Self { vertices, indices }
@@ -696,10 +744,14 @@ f 1/1 2/2 3/3 4/4
         let mesh = Mesh::tapered_cylinder(8, 0.5, 0.2, 1.5, Color::WHITE);
         let bounds = mesh.bounds();
 
-        assert_eq!(mesh.vertices().len(), 18);
+        assert_eq!(mesh.vertices().len(), 38);
         assert_eq!(mesh.indices().len(), 96);
         assert!(bounds.contains(crate::Vec3::new(-0.5, 0.0, 0.0)));
         assert!(bounds.contains(crate::Vec3::new(0.5, 1.5, 0.0)));
+        assert!(mesh.vertices()[0].normal.y > 0.0);
+        assert_eq!(mesh.vertices()[0].normal, mesh.vertices()[1].normal);
+        assert!((mesh.vertices()[0].uv.x - 0.0).abs() < f32::EPSILON);
+        assert!((mesh.vertices()[16].uv.x - 1.0).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -707,7 +759,7 @@ f 1/1 2/2 3/3 4/4
         let mesh = Mesh::cone(6, 0.75, 1.25, Color::WHITE);
         let bounds = mesh.bounds();
 
-        assert_eq!(mesh.vertices().len(), 14);
+        assert_eq!(mesh.vertices().len(), 30);
         assert_eq!(mesh.indices().len(), 72);
         assert!(bounds.contains(crate::Vec3::new(0.75, 0.0, 0.0)));
         assert!(bounds.contains(crate::Vec3::new(0.0, 1.25, 0.0)));
@@ -723,6 +775,70 @@ f 1/1 2/2 3/3 4/4
         assert!(bounds.contains(crate::Vec3::new(0.75, 0.0, 0.0)));
         assert_eq!(bounds.min.y, 0.0);
         assert_eq!(bounds.max.y, 0.0);
+    }
+
+    #[test]
+    fn planar_primitive_winding_matches_every_authored_vertex_normal() {
+        for (name, mesh) in [
+            ("plane", Mesh::plane(2.0, Color::WHITE)),
+            ("upright_quad", Mesh::upright_quad(2.0, 1.5, Color::WHITE)),
+            (
+                "crossed_upright_quads",
+                Mesh::crossed_upright_quads(2.0, 1.5, Color::WHITE),
+            ),
+        ] {
+            for triangle in mesh.indices().chunks_exact(3) {
+                let a = mesh.vertices()[triangle[0]];
+                let b = mesh.vertices()[triangle[1]];
+                let c = mesh.vertices()[triangle[2]];
+                let geometric = (b.pos - a.pos).cross(c.pos - a.pos);
+                let authored = a.normal + b.normal + c.normal;
+                assert!(
+                    geometric.dot(authored) > 0.0,
+                    "{name} triangle {triangle:?} is wound against its authored normals"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generated_primitive_winding_matches_authored_normals() {
+        let meshes = [
+            ("cube", Mesh::cube(2.0, Color::WHITE)),
+            ("beveled_cube", Mesh::beveled_cube(2.0, 0.15, Color::WHITE)),
+            ("plane", Mesh::plane(2.0, Color::WHITE)),
+            ("disc", Mesh::disc(12, 0.75, Color::WHITE)),
+            ("upright_quad", Mesh::upright_quad(2.0, 1.5, Color::WHITE)),
+            (
+                "crossed_upright_quads",
+                Mesh::crossed_upright_quads(2.0, 1.5, Color::WHITE),
+            ),
+            (
+                "tapered_cylinder",
+                Mesh::tapered_cylinder(12, 0.7, 0.25, 1.8, Color::WHITE),
+            ),
+            (
+                "grid",
+                Mesh::grid(3, 4, 0.5, |x, z| (x + z) as f32 * 0.03, Color::WHITE),
+            ),
+        ];
+
+        for (name, mesh) in meshes {
+            for triangle in mesh.indices().chunks_exact(3) {
+                let a = mesh.vertices()[triangle[0]];
+                let b = mesh.vertices()[triangle[1]];
+                let c = mesh.vertices()[triangle[2]];
+                let geometric = (b.pos - a.pos).cross(c.pos - a.pos);
+                if geometric.len() <= 0.000_001 {
+                    continue;
+                }
+                let authored = a.normal + b.normal + c.normal;
+                assert!(
+                    geometric.dot(authored) > 0.0,
+                    "{name} triangle {triangle:?} is wound against its authored normals"
+                );
+            }
+        }
     }
 
     #[test]
