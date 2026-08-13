@@ -53,6 +53,13 @@ Backend-neutral 3D submission is split into two reusable pieces:
   resulting owned `ScenePacket` can be validated again immediately before a
   backend submits it.
 
+Games opt into direct indexed drawing by implementing
+`Game::graphics_submission` and returning a `GraphicsSubmission` that pairs a
+packet with its resource registry. The default returns `None`, so existing
+games stay source-compatible. Software/headless runs continue through
+`Game::render`; native runs invoke that CPU path only when a deterministic
+capture is requested.
+
 Resources are read-only after registration. Hot reload uses `replace_mesh`,
 `replace_texture`, or `replace_material`; these preserve the handle and advance
 its revision. Removing and reinserting an asset advances the handle generation.

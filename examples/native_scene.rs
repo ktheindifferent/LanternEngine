@@ -1,0 +1,98 @@
+use lantern_engine::prelude::*;
+
+struct NativeSceneDemo {
+    resources: GraphicsResources,
+    cube: MeshHandle,
+    material: MaterialHandle,
+    angle: f32,
+}
+
+impl NativeSceneDemo {
+    fn new() -> Result<Self, String> {
+        let mut resources = GraphicsResources::new();
+        let cube = resources
+            .insert_mesh(Mesh::cube(1.0, Color::WHITE))
+            .map_err(|error| error.to_string())?;
+        let material = resources
+            .insert_material(GraphicsMaterial {
+                albedo: Color::rgb(145, 170, 190),
+                ambient: 0.18,
+                specular: 0.45,
+                roughness: 0.3,
+                ..GraphicsMaterial::default()
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            resources,
+            cube,
+            material,
+            angle: 0.0,
+        })
+    }
+
+    fn scene_packet(&self) -> Result<ScenePacket, String> {
+        let eye = Vec3::new(0.0, 1.6, 4.2);
+        let view = Mat4::look_at(eye, Vec3::new(0.0, 0.3, 0.0), Vec3::Y);
+        let projection = Mat4::perspective(58.0_f32.to_radians(), 16.0 / 9.0, 0.05, 100.0);
+        let mut encoder = SceneEncoder::new(&self.resources);
+        encoder
+            .set_view(projection * view, Some(eye))
+            .set_clear_color(Color::rgb(8, 11, 16))
+            .set_directional_light(Some(DirectionalLight {
+                direction: Vec3::new(-0.4, -1.0, -0.25).normalized(),
+                color: Color::rgb(205, 220, 255),
+                intensity: 1.15,
+            }))
+            .set_ambient_light(Some(HemisphereLight {
+                sky_color: Color::rgb(65, 85, 120),
+                ground_color: Color::rgb(18, 15, 20),
+                intensity: 0.72,
+            }))
+            .set_spot_lights(&[SpotLight {
+                position: eye,
+                direction: (Vec3::new(0.0, 0.3, 0.0) - eye).normalized(),
+                color: Color::rgb(255, 224, 178),
+                intensity: 1.65,
+                radius: 9.0,
+                inner_angle: 10.0_f32.to_radians(),
+                outer_angle: 27.0_f32.to_radians(),
+            }])
+            .draw(
+                self.cube,
+                self.material,
+                Mat4::rotation_y(self.angle) * Mat4::rotation_x(self.angle * 0.43),
+            );
+        encoder.finish().map_err(|error| error.to_string())
+    }
+}
+
+impl Game for NativeSceneDemo {
+    fn update(&mut self, input: &Input, _audio: &mut Audio, control: &mut EngineControl, dt: f32) {
+        self.angle = (self.angle + dt * 0.7) % std::f32::consts::TAU;
+        if input.pressed(Key::Escape) {
+            control.quit();
+        }
+    }
+
+    fn render(&mut self, frame: &mut Frame) {
+        frame.clear(Color::rgb(8, 11, 16));
+    }
+
+    fn graphics_submission(&mut self) -> Result<Option<GraphicsSubmission<'_>>, String> {
+        let packet = self.scene_packet()?;
+        GraphicsSubmission::new(&self.resources, packet)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn main() -> Result<(), String> {
+    let mut config = EngineConfig::new("Lantern native scene", 1280, 720);
+    config.scale = 1;
+    config.graphics_backend = GraphicsBackendKind::SdlGpu;
+    config.fixed_timestep = Some(1.0 / 60.0);
+    config.target_fps = Some(120);
+    let mut engine = Engine::from_config(config)?;
+    let mut demo = NativeSceneDemo::new()?;
+    engine.run(&mut demo)
+}

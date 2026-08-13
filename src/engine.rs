@@ -5,7 +5,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::{
-    Audio, EngineConfig, Frame, GpuAdapterInfo, GraphicsBackendKind, Input, Log, gpu, sdl,
+    Audio, EngineConfig, Frame, GpuAdapterInfo, GraphicsBackendKind, GraphicsResources, Input, Log,
+    ScenePacket, SceneValidationReport, gpu, sdl,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -21,6 +22,48 @@ pub struct Diagnostics {
 pub trait Game {
     fn update(&mut self, input: &Input, audio: &mut Audio, control: &mut EngineControl, dt: f32);
     fn render(&mut self, frame: &mut Frame);
+
+    /// Optionally builds this frame as a backend-neutral native 3D scene.
+    ///
+    /// The default keeps existing games on Lantern's software renderer. When
+    /// the active engine backend is SDL GPU and a game returns a submission,
+    /// Lantern skips the normal software render and submits its indexed meshes
+    /// directly. Headless and explicit software runs still call [`Self::render`].
+    fn graphics_submission(&mut self) -> Result<Option<GraphicsSubmission<'_>>, String> {
+        Ok(None)
+    }
+}
+
+/// One scene packet paired with the registry that owns all of its handles.
+///
+/// The borrow prevents games from mutating or dropping resources until the
+/// active backend has encoded the packet. Construction revalidates revisions,
+/// so stale hot-reload packets fail before reaching backend-specific code.
+pub struct GraphicsSubmission<'a> {
+    resources: &'a GraphicsResources,
+    packet: ScenePacket,
+}
+
+impl<'a> GraphicsSubmission<'a> {
+    pub fn new(
+        resources: &'a GraphicsResources,
+        packet: ScenePacket,
+    ) -> Result<Self, SceneValidationReport> {
+        packet.validate(resources)?;
+        Ok(Self { resources, packet })
+    }
+
+    pub fn resources(&self) -> &'a GraphicsResources {
+        self.resources
+    }
+
+    pub fn packet(&self) -> &ScenePacket {
+        &self.packet
+    }
+
+    pub fn into_packet(self) -> ScenePacket {
+        self.packet
+    }
 }
 
 pub struct EngineControl {
@@ -382,16 +425,29 @@ impl Engine {
             return Err(err);
         }
         self.audio.clear_queue();
-        game.render(&mut self.frame);
+        let mut rendered_software = false;
         if let Some(gpu) = &mut self.gpu {
-            // The native scene renderer will consume a validated ScenePacket
-            // here. Until a game opts into that path, keep its deterministic
-            // software frame available for capture while exercising the real
-            // SDL GPU device/swapchain/command submission lifecycle.
-            gpu.present_frame(&self.frame)?;
-        } else if let Err(err) = self.sdl.present(&self.frame) {
-            self.log.warn(&format!("present failed: {err}"));
-            return Err(err);
+            if let Some(submission) = game.graphics_submission()? {
+                gpu.present_scene(submission.packet(), submission.resources())?;
+            } else {
+                game.render(&mut self.frame);
+                rendered_software = true;
+                gpu.present_frame(&self.frame)?;
+            }
+        } else {
+            game.render(&mut self.frame);
+            rendered_software = true;
+            if let Err(err) = self.sdl.present(&self.frame) {
+                self.log.warn(&format!("present failed: {err}"));
+                return Err(err);
+            }
+        }
+        let capture_requested = control.requested_capture.is_some() || clock.capture_path.is_some();
+        if capture_requested && !rendered_software {
+            // Keep deterministic capture/headless output available while GPU
+            // readback remains an explicit future API rather than a per-frame
+            // performance penalty.
+            game.render(&mut self.frame);
         }
         if let Some(path) = control.requested_capture.as_deref() {
             self.frame.write_ppm(path)?;
@@ -443,7 +499,9 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::accumulate_fixed_steps;
+    use crate::{Color, GraphicsMaterial, GraphicsResources, Mat4, Mesh, SceneEncoder};
+
+    use super::{GraphicsSubmission, accumulate_fixed_steps};
 
     #[test]
     fn fixed_step_accumulates_fractional_render_frames() {
@@ -490,6 +548,26 @@ mod tests {
             0
         );
         assert_eq!(accumulator, 0.0);
+    }
+
+    #[test]
+    fn graphics_submission_keeps_packet_and_registry_together() {
+        let mut resources = GraphicsResources::new();
+        let mesh = resources
+            .insert_mesh(Mesh::cube(1.0, Color::WHITE))
+            .unwrap();
+        let material = resources
+            .insert_material(GraphicsMaterial::default())
+            .unwrap();
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder.draw(mesh, material, Mat4::IDENTITY);
+        let packet = encoder.finish().unwrap();
+
+        let submission = GraphicsSubmission::new(&resources, packet).unwrap();
+
+        assert_eq!(submission.resources().domain(), resources.domain());
+        assert_eq!(submission.packet().len(), 1);
+        assert_eq!(submission.into_packet().draws()[0].mesh, mesh);
     }
 }
 
