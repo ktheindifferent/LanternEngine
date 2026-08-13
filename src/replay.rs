@@ -4,8 +4,8 @@ use crate::{Input, KEY_COUNT, Key};
 
 #[derive(Clone, Copy, Default)]
 pub struct InputFrame {
-    pub mouse_dx: i32,
-    pub mouse_dy: i32,
+    pub mouse_dx: f32,
+    pub mouse_dy: f32,
     pub mouse_wheel_x: i32,
     pub mouse_wheel_y: i32,
     pub mouse_x: i32,
@@ -207,13 +207,13 @@ mod tests {
     fn replay_advances_and_rewinds() {
         let mut replay = InputReplay::default();
         replay.record(InputFrame {
-            mouse_dx: 3,
+            mouse_dx: 3.0,
             ..InputFrame::default()
         });
-        assert_eq!(replay.next_frame().unwrap().mouse_dx, 3);
+        assert_eq!(replay.next_frame().unwrap().mouse_dx, 3.0);
         assert!(replay.next_frame().is_none());
         replay.rewind();
-        assert_eq!(replay.next_frame().unwrap().mouse_dx, 3);
+        assert_eq!(replay.next_frame().unwrap().mouse_dx, 3.0);
     }
 
     #[test]
@@ -221,8 +221,8 @@ mod tests {
         let path = test_path("lantern-replay");
         let mut replay = InputReplay::default();
         replay.record(InputFrame {
-            mouse_dx: 4,
-            mouse_dy: -2,
+            mouse_dx: 4.0,
+            mouse_dy: -2.0,
             mouse_wheel_x: 1,
             mouse_wheel_y: -3,
             mouse_x: 30,
@@ -237,8 +237,8 @@ mod tests {
         replay.save(&path.to_string_lossy()).unwrap();
         let loaded = InputReplay::load(&path.to_string_lossy()).unwrap();
 
-        assert_eq!(loaded.frames()[0].mouse_dx, 4);
-        assert_eq!(loaded.frames()[0].mouse_dy, -2);
+        assert_eq!(loaded.frames()[0].mouse_dx, 4.0);
+        assert_eq!(loaded.frames()[0].mouse_dy, -2.0);
         assert_eq!(loaded.frames()[0].mouse_wheel_x, 1);
         assert_eq!(loaded.frames()[0].mouse_wheel_y, -3);
         assert_eq!(loaded.frames()[0].mouse_x, 30);
@@ -258,8 +258,8 @@ mod tests {
 
         let loaded = InputReplay::load(&path.to_string_lossy()).unwrap();
 
-        assert_eq!(loaded.frames()[0].mouse_dx, 4);
-        assert_eq!(loaded.frames()[0].mouse_dy, -2);
+        assert_eq!(loaded.frames()[0].mouse_dx, 4.0);
+        assert_eq!(loaded.frames()[0].mouse_dy, -2.0);
         assert!(loaded.frames()[0].quit);
         assert_eq!(loaded.frames()[0].keys, 7);
         assert_eq!(loaded.frames()[0].pressed, 2);

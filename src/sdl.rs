@@ -419,11 +419,7 @@ mod native {
                         }
                         SDL_EVENT_MOUSE_MOTION => {
                             let motion = event.motion;
-                            input.mouse_x = motion.x as i32;
-                            input.mouse_y = motion.y as i32;
-                            input.mouse_dx += motion.xrel as i32;
-                            input.mouse_dy += motion.yrel as i32;
-                            input.update_drag_state(input.mouse_x, input.mouse_y);
+                            apply_mouse_motion(input, motion.x, motion.y, motion.xrel, motion.yrel);
                         }
                         SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
                             let button_event = event.button;
@@ -533,14 +529,33 @@ mod native {
         flags
     }
 
+    fn apply_mouse_motion(input: &mut Input, x: f32, y: f32, xrel: f32, yrel: f32) {
+        input.mouse_x = x as i32;
+        input.mouse_y = y as i32;
+        input.mouse_dx += xrel;
+        input.mouse_dy += yrel;
+        input.update_drag_state(input.mouse_x, input.mouse_y);
+    }
+
     #[cfg(test)]
     mod tests {
         use super::{
             SDL_Event, SDL_KeyboardEvent, SDL_MouseButtonEvent, SDL_MouseMotionEvent,
             SDL_MouseWheelEvent, SDL_WINDOW_FULLSCREEN, SDL_WINDOW_HIGH_PIXEL_DENSITY,
-            window_flags,
+            apply_mouse_motion, window_flags,
         };
-        use crate::GraphicsBackendKind;
+        use crate::{GraphicsBackendKind, Input};
+
+        #[test]
+        fn fractional_relative_mouse_motion_is_preserved() {
+            let mut input = Input::default();
+
+            apply_mouse_motion(&mut input, 40.25, 22.75, 0.25, -0.375);
+            apply_mouse_motion(&mut input, 40.75, 22.25, 0.5, -0.5);
+
+            assert_eq!((input.mouse_x, input.mouse_y), (40, 22));
+            assert_eq!((input.mouse_dx, input.mouse_dy), (0.75, -0.875));
+        }
 
         #[test]
         fn window_flags_apply_high_density_only_to_native_graphics() {

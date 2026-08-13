@@ -137,8 +137,15 @@ pub struct Input {
     pub(crate) mouse_dragged: [bool; MOUSE_BUTTON_COUNT],
     mouse_pressed_pos: [Option<(i32, i32)>; MOUSE_BUTTON_COUNT],
     mouse_released_pos: [Option<(i32, i32)>; MOUSE_BUTTON_COUNT],
-    pub mouse_dx: i32,
-    pub mouse_dy: i32,
+    /// Frame-relative horizontal mouse motion in SDL motion units.
+    ///
+    /// SDL3 reports relative motion as floating point values, particularly on
+    /// Wayland and high-resolution pointing devices. Keeping the fractional
+    /// component prevents slow motion from being truncated into intermittent
+    /// whole-pixel jumps.
+    pub mouse_dx: f32,
+    /// Frame-relative vertical mouse motion in SDL motion units.
+    pub mouse_dy: f32,
     pub mouse_wheel_x: i32,
     pub mouse_wheel_y: i32,
     pub mouse_x: i32,
@@ -157,8 +164,8 @@ impl Default for Input {
             mouse_dragged: [false; MOUSE_BUTTON_COUNT],
             mouse_pressed_pos: [None; MOUSE_BUTTON_COUNT],
             mouse_released_pos: [None; MOUSE_BUTTON_COUNT],
-            mouse_dx: 0,
-            mouse_dy: 0,
+            mouse_dx: 0.0,
+            mouse_dy: 0.0,
             mouse_wheel_x: 0,
             mouse_wheel_y: 0,
             mouse_x: 0,
@@ -279,8 +286,8 @@ impl Input {
         self.mouse_dragged = [false; MOUSE_BUTTON_COUNT];
         self.mouse_pressed_pos = [None; MOUSE_BUTTON_COUNT];
         self.mouse_released_pos = [None; MOUSE_BUTTON_COUNT];
-        self.mouse_dx = 0;
-        self.mouse_dy = 0;
+        self.mouse_dx = 0.0;
+        self.mouse_dy = 0.0;
         self.mouse_wheel_x = 0;
         self.mouse_wheel_y = 0;
     }
@@ -354,8 +361,8 @@ mod tests {
         input.pressed[Key::E as usize] = true;
         input.mouse_buttons[MouseButton::Left as usize] = true;
         input.mouse_pressed[MouseButton::Left as usize] = true;
-        input.mouse_dx = 9;
-        input.mouse_dy = -4;
+        input.mouse_dx = 9.0;
+        input.mouse_dy = -4.0;
         input.mouse_wheel_y = 1;
         input.mouse_x = 42;
         input.mouse_y = 17;
@@ -369,7 +376,7 @@ mod tests {
         assert!(!input.mouse_pressed(MouseButton::Left));
         assert_eq!(
             (input.mouse_dx, input.mouse_dy, input.mouse_wheel_y),
-            (0, 0, 0)
+            (0.0, 0.0, 0)
         );
         assert_eq!((input.mouse_x, input.mouse_y), (42, 17));
         assert!(input.quit);

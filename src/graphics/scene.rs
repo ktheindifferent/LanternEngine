@@ -1,11 +1,12 @@
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
 use crate::{
-    Color, DirectionalLight, Fog, HemisphereLight, Mat4, ModelGraphicsBindings, ModelGraphicsError,
-    ModelPose, PbrMaterialBinding, PbrTextureRef, PbrTextureSlot, PointLight, SpotLight, Vec3,
-    prepare_validated_model_draws,
+    Aabb, Color, DirectionalLight, Fog, Frustum, HemisphereLight, Mat4, ModelGraphicsBindings,
+    ModelGraphicsError, ModelPose, PbrMaterialBinding, PbrTextureRef, PbrTextureSlot, PointLight,
+    SpotLight, Vec3, prepare_validated_model_draws,
 };
 
 use super::{
@@ -407,6 +408,8 @@ pub struct SceneEncoder<'a> {
     resources: &'a GraphicsResources,
     packet: ScenePacket,
     next_submission_index: u64,
+    frustum: Option<Frustum>,
+    mesh_bounds: HashMap<MeshHandle, Aabb>,
 }
 
 impl<'a> SceneEncoder<'a> {
@@ -427,12 +430,28 @@ impl<'a> SceneEncoder<'a> {
                 model_draws: Vec::new(),
             },
             next_submission_index: 0,
+            frustum: None,
+            mesh_bounds: HashMap::new(),
         }
     }
 
     pub fn set_view(&mut self, view_projection: Mat4, view_position: Option<Vec3>) -> &mut Self {
         self.packet.view_projection = view_projection;
         self.packet.view_position = view_position;
+        if self.frustum.is_some() {
+            self.frustum = Some(Frustum::from_matrix(view_projection));
+        }
+        self
+    }
+
+    /// Enables view-frustum filtering for subsequent static-mesh draws.
+    ///
+    /// Culling is opt-in because a packet may intentionally contain off-camera
+    /// geometry for a shadow pass. Games that submit a dense visible world can
+    /// enable it after [`Self::set_view`] to keep those draws out of both the
+    /// color and shadow passes.
+    pub fn set_frustum_culling(&mut self, enabled: bool) -> &mut Self {
+        self.frustum = enabled.then(|| Frustum::from_matrix(self.packet.view_projection));
         self
     }
 
@@ -501,6 +520,17 @@ impl<'a> SceneEncoder<'a> {
         material: MaterialHandle,
         transform: Mat4,
     ) -> &mut Self {
+        if let Some(frustum) = self.frustum {
+            if let Some(mesh_asset) = self.resources.mesh(mesh) {
+                let bounds = self
+                    .mesh_bounds
+                    .entry(mesh)
+                    .or_insert_with(|| mesh_asset.bounds());
+                if !frustum.intersects_aabb(transform_bounds(*bounds, transform)) {
+                    return self;
+                }
+            }
+        }
         self.packet.draws.push(SceneDraw {
             mesh,
             material,
@@ -594,8 +624,11 @@ impl<'a> SceneEncoder<'a> {
         transform: Mat4,
         uv_scale: crate::Vec2,
     ) -> &mut Self {
+        let previous_len = self.packet.draws.len();
         self.draw(mesh, material, transform);
-        if let Some(draw) = self.packet.draws.last_mut() {
+        if self.packet.draws.len() > previous_len
+            && let Some(draw) = self.packet.draws.last_mut()
+        {
             draw.uv_scale = uv_scale;
         }
         self
@@ -616,6 +649,32 @@ impl<'a> SceneEncoder<'a> {
     pub fn finish(self) -> Result<ScenePacket, SceneValidationReport> {
         self.packet.validate(self.resources)?;
         Ok(self.packet)
+    }
+}
+
+fn transform_bounds(bounds: Aabb, transform: Mat4) -> Aabb {
+    let mut corners = bounds.corners().into_iter();
+    let first = transformed_point(transform, corners.next().unwrap_or(Vec3::ZERO));
+    let mut min = first;
+    let mut max = first;
+    for corner in corners {
+        let point = transformed_point(transform, corner);
+        min = Vec3::new(min.x.min(point.x), min.y.min(point.y), min.z.min(point.z));
+        max = Vec3::new(max.x.max(point.x), max.y.max(point.y), max.z.max(point.z));
+    }
+    Aabb::new(min, max)
+}
+
+fn transformed_point(transform: Mat4, point: Vec3) -> Vec3 {
+    let point = transform.transform_point(point);
+    if point[3].abs() > 0.0001 {
+        Vec3::new(
+            point[0] / point[3],
+            point[1] / point[3],
+            point[2] / point[3],
+        )
+    } else {
+        Vec3::new(point[0], point[1], point[2])
     }
 }
 
@@ -1397,6 +1456,53 @@ mod tests {
         assert_eq!(first.draws()[0].transform, transforms[0]);
         assert_eq!(first.draws()[1].transform, transforms[1]);
         assert_eq!(first.draws()[2].transform, transforms[2]);
+    }
+
+    #[test]
+    fn opt_in_frustum_culling_omits_static_meshes_behind_the_camera() {
+        let (resources, mesh, material) = resources();
+        let camera = crate::Camera3D::default();
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder
+            .set_view(camera.view_projection(16.0 / 9.0), Some(camera.pos))
+            .set_frustum_culling(true)
+            .draw(mesh, material, Mat4::translation(Vec3::new(0.0, 0.0, -5.0)))
+            .draw(mesh, material, Mat4::translation(Vec3::new(0.0, 0.0, 5.0)));
+
+        let packet = encoder.finish().unwrap();
+
+        assert_eq!(packet.draws().len(), 1);
+        assert_eq!(
+            packet.draws()[0].transform,
+            Mat4::translation(Vec3::new(0.0, 0.0, -5.0))
+        );
+    }
+
+    #[test]
+    fn culled_tiled_draw_does_not_rewrite_the_previous_draw() {
+        let (resources, mesh, material) = resources();
+        let camera = crate::Camera3D::default();
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder
+            .set_view(camera.view_projection(1.0), Some(camera.pos))
+            .set_frustum_culling(true)
+            .draw_tiled(
+                mesh,
+                material,
+                Mat4::translation(Vec3::new(0.0, 0.0, -5.0)),
+                Vec2::new(2.0, 3.0),
+            )
+            .draw_tiled(
+                mesh,
+                material,
+                Mat4::translation(Vec3::new(0.0, 0.0, 5.0)),
+                Vec2::new(7.0, 9.0),
+            );
+
+        let packet = encoder.finish().unwrap();
+
+        assert_eq!(packet.draws().len(), 1);
+        assert_eq!(packet.draws()[0].uv_scale, Vec2::new(2.0, 3.0));
     }
 
     #[test]
