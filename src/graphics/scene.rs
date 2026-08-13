@@ -130,7 +130,11 @@ pub struct SceneDraw {
     pub submission_index: u64,
     pub mesh_revision: ResourceRevision,
     pub material_revision: ResourceRevision,
+    /// Revision of the legacy `GraphicsMaterial::texture` base-color slot.
     pub texture_revision: Option<ResourceRevision>,
+    pub normal_texture_revision: Option<ResourceRevision>,
+    pub orm_texture_revision: Option<ResourceRevision>,
+    pub emissive_texture_revision: Option<ResourceRevision>,
 }
 
 /// An owned, validated, deterministic list of scene draws.
@@ -230,18 +234,26 @@ impl ScenePacket {
                 });
                 continue;
             };
-            if let Some(texture) = material.texture {
+            for (texture, encoded_revision) in [
+                (material.texture, draw.texture_revision),
+                (material.normal_texture, draw.normal_texture_revision),
+                (material.orm_texture, draw.orm_texture_revision),
+                (material.emissive_texture, draw.emissive_texture_revision),
+            ] {
+                let Some(texture) = texture else {
+                    continue;
+                };
                 match resources.texture_revision(texture) {
                     None => errors.push(SceneValidationError::MissingTexture {
                         draw_index,
                         material: draw.material,
                         texture,
                     }),
-                    Some(current) if Some(current) != draw.texture_revision => {
+                    Some(current) if Some(current) != encoded_revision => {
                         errors.push(SceneValidationError::StaleTexture {
                             draw_index,
                             handle: texture,
-                            encoded: draw.texture_revision.unwrap_or(ResourceRevision::INVALID),
+                            encoded: encoded_revision.unwrap_or(ResourceRevision::INVALID),
                             current,
                         });
                     }
@@ -364,6 +376,21 @@ impl<'a> SceneEncoder<'a> {
                 .resources
                 .material(material)
                 .and_then(|material| material.texture)
+                .and_then(|texture| self.resources.texture_revision(texture)),
+            normal_texture_revision: self
+                .resources
+                .material(material)
+                .and_then(|material| material.normal_texture)
+                .and_then(|texture| self.resources.texture_revision(texture)),
+            orm_texture_revision: self
+                .resources
+                .material(material)
+                .and_then(|material| material.orm_texture)
+                .and_then(|texture| self.resources.texture_revision(texture)),
+            emissive_texture_revision: self
+                .resources
+                .material(material)
+                .and_then(|material| material.emissive_texture)
                 .and_then(|texture| self.resources.texture_revision(texture)),
         });
         self
@@ -844,12 +871,21 @@ mod tests {
         let mesh = resources
             .insert_mesh(Mesh::cube(1.0, Color::WHITE))
             .unwrap();
-        let texture = resources
-            .insert_texture(crate::TextureAsset::solid(2, 2, Color::WHITE))
-            .unwrap();
+        let textures: [TextureHandle; 4] = std::array::from_fn(|index| {
+            resources
+                .insert_texture(crate::TextureAsset::solid(
+                    2,
+                    2,
+                    Color::rgb(index as u8, 0, 0),
+                ))
+                .unwrap()
+        });
         let material = resources
             .insert_material(GraphicsMaterial {
-                texture: Some(texture),
+                texture: Some(textures[0]),
+                normal_texture: Some(textures[1]),
+                orm_texture: Some(textures[2]),
+                emissive_texture: Some(textures[3]),
                 ..GraphicsMaterial::default()
             })
             .unwrap();
@@ -858,21 +894,33 @@ mod tests {
             encoder.draw(mesh, material, Mat4::IDENTITY);
             encoder.finish().unwrap()
         };
-        let encoded_texture_revision = packet.draws()[0].texture_revision.unwrap();
-        resources
-            .replace_texture(texture, crate::TextureAsset::solid(2, 2, Color::BLACK))
-            .unwrap();
-        let current_texture_revision = resources.texture_revision(texture).unwrap();
+        let encoded_texture_revisions = [
+            packet.draws()[0].texture_revision.unwrap(),
+            packet.draws()[0].normal_texture_revision.unwrap(),
+            packet.draws()[0].orm_texture_revision.unwrap(),
+            packet.draws()[0].emissive_texture_revision.unwrap(),
+        ];
+        for texture in textures {
+            resources
+                .replace_texture(texture, crate::TextureAsset::solid(2, 2, Color::BLACK))
+                .unwrap();
+        }
+        let current_texture_revisions =
+            textures.map(|texture| resources.texture_revision(texture).unwrap());
 
         let report = packet.validate(&resources).unwrap_err();
         assert_eq!(
             report.errors(),
-            &[SceneValidationError::StaleTexture {
-                draw_index: 0,
-                handle: texture,
-                encoded: encoded_texture_revision,
-                current: current_texture_revision,
-            }]
+            &textures
+                .into_iter()
+                .enumerate()
+                .map(|(index, handle)| SceneValidationError::StaleTexture {
+                    draw_index: 0,
+                    handle,
+                    encoded: encoded_texture_revisions[index],
+                    current: current_texture_revisions[index],
+                })
+                .collect::<Vec<_>>()
         );
 
         let packet = {
@@ -908,7 +956,7 @@ mod tests {
                 material,
                 GraphicsMaterial {
                     albedo: Color::BLACK,
-                    texture: Some(texture),
+                    texture: Some(textures[0]),
                     ..GraphicsMaterial::default()
                 },
             )

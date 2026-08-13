@@ -8,6 +8,8 @@
 //! [`Mat4`] stores rows and multiplies column vectors, while Metal stores matrix
 //! columns. [`GpuMatrix4`] performs that transpose while packing, keeping the
 //! engine's existing camera and transform conventions unchanged.
+//! Material textures use fixed base-color, normal, ORM, and emissive slots;
+//! shadowed scene fragments append the comparison texture after those slots.
 
 use std::error::Error;
 use std::fmt;
@@ -34,13 +36,19 @@ pub const SCENE_FRAME_UNIFORM_SLOT: u32 = 0;
 pub const SCENE_DRAW_UNIFORM_SLOT: u32 = 1;
 pub const SCENE_BASE_COLOR_TEXTURE_SLOT: u32 = 0;
 pub const SCENE_BASE_COLOR_SAMPLER_SLOT: u32 = 0;
-pub const SCENE_SHADOW_TEXTURE_SLOT: u32 = 1;
-pub const SCENE_SHADOW_SAMPLER_SLOT: u32 = 1;
+pub const SCENE_NORMAL_TEXTURE_SLOT: u32 = 1;
+pub const SCENE_NORMAL_SAMPLER_SLOT: u32 = 1;
+pub const SCENE_ORM_TEXTURE_SLOT: u32 = 2;
+pub const SCENE_ORM_SAMPLER_SLOT: u32 = 2;
+pub const SCENE_EMISSIVE_TEXTURE_SLOT: u32 = 3;
+pub const SCENE_EMISSIVE_SAMPLER_SLOT: u32 = 3;
+pub const SCENE_SHADOW_TEXTURE_SLOT: u32 = 4;
+pub const SCENE_SHADOW_SAMPLER_SLOT: u32 = 4;
 pub const SCENE_VERTEX_BUFFER_SLOT: u32 = 0;
 pub const SCENE_VERTEX_UNIFORM_BUFFER_COUNT: u32 = 2;
 pub const SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT: u32 = 2;
-pub const SCENE_FRAGMENT_SAMPLER_COUNT: u32 = 1;
-pub const SCENE_SHADOW_FRAGMENT_SAMPLER_COUNT: u32 = 2;
+pub const SCENE_FRAGMENT_SAMPLER_COUNT: u32 = 4;
+pub const SCENE_SHADOW_FRAGMENT_SAMPLER_COUNT: u32 = 5;
 
 /// Shadow depth-pass binding counts and slots. Vertex and fragment stages have
 /// separate uniform namespaces, so the compact draw block occupies fragment
@@ -480,8 +488,12 @@ pub struct GpuDrawUniform {
     pub emissive_color_intensity: [f32; 4],
     /// Ambient, alpha cutoff, opacity, and specular strength.
     pub surface_parameters: [f32; 4],
-    /// Roughness, textured flag, explicit-alpha flag, and one reserved value.
+    /// Roughness, base-color-textured flag, explicit-alpha flag, and metallic.
     pub roughness_texture_flags: [f32; 4],
+    /// Normal, ORM, and emissive texture flags followed by one reserved value.
+    pub material_texture_flags: [f32; 4],
+    /// Normal scale, occlusion strength, and two reserved values.
+    pub pbr_factors: [f32; 4],
 }
 
 impl Default for GpuDrawUniform {
@@ -493,6 +505,8 @@ impl Default for GpuDrawUniform {
             emissive_color_intensity: [0.0; 4],
             surface_parameters: [0.24, 0.0, 1.0, 0.0],
             roughness_texture_flags: [0.75, 0.0, 0.0, 0.0],
+            material_texture_flags: [0.0; 4],
+            pbr_factors: [1.0, 1.0, 0.0, 0.0],
         }
     }
 }
@@ -528,8 +542,27 @@ impl GpuDrawUniform {
                 } else {
                     0.0
                 },
+                material.metallic,
+            ],
+            material_texture_flags: [
+                if material.normal_texture.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
+                if material.orm_texture.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
+                if material.emissive_texture.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
                 0.0,
             ],
+            pbr_factors: [material.normal_scale, material.occlusion_strength, 0.0, 0.0],
         }
     }
 }
@@ -584,9 +617,13 @@ mod tests {
     use super::{
         GpuDirectionalLight, GpuDrawUniform, GpuFog, GpuFrameUniform, GpuHemisphereLight,
         GpuMatrix4, GpuPointLight, GpuShaderLayoutError, GpuShadowDrawUniform,
-        GpuShadowFrameUniform, GpuSpotLight, GpuVertex, SCENE_COLOR_OFFSET, SCENE_MAX_POINT_LIGHTS,
-        SCENE_MAX_SPOT_LIGHTS, SCENE_METAL_SOURCE, SCENE_NORMAL_OFFSET, SCENE_POSITION_OFFSET,
-        SCENE_UV_OFFSET, SCENE_VERTEX_STRIDE, SHADOW_METAL_SOURCE,
+        GpuShadowFrameUniform, GpuSpotLight, GpuVertex, SCENE_BASE_COLOR_SAMPLER_SLOT,
+        SCENE_BASE_COLOR_TEXTURE_SLOT, SCENE_COLOR_OFFSET, SCENE_EMISSIVE_SAMPLER_SLOT,
+        SCENE_EMISSIVE_TEXTURE_SLOT, SCENE_FRAGMENT_SAMPLER_COUNT, SCENE_MAX_POINT_LIGHTS,
+        SCENE_MAX_SPOT_LIGHTS, SCENE_METAL_SOURCE, SCENE_NORMAL_OFFSET, SCENE_NORMAL_SAMPLER_SLOT,
+        SCENE_NORMAL_TEXTURE_SLOT, SCENE_ORM_SAMPLER_SLOT, SCENE_ORM_TEXTURE_SLOT,
+        SCENE_POSITION_OFFSET, SCENE_SHADOW_FRAGMENT_SAMPLER_COUNT, SCENE_SHADOW_SAMPLER_SLOT,
+        SCENE_SHADOW_TEXTURE_SLOT, SCENE_UV_OFFSET, SCENE_VERTEX_STRIDE, SHADOW_METAL_SOURCE,
     };
 
     #[test]
@@ -598,6 +635,32 @@ mod tests {
         assert_eq!(SCENE_NORMAL_OFFSET, 12);
         assert_eq!(SCENE_UV_OFFSET, 24);
         assert_eq!(SCENE_COLOR_OFFSET, 32);
+    }
+
+    #[test]
+    fn material_and_shadow_sampler_slots_are_contiguous() {
+        assert_eq!(
+            [
+                SCENE_BASE_COLOR_TEXTURE_SLOT,
+                SCENE_NORMAL_TEXTURE_SLOT,
+                SCENE_ORM_TEXTURE_SLOT,
+                SCENE_EMISSIVE_TEXTURE_SLOT,
+                SCENE_SHADOW_TEXTURE_SLOT,
+            ],
+            [0, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            [
+                SCENE_BASE_COLOR_SAMPLER_SLOT,
+                SCENE_NORMAL_SAMPLER_SLOT,
+                SCENE_ORM_SAMPLER_SLOT,
+                SCENE_EMISSIVE_SAMPLER_SLOT,
+                SCENE_SHADOW_SAMPLER_SLOT,
+            ],
+            [0, 1, 2, 3, 4]
+        );
+        assert_eq!(SCENE_FRAGMENT_SAMPLER_COUNT, 4);
+        assert_eq!(SCENE_SHADOW_FRAGMENT_SAMPLER_COUNT, 5);
     }
 
     #[test]
@@ -640,13 +703,21 @@ mod tests {
         assert_eq!(offset_of!(GpuShadowDrawUniform, alpha_parameters), 64);
 
         assert_eq!(align_of::<GpuDrawUniform>(), 16);
-        assert_eq!(size_of::<GpuDrawUniform>(), 192);
+        assert_eq!(size_of::<GpuDrawUniform>(), 224);
         assert_eq!(offset_of!(GpuDrawUniform, model), 0);
         assert_eq!(offset_of!(GpuDrawUniform, normal_matrix), 64);
         assert_eq!(offset_of!(GpuDrawUniform, base_color), 128);
         assert_eq!(offset_of!(GpuDrawUniform, emissive_color_intensity), 144);
         assert_eq!(offset_of!(GpuDrawUniform, surface_parameters), 160);
         assert_eq!(offset_of!(GpuDrawUniform, roughness_texture_flags), 176);
+        assert_eq!(offset_of!(GpuDrawUniform, material_texture_flags), 192);
+        assert_eq!(offset_of!(GpuDrawUniform, pbr_factors), 208);
+        assert_eq!(
+            GpuDrawUniform::default().roughness_texture_flags,
+            [0.75, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(GpuDrawUniform::default().material_texture_flags, [0.0; 4]);
+        assert_eq!(GpuDrawUniform::default().pbr_factors, [1.0, 1.0, 0.0, 0.0]);
         assert!(size_of::<GpuFrameUniform>() < 4_096);
     }
 
@@ -691,9 +762,21 @@ mod tests {
         let texture = resources
             .insert_texture(crate::TextureAsset::solid(1, 1, Color::WHITE))
             .unwrap();
+        let normal_texture = resources
+            .insert_texture(crate::TextureAsset::solid(1, 1, Color::rgb(128, 128, 255)))
+            .unwrap();
+        let orm_texture = resources
+            .insert_texture(crate::TextureAsset::solid(1, 1, Color::rgb(255, 128, 64)))
+            .unwrap();
+        let emissive_texture = resources
+            .insert_texture(crate::TextureAsset::solid(1, 1, Color::WHITE))
+            .unwrap();
         let material = GraphicsMaterial {
             albedo: Color::rgb(200, 100, 50),
             texture: Some(texture),
+            normal_texture: Some(normal_texture),
+            orm_texture: Some(orm_texture),
+            emissive_texture: Some(emissive_texture),
             ambient: 0.3,
             emissive: Color::rgb(12, 24, 48),
             emissive_intensity: 2.0,
@@ -701,6 +784,9 @@ mod tests {
             opacity: 0.8,
             specular: 0.7,
             roughness: 0.2,
+            metallic: 0.6,
+            normal_scale: 0.8,
+            occlusion_strength: 0.4,
             ..GraphicsMaterial::default()
         };
         let mesh = resources
@@ -716,7 +802,9 @@ mod tests {
         let packet = encoder.finish().unwrap();
         let packed = GpuDrawUniform::from_scene_draw(&packet.draws()[0], &material, true);
         assert_eq!(packed.surface_parameters, [0.3, 0.4, 0.8, 0.7]);
-        assert_eq!(packed.roughness_texture_flags, [0.2, 1.0, 1.0, 0.0]);
+        assert_eq!(packed.roughness_texture_flags, [0.2, 1.0, 1.0, 0.6]);
+        assert_eq!(packed.material_texture_flags, [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(packed.pbr_factors, [0.8, 0.4, 0.0, 0.0]);
         assert_eq!(packed.emissive_color_intensity[3], 2.0);
     }
 
@@ -881,6 +969,22 @@ mod tests {
             "discard_fragment",
             "[[texture(1)]]",
             "[[sampler(1)]]",
+            "[[texture(2)]]",
+            "[[texture(3)]]",
+            "[[texture(4)]]",
+            "lantern_srgb_to_linear",
+            "lantern_linear_to_srgb",
+            "lantern_tangent_space_normal",
+            "lantern_direct_brdf",
+            "lantern_ggx_distribution",
+            "lantern_smith_visibility",
+            "lantern_fresnel_schlick",
+            "(1.0 - fresnel) * (1.0 - metallic)",
+            "orm_sample.r",
+            "orm_sample.g",
+            "orm_sample.b",
+            "dfdx",
+            "dfdy",
             "sample_compare",
         ] {
             assert!(source.contains(declaration), "missing {declaration}");

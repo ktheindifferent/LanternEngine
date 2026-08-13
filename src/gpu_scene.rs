@@ -39,6 +39,22 @@ struct MeshCacheKey {
 struct TextureCacheKey {
     handle: TextureHandle,
     revision: ResourceRevision,
+    color_space: TextureColorSpace,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum TextureColorSpace {
+    Linear,
+    Srgb,
+}
+
+impl TextureColorSpace {
+    fn format(self) -> SDL_GPUTextureFormat {
+        match self {
+            Self::Linear => SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+            Self::Srgb => SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -55,9 +71,17 @@ struct CachedTexture {
     has_translucency: bool,
 }
 
+#[derive(Clone, Copy)]
+struct PreparedMaterialTextures {
+    base_color: CachedTexture,
+    normal: CachedTexture,
+    orm: CachedTexture,
+    emissive: CachedTexture,
+}
+
 struct PreparedDraw {
     mesh: CachedMesh,
-    texture: CachedTexture,
+    textures: PreparedMaterialTextures,
     sampler: *mut SDL_GPUSampler,
     uniform: GpuDrawUniform,
     shadow_uniform: GpuShadowDrawUniform,
@@ -127,7 +151,13 @@ impl SdlSceneRenderer {
         self.nearest_sampler = nearest;
         self.linear_sampler = linear;
 
-        self.white_texture = upload_texture_rgba(device, 1, 1, &[255, 255, 255, 255])?;
+        self.white_texture = upload_texture_rgba(
+            device,
+            1,
+            1,
+            &[255, 255, 255, 255],
+            TextureColorSpace::Linear,
+        )?;
         self.ensure_pipelines(device, swapchain_format)
     }
 
@@ -257,7 +287,7 @@ impl SdlSceneRenderer {
                         offset: 0,
                     };
                     let texture_binding = SDL_GPUTextureSamplerBinding {
-                        texture: draw.texture.texture,
+                        texture: draw.textures.base_color.texture,
                         sampler: draw.sampler,
                     };
                     push_vertex_uniform(
@@ -363,10 +393,24 @@ impl SdlSceneRenderer {
                 buffer: draw.mesh.index_buffer,
                 offset: 0,
             };
-            let texture_binding = SDL_GPUTextureSamplerBinding {
-                texture: draw.texture.texture,
-                sampler: draw.sampler,
-            };
+            let material_bindings = [
+                SDL_GPUTextureSamplerBinding {
+                    texture: draw.textures.base_color.texture,
+                    sampler: draw.sampler,
+                },
+                SDL_GPUTextureSamplerBinding {
+                    texture: draw.textures.normal.texture,
+                    sampler: draw.sampler,
+                },
+                SDL_GPUTextureSamplerBinding {
+                    texture: draw.textures.orm.texture,
+                    sampler: draw.sampler,
+                },
+                SDL_GPUTextureSamplerBinding {
+                    texture: draw.textures.emissive.texture,
+                    sampler: draw.sampler,
+                },
+            ];
             push_vertex_uniform(command_buffer, SCENE_DRAW_UNIFORM_SLOT, &draw.uniform);
             push_fragment_uniform(command_buffer, SCENE_DRAW_UNIFORM_SLOT, &draw.uniform);
             unsafe {
@@ -375,8 +419,8 @@ impl SdlSceneRenderer {
                 SDL_BindGPUFragmentSamplers(
                     pass,
                     SCENE_BASE_COLOR_TEXTURE_SLOT,
-                    &texture_binding,
-                    1,
+                    material_bindings.as_ptr(),
+                    material_bindings.len() as u32,
                 );
                 if shadow_frame.is_some() {
                     let shadow_binding = SDL_GPUTextureSamplerBinding {
@@ -447,49 +491,107 @@ impl SdlSceneRenderer {
                     draw.material
                 )
             })?;
-            let texture = self.resolve_texture(device, draw_index, draw, material, resources)?;
+            let textures =
+                self.resolve_material_textures(device, draw_index, draw, material, resources)?;
             let sampler = match material.texture_filter {
                 TextureFilter::Nearest => self.nearest_sampler,
                 TextureFilter::Linear | TextureFilter::Trilinear => self.linear_sampler,
             };
             prepared.push(PreparedDraw {
                 mesh,
-                texture,
+                textures,
                 sampler,
-                uniform: GpuDrawUniform::from_scene_draw(draw, material, texture.has_alpha),
+                uniform: GpuDrawUniform::from_scene_draw(
+                    draw,
+                    material,
+                    textures.base_color.has_alpha,
+                ),
                 shadow_uniform: GpuShadowDrawUniform::from_scene_draw(
                     draw,
                     material,
-                    texture.has_alpha,
+                    textures.base_color.has_alpha,
                 ),
-                blend: material_needs_blending(material, texture.has_translucency),
+                blend: material_needs_blending(material, textures.base_color.has_translucency),
             });
         }
         Ok(prepared)
     }
 
-    fn resolve_texture(
+    fn resolve_material_textures(
         &mut self,
         device: *mut SDL_GPUDevice,
         draw_index: usize,
         draw: &SceneDraw,
         material: &GraphicsMaterial,
         resources: &GraphicsResources,
+    ) -> Result<PreparedMaterialTextures, String> {
+        Ok(PreparedMaterialTextures {
+            base_color: self.resolve_optional_texture(
+                device,
+                draw_index,
+                "base-color",
+                material.texture,
+                draw.texture_revision,
+                TextureColorSpace::Srgb,
+                resources,
+            )?,
+            normal: self.resolve_optional_texture(
+                device,
+                draw_index,
+                "normal",
+                material.normal_texture,
+                draw.normal_texture_revision,
+                TextureColorSpace::Linear,
+                resources,
+            )?,
+            orm: self.resolve_optional_texture(
+                device,
+                draw_index,
+                "ORM",
+                material.orm_texture,
+                draw.orm_texture_revision,
+                TextureColorSpace::Linear,
+                resources,
+            )?,
+            emissive: self.resolve_optional_texture(
+                device,
+                draw_index,
+                "emissive",
+                material.emissive_texture,
+                draw.emissive_texture_revision,
+                TextureColorSpace::Srgb,
+                resources,
+            )?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_optional_texture(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        draw_index: usize,
+        slot_name: &str,
+        handle: Option<TextureHandle>,
+        revision: Option<ResourceRevision>,
+        color_space: TextureColorSpace,
+        resources: &GraphicsResources,
     ) -> Result<CachedTexture, String> {
-        let Some(handle) = material.texture else {
+        let Some(handle) = handle else {
             return Ok(CachedTexture {
                 texture: self.white_texture,
                 has_alpha: false,
                 has_translucency: false,
             });
         };
-        let revision = draw.texture_revision.ok_or_else(|| {
-            format!("draw {draw_index} has a textured material without a texture revision")
+        let revision = revision.ok_or_else(|| {
+            format!(
+                "draw {draw_index} has a {slot_name}-textured material without a texture revision"
+            )
         })?;
-        let texture = resources
-            .texture(handle)
-            .ok_or_else(|| format!("draw {draw_index} lost {handle} after scene validation"))?;
-        self.ensure_texture(device, handle, revision, texture)
+        let texture = resources.texture(handle).ok_or_else(|| {
+            format!("draw {draw_index} lost {slot_name} {handle} after scene validation")
+        })?;
+        self.ensure_texture(device, handle, revision, color_space, texture)
     }
 
     fn ensure_mesh(
@@ -547,20 +649,25 @@ impl SdlSceneRenderer {
         device: *mut SDL_GPUDevice,
         handle: TextureHandle,
         revision: ResourceRevision,
+        color_space: TextureColorSpace,
         texture: &TextureAsset,
     ) -> Result<CachedTexture, String> {
-        let key = TextureCacheKey { handle, revision };
+        let key = TextureCacheKey {
+            handle,
+            revision,
+            color_space,
+        };
         if let Some(cached) = self.textures.get(&key).copied() {
             return Ok(cached);
         }
-        self.evict_texture_handle(device, handle);
+        self.evict_stale_texture_revisions(device, handle, revision);
 
         let width = u32::try_from(texture.width)
             .map_err(|_| format!("{handle} width exceeds SDL GPU limits"))?;
         let height = u32::try_from(texture.height)
             .map_err(|_| format!("{handle} height exceeds SDL GPU limits"))?;
         let rgba = texture_rgba_bytes(texture)?;
-        let gpu_texture = upload_texture_rgba(device, width, height, &rgba)?;
+        let gpu_texture = upload_texture_rgba(device, width, height, &rgba, color_space)?;
         let cached = CachedTexture {
             texture: gpu_texture,
             has_alpha: texture.has_alpha(),
@@ -587,12 +694,17 @@ impl SdlSceneRenderer {
         }
     }
 
-    fn evict_texture_handle(&mut self, device: *mut SDL_GPUDevice, handle: TextureHandle) {
+    fn evict_stale_texture_revisions(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        handle: TextureHandle,
+        current_revision: ResourceRevision,
+    ) {
         let stale: Vec<_> = self
             .textures
             .keys()
             .copied()
-            .filter(|key| key.handle == handle)
+            .filter(|key| key.handle == handle && key.revision != current_revision)
             .collect();
         for key in stale {
             if let Some(texture) = self.textures.remove(&key) {
@@ -1287,6 +1399,7 @@ fn upload_texture_rgba(
     width: u32,
     height: u32,
     rgba: &[u8],
+    color_space: TextureColorSpace,
 ) -> Result<*mut SDL_GPUTexture, String> {
     let expected = texture_byte_len(width, height)?;
     if rgba.len() != expected as usize {
@@ -1297,7 +1410,7 @@ fn upload_texture_rgba(
     }
     let info = SDL_GPUTextureCreateInfo {
         r#type: SDL_GPU_TEXTURETYPE_2D,
-        format: SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+        format: color_space.format(),
         usage: SDL_GPU_TEXTUREUSAGE_SAMPLER,
         width,
         height,
@@ -1497,8 +1610,8 @@ mod tests {
     use crate::{Color, GraphicsMaterial, GraphicsResources, TextureAsset};
 
     use super::{
-        MeshCacheKey, TextureCacheKey, material_needs_blending, texture_byte_len,
-        texture_rgba_bytes,
+        MeshCacheKey, TextureCacheKey, TextureColorSpace, material_needs_blending,
+        texture_byte_len, texture_rgba_bytes,
     };
 
     #[test]
@@ -1535,10 +1648,24 @@ mod tests {
             TextureCacheKey {
                 handle: texture,
                 revision: first_texture_revision,
+                color_space: TextureColorSpace::Linear,
             },
             TextureCacheKey {
                 handle: texture,
                 revision: second_texture_revision,
+                color_space: TextureColorSpace::Linear,
+            }
+        );
+        assert_ne!(
+            TextureCacheKey {
+                handle: texture,
+                revision: second_texture_revision,
+                color_space: TextureColorSpace::Linear,
+            },
+            TextureCacheKey {
+                handle: texture,
+                revision: second_texture_revision,
+                color_space: TextureColorSpace::Srgb,
             }
         );
     }
@@ -1558,6 +1685,14 @@ mod tests {
 
         let opaque = TextureAsset::solid(1, 1, Color::rgb(9, 10, 11));
         assert_eq!(texture_rgba_bytes(&opaque).unwrap(), vec![9, 10, 11, 255]);
+    }
+
+    #[test]
+    fn material_color_spaces_choose_srgb_only_for_color_data() {
+        assert!(
+            TextureColorSpace::Srgb.format() == super::SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB
+        );
+        assert!(TextureColorSpace::Linear.format() == super::SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
     }
 
     #[test]

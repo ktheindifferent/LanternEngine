@@ -78,6 +78,34 @@ only to the selected light. All shadow-only GPU formats, pipelines, samplers,
 and textures are created lazily, so packets without shadows retain the baseline
 native adapter requirements and command path.
 
+### Native PBR materials
+
+`GraphicsMaterial::texture` remains the optional base-color map for existing
+callers. Native scene rendering also accepts `normal_texture`, `orm_texture`,
+and `emissive_texture`. The ORM channels are occlusion (red), roughness (green),
+and metallic (blue). `roughness` and `metallic` multiply the matching ORM
+channels, `occlusion_strength` blends ambient occlusion from neutral to the red
+channel, and `normal_scale` scales the normal map's tangent-space X/Y values.
+Normal maps use the conventional +Y/green-up orientation.
+
+Base-color and emissive textures are uploaded as sRGB GPU textures so filtering
+happens in linear space. Normal and ORM maps stay linear. Authored `Color`
+factors, vertex colors, lights, hemisphere fill, and fog are decoded before
+lighting, and the result is encoded for the current SDR swapchain. Direct light
+uses GGX distribution, Smith visibility, Schlick Fresnel, and an
+energy-conserving diffuse split. The legacy `specular` scalar controls the
+dielectric 0–4% reflectance range; set it to `1.0` for a conventional dielectric
+surface. The physically normalized diffuse term is dimmer than the legacy
+unscaled Lambert/Blinn-Phong path, so existing direct-light intensities may need
+retuning. Omitting the new maps keeps the one-texture material path valid.
+
+Meshes do not need a tangent attribute. The Metal fragment shader derives a
+mirrored-UV-aware tangent frame from world-position and UV derivatives and
+falls back to the geometric normal for degenerate UV charts. Alpha cutouts and
+shadow casting continue to depend only on the base-color texture. The current
+SDR swapchain blends translucent draws after output encoding; a future linear
+HDR/intermediate target will be needed for fully linear translucent compositing.
+
 Resources are read-only after registration. Hot reload uses `replace_mesh`,
 `replace_texture`, or `replace_material`; these preserve the handle and advance
 its revision. Removing and reinserting an asset advances the handle generation.

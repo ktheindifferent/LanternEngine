@@ -90,21 +90,58 @@ impl ResourceRevision {
 /// An owned, backend-neutral surface material.
 ///
 /// Lighting and fog are scene state rather than material state; see
-/// [`crate::graphics::SceneEnvironment`]. A texture reference uses a stable
-/// [`TextureHandle`] instead of borrowing CPU pixels, so packets can be queued
+/// [`crate::graphics::SceneEnvironment`]. Texture references use stable
+/// [`TextureHandle`]s instead of borrowing CPU pixels, so packets can be queued
 /// without tying them to a `TextureAsset` lifetime.
+///
+/// `albedo`, `emissive`, the base-color `texture`, and `emissive_texture` are
+/// authored in sRGB space. The native renderer decodes them before lighting.
+/// `normal_texture` and `orm_texture` are linear data textures. ORM channels are
+/// occlusion in red, roughness in green, and metallic in blue. Scalar material
+/// values multiply their corresponding texture channels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GraphicsMaterial {
+    /// sRGB base-color factor.
     pub albedo: Color,
+    /// Optional sRGB base-color texture. Kept under its original field name so
+    /// existing callers remain source-compatible when using struct update
+    /// syntax.
     pub texture: Option<TextureHandle>,
+    /// Optional tangent-space normal map stored as linear RGB data.
+    pub normal_texture: Option<TextureHandle>,
+    /// Optional linear occlusion/roughness/metallic texture (R/G/B).
+    pub orm_texture: Option<TextureHandle>,
+    /// Optional sRGB emissive texture.
+    pub emissive_texture: Option<TextureHandle>,
+    /// Sampling filter shared by every populated material texture slot.
     pub texture_filter: TextureFilter,
     pub ambient: f32,
+    /// sRGB emissive factor.
     pub emissive: Color,
     pub emissive_intensity: f32,
     pub alpha_cutoff: f32,
     pub opacity: f32,
+    /// Dielectric reflection strength. Native PBR maps this to a 0..0.04 F0.
     pub specular: f32,
+    /// Perceptual roughness factor, multiplied by ORM green when present.
     pub roughness: f32,
+    /// Metallic factor, multiplied by ORM blue when present.
+    pub metallic: f32,
+    /// Tangent-space X/Y strength for the optional normal map.
+    pub normal_scale: f32,
+    /// Blend strength for the optional ORM red occlusion channel.
+    pub occlusion_strength: f32,
+}
+
+impl GraphicsMaterial {
+    pub(crate) fn texture_handles(&self) -> [Option<TextureHandle>; 4] {
+        [
+            self.texture,
+            self.normal_texture,
+            self.orm_texture,
+            self.emissive_texture,
+        ]
+    }
 }
 
 impl Default for GraphicsMaterial {
@@ -112,6 +149,9 @@ impl Default for GraphicsMaterial {
         Self {
             albedo: Color::WHITE,
             texture: None,
+            normal_texture: None,
+            orm_texture: None,
+            emissive_texture: None,
             texture_filter: TextureFilter::Linear,
             ambient: 0.24,
             emissive: Color::BLACK,
@@ -120,6 +160,9 @@ impl Default for GraphicsMaterial {
             opacity: 1.0,
             specular: 0.0,
             roughness: 0.75,
+            metallic: 0.0,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
         }
     }
 }
@@ -535,7 +578,7 @@ impl GraphicsResources {
         }
         if let Some((material, _, _)) = self
             .materials()
-            .find(|(_, _, material)| material.texture == Some(handle))
+            .find(|(_, _, material)| material.texture_handles().contains(&Some(handle)))
         {
             return Err(GraphicsResourceError::TextureInUse {
                 texture: handle,
@@ -633,10 +676,10 @@ impl GraphicsResources {
 
     fn validate_material(&self, material: &GraphicsMaterial) -> Result<(), GraphicsResourceError> {
         validate_material_fields(material)?;
-        if let Some(texture) = material.texture
-            && self.texture(texture).is_none()
-        {
-            return Err(GraphicsResourceError::MissingMaterialTexture { texture });
+        for texture in material.texture_handles().into_iter().flatten() {
+            if self.texture(texture).is_none() {
+                return Err(GraphicsResourceError::MissingMaterialTexture { texture });
+            }
         }
         Ok(())
     }
@@ -753,7 +796,10 @@ fn validate_material_fields(material: &GraphicsMaterial) -> Result<(), GraphicsR
     validate_material_range("alpha_cutoff", material.alpha_cutoff, 0.0, 1.0)?;
     validate_material_range("opacity", material.opacity, 0.0, 1.0)?;
     validate_material_range("specular", material.specular, 0.0, 1.0)?;
-    validate_material_range("roughness", material.roughness, 0.0, 1.0)
+    validate_material_range("roughness", material.roughness, 0.0, 1.0)?;
+    validate_material_range("metallic", material.metallic, 0.0, 1.0)?;
+    validate_material_min("normal_scale", material.normal_scale, 0.0)?;
+    validate_material_range("occlusion_strength", material.occlusion_strength, 0.0, 1.0)
 }
 
 fn validate_material_min(
@@ -838,27 +884,36 @@ mod tests {
     }
 
     #[test]
-    fn material_dependencies_are_validated_and_protected() {
+    fn every_material_texture_dependency_is_validated_and_protected() {
         let mut resources = GraphicsResources::new();
-        let texture = resources
-            .insert_texture(TextureAsset::solid(2, 2, Color::WHITE))
-            .unwrap();
+        let textures: [TextureHandle; 4] = std::array::from_fn(|index| {
+            resources
+                .insert_texture(TextureAsset::solid(2, 2, Color::rgb(index as u8, 0, 0)))
+                .unwrap()
+        });
         let material = resources
             .insert_material(GraphicsMaterial {
-                texture: Some(texture),
+                texture: Some(textures[0]),
+                normal_texture: Some(textures[1]),
+                orm_texture: Some(textures[2]),
+                emissive_texture: Some(textures[3]),
                 ..GraphicsMaterial::default()
             })
             .unwrap();
 
-        assert!(matches!(
-            resources.remove_texture(texture),
-            Err(GraphicsResourceError::TextureInUse {
-                texture: found_texture,
-                material: found_material,
-            }) if found_texture == texture && found_material == material
-        ));
+        for texture in textures {
+            assert!(matches!(
+                resources.remove_texture(texture),
+                Err(GraphicsResourceError::TextureInUse {
+                    texture: found_texture,
+                    material: found_material,
+                }) if found_texture == texture && found_material == material
+            ));
+        }
         resources.remove_material(material).unwrap();
-        assert!(resources.remove_texture(texture).is_ok());
+        for texture in textures {
+            assert!(resources.remove_texture(texture).is_ok());
+        }
     }
 
     #[test]
@@ -948,6 +1003,44 @@ mod tests {
                 ..
             })
         ));
+        for (field, material) in [
+            (
+                "metallic",
+                GraphicsMaterial {
+                    metallic: -0.01,
+                    ..GraphicsMaterial::default()
+                },
+            ),
+            (
+                "normal_scale",
+                GraphicsMaterial {
+                    normal_scale: f32::INFINITY,
+                    ..GraphicsMaterial::default()
+                },
+            ),
+            (
+                "occlusion_strength",
+                GraphicsMaterial {
+                    occlusion_strength: 1.01,
+                    ..GraphicsMaterial::default()
+                },
+            ),
+        ] {
+            let error = resources.insert_material(material).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    GraphicsResourceError::MaterialFieldOutOfRange {
+                        field: found,
+                        ..
+                    } if found == field
+                ) || matches!(
+                    error,
+                    GraphicsResourceError::NonFiniteMaterialField { field: found }
+                        if found == field
+                )
+            );
+        }
     }
 
     #[test]
@@ -999,5 +1092,27 @@ mod tests {
                 texture: foreign_texture,
             })
         );
+
+        for material in [
+            GraphicsMaterial {
+                normal_texture: Some(foreign_texture),
+                ..GraphicsMaterial::default()
+            },
+            GraphicsMaterial {
+                orm_texture: Some(foreign_texture),
+                ..GraphicsMaterial::default()
+            },
+            GraphicsMaterial {
+                emissive_texture: Some(foreign_texture),
+                ..GraphicsMaterial::default()
+            },
+        ] {
+            assert_eq!(
+                second.insert_material(material),
+                Err(GraphicsResourceError::MissingMaterialTexture {
+                    texture: foreign_texture,
+                })
+            );
+        }
     }
 }
