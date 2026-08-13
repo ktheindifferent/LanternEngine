@@ -40,6 +40,15 @@ struct TextureCacheKey {
     handle: TextureHandle,
     revision: ResourceRevision,
     color_space: TextureColorSpace,
+    mipmapped: bool,
+}
+
+fn mesh_cache_key_is_current(key: MeshCacheKey, resources: &GraphicsResources) -> bool {
+    resources.mesh_revision(key.handle) == Some(key.revision)
+}
+
+fn texture_cache_key_is_current(key: TextureCacheKey, resources: &GraphicsResources) -> bool {
+    resources.texture_revision(key.handle) == Some(key.revision)
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -72,6 +81,13 @@ struct CachedTexture {
 }
 
 #[derive(Clone, Copy)]
+struct SceneSamplers {
+    nearest: *mut SDL_GPUSampler,
+    linear: *mut SDL_GPUSampler,
+    trilinear: *mut SDL_GPUSampler,
+}
+
+#[derive(Clone, Copy)]
 struct PreparedMaterialTextures {
     base_color: CachedTexture,
     normal: CachedTexture,
@@ -100,6 +116,7 @@ pub(super) struct SdlSceneRenderer {
     shadow_depth_pipeline: *mut SDL_GPUGraphicsPipeline,
     nearest_sampler: *mut SDL_GPUSampler,
     linear_sampler: *mut SDL_GPUSampler,
+    trilinear_sampler: *mut SDL_GPUSampler,
     shadow_sampler: *mut SDL_GPUSampler,
     white_texture: *mut SDL_GPUTexture,
     depth_texture: *mut SDL_GPUTexture,
@@ -129,6 +146,7 @@ impl Default for SdlSceneRenderer {
             shadow_depth_pipeline: null_mut(),
             nearest_sampler: null_mut(),
             linear_sampler: null_mut(),
+            trilinear_sampler: null_mut(),
             shadow_sampler: null_mut(),
             white_texture: null_mut(),
             depth_texture: null_mut(),
@@ -155,11 +173,13 @@ impl SdlSceneRenderer {
         &mut self,
         device: *mut SDL_GPUDevice,
         swapchain_format: SDL_GPUTextureFormat,
+        texture_anisotropy: f32,
     ) -> Result<(), String> {
         self.depth_format = choose_depth_format(device)?;
-        let (nearest, linear) = create_scene_samplers(device)?;
-        self.nearest_sampler = nearest;
-        self.linear_sampler = linear;
+        let samplers = create_scene_samplers(device, texture_anisotropy)?;
+        self.nearest_sampler = samplers.nearest;
+        self.linear_sampler = samplers.linear;
+        self.trilinear_sampler = samplers.trilinear;
 
         self.white_texture = upload_texture_rgba(
             device,
@@ -167,6 +187,7 @@ impl SdlSceneRenderer {
             1,
             &[255, 255, 255, 255],
             TextureColorSpace::Linear,
+            false,
         )?;
         self.ensure_pipelines(device, swapchain_format)
     }
@@ -574,6 +595,7 @@ impl SdlSceneRenderer {
         packet: &ScenePacket,
         resources: &GraphicsResources,
     ) -> Result<Vec<PreparedDraw>, String> {
+        self.prune_stale_resources(device, resources);
         let mut prepared = Vec::with_capacity(packet.len());
         for (draw_index, draw) in packet.draws().iter().enumerate() {
             let mesh = resources.mesh(draw.mesh).ok_or_else(|| {
@@ -592,11 +614,23 @@ impl SdlSceneRenderer {
                     draw.material
                 )
             })?;
-            let textures =
-                self.resolve_material_textures(device, draw_index, draw, material, resources)?;
-            let sampler = match material.texture_filter {
+            let base_has_alpha = material
+                .texture
+                .and_then(|handle| resources.texture(handle))
+                .is_some_and(TextureAsset::has_alpha);
+            let texture_filter = effective_texture_filter(material.texture_filter, base_has_alpha);
+            let textures = self.resolve_material_textures(
+                device,
+                draw_index,
+                draw,
+                material,
+                texture_filter,
+                resources,
+            )?;
+            let sampler = match texture_filter {
                 TextureFilter::Nearest => self.nearest_sampler,
-                TextureFilter::Linear | TextureFilter::Trilinear => self.linear_sampler,
+                TextureFilter::Linear => self.linear_sampler,
+                TextureFilter::Trilinear => self.trilinear_sampler,
             };
             prepared.push(PreparedDraw {
                 mesh,
@@ -624,8 +658,10 @@ impl SdlSceneRenderer {
         draw_index: usize,
         draw: &SceneDraw,
         material: &GraphicsMaterial,
+        texture_filter: TextureFilter,
         resources: &GraphicsResources,
     ) -> Result<PreparedMaterialTextures, String> {
+        let mipmapped = texture_filter == TextureFilter::Trilinear;
         Ok(PreparedMaterialTextures {
             base_color: self.resolve_optional_texture(
                 device,
@@ -634,6 +670,7 @@ impl SdlSceneRenderer {
                 material.texture,
                 draw.texture_revision,
                 TextureColorSpace::Srgb,
+                mipmapped,
                 resources,
             )?,
             normal: self.resolve_optional_texture(
@@ -643,6 +680,7 @@ impl SdlSceneRenderer {
                 material.normal_texture,
                 draw.normal_texture_revision,
                 TextureColorSpace::Linear,
+                mipmapped,
                 resources,
             )?,
             orm: self.resolve_optional_texture(
@@ -652,6 +690,7 @@ impl SdlSceneRenderer {
                 material.orm_texture,
                 draw.orm_texture_revision,
                 TextureColorSpace::Linear,
+                mipmapped,
                 resources,
             )?,
             emissive: self.resolve_optional_texture(
@@ -661,6 +700,7 @@ impl SdlSceneRenderer {
                 material.emissive_texture,
                 draw.emissive_texture_revision,
                 TextureColorSpace::Srgb,
+                mipmapped,
                 resources,
             )?,
         })
@@ -675,6 +715,7 @@ impl SdlSceneRenderer {
         handle: Option<TextureHandle>,
         revision: Option<ResourceRevision>,
         color_space: TextureColorSpace,
+        mipmapped: bool,
         resources: &GraphicsResources,
     ) -> Result<CachedTexture, String> {
         let Some(handle) = handle else {
@@ -692,7 +733,7 @@ impl SdlSceneRenderer {
         let texture = resources.texture(handle).ok_or_else(|| {
             format!("draw {draw_index} lost {slot_name} {handle} after scene validation")
         })?;
-        self.ensure_texture(device, handle, revision, color_space, texture)
+        self.ensure_texture(device, handle, revision, color_space, mipmapped, texture)
     }
 
     fn ensure_mesh(
@@ -751,12 +792,14 @@ impl SdlSceneRenderer {
         handle: TextureHandle,
         revision: ResourceRevision,
         color_space: TextureColorSpace,
+        mipmapped: bool,
         texture: &TextureAsset,
     ) -> Result<CachedTexture, String> {
         let key = TextureCacheKey {
             handle,
             revision,
             color_space,
+            mipmapped,
         };
         if let Some(cached) = self.textures.get(&key).copied() {
             return Ok(cached);
@@ -768,7 +811,8 @@ impl SdlSceneRenderer {
         let height = u32::try_from(texture.height)
             .map_err(|_| format!("{handle} height exceeds SDL GPU limits"))?;
         let rgba = texture_rgba_bytes(texture)?;
-        let gpu_texture = upload_texture_rgba(device, width, height, &rgba, color_space)?;
+        let gpu_texture =
+            upload_texture_rgba(device, width, height, &rgba, color_space, mipmapped)?;
         let cached = CachedTexture {
             texture: gpu_texture,
             has_alpha: texture.has_alpha(),
@@ -808,6 +852,35 @@ impl SdlSceneRenderer {
             .filter(|key| key.handle == handle && key.revision != current_revision)
             .collect();
         for key in stale {
+            if let Some(texture) = self.textures.remove(&key) {
+                unsafe { SDL_ReleaseGPUTexture(device, texture.texture) };
+            }
+        }
+    }
+
+    fn prune_stale_resources(&mut self, device: *mut SDL_GPUDevice, resources: &GraphicsResources) {
+        let stale_meshes: Vec<_> = self
+            .meshes
+            .keys()
+            .copied()
+            .filter(|key| !mesh_cache_key_is_current(*key, resources))
+            .collect();
+        for key in stale_meshes {
+            if let Some(mesh) = self.meshes.remove(&key) {
+                unsafe {
+                    SDL_ReleaseGPUBuffer(device, mesh.index_buffer);
+                    SDL_ReleaseGPUBuffer(device, mesh.vertex_buffer);
+                }
+            }
+        }
+
+        let stale_textures: Vec<_> = self
+            .textures
+            .keys()
+            .copied()
+            .filter(|key| !texture_cache_key_is_current(*key, resources))
+            .collect();
+        for key in stale_textures {
             if let Some(texture) = self.textures.remove(&key) {
                 unsafe { SDL_ReleaseGPUTexture(device, texture.texture) };
             }
@@ -1062,6 +1135,10 @@ impl SdlSceneRenderer {
                 SDL_ReleaseGPUSampler(device, self.linear_sampler);
                 self.linear_sampler = null_mut();
             }
+            if !self.trilinear_sampler.is_null() {
+                SDL_ReleaseGPUSampler(device, self.trilinear_sampler);
+                self.trilinear_sampler = null_mut();
+            }
             if !self.shadow_sampler.is_null() {
                 SDL_ReleaseGPUSampler(device, self.shadow_sampler);
                 self.shadow_sampler = null_mut();
@@ -1094,10 +1171,23 @@ impl SdlSceneRenderer {
     }
 }
 
-fn create_scene_samplers(
-    device: *mut SDL_GPUDevice,
-) -> Result<(*mut SDL_GPUSampler, *mut SDL_GPUSampler), String> {
-    let nearest_info = SDL_GPUSamplerCreateInfo {
+const MAX_TEXTURE_ANISOTROPY: f32 = 16.0;
+const MAX_TEXTURE_MIP_LOD: f32 = 31.0;
+
+#[derive(Clone, Copy)]
+struct SceneSamplerDescriptors {
+    nearest: SDL_GPUSamplerCreateInfo,
+    linear: SDL_GPUSamplerCreateInfo,
+    trilinear: SDL_GPUSamplerCreateInfo,
+}
+
+fn scene_sampler_descriptors(max_anisotropy: f32) -> SceneSamplerDescriptors {
+    let max_anisotropy = if max_anisotropy.is_finite() {
+        max_anisotropy.clamp(1.0, MAX_TEXTURE_ANISOTROPY)
+    } else {
+        1.0
+    };
+    let nearest = SDL_GPUSamplerCreateInfo {
         min_filter: SDL_GPU_FILTER_NEAREST,
         mag_filter: SDL_GPU_FILTER_NEAREST,
         mipmap_mode: SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,
@@ -1108,14 +1198,10 @@ fn create_scene_samplers(
         max_lod: 0.0,
         ..Default::default()
     };
-    let nearest = unsafe { SDL_CreateGPUSampler(device, &nearest_info) };
-    if nearest.is_null() {
-        return Err(last_error("SDL GPU nearest scene sampler creation failed"));
-    }
-    let linear_info = SDL_GPUSamplerCreateInfo {
+    let linear = SDL_GPUSamplerCreateInfo {
         min_filter: SDL_GPU_FILTER_LINEAR,
         mag_filter: SDL_GPU_FILTER_LINEAR,
-        mipmap_mode: SDL_GPU_SAMPLERMIPMAPMODE_LINEAR,
+        mipmap_mode: SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,
         address_mode_u: SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
         address_mode_v: SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
         address_mode_w: SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
@@ -1123,12 +1209,64 @@ fn create_scene_samplers(
         max_lod: 0.0,
         ..Default::default()
     };
-    let linear = unsafe { SDL_CreateGPUSampler(device, &linear_info) };
+    let trilinear = SDL_GPUSamplerCreateInfo {
+        min_filter: SDL_GPU_FILTER_LINEAR,
+        mag_filter: SDL_GPU_FILTER_LINEAR,
+        mipmap_mode: SDL_GPU_SAMPLERMIPMAPMODE_LINEAR,
+        address_mode_u: SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+        address_mode_v: SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+        address_mode_w: SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+        max_anisotropy,
+        min_lod: 0.0,
+        max_lod: MAX_TEXTURE_MIP_LOD,
+        enable_anisotropy: max_anisotropy > 1.0,
+        ..Default::default()
+    };
+    SceneSamplerDescriptors {
+        nearest,
+        linear,
+        trilinear,
+    }
+}
+
+fn create_scene_samplers(
+    device: *mut SDL_GPUDevice,
+    max_anisotropy: f32,
+) -> Result<SceneSamplers, String> {
+    let descriptors = scene_sampler_descriptors(max_anisotropy);
+    let nearest = unsafe { SDL_CreateGPUSampler(device, &descriptors.nearest) };
+    if nearest.is_null() {
+        return Err(last_error("SDL GPU nearest scene sampler creation failed"));
+    }
+    let linear = unsafe { SDL_CreateGPUSampler(device, &descriptors.linear) };
     if linear.is_null() {
         unsafe { SDL_ReleaseGPUSampler(device, nearest) };
         return Err(last_error("SDL GPU linear scene sampler creation failed"));
     }
-    Ok((nearest, linear))
+
+    let mut trilinear = unsafe { SDL_CreateGPUSampler(device, &descriptors.trilinear) };
+    if trilinear.is_null() && descriptors.trilinear.enable_anisotropy {
+        // SDL enables anisotropy on Lantern-created devices by default, but a
+        // constrained backend may still reject the requested clamp. Keep the
+        // mipmapped path available by retrying without the optional feature.
+        SDL_ClearError();
+        let fallback = scene_sampler_descriptors(1.0);
+        trilinear = unsafe { SDL_CreateGPUSampler(device, &fallback.trilinear) };
+    }
+    if trilinear.is_null() {
+        unsafe {
+            SDL_ReleaseGPUSampler(device, linear);
+            SDL_ReleaseGPUSampler(device, nearest);
+        }
+        return Err(last_error(
+            "SDL GPU trilinear scene sampler creation failed",
+        ));
+    }
+    Ok(SceneSamplers {
+        nearest,
+        linear,
+        trilinear,
+    })
 }
 
 fn create_shadow_sampler(device: *mut SDL_GPUDevice) -> Result<*mut SDL_GPUSampler, String> {
@@ -1577,14 +1715,9 @@ fn upload_texture_rgba(
     height: u32,
     rgba: &[u8],
     color_space: TextureColorSpace,
+    mipmapped: bool,
 ) -> Result<*mut SDL_GPUTexture, String> {
-    let expected = texture_byte_len(width, height)?;
-    if rgba.len() != expected as usize {
-        return Err(format!(
-            "RGBA texture upload has {} bytes but {width}x{height} requires {expected}",
-            rgba.len()
-        ));
-    }
+    let upload = build_texture_mip_upload(width, height, rgba, color_space, mipmapped)?;
     let info = SDL_GPUTextureCreateInfo {
         r#type: SDL_GPU_TEXTURETYPE_2D,
         format: color_space.format(),
@@ -1592,7 +1725,7 @@ fn upload_texture_rgba(
         width,
         height,
         layer_count_or_depth: 1,
-        num_levels: 1,
+        num_levels: upload.levels.len() as u32,
         sample_count: SDL_GPU_SAMPLECOUNT_1,
         ..Default::default()
     };
@@ -1600,7 +1733,7 @@ fn upload_texture_rgba(
     if texture.is_null() {
         return Err(last_error("SDL GPU scene texture creation failed"));
     }
-    let transfer = match create_mapped_upload(device, rgba, "scene texture") {
+    let transfer = match create_mapped_upload(device, &upload.bytes, "scene texture mip chain") {
         Ok(transfer) => transfer,
         Err(err) => {
             unsafe { SDL_ReleaseGPUTexture(device, texture) };
@@ -1628,25 +1761,27 @@ fn upload_texture_rgba(
             "SDL GPU texture upload copy-pass creation failed",
         ));
     }
-    let source = SDL_GPUTextureTransferInfo {
-        transfer_buffer: transfer,
-        offset: 0,
-        pixels_per_row: width,
-        rows_per_layer: height,
-    };
-    let destination = SDL_GPUTextureRegion {
-        texture,
-        mip_level: 0,
-        layer: 0,
-        x: 0,
-        y: 0,
-        z: 0,
-        w: width,
-        h: height,
-        d: 1,
-    };
+    for (mip_level, level) in upload.levels.iter().enumerate() {
+        let source = SDL_GPUTextureTransferInfo {
+            transfer_buffer: transfer,
+            offset: level.offset,
+            pixels_per_row: level.row_pitch / 4,
+            rows_per_layer: level.height,
+        };
+        let destination = SDL_GPUTextureRegion {
+            texture,
+            mip_level: mip_level as u32,
+            layer: 0,
+            x: 0,
+            y: 0,
+            z: 0,
+            w: level.width,
+            h: level.height,
+            d: 1,
+        };
+        unsafe { SDL_UploadToGPUTexture(copy_pass, &source, &destination, false) };
+    }
     unsafe {
-        SDL_UploadToGPUTexture(copy_pass, &source, &destination, false);
         SDL_EndGPUCopyPass(copy_pass);
     }
     let submitted = unsafe { SDL_SubmitGPUCommandBuffer(command_buffer) };
@@ -1656,6 +1791,245 @@ fn upload_texture_rgba(
         return Err(last_error("SDL GPU texture upload failed"));
     }
     Ok(texture)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextureMipUploadLevel {
+    width: u32,
+    height: u32,
+    offset: u32,
+    row_pitch: u32,
+    byte_len: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TextureMipUpload {
+    bytes: Vec<u8>,
+    levels: Vec<TextureMipUploadLevel>,
+}
+
+fn build_texture_mip_upload(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    color_space: TextureColorSpace,
+    mipmapped: bool,
+) -> Result<TextureMipUpload, String> {
+    let expected = texture_byte_len(width, height)?;
+    if width == 0 || height == 0 {
+        return Err("RGBA texture upload dimensions cannot be zero".to_string());
+    }
+    if rgba.len() != expected as usize {
+        return Err(format!(
+            "RGBA texture upload has {} bytes but {width}x{height} requires {expected}",
+            rgba.len()
+        ));
+    }
+
+    let level_count = if mipmapped {
+        texture_mip_level_count(width, height)
+    } else {
+        1
+    };
+    let estimated_len = texture_mip_upload_byte_len(width, height, level_count)?;
+    let mut bytes = Vec::with_capacity(estimated_len as usize);
+    let mut levels = Vec::with_capacity(level_count as usize);
+    let mut level_width = width;
+    let mut level_height = height;
+    let mut level_rgba = rgba.to_vec();
+    loop {
+        let unaligned_offset = u32::try_from(bytes.len())
+            .map_err(|_| "texture mip offsets exceed SDL GPU's 4 GiB limit".to_string())?;
+        let offset = align_texture_upload(unaligned_offset, TEXTURE_UPLOAD_OFFSET_ALIGNMENT)?;
+        bytes.resize(offset as usize, 0);
+        let byte_len = texture_byte_len(level_width, level_height)?;
+        let row_pitch = align_texture_upload(
+            level_width
+                .checked_mul(4)
+                .ok_or_else(|| "texture mip row size exceeds SDL GPU limits".to_string())?,
+            TEXTURE_UPLOAD_ROW_ALIGNMENT,
+        )?;
+        let storage_len = row_pitch
+            .checked_mul(level_height)
+            .ok_or_else(|| "texture mip storage exceeds SDL GPU limits".to_string())?;
+        let storage_end = offset
+            .checked_add(storage_len)
+            .ok_or_else(|| "texture mip chain exceeds SDL GPU upload limits".to_string())?;
+        bytes.resize(storage_end as usize, 0);
+        let packed_row_len = level_width as usize * 4;
+        for row in 0..level_height as usize {
+            let source_start = row * packed_row_len;
+            let destination_start = offset as usize + row * row_pitch as usize;
+            bytes[destination_start..destination_start + packed_row_len]
+                .copy_from_slice(&level_rgba[source_start..source_start + packed_row_len]);
+        }
+        levels.push(TextureMipUploadLevel {
+            width: level_width,
+            height: level_height,
+            offset,
+            row_pitch,
+            byte_len,
+        });
+        if level_width == 1 && level_height == 1 {
+            break;
+        }
+        if levels.len() == level_count as usize {
+            break;
+        }
+
+        let next_width = (level_width / 2).max(1);
+        let next_height = (level_height / 2).max(1);
+        level_rgba = downsample_rgba_level(
+            level_width,
+            level_height,
+            &level_rgba,
+            next_width,
+            next_height,
+            color_space,
+        );
+        level_width = next_width;
+        level_height = next_height;
+    }
+    debug_assert_eq!(levels.len(), level_count as usize);
+    debug_assert_eq!(bytes.len(), estimated_len as usize);
+    Ok(TextureMipUpload { bytes, levels })
+}
+
+fn texture_mip_level_count(width: u32, height: u32) -> u32 {
+    if width == 0 || height == 0 {
+        return 0;
+    }
+    u32::BITS - width.max(height).leading_zeros()
+}
+
+const TEXTURE_UPLOAD_ROW_ALIGNMENT: u32 = 256;
+const TEXTURE_UPLOAD_OFFSET_ALIGNMENT: u32 = 512;
+
+#[cfg(test)]
+fn texture_mip_chain_byte_len(width: u32, height: u32) -> Result<u32, String> {
+    texture_mip_upload_byte_len(width, height, texture_mip_level_count(width, height))
+}
+
+fn texture_mip_upload_byte_len(width: u32, height: u32, level_count: u32) -> Result<u32, String> {
+    let mut width = width;
+    let mut height = height;
+    let mut total = 0_u32;
+    if width == 0 || height == 0 || level_count == 0 {
+        return Err("texture mip-chain dimensions cannot be zero".to_string());
+    }
+    for level in 0..level_count {
+        total = align_texture_upload(total, TEXTURE_UPLOAD_OFFSET_ALIGNMENT)?;
+        let row_pitch = align_texture_upload(
+            width
+                .checked_mul(4)
+                .ok_or_else(|| "texture mip row size exceeds SDL GPU limits".to_string())?,
+            TEXTURE_UPLOAD_ROW_ALIGNMENT,
+        )?;
+        total = total
+            .checked_add(
+                row_pitch
+                    .checked_mul(height)
+                    .ok_or_else(|| "texture mip storage exceeds SDL GPU limits".to_string())?,
+            )
+            .ok_or_else(|| "texture mip chain exceeds SDL GPU upload limits".to_string())?;
+        if level + 1 == level_count {
+            return Ok(total);
+        }
+        width = (width / 2).max(1);
+        height = (height / 2).max(1);
+    }
+    unreachable!("nonzero mip count must return from the loop")
+}
+
+fn align_texture_upload(value: u32, alignment: u32) -> Result<u32, String> {
+    debug_assert!(alignment.is_power_of_two());
+    value
+        .checked_add(alignment - 1)
+        .map(|value| value & !(alignment - 1))
+        .ok_or_else(|| "texture upload alignment exceeds SDL GPU limits".to_string())
+}
+
+fn downsample_rgba_level(
+    source_width: u32,
+    source_height: u32,
+    source: &[u8],
+    width: u32,
+    height: u32,
+    color_space: TextureColorSpace,
+) -> Vec<u8> {
+    let mut output = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height {
+        let start_y = ((u64::from(y) * u64::from(source_height)) / u64::from(height)) as u32;
+        let end_y = (((u64::from(y) + 1) * u64::from(source_height)) / u64::from(height))
+            .max(u64::from(start_y + 1)) as u32;
+        for x in 0..width {
+            let start_x = ((u64::from(x) * u64::from(source_width)) / u64::from(width)) as u32;
+            let end_x = (((u64::from(x) + 1) * u64::from(source_width)) / u64::from(width))
+                .max(u64::from(start_x + 1)) as u32;
+            let mut rgb = [0.0_f32; 3];
+            let mut alpha_sum = 0.0_f32;
+            let mut color_weight = 0.0_f32;
+            let mut samples = 0_u32;
+            for source_y in start_y..end_y {
+                for source_x in start_x..end_x {
+                    let index = ((source_y * source_width + source_x) * 4) as usize;
+                    let alpha = f32::from(source[index + 3]) / 255.0;
+                    alpha_sum += alpha;
+                    let weight = match color_space {
+                        // Straight-alpha color maps exclude transparent RGB so
+                        // hidden matte colors cannot bleed into mip edges.
+                        TextureColorSpace::Srgb => alpha,
+                        // Normal/ORM maps are data. Their alpha channel is not
+                        // a coverage signal and must not bias RGB reduction.
+                        TextureColorSpace::Linear => 1.0,
+                    };
+                    color_weight += weight;
+                    for channel in 0..3 {
+                        let encoded = source[index + channel];
+                        let value = match color_space {
+                            TextureColorSpace::Linear => f32::from(encoded) / 255.0,
+                            TextureColorSpace::Srgb => srgb_channel_to_linear(encoded),
+                        };
+                        rgb[channel] += value * weight;
+                    }
+                    samples += 1;
+                }
+            }
+            let inverse_color_weight = 1.0 / color_weight.max(f32::EPSILON);
+            for value in &mut rgb {
+                *value *= inverse_color_weight;
+            }
+            output.extend(rgb.map(|value| match color_space {
+                TextureColorSpace::Linear => linear_channel_to_u8(value),
+                TextureColorSpace::Srgb => linear_channel_to_srgb(value),
+            }));
+            output.push(linear_channel_to_u8(alpha_sum / samples as f32));
+        }
+    }
+    output
+}
+
+fn srgb_channel_to_linear(value: u8) -> f32 {
+    let value = f32::from(value) / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_channel_to_srgb(value: f32) -> u8 {
+    let value = value.clamp(0.0, 1.0);
+    let encoded = if value <= 0.003_130_8 {
+        value * 12.92
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    };
+    linear_channel_to_u8(encoded)
+}
+
+fn linear_channel_to_u8(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 fn create_mapped_upload(
@@ -1731,6 +2105,16 @@ fn texture_byte_len(width: u32, height: u32) -> Result<u32, String> {
 
 fn material_needs_blending(material: &GraphicsMaterial, texture_translucent: bool) -> bool {
     material.opacity < 1.0 || (texture_translucent && material.alpha_cutoff <= 0.0)
+}
+
+fn effective_texture_filter(filter: TextureFilter, base_has_alpha: bool) -> TextureFilter {
+    if filter == TextureFilter::Trilinear && base_has_alpha {
+        // Match the software renderer: without explicit alpha-coverage
+        // preservation, cutout silhouettes and their shadows thin in mips.
+        TextureFilter::Linear
+    } else {
+        filter
+    }
 }
 
 fn as_bytes<T: Copy>(values: &[T]) -> &[u8] {
@@ -1897,11 +2281,14 @@ fn submit_after_acquire(command_buffer: *mut SDL_GPUCommandBuffer, original: Str
 
 #[cfg(test)]
 mod tests {
-    use crate::{Color, GraphicsMaterial, GraphicsResources, TextureAsset};
+    use crate::{Color, GraphicsMaterial, GraphicsResources, TextureAsset, TextureFilter};
 
     use super::{
-        CaptureChannelOrder, CaptureLayout, MeshCacheKey, TextureCacheKey, TextureColorSpace,
-        material_needs_blending, texture_byte_len, texture_rgba_bytes,
+        CaptureChannelOrder, CaptureLayout, MAX_TEXTURE_MIP_LOD, MeshCacheKey, TextureCacheKey,
+        TextureColorSpace, build_texture_mip_upload, material_needs_blending,
+        mesh_cache_key_is_current, scene_sampler_descriptors, texture_byte_len,
+        texture_cache_key_is_current, texture_mip_chain_byte_len, texture_mip_level_count,
+        texture_rgba_bytes,
     };
 
     #[test]
@@ -1937,10 +2324,16 @@ mod tests {
             .insert_mesh(crate::Mesh::cube(1.0, Color::WHITE))
             .unwrap();
         let first_mesh_revision = resources.mesh_revision(mesh).unwrap();
+        let first_mesh_key = MeshCacheKey {
+            handle: mesh,
+            revision: first_mesh_revision,
+        };
+        assert!(mesh_cache_key_is_current(first_mesh_key, &resources));
         resources
             .replace_mesh(mesh, crate::Mesh::cube(2.0, Color::WHITE))
             .unwrap();
         let second_mesh_revision = resources.mesh_revision(mesh).unwrap();
+        assert!(!mesh_cache_key_is_current(first_mesh_key, &resources));
         assert_ne!(
             MeshCacheKey {
                 handle: mesh,
@@ -1956,20 +2349,44 @@ mod tests {
             .insert_texture(TextureAsset::solid(1, 1, Color::WHITE))
             .unwrap();
         let first_texture_revision = resources.texture_revision(texture).unwrap();
+        let first_texture_key = TextureCacheKey {
+            handle: texture,
+            revision: first_texture_revision,
+            color_space: TextureColorSpace::Srgb,
+            mipmapped: false,
+        };
+        assert!(texture_cache_key_is_current(first_texture_key, &resources));
         resources
             .replace_texture(texture, TextureAsset::solid(2, 1, Color::BLACK))
             .unwrap();
         let second_texture_revision = resources.texture_revision(texture).unwrap();
+        assert!(!texture_cache_key_is_current(first_texture_key, &resources));
         assert_ne!(
             TextureCacheKey {
                 handle: texture,
                 revision: first_texture_revision,
                 color_space: TextureColorSpace::Linear,
+                mipmapped: false,
             },
             TextureCacheKey {
                 handle: texture,
                 revision: second_texture_revision,
                 color_space: TextureColorSpace::Linear,
+                mipmapped: false,
+            }
+        );
+        assert_ne!(
+            TextureCacheKey {
+                handle: texture,
+                revision: second_texture_revision,
+                color_space: TextureColorSpace::Srgb,
+                mipmapped: false,
+            },
+            TextureCacheKey {
+                handle: texture,
+                revision: second_texture_revision,
+                color_space: TextureColorSpace::Srgb,
+                mipmapped: true,
             }
         );
         assert_ne!(
@@ -1977,13 +2394,33 @@ mod tests {
                 handle: texture,
                 revision: second_texture_revision,
                 color_space: TextureColorSpace::Linear,
+                mipmapped: false,
             },
             TextureCacheKey {
                 handle: texture,
                 revision: second_texture_revision,
                 color_space: TextureColorSpace::Srgb,
+                mipmapped: false,
             }
         );
+
+        let current_mesh_key = MeshCacheKey {
+            handle: mesh,
+            revision: second_mesh_revision,
+        };
+        let current_texture_key = TextureCacheKey {
+            handle: texture,
+            revision: second_texture_revision,
+            color_space: TextureColorSpace::Srgb,
+            mipmapped: false,
+        };
+        resources.remove_mesh(mesh).unwrap();
+        resources.remove_texture(texture).unwrap();
+        assert!(!mesh_cache_key_is_current(current_mesh_key, &resources));
+        assert!(!texture_cache_key_is_current(
+            current_texture_key,
+            &resources
+        ));
     }
 
     #[test]
@@ -2001,6 +2438,105 @@ mod tests {
 
         let opaque = TextureAsset::solid(1, 1, Color::rgb(9, 10, 11));
         assert_eq!(texture_rgba_bytes(&opaque).unwrap(), vec![9, 10, 11, 255]);
+    }
+
+    #[test]
+    fn gpu_mip_layout_covers_npot_and_single_texel_textures() {
+        let rgba = vec![255; 7 * 3 * 4];
+        let upload =
+            build_texture_mip_upload(7, 3, &rgba, TextureColorSpace::Linear, true).unwrap();
+        assert_eq!(texture_mip_level_count(7, 3), 3);
+        assert_eq!(texture_mip_chain_byte_len(7, 3), Ok(1_792));
+        assert_eq!(
+            upload
+                .levels
+                .iter()
+                .map(|level| (
+                    level.width,
+                    level.height,
+                    level.offset,
+                    level.row_pitch,
+                    level.byte_len
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (7, 3, 0, 256, 84),
+                (3, 1, 1_024, 256, 12),
+                (1, 1, 1_536, 256, 4)
+            ]
+        );
+        assert_eq!(upload.bytes.len(), 1_792);
+
+        let single =
+            build_texture_mip_upload(1, 1, &[1, 2, 3, 4], TextureColorSpace::Srgb, true).unwrap();
+        assert_eq!(texture_mip_level_count(1, 1), 1);
+        assert_eq!(single.levels.len(), 1);
+        assert_eq!(&single.bytes[..4], &[1, 2, 3, 4]);
+        assert!(single.bytes[4..].iter().all(|byte| *byte == 0));
+
+        let base_only =
+            build_texture_mip_upload(7, 3, &rgba, TextureColorSpace::Linear, false).unwrap();
+        assert_eq!(base_only.levels.len(), 1);
+        assert_eq!(base_only.bytes.len(), 768);
+    }
+
+    #[test]
+    fn gpu_mips_include_npot_edges_and_filter_alpha_without_color_fringes() {
+        let source = [
+            255, 0, 0, 255, // opaque red
+            0, 255, 0, 255, // opaque green
+            0, 0, 255, 0, // transparent blue must not tint the mip
+        ];
+        let linear =
+            build_texture_mip_upload(3, 1, &source, TextureColorSpace::Linear, true).unwrap();
+        let linear_last = linear.levels.last().unwrap();
+        assert_eq!(
+            &linear.bytes[linear_last.offset as usize..linear_last.offset as usize + 4],
+            &[85, 85, 85, 170]
+        );
+
+        let srgb = build_texture_mip_upload(3, 1, &source, TextureColorSpace::Srgb, true).unwrap();
+        let srgb_last = srgb.levels.last().unwrap();
+        assert_eq!(
+            &srgb.bytes[srgb_last.offset as usize..srgb_last.offset as usize + 4],
+            &[188, 188, 0, 170]
+        );
+    }
+
+    #[test]
+    fn gpu_sampler_modes_keep_bilinear_base_only_and_mipmapped_anisotropic_distinct() {
+        let samplers = scene_sampler_descriptors(8.0);
+        assert!(samplers.nearest.min_filter == super::SDL_GPU_FILTER_NEAREST);
+        assert_eq!(samplers.nearest.max_lod, 0.0);
+        assert!(samplers.linear.min_filter == super::SDL_GPU_FILTER_LINEAR);
+        assert!(samplers.linear.mipmap_mode == super::SDL_GPU_SAMPLERMIPMAPMODE_NEAREST);
+        assert_eq!(samplers.linear.max_lod, 0.0);
+        assert!(samplers.trilinear.mipmap_mode == super::SDL_GPU_SAMPLERMIPMAPMODE_LINEAR);
+        assert_eq!(samplers.trilinear.max_lod, MAX_TEXTURE_MIP_LOD);
+        assert_eq!(samplers.trilinear.max_anisotropy, 8.0);
+        assert!(samplers.trilinear.enable_anisotropy);
+
+        let fallback = scene_sampler_descriptors(1.0);
+        assert!(!fallback.trilinear.enable_anisotropy);
+        assert_eq!(fallback.trilinear.max_anisotropy, 1.0);
+        assert_eq!(scene_sampler_descriptors(0.0).trilinear.max_anisotropy, 1.0);
+        assert_eq!(
+            scene_sampler_descriptors(999.0).trilinear.max_anisotropy,
+            16.0
+        );
+        assert_eq!(
+            scene_sampler_descriptors(f32::NAN).trilinear.max_anisotropy,
+            1.0
+        );
+
+        assert_eq!(
+            super::effective_texture_filter(TextureFilter::Trilinear, true),
+            TextureFilter::Linear
+        );
+        assert_eq!(
+            super::effective_texture_filter(TextureFilter::Trilinear, false),
+            TextureFilter::Trilinear
+        );
     }
 
     #[test]

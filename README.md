@@ -19,6 +19,20 @@ Lantern uses SDL3 for native window, audio, and input plumbing.
 Lantern to prefer the SDL GPU renderer while retaining the software path for
 unsupported machines and deterministic headless tests.
 
+Native GPU games can set `EngineConfig::high_pixel_density = true` to request
+the display's full physical pixel density while keeping `width`, `height`, and
+`scale` as logical window dimensions. For example, a logical 640x360 window can
+acquire a 1280x720 drawable on a 2x Retina display. The option defaults to
+`false`, and an explicit `Software` backend ignores it so the established
+software presentation path and framebuffer dimensions do not change.
+`Diagnostics::drawable_extent` reports the current physical pixel dimensions to
+each update, while `Engine::drawable_extent()` provides the same backend-neutral
+query outside the game callback. `DrawableExtent::aspect_ratio()` returns the
+physical drawable aspect safely, including zero-sized/minimized windows.
+The transparent CPU overlay remains at the configured logical resolution and is
+scaled over the native scene; this preserves existing HUD layouts, while games
+that require subpixel-native text should eventually submit GPU-native UI.
+
 The native backend is deliberately low-level. SDL_GPU supplies the device,
 swapchain, and command submission API, while Lantern owns its shader source,
 binding layouts, pipelines, uploads, and render passes. It does not depend on
@@ -331,7 +345,12 @@ cached by `Renderer3D`; derived levels use roughly one-third of the base
 texture's memory. Immutable loaded assets require no maintenance, while
 games that edit texture pixels in place should call
 `Renderer3D::clear_texture_mip_cache` afterward. Alpha textures intentionally
-retain linear sampling so foliage and decal cutout coverage stays stable.
+retain linear sampling so foliage and decal cutout coverage stays stable. The
+native backend uploads full gamma-correct mip chains only for opaque trilinear
+materials and uses `EngineConfig::texture_anisotropy` (8x by default, clamped
+to 1x..=16x) for steeply angled surfaces. Nearest, bilinear, and alpha-cutout
+materials remain base-level uploads, avoiding unused mip memory and preserving
+software/native cutout behavior.
 Materials with opacity below one use source-over blending without writing to
 the depth buffer. `Mesh::disc` provides reusable horizontal geometry for
 decals, selection markers, and layered soft planar shadows.

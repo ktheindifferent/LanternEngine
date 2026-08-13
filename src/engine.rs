@@ -9,6 +9,32 @@ use crate::{
     GraphicsResources, Input, Log, ScenePacket, SceneValidationReport, gpu, sdl,
 };
 
+/// Physical pixel extent of the native window drawable.
+///
+/// This is intentionally backend-neutral: games can use it to choose camera
+/// aspect ratios, render-target sizes, or screenshot expectations without
+/// accessing SDL window or swapchain handles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawableExtent {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DrawableExtent {
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self { width, height }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    /// Returns width divided by height, or `None` for a zero-sized drawable.
+    pub fn aspect_ratio(self) -> Option<f32> {
+        (!self.is_empty()).then_some(self.width as f32 / self.height as f32)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Diagnostics {
     pub frame_seconds: f32,
@@ -17,6 +43,8 @@ pub struct Diagnostics {
     pub mouse_captured: bool,
     /// The graphics implementation selected for this run.
     pub graphics_backend: GraphicsBackendKind,
+    /// Current physical pixel extent of the native drawable.
+    pub drawable_extent: DrawableExtent,
 }
 
 pub trait Game {
@@ -169,6 +197,7 @@ pub struct Engine {
     max_fixed_updates_per_frame: u32,
     fixed_accumulator: f64,
     graphics_backend: GraphicsBackendKind,
+    drawable_extent: DrawableExtent,
 }
 
 struct RunClock {
@@ -284,12 +313,13 @@ impl Engine {
     pub fn from_config(config: EngineConfig) -> Result<Self, String> {
         let mut log = Log::new(config.log_path.as_deref());
         log.info(&format!(
-            "starting SDL title='{}' size={}x{} scale={} fullscreen={} capture_mouse={}",
+            "starting SDL title='{}' size={}x{} scale={} fullscreen={} high_pixel_density={} capture_mouse={}",
             config.title,
             config.width,
             config.height,
             config.scale,
             config.fullscreen,
+            config.high_pixel_density,
             config.capture_mouse
         ));
         let mut sdl = match sdl::SdlApp::new(
@@ -298,6 +328,7 @@ impl Engine {
             config.height as i32,
             config.scale,
             config.fullscreen,
+            config.high_pixel_density,
             config.capture_mouse,
             if config.graphics_backend == GraphicsBackendKind::Software {
                 GraphicsBackendKind::Software
@@ -314,25 +345,27 @@ impl Engine {
         let sample_rate = sdl.audio_sample_rate();
         let (gpu, graphics_backend) = match config.graphics_backend {
             GraphicsBackendKind::Software => (None, GraphicsBackendKind::Software),
-            GraphicsBackendKind::Auto => match gpu::SdlGpuContext::new(sdl.raw_window()) {
-                Ok(gpu) => {
-                    log.info(&format!(
-                        "SDL GPU initialized backend='{}' shaders={:?}",
-                        gpu.adapter_info().backend,
-                        gpu.adapter_info().shader_formats
-                    ));
-                    (Some(gpu), GraphicsBackendKind::SdlGpu)
+            GraphicsBackendKind::Auto => {
+                match gpu::SdlGpuContext::new(sdl.raw_window(), config.texture_anisotropy) {
+                    Ok(gpu) => {
+                        log.info(&format!(
+                            "SDL GPU initialized backend='{}' shaders={:?}",
+                            gpu.adapter_info().backend,
+                            gpu.adapter_info().shader_formats
+                        ));
+                        (Some(gpu), GraphicsBackendKind::SdlGpu)
+                    }
+                    Err(err) => {
+                        log.warn(&format!(
+                            "SDL GPU initialization failed; falling back to software: {err}"
+                        ));
+                        sdl.enable_software_presenter(config.height as i32)?;
+                        (None, GraphicsBackendKind::Software)
+                    }
                 }
-                Err(err) => {
-                    log.warn(&format!(
-                        "SDL GPU initialization failed; falling back to software: {err}"
-                    ));
-                    sdl.enable_software_presenter(config.height as i32)?;
-                    (None, GraphicsBackendKind::Software)
-                }
-            },
+            }
             GraphicsBackendKind::SdlGpu => {
-                let gpu = gpu::SdlGpuContext::new(sdl.raw_window())?;
+                let gpu = gpu::SdlGpuContext::new(sdl.raw_window(), config.texture_anisotropy)?;
                 log.info(&format!(
                     "SDL GPU initialized backend='{}' shaders={:?}",
                     gpu.adapter_info().backend,
@@ -348,6 +381,11 @@ impl Engine {
         let fixed_timestep = config
             .fixed_timestep
             .filter(|dt| dt.is_finite() && *dt > 0.0);
+        let (drawable_width, drawable_height) = sdl.drawable_extent()?;
+        log.info(&format!(
+            "native drawable extent={}x{}",
+            drawable_width, drawable_height
+        ));
         let mut engine = Self {
             gpu,
             sdl,
@@ -360,6 +398,7 @@ impl Engine {
             max_fixed_updates_per_frame: config.max_fixed_updates_per_frame.max(1),
             fixed_accumulator: 0.0,
             graphics_backend,
+            drawable_extent: DrawableExtent::new(drawable_width, drawable_height),
         };
         engine.log.info("engine initialized");
         engine.log.info("audio initialized");
@@ -394,6 +433,9 @@ impl Engine {
         let dt = clock.tick(&self.sdl);
         #[cfg(target_os = "emscripten")]
         let dt = clock.tick();
+        if let Ok((width, height)) = self.sdl.drawable_extent() {
+            self.drawable_extent = DrawableExtent::new(width, height);
+        }
 
         let mut control = EngineControl::new(Diagnostics {
             frame_seconds: dt,
@@ -401,6 +443,7 @@ impl Engine {
             fullscreen: self.sdl.fullscreen(),
             mouse_captured: self.sdl.mouse_captured(),
             graphics_backend: self.graphics_backend,
+            drawable_extent: self.drawable_extent,
         });
         if let Some(fixed_dt) = self.fixed_timestep {
             let max_updates = self.max_fixed_updates_per_frame.max(1);
@@ -537,6 +580,12 @@ impl Engine {
         self.gpu.as_ref().map(gpu::SdlGpuContext::adapter_info)
     }
 
+    /// Queries the native drawable's current physical pixel extent.
+    pub fn drawable_extent(&self) -> Result<DrawableExtent, String> {
+        let (width, height) = self.sdl.drawable_extent()?;
+        Ok(DrawableExtent::new(width, height))
+    }
+
     #[cfg(target_os = "emscripten")]
     pub fn run_browser<G: Game + 'static>(self, game: G) -> Result<(), String> {
         let state = Box::new(BrowserRunLoop {
@@ -559,7 +608,7 @@ mod tests {
         Mesh, SceneEncoder,
     };
 
-    use super::{GraphicsSubmission, accumulate_fixed_steps};
+    use super::{DrawableExtent, GraphicsSubmission, accumulate_fixed_steps};
 
     struct SoftwareOnlyGame;
 
@@ -599,6 +648,18 @@ mod tests {
 
         assert!(control.requested_capture_pixels);
         assert!(control.requested_capture.is_none());
+    }
+
+    #[test]
+    fn drawable_extent_reports_pixels_and_safe_aspect_ratio() {
+        let extent = DrawableExtent::new(2560, 1440);
+        assert_eq!(extent.width, 2560);
+        assert_eq!(extent.height, 1440);
+        assert!(!extent.is_empty());
+        assert_eq!(extent.aspect_ratio(), Some(16.0 / 9.0));
+
+        assert!(DrawableExtent::new(1280, 0).is_empty());
+        assert_eq!(DrawableExtent::new(1280, 0).aspect_ratio(), None);
     }
 
     #[test]

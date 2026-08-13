@@ -57,7 +57,7 @@ pub use devtools::{
     DeveloperConsole, DeveloperConsoleConfig, DeveloperConsoleStats, FileWatcher,
     draw_developer_console_overlay,
 };
-pub use engine::{Diagnostics, Engine, EngineControl, Game, GraphicsSubmission};
+pub use engine::{Diagnostics, DrawableExtent, Engine, EngineControl, Game, GraphicsSubmission};
 pub use frame::{Bloom, ColorGrade, Frame, Fxaa};
 pub use frustum::{Frustum, Plane};
 pub use gpu::{GpuAdapterInfo, NativeShaderFormat};

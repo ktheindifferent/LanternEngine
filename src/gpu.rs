@@ -73,7 +73,7 @@ pub(crate) struct SdlGpuContext {
 }
 
 impl SdlGpuContext {
-    pub(crate) fn new(window: *mut c_void) -> Result<Self, String> {
+    pub(crate) fn new(window: *mut c_void, texture_anisotropy: f32) -> Result<Self, String> {
         if window.is_null() {
             return Err("SDL GPU requires a valid native window".to_string());
         }
@@ -124,7 +124,7 @@ impl SdlGpuContext {
         context.create_present_sampler()?;
         context
             .scene
-            .initialize(context.device, context.swapchain_format)?;
+            .initialize(context.device, context.swapchain_format, texture_anisotropy)?;
         Ok(context)
     }
 
@@ -757,7 +757,7 @@ mod tests {
         );
 
         let result = (|| -> Result<(), String> {
-            let mut gpu = SdlGpuContext::new(window.cast())?;
+            let mut gpu = SdlGpuContext::new(window.cast(), 8.0)?;
             let mut resources = GraphicsResources::new();
             let mesh = resources
                 .insert_mesh(Mesh::cube(1.0, Color::WHITE))

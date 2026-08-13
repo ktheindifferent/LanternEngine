@@ -17,6 +17,17 @@ pub struct EngineConfig {
     pub height: usize,
     pub scale: i32,
     pub fullscreen: bool,
+    /// Requests a native GPU drawable at the display's full pixel density.
+    ///
+    /// `width`, `height`, and `scale` continue to describe the logical window
+    /// size. On a Retina/HiDPI display the drawable may therefore contain more
+    /// pixels than the logical window. This is opt-in so existing games and
+    /// the explicit software presenter keep their current sizing behavior.
+    pub high_pixel_density: bool,
+    /// Maximum anisotropy requested for native trilinear texture sampling.
+    /// Values are clamped to the portable 1x..=16x range; non-finite values
+    /// disable anisotropy while retaining mipmapped trilinear filtering.
+    pub texture_anisotropy: f32,
     pub capture_mouse: bool,
     pub audio_volume: f32,
     pub log_path: Option<String>,
@@ -39,6 +50,8 @@ impl EngineConfig {
             height,
             scale: 4,
             fullscreen: false,
+            high_pixel_density: false,
+            texture_anisotropy: 8.0,
             capture_mouse: true,
             audio_volume: 0.7,
             log_path: None,
@@ -59,5 +72,7 @@ mod tests {
         let config = EngineConfig::new("test", 320, 180);
 
         assert_eq!(config.graphics_backend, GraphicsBackendKind::Auto);
+        assert!(!config.high_pixel_density);
+        assert_eq!(config.texture_anisotropy, 8.0);
     }
 }

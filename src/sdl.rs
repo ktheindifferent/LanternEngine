@@ -7,6 +7,7 @@ mod native {
     const SDL_INIT_VIDEO: u32 = 0x0000_0020;
     const SDL_INIT_AUDIO: u32 = 0x0000_0010;
     const SDL_WINDOW_FULLSCREEN: u64 = 0x0000_0000_0000_0001;
+    const SDL_WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x0000_0000_0000_2000;
     const SDL_TEXTUREACCESS_STREAMING: c_int = 1;
     const SDL_PIXELFORMAT_ARGB8888: u32 = 0x1636_2004;
     const SDL_LOGICAL_PRESENTATION_INTEGER_SCALE: c_int = 4;
@@ -169,6 +170,8 @@ mod native {
         fn SDL_DestroyRenderer(renderer: *mut SDL_Renderer);
         fn SDL_DestroyWindow(window: *mut SDL_Window);
         fn SDL_SetWindowFullscreen(window: *mut SDL_Window, fullscreen: bool) -> bool;
+        fn SDL_GetWindowSizeInPixels(window: *mut SDL_Window, w: *mut c_int, h: *mut c_int)
+        -> bool;
         fn SDL_PollEvent(event: *mut SDL_Event) -> bool;
         fn SDL_GetPerformanceCounter() -> u64;
         fn SDL_GetPerformanceFrequency() -> u64;
@@ -226,6 +229,7 @@ mod native {
             height: i32,
             scale: i32,
             fullscreen: bool,
+            high_pixel_density: bool,
             capture_mouse: bool,
             graphics_backend: GraphicsBackendKind,
         ) -> Result<Self, String> {
@@ -235,7 +239,7 @@ mod native {
                 }
                 let title =
                     CString::new(title).map_err(|_| "window title contains null".to_string())?;
-                let flags = if fullscreen { SDL_WINDOW_FULLSCREEN } else { 0 };
+                let flags = window_flags(fullscreen, high_pixel_density, graphics_backend);
                 let window = SDL_CreateWindow(title.as_ptr(), width * scale, height * scale, flags);
                 if window.is_null() {
                     return Err(last_error());
@@ -305,6 +309,21 @@ mod native {
 
         pub fn fullscreen(&self) -> bool {
             self.fullscreen
+        }
+
+        /// Returns the native drawable's current physical pixel extent.
+        ///
+        /// This can differ from the logical window size on high-density
+        /// displays and after entering a desktop fullscreen mode.
+        pub fn drawable_extent(&self) -> Result<(u32, u32), String> {
+            let mut width = 0;
+            let mut height = 0;
+            unsafe {
+                if !SDL_GetWindowSizeInPixels(self.window, &mut width, &mut height) {
+                    return Err(last_error());
+                }
+            }
+            Ok((width.max(0) as u32, height.max(0) as u32))
         }
 
         pub(crate) fn raw_window(&self) -> *mut c_void {
@@ -498,12 +517,55 @@ mod native {
             .to_string_lossy()
             .into_owned()
     }
+
+    fn window_flags(
+        fullscreen: bool,
+        high_pixel_density: bool,
+        graphics_backend: GraphicsBackendKind,
+    ) -> u64 {
+        let mut flags = 0;
+        if fullscreen {
+            flags |= SDL_WINDOW_FULLSCREEN;
+        }
+        if high_pixel_density && graphics_backend != GraphicsBackendKind::Software {
+            flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        }
+        flags
+    }
+
     #[cfg(test)]
     mod tests {
         use super::{
             SDL_Event, SDL_KeyboardEvent, SDL_MouseButtonEvent, SDL_MouseMotionEvent,
-            SDL_MouseWheelEvent,
+            SDL_MouseWheelEvent, SDL_WINDOW_FULLSCREEN, SDL_WINDOW_HIGH_PIXEL_DENSITY,
+            window_flags,
         };
+        use crate::GraphicsBackendKind;
+
+        #[test]
+        fn window_flags_apply_high_density_only_to_native_graphics() {
+            assert_eq!(
+                window_flags(false, true, GraphicsBackendKind::SdlGpu),
+                SDL_WINDOW_HIGH_PIXEL_DENSITY
+            );
+            assert_eq!(
+                window_flags(false, true, GraphicsBackendKind::Auto),
+                SDL_WINDOW_HIGH_PIXEL_DENSITY
+            );
+            assert_eq!(window_flags(false, true, GraphicsBackendKind::Software), 0);
+        }
+
+        #[test]
+        fn window_flags_compose_fullscreen_without_changing_default_density() {
+            assert_eq!(
+                window_flags(true, false, GraphicsBackendKind::SdlGpu),
+                SDL_WINDOW_FULLSCREEN
+            );
+            assert_eq!(
+                window_flags(true, true, GraphicsBackendKind::SdlGpu),
+                SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY
+            );
+        }
 
         #[test]
         fn sdl3_event_layout_matches_headers() {

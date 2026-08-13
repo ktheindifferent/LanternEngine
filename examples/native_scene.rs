@@ -18,9 +18,20 @@ impl NativeSceneDemo {
         let floor = resources
             .insert_mesh(Mesh::plane(1.0, Color::WHITE))
             .map_err(|error| error.to_string())?;
+        let floor_texture = resources
+            .insert_texture(TextureAsset::checkerboard(
+                256,
+                256,
+                16,
+                Color::rgb(38, 42, 47),
+                Color::rgb(64, 69, 73),
+            ))
+            .map_err(|error| error.to_string())?;
         let material = resources
             .insert_material(GraphicsMaterial {
                 albedo: Color::rgb(145, 170, 190),
+                texture: Some(floor_texture),
+                texture_filter: TextureFilter::Trilinear,
                 ambient: 0.18,
                 specular: 0.45,
                 roughness: 0.3,
@@ -29,8 +40,10 @@ impl NativeSceneDemo {
             .map_err(|error| error.to_string())?;
         let floor_material = resources
             .insert_material(GraphicsMaterial {
-                albedo: Color::rgb(62, 66, 72),
-                ambient: 0.12,
+                albedo: Color::rgb(178, 182, 185),
+                texture: Some(floor_texture),
+                texture_filter: TextureFilter::Trilinear,
+                ambient: 0.28,
                 specular: 0.08,
                 roughness: 0.88,
                 ..GraphicsMaterial::default()
@@ -81,11 +94,12 @@ impl NativeSceneDemo {
                 shadow_projection * shadow_view,
                 ShadowMapSettings::default(),
             )))
-            .draw(
+            .draw_tiled(
                 self.floor,
                 self.floor_material,
                 Mat4::translation(Vec3::new(0.0, -0.72, 0.0))
                     * Mat4::scale(Vec3::new(8.0, 1.0, 8.0)),
+                Vec2::new(12.0, 12.0),
             )
             .draw(
                 self.cube,
@@ -132,9 +146,10 @@ impl Game for NativeSceneDemo {
 }
 
 fn main() -> Result<(), String> {
-    let mut config = EngineConfig::new("Lantern native scene", 1280, 720);
+    let mut config = EngineConfig::new("Lantern native scene", 640, 360);
     config.scale = 1;
     config.graphics_backend = GraphicsBackendKind::SdlGpu;
+    config.high_pixel_density = true;
     config.fixed_timestep = Some(1.0 / 60.0);
     config.target_fps = Some(120);
     let mut engine = Engine::from_config(config)?;
