@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
@@ -409,7 +408,6 @@ pub struct SceneEncoder<'a> {
     packet: ScenePacket,
     next_submission_index: u64,
     frustum: Option<Frustum>,
-    mesh_bounds: HashMap<MeshHandle, Aabb>,
 }
 
 impl<'a> SceneEncoder<'a> {
@@ -431,7 +429,6 @@ impl<'a> SceneEncoder<'a> {
             },
             next_submission_index: 0,
             frustum: None,
-            mesh_bounds: HashMap::new(),
         }
     }
 
@@ -521,14 +518,10 @@ impl<'a> SceneEncoder<'a> {
         transform: Mat4,
     ) -> &mut Self {
         if let Some(frustum) = self.frustum {
-            if let Some(mesh_asset) = self.resources.mesh(mesh) {
-                let bounds = self
-                    .mesh_bounds
-                    .entry(mesh)
-                    .or_insert_with(|| mesh_asset.bounds());
-                if !frustum.intersects_aabb(transform_bounds(*bounds, transform)) {
-                    return self;
-                }
+            if let Some(bounds) = self.resources.mesh_bounds(mesh)
+                && !frustum.intersects_aabb(transform_bounds(bounds, transform))
+            {
+                return self;
             }
         }
         self.packet.draws.push(SceneDraw {
@@ -1384,6 +1377,17 @@ mod tests {
         (resources, mesh, material)
     }
 
+    fn triangle_mesh(center_x: f32) -> Mesh {
+        Mesh::new(
+            vec![
+                crate::Vertex::new(Vec3::new(center_x - 0.5, -0.5, 0.0), Color::WHITE),
+                crate::Vertex::new(Vec3::new(center_x + 0.5, -0.5, 0.0), Color::WHITE),
+                crate::Vertex::new(Vec3::new(center_x, 0.5, 0.0), Color::WHITE),
+            ],
+            vec![0, 1, 2],
+        )
+    }
+
     fn animated_model() -> ModelAsset {
         let mut vertices = vec![
             ModelVertex::new(Vec3::ZERO, Vec3::Z, Vec2::new(0.0, 0.0)),
@@ -1476,6 +1480,32 @@ mod tests {
             packet.draws()[0].transform,
             Mat4::translation(Vec3::new(0.0, 0.0, -5.0))
         );
+    }
+
+    #[test]
+    fn frustum_culling_uses_replacement_mesh_bounds() {
+        let mut resources = GraphicsResources::new();
+        let mesh = resources.insert_mesh(triangle_mesh(0.0)).unwrap();
+        let material = resources
+            .insert_material(GraphicsMaterial::default())
+            .unwrap();
+        let camera = crate::Camera3D::default();
+        let transform = Mat4::translation(Vec3::new(0.0, 0.0, -5.0));
+
+        let mut visible_encoder = SceneEncoder::new(&resources);
+        visible_encoder
+            .set_view(camera.view_projection(16.0 / 9.0), Some(camera.pos))
+            .set_frustum_culling(true)
+            .draw(mesh, material, transform);
+        assert_eq!(visible_encoder.finish().unwrap().draws().len(), 1);
+
+        resources.replace_mesh(mesh, triangle_mesh(100.0)).unwrap();
+        let mut culled_encoder = SceneEncoder::new(&resources);
+        culled_encoder
+            .set_view(camera.view_projection(16.0 / 9.0), Some(camera.pos))
+            .set_frustum_culling(true)
+            .draw(mesh, material, transform);
+        assert!(culled_encoder.finish().unwrap().draws().is_empty());
     }
 
     #[test]

@@ -11,6 +11,12 @@ fn main() {
         return;
     }
 
+    // sdl3-sys owns the pinned source build and static link on Linux. Emitting
+    // another -lSDL3 here would reintroduce the older system runtime beside it.
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux") {
+        return;
+    }
+
     if let Ok(output) = Command::new("sdl3-config").arg("--libs").output()
         && output.status.success()
     {

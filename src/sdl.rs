@@ -3,6 +3,11 @@ mod native {
     use std::ptr::null;
 
     use crate::{Frame, GraphicsBackendKind, Input, KEY_COUNT, PresentationInput};
+    use sdl3_sys::hints::{SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, SDL_SetHint};
+    #[cfg(not(target_os = "emscripten"))]
+    use sdl3_sys::version::{
+        SDL_GetVersion, SDL_VERSIONNUM_MAJOR, SDL_VERSIONNUM_MICRO, SDL_VERSIONNUM_MINOR,
+    };
 
     const SDL_INIT_VIDEO: u32 = 0x0000_0020;
     const SDL_INIT_AUDIO: u32 = 0x0000_0010;
@@ -231,9 +236,18 @@ mod native {
             fullscreen: bool,
             high_pixel_density: bool,
             capture_mouse: bool,
+            relative_mouse_system_scale: bool,
             graphics_backend: GraphicsBackendKind,
         ) -> Result<Self, String> {
             unsafe {
+                // Set this before mouse initialization so the first relative
+                // event uses a single, deterministic scaling mode. SDL gives
+                // environment variables priority, allowing users to override
+                // the game setting for diagnostics.
+                let _ = SDL_SetHint(
+                    SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE,
+                    relative_mouse_system_scale_value(relative_mouse_system_scale),
+                );
                 if !SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) {
                     return Err(last_error());
                 }
@@ -309,6 +323,17 @@ mod native {
 
         pub fn fullscreen(&self) -> bool {
             self.fullscreen
+        }
+
+        /// Returns the SDL3 runtime actually linked into the native process.
+        #[cfg(not(target_os = "emscripten"))]
+        pub fn runtime_version(&self) -> (i32, i32, i32) {
+            let version = SDL_GetVersion();
+            (
+                SDL_VERSIONNUM_MAJOR(version),
+                SDL_VERSIONNUM_MINOR(version),
+                SDL_VERSIONNUM_MICRO(version),
+            )
         }
 
         /// Returns the native drawable's current physical pixel extent.
@@ -558,12 +583,24 @@ mod native {
         input.update_drag_state(input.mouse_x, input.mouse_y);
     }
 
+    const fn relative_mouse_system_scale_value(enabled: bool) -> *const c_char {
+        if enabled {
+            c"1".as_ptr()
+        } else {
+            c"0".as_ptr()
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::{
             SDL_Event, SDL_KeyboardEvent, SDL_MouseButtonEvent, SDL_MouseMotionEvent,
             SDL_MouseWheelEvent, SDL_WINDOW_FULLSCREEN, SDL_WINDOW_HIGH_PIXEL_DENSITY,
-            apply_mouse_motion, window_flags,
+            apply_mouse_motion, relative_mouse_system_scale_value, window_flags,
+        };
+        #[cfg(target_os = "linux")]
+        use super::{
+            SDL_GetVersion, SDL_VERSIONNUM_MAJOR, SDL_VERSIONNUM_MICRO, SDL_VERSIONNUM_MINOR,
         };
         use crate::{GraphicsBackendKind, Input, PresentationInput};
 
@@ -587,6 +624,32 @@ mod native {
             assert_eq!(
                 (presentation_input.mouse_dx, presentation_input.mouse_dy),
                 (0.75, -0.875)
+            );
+        }
+
+        #[test]
+        fn relative_mouse_system_scaling_maps_to_sdl_hint_values() {
+            let disabled =
+                unsafe { std::ffi::CStr::from_ptr(relative_mouse_system_scale_value(false)) };
+            let enabled =
+                unsafe { std::ffi::CStr::from_ptr(relative_mouse_system_scale_value(true)) };
+
+            assert_eq!(disabled.to_bytes(), b"0");
+            assert_eq!(enabled.to_bytes(), b"1");
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn linux_links_the_sdl_release_matching_the_bindings() {
+            let version = SDL_GetVersion();
+
+            assert_eq!(
+                (
+                    SDL_VERSIONNUM_MAJOR(version),
+                    SDL_VERSIONNUM_MINOR(version),
+                    SDL_VERSIONNUM_MICRO(version),
+                ),
+                (3, 4, 14)
             );
         }
 

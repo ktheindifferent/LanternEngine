@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{Color, Mesh, ModelAsset, TextureAsset, TextureFilter};
+use crate::{Aabb, Color, Mesh, ModelAsset, TextureAsset, TextureFilter};
 
 macro_rules! define_handle {
     ($name:ident, $label:literal) => {
@@ -457,6 +458,7 @@ enum ArenaReplaceError {
 pub struct GraphicsResources {
     domain: u64,
     meshes: Arena<Mesh>,
+    mesh_bounds: HashMap<MeshHandle, Aabb>,
     models: Arena<ModelAsset>,
     textures: Arena<TextureAsset>,
     materials: Arena<GraphicsMaterial>,
@@ -470,6 +472,7 @@ impl Default for GraphicsResources {
         Self {
             domain,
             meshes: Arena::default(),
+            mesh_bounds: HashMap::new(),
             models: Arena::default(),
             textures: Arena::default(),
             materials: Arena::default(),
@@ -490,9 +493,12 @@ impl GraphicsResources {
 
     pub fn insert_mesh(&mut self, mesh: Mesh) -> Result<MeshHandle, GraphicsResourceError> {
         validate_mesh(&mesh)?;
-        self.meshes
-            .insert(mesh)
-            .map(|handle| MeshHandle::from_raw(self.domain, handle))
+        let bounds = mesh.bounds();
+        let raw = self.meshes.insert(mesh)?;
+        let handle = MeshHandle::from_raw(self.domain, raw);
+        let previous = self.mesh_bounds.insert(handle, bounds);
+        debug_assert!(previous.is_none());
+        Ok(handle)
     }
 
     pub fn mesh(&self, handle: MeshHandle) -> Option<&Mesh> {
@@ -507,6 +513,16 @@ impl GraphicsResources {
             .flatten()
     }
 
+    /// Returns the bounds computed when this mesh was inserted or replaced.
+    ///
+    /// Keeping this alongside the registered mesh lets per-frame scene
+    /// encoders cull repeated instances without rescanning immutable vertex
+    /// positions. The generational handle prevents a removed mesh's bounds
+    /// from being observed after its arena slot is reused.
+    pub(super) fn mesh_bounds(&self, handle: MeshHandle) -> Option<Aabb> {
+        self.mesh_bounds.get(&handle).copied()
+    }
+
     pub fn replace_mesh(
         &mut self,
         handle: MeshHandle,
@@ -516,20 +532,27 @@ impl GraphicsResources {
         if !self.owns_mesh(handle) {
             return Err(GraphicsResourceError::InvalidMeshHandle(handle));
         }
-        self.meshes.replace(handle.raw(), mesh).map_err(|err| {
+        let bounds = mesh.bounds();
+        let previous = self.meshes.replace(handle.raw(), mesh).map_err(|err| {
             map_replace_error(err, "mesh", handle.slot, || {
                 GraphicsResourceError::InvalidMeshHandle(handle)
             })
-        })
+        })?;
+        self.mesh_bounds.insert(handle, bounds);
+        Ok(previous)
     }
 
     pub fn remove_mesh(&mut self, handle: MeshHandle) -> Result<Mesh, GraphicsResourceError> {
         if !self.owns_mesh(handle) {
             return Err(GraphicsResourceError::InvalidMeshHandle(handle));
         }
-        self.meshes
+        let removed = self
+            .meshes
             .remove(handle.raw())
-            .ok_or(GraphicsResourceError::InvalidMeshHandle(handle))
+            .ok_or(GraphicsResourceError::InvalidMeshHandle(handle))?;
+        let bounds = self.mesh_bounds.remove(&handle);
+        debug_assert!(bounds.is_some());
+        Ok(removed)
     }
 
     pub fn meshes(&self) -> impl Iterator<Item = (MeshHandle, ResourceRevision, &Mesh)> + '_ {
@@ -973,6 +996,31 @@ mod tests {
         assert_ne!(first.generation(), second.generation());
         assert!(resources.mesh(first).is_none());
         assert!(resources.mesh(second).is_some());
+    }
+
+    #[test]
+    fn mesh_bounds_follow_insert_replace_remove_and_slot_reuse() {
+        let mut resources = GraphicsResources::new();
+        let first_mesh = Mesh::cube(1.0, Color::WHITE);
+        let first_expected = first_mesh.bounds();
+        let first = resources.insert_mesh(first_mesh).unwrap();
+        assert_eq!(resources.mesh_bounds(first), Some(first_expected));
+
+        let replacement = Mesh::cube(3.0, Color::BLACK);
+        let replacement_expected = replacement.bounds();
+        resources.replace_mesh(first, replacement).unwrap();
+        assert_eq!(resources.mesh_bounds(first), Some(replacement_expected));
+
+        resources.remove_mesh(first).unwrap();
+        assert_eq!(resources.mesh_bounds(first), None);
+
+        let reused_mesh = Mesh::plane(5.0, Color::WHITE);
+        let reused_expected = reused_mesh.bounds();
+        let reused = resources.insert_mesh(reused_mesh).unwrap();
+        assert_eq!(first.slot(), reused.slot());
+        assert_ne!(first.generation(), reused.generation());
+        assert_eq!(resources.mesh_bounds(first), None);
+        assert_eq!(resources.mesh_bounds(reused), Some(reused_expected));
     }
 
     #[test]

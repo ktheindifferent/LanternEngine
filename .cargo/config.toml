@@ -1,0 +1,6 @@
+[env]
+# SDL enables XTest by default even though Lantern does not synthesize X11
+# input. Disable that optional extension for the pinned Linux source build so
+# Wayland/Vulkan builds do not require an unrelated XTest development package.
+CMAKE_TOOLCHAIN_FILE_x86_64_unknown_linux_gnu = { value = "build-support/linux-sdl.cmake", relative = true }
+CMAKE_TOOLCHAIN_FILE_aarch64_unknown_linux_gnu = { value = "build-support/linux-sdl.cmake", relative = true }

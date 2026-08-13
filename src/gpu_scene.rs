@@ -33,7 +33,9 @@ use crate::{
     TextureAsset, TextureFilter, TextureHandle,
 };
 
-use super::{NativeShaderBackend, SdlSceneOverlay, SdlScenePresentation, last_error};
+use super::{
+    NativeShaderBackend, PendingSwapchainFrame, SdlSceneOverlay, SdlScenePresentation, last_error,
+};
 
 #[path = "gpu_scene/model.rs"]
 mod model;
@@ -329,61 +331,76 @@ impl SdlSceneRenderer {
         resources: &GraphicsResources,
         overlay: Option<SdlSceneOverlay>,
         capture: Option<SdlScenePresentation>,
+        pending_frame: PendingSwapchainFrame,
     ) -> Result<Option<FrameCapture>, String> {
-        packet
-            .validate(resources)
-            .map_err(|report| format!("native scene packet validation failed: {report}"))?;
+        // Engine-facing submission construction revalidates every resource
+        // revision immediately before this private backend is called. Avoid a
+        // third full packet walk on the latency-sensitive presentation path.
         let post_process = packet.post_process();
-        let frame_uniform = GpuFrameUniform::from_scene_packet(packet)
-            .map_err(|err| format!("native scene uniform packing failed: {err}"))?;
-        let prepared = self.prepare_draws(device, packet, resources)?;
+        let frame_uniform = match GpuFrameUniform::from_scene_packet(packet) {
+            Ok(frame_uniform) => frame_uniform,
+            Err(err) => {
+                return Err(pending_frame
+                    .submit_after_error(format!("native scene uniform packing failed: {err}")));
+            }
+        };
+        let prepared = match self.prepare_draws(device, packet, resources) {
+            Ok(prepared) => prepared,
+            Err(err) => return Err(pending_frame.submit_after_error(err)),
+        };
 
         let swapchain_format = unsafe { SDL_GetGPUSwapchainTextureFormat(device, window) };
         if swapchain_format == SDL_GPUTextureFormat::INVALID {
-            return Err(last_error("SDL GPU returned an invalid swapchain format"));
+            let err = last_error("SDL GPU returned an invalid swapchain format");
+            return Err(pending_frame.submit_after_error(err));
         }
         let scene_color_format = if post_process.is_some() {
             HDR_SCENE_FORMAT
         } else {
             swapchain_format
         };
-        if post_process.is_some() {
-            self.ensure_post_support(device, swapchain_format)?;
+        if post_process.is_some()
+            && let Err(err) = self.ensure_post_support(device, swapchain_format)
+        {
+            return Err(pending_frame.submit_after_error(err));
         }
-        self.ensure_pipelines(device, scene_color_format)?;
-        if packet.shadow().is_some() {
-            self.ensure_shadow_support(device, scene_color_format)?;
+        if let Err(err) = self.ensure_pipelines(device, scene_color_format) {
+            return Err(pending_frame.submit_after_error(err));
+        }
+        if packet.shadow().is_some()
+            && let Err(err) = self.ensure_shadow_support(device, scene_color_format)
+        {
+            return Err(pending_frame.submit_after_error(err));
         }
         if !packet.model_draws().is_empty() {
-            self.model.ensure_color_pipelines(
+            if let Err(err) = self.model.ensure_color_pipelines(
                 device,
                 scene_color_format,
                 self.depth_format,
                 self.multisampling,
                 packet.shadow().is_some(),
                 self.shader_backend,
-            )?;
-            if packet.shadow().is_some() {
-                self.model.ensure_shadow_depth_pipeline(
+            ) {
+                return Err(pending_frame.submit_after_error(err));
+            }
+            if packet.shadow().is_some()
+                && let Err(err) = self.model.ensure_shadow_depth_pipeline(
                     device,
                     self.shadow_depth_format,
                     self.shader_backend,
-                )?;
+                )
+            {
+                return Err(pending_frame.submit_after_error(err));
             }
         }
 
-        let command_buffer = unsafe { SDL_AcquireGPUCommandBuffer(device) };
-        if command_buffer.is_null() {
-            return Err(last_error(
-                "SDL GPU scene command-buffer acquisition failed",
-            ));
-        }
+        let command_buffer = pending_frame.command_buffer();
 
         if let Some(overlay) = overlay {
             let copy_pass = unsafe { SDL_BeginGPUCopyPass(command_buffer) };
             if copy_pass.is_null() {
-                unsafe { SDL_CancelGPUCommandBuffer(command_buffer) };
-                return Err(last_error("SDL GPU overlay copy-pass creation failed"));
+                let err = last_error("SDL GPU overlay copy-pass creation failed");
+                return Err(pending_frame.submit_after_error(err));
             }
             let source = SDL_GPUTextureTransferInfo {
                 transfer_buffer: overlay.upload,
@@ -408,36 +425,23 @@ impl SdlSceneRenderer {
             }
         }
 
-        let mut target = null_mut();
-        let mut width = 0;
-        let mut height = 0;
-        let acquired = unsafe {
-            SDL_WaitAndAcquireGPUSwapchainTexture(
-                command_buffer,
-                window,
-                &mut target,
-                &mut width,
-                &mut height,
-            )
-        };
-        if !acquired {
-            unsafe { SDL_CancelGPUCommandBuffer(command_buffer) };
-            return Err(last_error("SDL GPU scene swapchain acquisition failed"));
-        }
+        let target = pending_frame.target;
+        let width = pending_frame.width;
+        let height = pending_frame.height;
 
         // Once acquisition succeeds SDL forbids cancelling this command buffer,
         // even when a minimized window yields no drawable texture.
         if target.is_null() || width == 0 || height == 0 {
-            submit_command_buffer(command_buffer, "empty native scene")?;
+            pending_frame.submit("empty native scene")?;
             return Ok(None);
         }
         if let Err(err) = self.ensure_depth_target(device, width, height) {
-            return Err(submit_after_acquire(command_buffer, err));
+            return Err(pending_frame.submit_after_error(err));
         }
         if post_process.is_some()
             && let Err(err) = self.ensure_post_target(device, width, height)
         {
-            return Err(submit_after_acquire(command_buffer, err));
+            return Err(pending_frame.submit_after_error(err));
         }
         let multisample_target = if self.multisampling == NativeMultisampling::Off {
             Ok(())
@@ -445,17 +449,17 @@ impl SdlSceneRenderer {
             self.ensure_multisample_color_target(device, width, height, scene_color_format)
         };
         if let Err(err) = multisample_target {
-            return Err(submit_after_acquire(command_buffer, err));
+            return Err(pending_frame.submit_after_error(err));
         }
         let capture_layout = if capture.is_some() {
             let layout = match CaptureLayout::new(swapchain_format, width, height) {
                 Ok(layout) => layout,
-                Err(err) => return Err(submit_after_acquire(command_buffer, err)),
+                Err(err) => return Err(pending_frame.submit_after_error(err)),
             };
             if let Err(err) =
                 self.ensure_capture_target(device, width, height, swapchain_format, layout)
             {
-                return Err(submit_after_acquire(command_buffer, err));
+                return Err(pending_frame.submit_after_error(err));
             }
             Some(layout)
         } else {
@@ -475,7 +479,7 @@ impl SdlSceneRenderer {
         let shadow_frame = GpuShadowFrameUniform::from_scene_packet(packet);
         if let Some(shadow) = packet.shadow() {
             if let Err(err) = self.ensure_shadow_target(device, shadow.settings.resolution) {
-                return Err(submit_after_acquire(command_buffer, err));
+                return Err(pending_frame.submit_after_error(err));
             }
             if let Some(shadow_frame) = shadow_frame {
                 push_vertex_uniform(command_buffer, SHADOW_FRAME_UNIFORM_SLOT, &shadow_frame);
@@ -499,7 +503,7 @@ impl SdlSceneRenderer {
                 };
                 if shadow_pass.is_null() {
                     let err = last_error("SDL GPU shadow render-pass creation failed");
-                    return Err(submit_after_acquire(command_buffer, err));
+                    return Err(pending_frame.submit_after_error(err));
                 }
                 let mut bound_pipeline = None;
                 for draw in &prepared {
@@ -594,7 +598,7 @@ impl SdlSceneRenderer {
             unsafe { SDL_BeginGPURenderPass(command_buffer, &color_target, 1, &depth_target) };
         if pass.is_null() {
             let err = last_error("SDL GPU indexed-scene render-pass creation failed");
-            return Err(submit_after_acquire(command_buffer, err));
+            return Err(pending_frame.submit_after_error(err));
         }
 
         let mut bound_pipeline = None;
@@ -706,7 +710,7 @@ impl SdlSceneRenderer {
                 unsafe { SDL_BeginGPURenderPass(command_buffer, &color_target, 1, null_mut()) };
             if post_pass.is_null() {
                 let err = last_error("SDL GPU HDR post render-pass creation failed");
-                return Err(submit_after_acquire(command_buffer, err));
+                return Err(pending_frame.submit_after_error(err));
             }
             let binding = SDL_GPUTextureSamplerBinding {
                 texture: self.post_texture,
@@ -733,7 +737,7 @@ impl SdlSceneRenderer {
                 unsafe { SDL_BeginGPURenderPass(command_buffer, &color_target, 1, null_mut()) };
             if overlay_pass.is_null() {
                 let err = last_error("SDL GPU overlay render-pass creation failed");
-                return Err(submit_after_acquire(command_buffer, err));
+                return Err(pending_frame.submit_after_error(err));
             }
             let binding = SDL_GPUTextureSamplerBinding {
                 texture: overlay.texture,
@@ -748,7 +752,7 @@ impl SdlSceneRenderer {
         }
 
         let Some((presentation, layout)) = capture.zip(capture_layout) else {
-            submit_command_buffer(command_buffer, "native indexed scene")?;
+            pending_frame.submit("native indexed scene")?;
             return Ok(None);
         };
 
@@ -768,7 +772,7 @@ impl SdlSceneRenderer {
             unsafe { SDL_BeginGPURenderPass(command_buffer, &present_target, 1, null_mut()) };
         if present_pass.is_null() {
             let err = last_error("SDL GPU capture presentation pass creation failed");
-            return Err(submit_after_acquire(command_buffer, err));
+            return Err(pending_frame.submit_after_error(err));
         }
         let capture_binding = SDL_GPUTextureSamplerBinding {
             texture: self.capture_texture,
@@ -784,7 +788,7 @@ impl SdlSceneRenderer {
         let copy_pass = unsafe { SDL_BeginGPUCopyPass(command_buffer) };
         if copy_pass.is_null() {
             let err = last_error("SDL GPU capture copy-pass creation failed");
-            return Err(submit_after_acquire(command_buffer, err));
+            return Err(pending_frame.submit_after_error(err));
         }
         let source = SDL_GPUTextureRegion {
             texture: self.capture_texture,
@@ -810,7 +814,7 @@ impl SdlSceneRenderer {
 
         submit_and_read_capture(
             device,
-            command_buffer,
+            pending_frame.into_command_buffer(),
             self.capture_download,
             width,
             height,
@@ -3092,26 +3096,6 @@ fn submit_and_read_capture(
         SDL_ReleaseGPUFence(device, fence);
     }
     capture
-}
-
-fn submit_command_buffer(
-    command_buffer: *mut SDL_GPUCommandBuffer,
-    label: &str,
-) -> Result<(), String> {
-    if unsafe { SDL_SubmitGPUCommandBuffer(command_buffer) } {
-        Ok(())
-    } else {
-        Err(last_error(&format!(
-            "SDL GPU {label} command-buffer submission failed"
-        )))
-    }
-}
-
-fn submit_after_acquire(command_buffer: *mut SDL_GPUCommandBuffer, original: String) -> String {
-    match submit_command_buffer(command_buffer, "failed scene") {
-        Ok(()) => original,
-        Err(submit) => format!("{original}; additionally, {submit}"),
-    }
 }
 
 #[cfg(test)]

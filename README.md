@@ -12,6 +12,14 @@ counters for route pressure and repeated-area telemetry.
 
 Lantern uses SDL3 for native window, audio, and input plumbing.
 
+On x86_64 and aarch64 GNU/Linux, Lantern builds and statically links the SDL
+3.4.14 source release matched to its Rust bindings. Standalone builds require
+CMake, pkg-config, the usual Wayland/X11 development headers, and a
+Vulkan-capable GPU driver; they do not load a system `libSDL3.so` at runtime.
+The checked-in Cargo configuration disables SDL's unused XTest input-injection
+extension without disabling its normal X11 input backend. macOS and Windows
+retain the system-SDL link path and require SDL3 development files.
+
 ## Graphics backends and scene packets
 
 `EngineConfig::graphics_backend` accepts `GraphicsBackendKind::Auto`,
@@ -80,6 +88,13 @@ time and may run several simulation updates before one render. The default
 available to every update, while presses, clicks, mouse deltas, and wheel
 motion are consumed after the first catch-up update so one physical action
 cannot trigger several gameplay interactions.
+
+Relative mouse input preserves SDL's floating-point motion units. Applications
+targeting touchpads can opt into the desktop acceleration curve with
+`EngineConfig::relative_mouse_system_scale`; raw relative motion remains the
+engine default. The `SDL_MOUSE_RELATIVE_SYSTEM_SCALE` environment variable has
+priority, so users can override the application choice for device-specific
+testing.
 
 Backend-neutral 3D submission is split into two reusable pieces:
 

@@ -395,7 +395,7 @@ impl Engine {
     pub fn from_config(config: EngineConfig) -> Result<Self, String> {
         let mut log = Log::new(config.log_path.as_deref());
         log.info(&format!(
-            "starting SDL title='{}' size={}x{} scale={} fullscreen={} high_pixel_density={} overlay_resolution={:?} native_multisampling={:?} capture_mouse={}",
+            "starting SDL title='{}' size={}x{} scale={} fullscreen={} high_pixel_density={} overlay_resolution={:?} native_multisampling={:?} capture_mouse={} relative_mouse_system_scale={}",
             config.title,
             config.width,
             config.height,
@@ -404,7 +404,8 @@ impl Engine {
             config.high_pixel_density,
             config.graphics_overlay_resolution,
             config.native_multisampling,
-            config.capture_mouse
+            config.capture_mouse,
+            config.relative_mouse_system_scale,
         ));
         let mut sdl = match sdl::SdlApp::new(
             &config.title,
@@ -414,6 +415,7 @@ impl Engine {
             config.fullscreen,
             config.high_pixel_density,
             config.capture_mouse,
+            config.relative_mouse_system_scale,
             if config.graphics_backend == GraphicsBackendKind::Software {
                 GraphicsBackendKind::Software
             } else {
@@ -426,6 +428,13 @@ impl Engine {
                 return Err(err);
             }
         };
+        #[cfg(not(target_os = "emscripten"))]
+        {
+            let (sdl_major, sdl_minor, sdl_micro) = sdl.runtime_version();
+            log.info(&format!(
+                "SDL runtime version={sdl_major}.{sdl_minor}.{sdl_micro}"
+            ));
+        }
         let sample_rate = sdl.audio_sample_rate();
         let (gpu, graphics_backend) = match config.graphics_backend {
             GraphicsBackendKind::Software => (None, GraphicsBackendKind::Software),
@@ -526,6 +535,11 @@ impl Engine {
     }
 
     fn run_frame<G: Game>(&mut self, game: &mut G, clock: &mut RunClock) -> Result<(), String> {
+        // Acquire before polling so any GPU/compositor wait happens before the
+        // camera sample that will be encoded into this exact swapchain image.
+        if let Some(gpu) = &mut self.gpu {
+            gpu.begin_present_frame()?;
+        }
         // Variable-step input is frame-scoped. Fixed-step input remains
         // pending across presentation frames until a simulation tick consumes
         // it, preventing clicks and key presses from disappearing when the
@@ -565,6 +579,11 @@ impl Engine {
             &mut self.fixed_accumulator,
         );
         if let Some(fullscreen) = control.requested_fullscreen {
+            // A fullscreen transition can recreate the swapchain. Submit the
+            // already-acquired image first, then acquire from the new one.
+            if let Some(gpu) = &mut self.gpu {
+                gpu.finish_pending_frame()?;
+            }
             if let Err(err) = self.sdl.set_fullscreen(fullscreen) {
                 self.log.warn(&format!("fullscreen change failed: {err}"));
                 return Err(err);
@@ -574,6 +593,9 @@ impl Engine {
             } else {
                 "fullscreen disabled"
             });
+            if let Some(gpu) = &mut self.gpu {
+                gpu.begin_present_frame()?;
+            }
         }
         if let Some(captured) = control.requested_mouse_capture {
             if captured != self.sdl.mouse_captured() {

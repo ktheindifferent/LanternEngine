@@ -89,6 +89,13 @@ pub struct EngineConfig {
     /// renderer or headless framebuffer tests.
     pub native_multisampling: NativeMultisampling,
     pub capture_mouse: bool,
+    /// Uses the desktop's acceleration curve for relative mouse motion.
+    ///
+    /// This is useful for touchpads and other high-resolution pointing
+    /// devices whose raw relative deltas can feel uneven. Lantern leaves it
+    /// disabled by default so applications retain raw-mouse behavior unless
+    /// they opt in.
+    pub relative_mouse_system_scale: bool,
     pub audio_volume: f32,
     pub log_path: Option<String>,
     pub target_fps: Option<u32>,
@@ -124,6 +131,7 @@ impl EngineConfig {
             texture_anisotropy: 8.0,
             native_multisampling: NativeMultisampling::default(),
             capture_mouse: true,
+            relative_mouse_system_scale: false,
             audio_volume: 0.7,
             log_path: None,
             target_fps: Some(500),
@@ -153,6 +161,7 @@ mod tests {
         );
         assert_eq!(config.texture_anisotropy, 8.0);
         assert_eq!(config.native_multisampling, NativeMultisampling::X2);
+        assert!(!config.relative_mouse_system_scale);
         assert_eq!(config.startup_capture_path, None);
     }
 
