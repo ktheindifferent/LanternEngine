@@ -62,9 +62,10 @@ pub use frame::{Bloom, ColorGrade, Frame, Fxaa};
 pub use frustum::{Frustum, Plane};
 pub use gpu::{GpuAdapterInfo, NativeShaderFormat};
 pub use graphics::{
-    GraphicsMaterial, GraphicsResourceError, GraphicsResources, MaterialHandle, MeshHandle,
-    ResourceRevision, SceneDraw, SceneEncoder, SceneEnvironment, ScenePacket, SceneValidationError,
-    SceneValidationReport, TextureHandle,
+    GraphicsMaterial, GraphicsResourceError, GraphicsResources, MAX_SHADOW_MAP_RESOLUTION,
+    MIN_SHADOW_MAP_RESOLUTION, MaterialHandle, MeshHandle, ResourceRevision, SceneDraw,
+    SceneEncoder, SceneEnvironment, ScenePacket, SceneShadow, SceneValidationError,
+    SceneValidationReport, ShadowLight, ShadowMapSettings, TextureHandle,
 };
 pub use input::{Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton};
 pub use log::Log;

@@ -505,7 +505,8 @@ mod tests {
     };
 
     use crate::{
-        Color, GraphicsMaterial, GraphicsResources, Mat4, Mesh, SceneEncoder, TextureAsset, Vec3,
+        Color, GraphicsMaterial, GraphicsResources, Mat4, Mesh, SceneEncoder, SceneShadow,
+        TextureAsset, Vec3,
     };
 
     #[test]
@@ -614,9 +615,26 @@ mod tests {
                     * Mat4::scale(Vec3::new(0.75, 0.75, 0.75)),
             );
             let packet = encoder.finish().map_err(|err| err.to_string())?;
-            // The second submission must hit the handle+revision caches.
+            // Exercise the legacy no-shadow packet first, then use the same
+            // cached meshes/textures through the depth pass and PCF pipeline.
             gpu.present_scene(&packet, &resources)?;
-            gpu.present_scene(&packet, &resources)
+            let light_view_projection = Mat4::perspective(65.0_f32.to_radians(), 1.0, 0.1, 20.0)
+                * Mat4::look_at(Vec3::new(4.0, 6.0, 3.0), Vec3::ZERO, Vec3::Y);
+            let mut shadow_encoder = SceneEncoder::new(&resources);
+            shadow_encoder
+                .set_view(view_projection, Some(eye))
+                .set_clear_color(Color::rgb(12, 18, 28))
+                .set_shadow(Some(SceneShadow::directional(light_view_projection)));
+            shadow_encoder.draw(mesh, opaque, Mat4::translation(Vec3::new(-0.65, 0.0, 0.0)));
+            shadow_encoder.draw(
+                mesh,
+                alpha,
+                Mat4::translation(Vec3::new(0.65, 0.15, 0.35))
+                    * Mat4::scale(Vec3::new(0.75, 0.75, 0.75)),
+            );
+            let shadow_packet = shadow_encoder.finish().map_err(|err| err.to_string())?;
+            gpu.present_scene(&shadow_packet, &resources)?;
+            gpu.present_scene(&shadow_packet, &resources)
         })();
 
         unsafe {

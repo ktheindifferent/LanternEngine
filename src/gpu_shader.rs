@@ -15,23 +15,42 @@ use std::mem::{offset_of, size_of};
 
 use crate::{
     Color, DirectionalLight, Fog, GraphicsMaterial, HemisphereLight, Mat4, PointLight, SceneDraw,
-    ScenePacket, SpotLight, Vec3, Vertex,
+    ScenePacket, ShadowLight, SpotLight, Vec3, Vertex,
 };
 
 /// Handwritten MSL source for the indexed scene pipeline.
 pub const SCENE_METAL_SOURCE: &[u8] = include_bytes!("../assets/shaders/scene.metal");
 pub const SCENE_VERTEX_ENTRY: &str = "lantern_scene_vertex";
 pub const SCENE_FRAGMENT_ENTRY: &str = "lantern_scene_fragment";
+pub const SCENE_SHADOW_FRAGMENT_ENTRY: &str = "lantern_scene_shadow_fragment";
+
+/// Handwritten MSL source for the alpha-aware shadow depth pass.
+pub const SHADOW_METAL_SOURCE: &[u8] = include_bytes!("../assets/shaders/shadow.metal");
+pub const SHADOW_VERTEX_ENTRY: &str = "lantern_shadow_vertex";
+pub const SHADOW_FRAGMENT_ENTRY: &str = "lantern_shadow_fragment";
 
 /// SDL GPU resource slots used by both shader stages.
 pub const SCENE_FRAME_UNIFORM_SLOT: u32 = 0;
 pub const SCENE_DRAW_UNIFORM_SLOT: u32 = 1;
 pub const SCENE_BASE_COLOR_TEXTURE_SLOT: u32 = 0;
 pub const SCENE_BASE_COLOR_SAMPLER_SLOT: u32 = 0;
+pub const SCENE_SHADOW_TEXTURE_SLOT: u32 = 1;
+pub const SCENE_SHADOW_SAMPLER_SLOT: u32 = 1;
 pub const SCENE_VERTEX_BUFFER_SLOT: u32 = 0;
 pub const SCENE_VERTEX_UNIFORM_BUFFER_COUNT: u32 = 2;
 pub const SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT: u32 = 2;
 pub const SCENE_FRAGMENT_SAMPLER_COUNT: u32 = 1;
+pub const SCENE_SHADOW_FRAGMENT_SAMPLER_COUNT: u32 = 2;
+
+/// Shadow depth-pass binding counts and slots. Vertex and fragment stages have
+/// separate uniform namespaces, so the compact draw block occupies fragment
+/// slot zero while vertex slot zero remains the light camera.
+pub const SHADOW_FRAME_UNIFORM_SLOT: u32 = 0;
+pub const SHADOW_DRAW_UNIFORM_SLOT: u32 = 1;
+pub const SHADOW_FRAGMENT_DRAW_UNIFORM_SLOT: u32 = 0;
+pub const SHADOW_VERTEX_UNIFORM_BUFFER_COUNT: u32 = 2;
+pub const SHADOW_FRAGMENT_UNIFORM_BUFFER_COUNT: u32 = 1;
+pub const SHADOW_FRAGMENT_SAMPLER_COUNT: u32 = 1;
 
 /// Vertex attribute locations consumed by `lantern_scene_vertex`.
 pub const SCENE_POSITION_ATTRIBUTE: u32 = 0;
@@ -297,6 +316,11 @@ pub struct GpuFrameUniform {
     pub light_counts: [u32; 4],
     pub point_lights: [GpuPointLight; SCENE_MAX_POINT_LIGHTS],
     pub spot_lights: [GpuSpotLight; SCENE_MAX_SPOT_LIGHTS],
+    pub shadow_view_projection: GpuMatrix4,
+    /// Depth bias, normal bias, strength, and source mode.
+    pub shadow_parameters: [f32; 4],
+    /// Inverse map size in xy and selected spotlight index in z.
+    pub shadow_map: [f32; 4],
 }
 
 impl Default for GpuFrameUniform {
@@ -310,6 +334,9 @@ impl Default for GpuFrameUniform {
             light_counts: [0; 4],
             point_lights: [GpuPointLight::default(); SCENE_MAX_POINT_LIGHTS],
             spot_lights: [GpuSpotLight::default(); SCENE_MAX_SPOT_LIGHTS],
+            shadow_view_projection: GpuMatrix4::IDENTITY,
+            shadow_parameters: [0.0; 4],
+            shadow_map: [1.0, 1.0, 0.0, 0.0],
         }
     }
 }
@@ -368,6 +395,21 @@ impl GpuFrameUniform {
         {
             *target = light.into();
         }
+        if let Some(shadow) = packet.shadow() {
+            let (mode, light_index) = match shadow.light {
+                ShadowLight::Directional => (1.0, 0.0),
+                ShadowLight::SpotLight(index) => (2.0, index as f32),
+            };
+            let inverse_resolution = (shadow.settings.resolution as f32).recip();
+            packed.shadow_view_projection = shadow.light_view_projection.into();
+            packed.shadow_parameters = [
+                shadow.settings.depth_bias,
+                shadow.settings.normal_bias,
+                shadow.settings.strength,
+                mode,
+            ];
+            packed.shadow_map = [inverse_resolution, inverse_resolution, light_index, 0.0];
+        }
         Ok(packed)
     }
 }
@@ -377,6 +419,53 @@ impl TryFrom<&ScenePacket> for GpuFrameUniform {
 
     fn try_from(value: &ScenePacket) -> Result<Self, Self::Error> {
         Self::from_scene_packet(value)
+    }
+}
+
+/// Light-camera uniform used by the handwritten depth-only pass.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuShadowFrameUniform {
+    pub light_view_projection: GpuMatrix4,
+}
+
+impl GpuShadowFrameUniform {
+    pub fn from_scene_packet(packet: &ScenePacket) -> Option<Self> {
+        packet.shadow().map(|shadow| Self {
+            light_view_projection: shadow.light_view_projection.into(),
+        })
+    }
+}
+
+/// Compact per-draw block shared by the shadow vertex and fragment stages.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuShadowDrawUniform {
+    pub model: GpuMatrix4,
+    /// Alpha cutoff, opacity, textured flag, and explicit-alpha flag.
+    pub alpha_parameters: [f32; 4],
+}
+
+impl GpuShadowDrawUniform {
+    pub fn from_scene_draw(
+        draw: &SceneDraw,
+        material: &GraphicsMaterial,
+        texture_has_alpha: bool,
+    ) -> Self {
+        let textured = material.texture.is_some();
+        Self {
+            model: draw.transform.into(),
+            alpha_parameters: [
+                material.alpha_cutoff,
+                material.opacity,
+                if textured { 1.0 } else { 0.0 },
+                if textured && texture_has_alpha {
+                    1.0
+                } else {
+                    0.0
+                },
+            ],
+        }
     }
 }
 
@@ -489,14 +578,15 @@ mod tests {
 
     use crate::{
         Color, Fog, GraphicsMaterial, GraphicsResources, HemisphereLight, Mat4, PointLight,
-        SceneEncoder, SpotLight, Vec2, Vec3, Vertex,
+        SceneEncoder, SceneShadow, ShadowLight, ShadowMapSettings, SpotLight, Vec2, Vec3, Vertex,
     };
 
     use super::{
         GpuDirectionalLight, GpuDrawUniform, GpuFog, GpuFrameUniform, GpuHemisphereLight,
-        GpuMatrix4, GpuPointLight, GpuShaderLayoutError, GpuSpotLight, GpuVertex,
-        SCENE_COLOR_OFFSET, SCENE_MAX_POINT_LIGHTS, SCENE_MAX_SPOT_LIGHTS, SCENE_METAL_SOURCE,
-        SCENE_NORMAL_OFFSET, SCENE_POSITION_OFFSET, SCENE_UV_OFFSET, SCENE_VERTEX_STRIDE,
+        GpuMatrix4, GpuPointLight, GpuShaderLayoutError, GpuShadowDrawUniform,
+        GpuShadowFrameUniform, GpuSpotLight, GpuVertex, SCENE_COLOR_OFFSET, SCENE_MAX_POINT_LIGHTS,
+        SCENE_MAX_SPOT_LIGHTS, SCENE_METAL_SOURCE, SCENE_NORMAL_OFFSET, SCENE_POSITION_OFFSET,
+        SCENE_UV_OFFSET, SCENE_VERTEX_STRIDE, SHADOW_METAL_SOURCE,
     };
 
     #[test]
@@ -529,7 +619,7 @@ mod tests {
         assert_eq!(size_of::<GpuSpotLight>(), 64);
 
         assert_eq!(align_of::<GpuFrameUniform>(), 16);
-        assert_eq!(size_of::<GpuFrameUniform>(), 1_216);
+        assert_eq!(size_of::<GpuFrameUniform>(), 1_312);
         assert_eq!(offset_of!(GpuFrameUniform, view_projection), 0);
         assert_eq!(offset_of!(GpuFrameUniform, view_position_enabled), 64);
         assert_eq!(offset_of!(GpuFrameUniform, directional_light), 80);
@@ -538,6 +628,16 @@ mod tests {
         assert_eq!(offset_of!(GpuFrameUniform, light_counts), 176);
         assert_eq!(offset_of!(GpuFrameUniform, point_lights), 192);
         assert_eq!(offset_of!(GpuFrameUniform, spot_lights), 704);
+        assert_eq!(offset_of!(GpuFrameUniform, shadow_view_projection), 1_216);
+        assert_eq!(offset_of!(GpuFrameUniform, shadow_parameters), 1_280);
+        assert_eq!(offset_of!(GpuFrameUniform, shadow_map), 1_296);
+
+        assert_eq!(align_of::<GpuShadowFrameUniform>(), 16);
+        assert_eq!(size_of::<GpuShadowFrameUniform>(), 64);
+        assert_eq!(align_of::<GpuShadowDrawUniform>(), 16);
+        assert_eq!(size_of::<GpuShadowDrawUniform>(), 80);
+        assert_eq!(offset_of!(GpuShadowDrawUniform, model), 0);
+        assert_eq!(offset_of!(GpuShadowDrawUniform, alpha_parameters), 64);
 
         assert_eq!(align_of::<GpuDrawUniform>(), 16);
         assert_eq!(size_of::<GpuDrawUniform>(), 192);
@@ -675,6 +775,47 @@ mod tests {
             [0.0, -1.0, 0.0]
         );
         assert!((packed.fog.range[2] - 0.025).abs() < 0.0001);
+        assert_eq!(packed.shadow_parameters, [0.0; 4]);
+    }
+
+    #[test]
+    fn frame_and_depth_pass_pack_the_same_shadow_camera() {
+        let resources = GraphicsResources::new();
+        let spotlight = SpotLight {
+            position: Vec3::new(1.0, 4.0, 2.0),
+            direction: Vec3::new(0.0, -1.0, 0.0),
+            color: Color::WHITE,
+            intensity: 3.0,
+            radius: 20.0,
+            inner_angle: 0.25,
+            outer_angle: 0.5,
+        };
+        let light_view_projection = Mat4::perspective(1.0, 1.0, 0.1, 20.0)
+            * Mat4::look_at(
+                spotlight.position,
+                spotlight.position + spotlight.direction,
+                Vec3::Z,
+            );
+        let shadow = SceneShadow::new(
+            ShadowLight::SpotLight(0),
+            light_view_projection,
+            ShadowMapSettings {
+                resolution: 2_048,
+                depth_bias: 0.002,
+                normal_bias: 0.004,
+                strength: 0.7,
+            },
+        );
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder
+            .set_spot_lights(&[spotlight])
+            .set_shadow(Some(shadow));
+        let packet = encoder.finish().unwrap();
+        let frame = GpuFrameUniform::from_scene_packet(&packet).unwrap();
+        let depth = GpuShadowFrameUniform::from_scene_packet(&packet).unwrap();
+        assert_eq!(frame.shadow_view_projection, depth.light_view_projection);
+        assert_eq!(frame.shadow_parameters, [0.002, 0.004, 0.7, 2.0]);
+        assert_eq!(frame.shadow_map, [1.0 / 2_048.0, 1.0 / 2_048.0, 0.0, 0.0]);
     }
 
     #[test]
@@ -736,7 +877,11 @@ mod tests {
             "[[sampler(0)]]",
             "lantern_scene_vertex",
             "lantern_scene_fragment",
+            "lantern_scene_shadow_fragment",
             "discard_fragment",
+            "[[texture(1)]]",
+            "[[sampler(1)]]",
+            "sample_compare",
         ] {
             assert!(source.contains(declaration), "missing {declaration}");
         }
@@ -751,11 +896,33 @@ mod tests {
     }
 
     #[test]
+    fn shadow_shader_carries_depth_and_alpha_cutout_abi() {
+        let source = std::str::from_utf8(SHADOW_METAL_SOURCE).unwrap();
+        for declaration in [
+            "struct LanternShadowFrameUniform",
+            "struct LanternShadowDrawUniform",
+            "lantern_shadow_vertex",
+            "lantern_shadow_fragment",
+            "[[attribute(0)]]",
+            "[[attribute(2)]]",
+            "[[buffer(0)]]",
+            "[[buffer(1)]]",
+            "[[texture(0)]]",
+            "discard_fragment",
+        ] {
+            assert!(source.contains(declaration), "missing {declaration}");
+        }
+        assert!(source.contains("0.5 * (clip_position.z + clip_position.w)"));
+    }
+
+    #[test]
     fn upload_types_are_send_sync_and_static() {
         fn assert_upload<T: Copy + Send + Sync + 'static>() {}
         assert_upload::<GpuVertex>();
         assert_upload::<GpuFrameUniform>();
         assert_upload::<GpuDrawUniform>();
+        assert_upload::<GpuShadowFrameUniform>();
+        assert_upload::<GpuShadowDrawUniform>();
     }
 
     fn multiply_columns(matrix: GpuMatrix4, vector: [f32; 4]) -> [f32; 4] {

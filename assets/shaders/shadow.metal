@@ -1,0 +1,74 @@
+#include <metal_stdlib>
+
+using namespace metal;
+
+// This depth-only shader is authored alongside gpu_shader.rs. It deliberately
+// consumes Lantern's full interleaved scene vertex stride so shadow and color
+// passes share one immutable GPU mesh cache.
+struct LanternShadowFrameUniform {
+    float4x4 light_view_projection;
+};
+
+struct LanternShadowDrawUniform {
+    float4x4 model;
+    // x alpha cutoff, y opacity, z textured, w texture has explicit alpha.
+    float4 alpha_parameters;
+};
+
+struct LanternShadowVertex {
+    float3 position [[attribute(0)]];
+    float2 uv [[attribute(2)]];
+};
+
+struct LanternShadowVaryings {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex LanternShadowVaryings lantern_shadow_vertex(
+    LanternShadowVertex input [[stage_in]],
+    constant LanternShadowFrameUniform& frame [[buffer(0)]],
+    constant LanternShadowDrawUniform& draw [[buffer(1)]]) {
+    LanternShadowVaryings output;
+    float4 world_position = draw.model * float4(input.position, 1.0);
+    float4 clip_position = frame.light_view_projection * world_position;
+    output.position = float4(
+        clip_position.x,
+        clip_position.y,
+        0.5 * (clip_position.z + clip_position.w),
+        clip_position.w);
+    output.uv = input.uv;
+    return output;
+}
+
+// A fragment stage is retained so alpha-tested foliage, fences, and decals
+// cast silhouettes instead of solid mesh rectangles. Opaque draws take the
+// same path and avoid the texture sample through the uniform branch.
+fragment void lantern_shadow_fragment(
+    LanternShadowVaryings input [[stage_in]],
+    constant LanternShadowDrawUniform& draw [[buffer(0)]],
+    texture2d<float> base_color_texture [[texture(0)]],
+    sampler base_color_sampler [[sampler(0)]]) {
+    float alpha_cutoff = clamp(draw.alpha_parameters.x, 0.0, 1.0);
+    float opacity = clamp(draw.alpha_parameters.y, 0.0, 1.0);
+    bool textured = draw.alpha_parameters.z > 0.5;
+    bool texture_has_alpha = draw.alpha_parameters.w > 0.5;
+    if (opacity <= 0.0) {
+        discard_fragment();
+    }
+    if (!textured) {
+        return;
+    }
+
+    float4 texel = base_color_texture.sample(base_color_sampler, input.uv);
+    if (alpha_cutoff > 0.0) {
+        float cutoff_sample = texture_has_alpha
+            ? texel.a
+            : dot(texel.rgb, float3(0.2126, 0.7152, 0.0722));
+        if (cutoff_sample < alpha_cutoff) {
+            discard_fragment();
+        }
+    } else if (texture_has_alpha && texel.a <= 0.0) {
+        discard_fragment();
+    }
+}

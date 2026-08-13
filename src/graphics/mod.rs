@@ -15,6 +15,7 @@ pub use resources::{
     ResourceRevision, TextureHandle,
 };
 pub use scene::{
-    SceneDraw, SceneEncoder, SceneEnvironment, ScenePacket, SceneValidationError,
-    SceneValidationReport,
+    MAX_SHADOW_MAP_RESOLUTION, MIN_SHADOW_MAP_RESOLUTION, SceneDraw, SceneEncoder,
+    SceneEnvironment, ScenePacket, SceneShadow, SceneValidationError, SceneValidationReport,
+    ShadowLight, ShadowMapSettings,
 };

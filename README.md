@@ -60,6 +60,17 @@ games stay source-compatible. Software/headless runs continue through
 `Game::render`; native runs invoke that CPU path only when a deterministic
 capture is requested.
 
+Native scene packets may request one shadow map with `SceneShadow`, selecting
+the environment's directional light or a spotlight by stable array index.
+Games provide the light view-projection matrix and tune resolution, constant
+bias, normal bias, and strength with `ShadowMapSettings`; this keeps the
+backend-neutral API useful for both outdoor sun volumes and flashlight-sized
+spotlight cones. Lantern's handwritten Metal depth pass preserves alpha-tested
+silhouettes, and the matching scene fragment shader applies a 3x3 PCF filter
+only to the selected light. All shadow-only GPU formats, pipelines, samplers,
+and textures are created lazily, so packets without shadows retain the baseline
+native adapter requirements and command path.
+
 Resources are read-only after registration. Hot reload uses `replace_mesh`,
 `replace_texture`, or `replace_material`; these preserve the handle and advance
 its revision. Removing and reinserting an asset advances the handle generation.

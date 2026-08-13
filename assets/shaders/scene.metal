@@ -43,6 +43,12 @@ struct LanternFrameUniform {
     uint4 light_counts;
     LanternPointLight point_lights[LANTERN_MAX_POINT_LIGHTS];
     LanternSpotLight spot_lights[LANTERN_MAX_SPOT_LIGHTS];
+    float4x4 shadow_view_projection;
+    // x depth bias, y normal bias, z strength, w mode (0 off, 1 directional,
+    // 2 spotlight).
+    float4 shadow_parameters;
+    // xy inverse map resolution, z selected spotlight index, w reserved.
+    float4 shadow_map;
 };
 
 struct LanternDrawUniform {
@@ -70,6 +76,12 @@ struct LanternSceneVaryings {
     float2 uv;
     float4 color;
     float view_depth;
+    float4 shadow_position;
+};
+
+struct LanternShadingResult {
+    float4 color;
+    bool discarded;
 };
 
 float3 lantern_safe_normalize(float3 value) {
@@ -130,37 +142,95 @@ vertex LanternSceneVaryings lantern_scene_vertex(
     // Perspective-correct interpolation reconstructs the software renderer's
     // positive clip-w view depth for fog.
     output.view_depth = clip_position.w;
+    output.shadow_position = frame.shadow_view_projection * world_position;
     return output;
 }
 
-fragment float4 lantern_scene_fragment(
-    LanternSceneVaryings input [[stage_in]],
-    constant LanternFrameUniform& frame [[buffer(0)]],
-    constant LanternDrawUniform& draw [[buffer(1)]],
-    texture2d<float> base_color_texture [[texture(0)]],
-    sampler base_color_sampler [[sampler(0)]]) {
+float lantern_shadow_visibility(
+    LanternSceneVaryings input,
+    constant LanternFrameUniform& frame,
+    depth2d<float> shadow_texture,
+    sampler shadow_sampler) {
+    float shadow_mode = frame.shadow_parameters.w;
+    if (shadow_mode < 0.5 || input.shadow_position.w <= 0.000001) {
+        return 1.0;
+    }
+
+    float3 shadow_ndc = input.shadow_position.xyz / input.shadow_position.w;
+    float2 shadow_uv = float2(
+        shadow_ndc.x * 0.5 + 0.5,
+        0.5 - shadow_ndc.y * 0.5);
+    float receiver_depth = shadow_ndc.z * 0.5 + 0.5;
+    if (shadow_uv.x <= 0.0 || shadow_uv.x >= 1.0
+        || shadow_uv.y <= 0.0 || shadow_uv.y >= 1.0
+        || receiver_depth <= 0.0 || receiver_depth >= 1.0) {
+        return 1.0;
+    }
+
+    float3 normal = lantern_safe_normalize(input.world_normal);
+    float3 light_direction;
+    if (shadow_mode < 1.5) {
+        light_direction = lantern_safe_normalize(
+            -frame.directional_light.direction_intensity.xyz);
+    } else {
+        uint spot_index = min(
+            uint(frame.shadow_map.z + 0.5),
+            uint(LANTERN_MAX_SPOT_LIGHTS - 1));
+        light_direction = lantern_safe_normalize(
+            frame.spot_lights[spot_index].position_radius.xyz
+                - input.world_position);
+    }
+    float normal_offset = (1.0 - max(dot(normal, light_direction), 0.0))
+        * max(frame.shadow_parameters.y, 0.0);
+    float compare_depth = receiver_depth
+        - max(frame.shadow_parameters.x, 0.0)
+        - normal_offset;
+    float2 texel = frame.shadow_map.xy;
+    float visibility = 0.0;
+    for (int offset_y = -1; offset_y <= 1; ++offset_y) {
+        for (int offset_x = -1; offset_x <= 1; ++offset_x) {
+            visibility += shadow_texture.sample_compare(
+                shadow_sampler,
+                shadow_uv + float2(offset_x, offset_y) * texel,
+                compare_depth);
+        }
+    }
+    visibility *= (1.0 / 9.0);
+    return mix(1.0, visibility, clamp(frame.shadow_parameters.z, 0.0, 1.0));
+}
+
+LanternShadingResult lantern_shade_scene(
+    LanternSceneVaryings input,
+    constant LanternFrameUniform& frame,
+    constant LanternDrawUniform& draw,
+    float4 texel,
+    float shadow_visibility) {
+    LanternShadingResult output;
+    output.color = float4(0.0);
+    output.discarded = false;
     bool textured = draw.roughness_texture_flags.y > 0.5;
     bool texture_has_alpha = draw.roughness_texture_flags.z > 0.5;
-    float4 texel = textured
-        ? base_color_texture.sample(base_color_sampler, input.uv)
-        : float4(1.0);
+    texel = textured ? texel : float4(1.0);
 
     float alpha_cutoff = clamp(draw.surface_parameters.y, 0.0, 1.0);
     float opacity = clamp(draw.surface_parameters.z, 0.0, 1.0);
     float texture_alpha = textured ? texel.a : 1.0;
     if (opacity <= 0.0) {
-        discard_fragment();
+        output.discarded = true;
+        return output;
     }
     if (textured && alpha_cutoff > 0.0) {
         float cutoff_sample = texture_has_alpha
             ? texel.a
             : dot(texel.rgb, float3(0.2126, 0.7152, 0.0722));
         if (cutoff_sample < alpha_cutoff) {
-            discard_fragment();
+            output.discarded = true;
+            return output;
         }
         texture_alpha = 1.0;
     } else if (texture_alpha <= 0.0) {
-        discard_fragment();
+        output.discarded = true;
+        return output;
     }
 
     float final_alpha = opacity * texture_alpha;
@@ -190,7 +260,12 @@ fragment float4 lantern_scene_fragment(
         float3 light_direction = lantern_safe_normalize(
             -frame.directional_light.direction_intensity.xyz);
         float light_intensity = max(frame.directional_light.direction_intensity.w, 0.0);
-        float diffuse = max(dot(normal, light_direction), 0.0) * light_intensity;
+        float direct_visibility = frame.shadow_parameters.w > 0.5
+                && frame.shadow_parameters.w < 1.5
+            ? shadow_visibility
+            : 1.0;
+        float diffuse = max(dot(normal, light_direction), 0.0)
+            * light_intensity * direct_visibility;
         lit += albedo * frame.directional_light.color_enabled.rgb * diffuse;
         if (has_view_position) {
             float highlight = lantern_specular_factor(
@@ -198,7 +273,7 @@ fragment float4 lantern_scene_fragment(
                 light_direction,
                 view_direction,
                 specular,
-                roughness) * light_intensity;
+                roughness) * light_intensity * direct_visibility;
             lit += frame.directional_light.color_enabled.rgb * highlight;
         }
     }
@@ -250,7 +325,11 @@ fragment float4 lantern_scene_fragment(
             continue;
         }
         float3 light_direction = lantern_safe_normalize(-from_light);
-        float diffuse = max(dot(normal, light_direction), 0.0) * intensity;
+        bool selected_shadow = frame.shadow_parameters.w > 1.5
+            && light_index == uint(frame.shadow_map.z + 0.5);
+        float direct_visibility = selected_shadow ? shadow_visibility : 1.0;
+        float diffuse = max(dot(normal, light_direction), 0.0)
+            * intensity * direct_visibility;
         lit += albedo * light.color_intensity.rgb * diffuse;
         if (has_view_position) {
             float highlight = lantern_specular_factor(
@@ -258,7 +337,7 @@ fragment float4 lantern_scene_fragment(
                 light_direction,
                 view_direction,
                 specular,
-                roughness) * intensity;
+                roughness) * intensity * direct_visibility;
             lit += light.color_intensity.rgb * highlight;
         }
     }
@@ -274,5 +353,43 @@ fragment float4 lantern_scene_fragment(
         lit = mix(lit, frame.fog.color_enabled.rgb, fog_amount);
     }
 
-    return float4(clamp(lit, 0.0, 1.0), final_alpha);
+    output.color = float4(clamp(lit, 0.0, 1.0), final_alpha);
+    return output;
+}
+
+fragment float4 lantern_scene_fragment(
+    LanternSceneVaryings input [[stage_in]],
+    constant LanternFrameUniform& frame [[buffer(0)]],
+    constant LanternDrawUniform& draw [[buffer(1)]],
+    texture2d<float> base_color_texture [[texture(0)]],
+    sampler base_color_sampler [[sampler(0)]]) {
+    float4 texel = base_color_texture.sample(base_color_sampler, input.uv);
+    LanternShadingResult result = lantern_shade_scene(
+        input, frame, draw, texel, 1.0);
+    if (result.discarded) {
+        discard_fragment();
+    }
+    return result.color;
+}
+
+fragment float4 lantern_scene_shadow_fragment(
+    LanternSceneVaryings input [[stage_in]],
+    constant LanternFrameUniform& frame [[buffer(0)]],
+    constant LanternDrawUniform& draw [[buffer(1)]],
+    texture2d<float> base_color_texture [[texture(0)]],
+    depth2d<float> shadow_texture [[texture(1)]],
+    sampler base_color_sampler [[sampler(0)]],
+    sampler shadow_sampler [[sampler(1)]]) {
+    float4 texel = base_color_texture.sample(base_color_sampler, input.uv);
+    float visibility = lantern_shadow_visibility(
+        input,
+        frame,
+        shadow_texture,
+        shadow_sampler);
+    LanternShadingResult result = lantern_shade_scene(
+        input, frame, draw, texel, visibility);
+    if (result.discarded) {
+        discard_fragment();
+    }
+    return result.color;
 }

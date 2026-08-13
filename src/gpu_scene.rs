@@ -12,12 +12,15 @@ use std::ptr::{copy_nonoverlapping, null_mut};
 use sdl3_sys::everything::*;
 
 use crate::gpu_shader::{
-    GpuDrawUniform, GpuFrameUniform, GpuVertex, SCENE_BASE_COLOR_TEXTURE_SLOT,
-    SCENE_COLOR_ATTRIBUTE, SCENE_COLOR_OFFSET, SCENE_DRAW_UNIFORM_SLOT,
-    SCENE_FRAGMENT_SAMPLER_COUNT, SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT, SCENE_METAL_SOURCE,
-    SCENE_NORMAL_ATTRIBUTE, SCENE_NORMAL_OFFSET, SCENE_POSITION_ATTRIBUTE, SCENE_POSITION_OFFSET,
+    GpuDrawUniform, GpuFrameUniform, GpuShadowDrawUniform, GpuShadowFrameUniform, GpuVertex,
+    SCENE_BASE_COLOR_TEXTURE_SLOT, SCENE_COLOR_ATTRIBUTE, SCENE_COLOR_OFFSET,
+    SCENE_DRAW_UNIFORM_SLOT, SCENE_FRAGMENT_SAMPLER_COUNT, SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT,
+    SCENE_METAL_SOURCE, SCENE_NORMAL_ATTRIBUTE, SCENE_NORMAL_OFFSET, SCENE_POSITION_ATTRIBUTE,
+    SCENE_POSITION_OFFSET, SCENE_SHADOW_FRAGMENT_SAMPLER_COUNT, SCENE_SHADOW_SAMPLER_SLOT,
     SCENE_UV_ATTRIBUTE, SCENE_UV_OFFSET, SCENE_VERTEX_BUFFER_SLOT, SCENE_VERTEX_STRIDE,
-    SCENE_VERTEX_UNIFORM_BUFFER_COUNT,
+    SCENE_VERTEX_UNIFORM_BUFFER_COUNT, SHADOW_DRAW_UNIFORM_SLOT, SHADOW_FRAGMENT_DRAW_UNIFORM_SLOT,
+    SHADOW_FRAGMENT_SAMPLER_COUNT, SHADOW_FRAGMENT_UNIFORM_BUFFER_COUNT, SHADOW_FRAME_UNIFORM_SLOT,
+    SHADOW_METAL_SOURCE, SHADOW_VERTEX_UNIFORM_BUFFER_COUNT,
 };
 use crate::{
     GraphicsMaterial, GraphicsResources, Mesh, MeshHandle, ResourceRevision, SceneDraw,
@@ -57,6 +60,7 @@ struct PreparedDraw {
     texture: CachedTexture,
     sampler: *mut SDL_GPUSampler,
     uniform: GpuDrawUniform,
+    shadow_uniform: GpuShadowDrawUniform,
     blend: bool,
 }
 
@@ -67,13 +71,20 @@ struct PreparedDraw {
 pub(super) struct SdlSceneRenderer {
     opaque_pipeline: *mut SDL_GPUGraphicsPipeline,
     alpha_pipeline: *mut SDL_GPUGraphicsPipeline,
+    shadow_opaque_pipeline: *mut SDL_GPUGraphicsPipeline,
+    shadow_alpha_pipeline: *mut SDL_GPUGraphicsPipeline,
+    shadow_depth_pipeline: *mut SDL_GPUGraphicsPipeline,
     nearest_sampler: *mut SDL_GPUSampler,
     linear_sampler: *mut SDL_GPUSampler,
+    shadow_sampler: *mut SDL_GPUSampler,
     white_texture: *mut SDL_GPUTexture,
     depth_texture: *mut SDL_GPUTexture,
     depth_width: u32,
     depth_height: u32,
     depth_format: SDL_GPUTextureFormat,
+    shadow_texture: *mut SDL_GPUTexture,
+    shadow_resolution: u32,
+    shadow_depth_format: SDL_GPUTextureFormat,
     swapchain_format: SDL_GPUTextureFormat,
     meshes: HashMap<MeshCacheKey, CachedMesh>,
     textures: HashMap<TextureCacheKey, CachedTexture>,
@@ -84,13 +95,20 @@ impl Default for SdlSceneRenderer {
         Self {
             opaque_pipeline: null_mut(),
             alpha_pipeline: null_mut(),
+            shadow_opaque_pipeline: null_mut(),
+            shadow_alpha_pipeline: null_mut(),
+            shadow_depth_pipeline: null_mut(),
             nearest_sampler: null_mut(),
             linear_sampler: null_mut(),
+            shadow_sampler: null_mut(),
             white_texture: null_mut(),
             depth_texture: null_mut(),
             depth_width: 0,
             depth_height: 0,
             depth_format: SDL_GPUTextureFormat::INVALID,
+            shadow_texture: null_mut(),
+            shadow_resolution: 0,
+            shadow_depth_format: SDL_GPUTextureFormat::INVALID,
             swapchain_format: SDL_GPUTextureFormat::INVALID,
             meshes: HashMap::new(),
             textures: HashMap::new(),
@@ -132,6 +150,9 @@ impl SdlSceneRenderer {
             return Err(last_error("SDL GPU returned an invalid swapchain format"));
         }
         self.ensure_pipelines(device, swapchain_format)?;
+        if packet.shadow().is_some() {
+            self.ensure_shadow_support(device, swapchain_format)?;
+        }
 
         let command_buffer = unsafe { SDL_AcquireGPUCommandBuffer(device) };
         if command_buffer.is_null() {
@@ -164,6 +185,91 @@ impl SdlSceneRenderer {
         }
         if let Err(err) = self.ensure_depth_target(device, width, height) {
             return Err(submit_after_acquire(command_buffer, err));
+        }
+
+        let shadow_frame = GpuShadowFrameUniform::from_scene_packet(packet);
+        if let Some(shadow) = packet.shadow() {
+            if let Err(err) = self.ensure_shadow_target(device, shadow.settings.resolution) {
+                return Err(submit_after_acquire(command_buffer, err));
+            }
+            if let Some(shadow_frame) = shadow_frame {
+                push_vertex_uniform(command_buffer, SHADOW_FRAME_UNIFORM_SLOT, &shadow_frame);
+                let shadow_depth_target = SDL_GPUDepthStencilTargetInfo {
+                    texture: self.shadow_texture,
+                    clear_depth: 1.0,
+                    load_op: SDL_GPU_LOADOP_CLEAR,
+                    store_op: SDL_GPU_STOREOP_STORE,
+                    stencil_load_op: SDL_GPU_LOADOP_DONT_CARE,
+                    stencil_store_op: SDL_GPU_STOREOP_DONT_CARE,
+                    cycle: true,
+                    ..Default::default()
+                };
+                let shadow_pass = unsafe {
+                    SDL_BeginGPURenderPass(
+                        command_buffer,
+                        std::ptr::null(),
+                        0,
+                        &shadow_depth_target,
+                    )
+                };
+                if shadow_pass.is_null() {
+                    let err = last_error("SDL GPU shadow render-pass creation failed");
+                    return Err(submit_after_acquire(command_buffer, err));
+                }
+                unsafe { SDL_BindGPUGraphicsPipeline(shadow_pass, self.shadow_depth_pipeline) };
+                for draw in &prepared {
+                    let vertex_binding = SDL_GPUBufferBinding {
+                        buffer: draw.mesh.vertex_buffer,
+                        offset: 0,
+                    };
+                    let index_binding = SDL_GPUBufferBinding {
+                        buffer: draw.mesh.index_buffer,
+                        offset: 0,
+                    };
+                    let texture_binding = SDL_GPUTextureSamplerBinding {
+                        texture: draw.texture.texture,
+                        sampler: draw.sampler,
+                    };
+                    push_vertex_uniform(
+                        command_buffer,
+                        SHADOW_DRAW_UNIFORM_SLOT,
+                        &draw.shadow_uniform,
+                    );
+                    push_fragment_uniform(
+                        command_buffer,
+                        SHADOW_FRAGMENT_DRAW_UNIFORM_SLOT,
+                        &draw.shadow_uniform,
+                    );
+                    unsafe {
+                        SDL_BindGPUVertexBuffers(
+                            shadow_pass,
+                            SCENE_VERTEX_BUFFER_SLOT,
+                            &vertex_binding,
+                            1,
+                        );
+                        SDL_BindGPUIndexBuffer(
+                            shadow_pass,
+                            &index_binding,
+                            SDL_GPU_INDEXELEMENTSIZE_32BIT,
+                        );
+                        SDL_BindGPUFragmentSamplers(
+                            shadow_pass,
+                            SCENE_BASE_COLOR_TEXTURE_SLOT,
+                            &texture_binding,
+                            1,
+                        );
+                        SDL_DrawGPUIndexedPrimitives(
+                            shadow_pass,
+                            draw.mesh.index_count,
+                            1,
+                            0,
+                            0,
+                            0,
+                        );
+                    }
+                }
+                unsafe { SDL_EndGPURenderPass(shadow_pass) };
+            }
         }
 
         push_vertex_uniform(command_buffer, 0, &frame_uniform);
@@ -203,9 +309,17 @@ impl SdlSceneRenderer {
         for draw in &prepared {
             if bound_blend != Some(draw.blend) {
                 let pipeline = if draw.blend {
-                    self.alpha_pipeline
+                    if shadow_frame.is_some() {
+                        self.shadow_alpha_pipeline
+                    } else {
+                        self.alpha_pipeline
+                    }
                 } else {
-                    self.opaque_pipeline
+                    if shadow_frame.is_some() {
+                        self.shadow_opaque_pipeline
+                    } else {
+                        self.opaque_pipeline
+                    }
                 };
                 unsafe { SDL_BindGPUGraphicsPipeline(pass, pipeline) };
                 bound_blend = Some(draw.blend);
@@ -234,6 +348,18 @@ impl SdlSceneRenderer {
                     &texture_binding,
                     1,
                 );
+                if shadow_frame.is_some() {
+                    let shadow_binding = SDL_GPUTextureSamplerBinding {
+                        texture: self.shadow_texture,
+                        sampler: self.shadow_sampler,
+                    };
+                    SDL_BindGPUFragmentSamplers(
+                        pass,
+                        SCENE_SHADOW_SAMPLER_SLOT,
+                        &shadow_binding,
+                        1,
+                    );
+                }
                 SDL_DrawGPUIndexedPrimitives(pass, draw.mesh.index_count, 1, 0, 0, 0);
             }
         }
@@ -276,6 +402,11 @@ impl SdlSceneRenderer {
                 texture,
                 sampler,
                 uniform: GpuDrawUniform::from_scene_draw(draw, material, texture.has_alpha),
+                shadow_uniform: GpuShadowDrawUniform::from_scene_draw(
+                    draw,
+                    material,
+                    texture.has_alpha,
+                ),
                 blend: material_needs_blending(material, texture.has_translucency),
             });
         }
@@ -449,6 +580,39 @@ impl SdlSceneRenderer {
         Ok(())
     }
 
+    fn ensure_shadow_target(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        resolution: u32,
+    ) -> Result<(), String> {
+        if !self.shadow_texture.is_null() && self.shadow_resolution == resolution {
+            return Ok(());
+        }
+        let info = SDL_GPUTextureCreateInfo {
+            r#type: SDL_GPU_TEXTURETYPE_2D,
+            format: self.shadow_depth_format,
+            usage: SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+            width: resolution,
+            height: resolution,
+            layer_count_or_depth: 1,
+            num_levels: 1,
+            sample_count: SDL_GPU_SAMPLECOUNT_1,
+            ..Default::default()
+        };
+        let texture = unsafe { SDL_CreateGPUTexture(device, &info) };
+        if texture.is_null() {
+            return Err(last_error(&format!(
+                "SDL GPU {resolution}x{resolution} sampleable shadow-texture creation failed"
+            )));
+        }
+        if !self.shadow_texture.is_null() {
+            unsafe { SDL_ReleaseGPUTexture(device, self.shadow_texture) };
+        }
+        self.shadow_texture = texture;
+        self.shadow_resolution = resolution;
+        Ok(())
+    }
+
     fn ensure_pipelines(
         &mut self,
         device: *mut SDL_GPUDevice,
@@ -460,8 +624,16 @@ impl SdlSceneRenderer {
         {
             return Ok(());
         }
-        let (opaque, alpha) = create_scene_pipelines(device, swapchain_format, self.depth_format)?;
+        let pipelines = create_scene_pipelines(device, swapchain_format, self.depth_format, false)?;
         unsafe {
+            if !self.shadow_alpha_pipeline.is_null() {
+                SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_alpha_pipeline);
+                self.shadow_alpha_pipeline = null_mut();
+            }
+            if !self.shadow_opaque_pipeline.is_null() {
+                SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_opaque_pipeline);
+                self.shadow_opaque_pipeline = null_mut();
+            }
             if !self.alpha_pipeline.is_null() {
                 SDL_ReleaseGPUGraphicsPipeline(device, self.alpha_pipeline);
             }
@@ -469,9 +641,55 @@ impl SdlSceneRenderer {
                 SDL_ReleaseGPUGraphicsPipeline(device, self.opaque_pipeline);
             }
         }
-        self.opaque_pipeline = opaque;
-        self.alpha_pipeline = alpha;
+        self.opaque_pipeline = pipelines.opaque;
+        self.alpha_pipeline = pipelines.alpha;
         self.swapchain_format = swapchain_format;
+        Ok(())
+    }
+
+    /// Lazily creates optional shadow resources so a device that can render a
+    /// normal depth-tested scene is never rejected merely for lacking a
+    /// sampleable depth format.
+    fn ensure_shadow_support(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        swapchain_format: SDL_GPUTextureFormat,
+    ) -> Result<(), String> {
+        if self.shadow_depth_format == SDL_GPUTextureFormat::INVALID {
+            self.shadow_depth_format = choose_shadow_depth_format(device)?;
+        }
+        if self.shadow_sampler.is_null() {
+            let sampler = create_shadow_sampler(device)?;
+            self.shadow_sampler = sampler;
+        }
+        if self.shadow_depth_pipeline.is_null() {
+            let pipeline = match create_shadow_depth_pipeline(device, self.shadow_depth_format) {
+                Ok(pipeline) => pipeline,
+                Err(err) => {
+                    unsafe { SDL_ReleaseGPUSampler(device, self.shadow_sampler) };
+                    self.shadow_sampler = null_mut();
+                    return Err(err);
+                }
+            };
+            self.shadow_depth_pipeline = pipeline;
+        }
+        if self.shadow_opaque_pipeline.is_null() || self.shadow_alpha_pipeline.is_null() {
+            let pipelines =
+                match create_scene_pipelines(device, swapchain_format, self.depth_format, true) {
+                    Ok(pipelines) => pipelines,
+                    Err(err) => {
+                        unsafe {
+                            SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_depth_pipeline);
+                            SDL_ReleaseGPUSampler(device, self.shadow_sampler);
+                        }
+                        self.shadow_depth_pipeline = null_mut();
+                        self.shadow_sampler = null_mut();
+                        return Err(err);
+                    }
+                };
+            self.shadow_opaque_pipeline = pipelines.opaque;
+            self.shadow_alpha_pipeline = pipelines.alpha;
+        }
         Ok(())
     }
 
@@ -488,6 +706,10 @@ impl SdlSceneRenderer {
                 SDL_ReleaseGPUTexture(device, self.depth_texture);
                 self.depth_texture = null_mut();
             }
+            if !self.shadow_texture.is_null() {
+                SDL_ReleaseGPUTexture(device, self.shadow_texture);
+                self.shadow_texture = null_mut();
+            }
             if !self.white_texture.is_null() {
                 SDL_ReleaseGPUTexture(device, self.white_texture);
                 self.white_texture = null_mut();
@@ -496,6 +718,10 @@ impl SdlSceneRenderer {
                 SDL_ReleaseGPUSampler(device, self.linear_sampler);
                 self.linear_sampler = null_mut();
             }
+            if !self.shadow_sampler.is_null() {
+                SDL_ReleaseGPUSampler(device, self.shadow_sampler);
+                self.shadow_sampler = null_mut();
+            }
             if !self.nearest_sampler.is_null() {
                 SDL_ReleaseGPUSampler(device, self.nearest_sampler);
                 self.nearest_sampler = null_mut();
@@ -503,6 +729,18 @@ impl SdlSceneRenderer {
             if !self.alpha_pipeline.is_null() {
                 SDL_ReleaseGPUGraphicsPipeline(device, self.alpha_pipeline);
                 self.alpha_pipeline = null_mut();
+            }
+            if !self.shadow_alpha_pipeline.is_null() {
+                SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_alpha_pipeline);
+                self.shadow_alpha_pipeline = null_mut();
+            }
+            if !self.shadow_opaque_pipeline.is_null() {
+                SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_opaque_pipeline);
+                self.shadow_opaque_pipeline = null_mut();
+            }
+            if !self.shadow_depth_pipeline.is_null() {
+                SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_depth_pipeline);
+                self.shadow_depth_pipeline = null_mut();
             }
             if !self.opaque_pipeline.is_null() {
                 SDL_ReleaseGPUGraphicsPipeline(device, self.opaque_pipeline);
@@ -549,6 +787,30 @@ fn create_scene_samplers(
     Ok((nearest, linear))
 }
 
+fn create_shadow_sampler(device: *mut SDL_GPUDevice) -> Result<*mut SDL_GPUSampler, String> {
+    let info = SDL_GPUSamplerCreateInfo {
+        min_filter: SDL_GPU_FILTER_NEAREST,
+        mag_filter: SDL_GPU_FILTER_NEAREST,
+        mipmap_mode: SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,
+        address_mode_u: SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+        address_mode_v: SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+        address_mode_w: SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+        compare_op: SDL_GPU_COMPAREOP_LESS_OR_EQUAL,
+        min_lod: 0.0,
+        max_lod: 0.0,
+        enable_compare: true,
+        ..Default::default()
+    };
+    let sampler = unsafe { SDL_CreateGPUSampler(device, &info) };
+    if sampler.is_null() {
+        Err(last_error(
+            "SDL GPU comparison shadow sampler creation failed",
+        ))
+    } else {
+        Ok(sampler)
+    }
+}
+
 fn choose_depth_format(device: *mut SDL_GPUDevice) -> Result<SDL_GPUTextureFormat, String> {
     for format in [
         SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
@@ -569,43 +831,64 @@ fn choose_depth_format(device: *mut SDL_GPUDevice) -> Result<SDL_GPUTextureForma
     Err("SDL GPU adapter supports no Lantern scene depth format".to_string())
 }
 
+fn choose_shadow_depth_format(device: *mut SDL_GPUDevice) -> Result<SDL_GPUTextureFormat, String> {
+    let usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    for format in [
+        SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+        SDL_GPU_TEXTUREFORMAT_D24_UNORM,
+        SDL_GPU_TEXTUREFORMAT_D16_UNORM,
+    ] {
+        if unsafe { SDL_GPUTextureSupportsFormat(device, format, SDL_GPU_TEXTURETYPE_2D, usage) } {
+            return Ok(format);
+        }
+    }
+    Err("SDL GPU adapter supports no sampleable Lantern shadow depth format".to_string())
+}
+
+struct ScenePipelines {
+    opaque: *mut SDL_GPUGraphicsPipeline,
+    alpha: *mut SDL_GPUGraphicsPipeline,
+}
+
 fn create_scene_pipelines(
     device: *mut SDL_GPUDevice,
     color_format: SDL_GPUTextureFormat,
     depth_format: SDL_GPUTextureFormat,
-) -> Result<(*mut SDL_GPUGraphicsPipeline, *mut SDL_GPUGraphicsPipeline), String> {
-    let vertex = create_scene_shader(device, SDL_GPU_SHADERSTAGE_VERTEX)?;
-    let fragment = match create_scene_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT) {
+    shadows: bool,
+) -> Result<ScenePipelines, String> {
+    let vertex = create_scene_shader(device, SDL_GPU_SHADERSTAGE_VERTEX, false)?;
+    let fragment = match create_scene_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT, shadows) {
         Ok(shader) => shader,
         Err(err) => {
             unsafe { SDL_ReleaseGPUShader(device, vertex) };
             return Err(err);
         }
     };
-    let opaque = create_scene_pipeline(device, vertex, fragment, color_format, depth_format, false);
-    let alpha = match opaque {
-        Ok(opaque) => {
+    let pipelines = (|| {
+        let opaque =
+            create_scene_pipeline(device, vertex, fragment, color_format, depth_format, false)?;
+        let alpha =
             match create_scene_pipeline(device, vertex, fragment, color_format, depth_format, true)
             {
-                Ok(alpha) => Ok((opaque, alpha)),
+                Ok(pipeline) => pipeline,
                 Err(err) => {
                     unsafe { SDL_ReleaseGPUGraphicsPipeline(device, opaque) };
-                    Err(err)
+                    return Err(err);
                 }
-            }
-        }
-        Err(err) => Err(err),
-    };
+            };
+        Ok(ScenePipelines { opaque, alpha })
+    })();
     unsafe {
         SDL_ReleaseGPUShader(device, fragment);
         SDL_ReleaseGPUShader(device, vertex);
     }
-    alpha
+    pipelines
 }
 
 fn create_scene_shader(
     device: *mut SDL_GPUDevice,
     stage: SDL_GPUShaderStage,
+    shadows: bool,
 ) -> Result<*mut SDL_GPUShader, String> {
     let (entrypoint, samplers, uniforms) = if stage == SDL_GPU_SHADERSTAGE_VERTEX {
         (
@@ -615,8 +898,16 @@ fn create_scene_shader(
         )
     } else {
         (
-            c"lantern_scene_fragment".as_ptr(),
-            SCENE_FRAGMENT_SAMPLER_COUNT,
+            if shadows {
+                c"lantern_scene_shadow_fragment".as_ptr()
+            } else {
+                c"lantern_scene_fragment".as_ptr()
+            },
+            if shadows {
+                SCENE_SHADOW_FRAGMENT_SAMPLER_COUNT
+            } else {
+                SCENE_FRAGMENT_SAMPLER_COUNT
+            },
             SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT,
         )
     };
@@ -634,6 +925,125 @@ fn create_scene_shader(
     if shader.is_null() {
         Err(last_error(
             "SDL GPU could not compile Lantern's handwritten indexed-scene Metal shader",
+        ))
+    } else {
+        Ok(shader)
+    }
+}
+
+fn create_shadow_depth_pipeline(
+    device: *mut SDL_GPUDevice,
+    depth_format: SDL_GPUTextureFormat,
+) -> Result<*mut SDL_GPUGraphicsPipeline, String> {
+    let vertex = create_shadow_shader(device, SDL_GPU_SHADERSTAGE_VERTEX)?;
+    let fragment = match create_shadow_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT) {
+        Ok(shader) => shader,
+        Err(err) => {
+            unsafe { SDL_ReleaseGPUShader(device, vertex) };
+            return Err(err);
+        }
+    };
+    let vertex_buffer = SDL_GPUVertexBufferDescription {
+        slot: SCENE_VERTEX_BUFFER_SLOT,
+        pitch: SCENE_VERTEX_STRIDE as u32,
+        input_rate: SDL_GPU_VERTEXINPUTRATE_VERTEX,
+        instance_step_rate: 0,
+    };
+    let attributes = [
+        SDL_GPUVertexAttribute {
+            location: SCENE_POSITION_ATTRIBUTE,
+            buffer_slot: SCENE_VERTEX_BUFFER_SLOT,
+            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
+            offset: SCENE_POSITION_OFFSET as u32,
+        },
+        SDL_GPUVertexAttribute {
+            location: SCENE_UV_ATTRIBUTE,
+            buffer_slot: SCENE_VERTEX_BUFFER_SLOT,
+            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
+            offset: SCENE_UV_OFFSET as u32,
+        },
+    ];
+    let info = SDL_GPUGraphicsPipelineCreateInfo {
+        vertex_shader: vertex,
+        fragment_shader: fragment,
+        vertex_input_state: SDL_GPUVertexInputState {
+            vertex_buffer_descriptions: &vertex_buffer,
+            num_vertex_buffers: 1,
+            vertex_attributes: attributes.as_ptr(),
+            num_vertex_attributes: attributes.len() as u32,
+        },
+        primitive_type: SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+        rasterizer_state: SDL_GPURasterizerState {
+            fill_mode: SDL_GPU_FILLMODE_FILL,
+            cull_mode: SDL_GPU_CULLMODE_NONE,
+            front_face: SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
+            enable_depth_clip: true,
+            ..Default::default()
+        },
+        multisample_state: SDL_GPUMultisampleState {
+            sample_count: SDL_GPU_SAMPLECOUNT_1,
+            ..Default::default()
+        },
+        depth_stencil_state: SDL_GPUDepthStencilState {
+            compare_op: SDL_GPU_COMPAREOP_LESS,
+            enable_depth_test: true,
+            enable_depth_write: true,
+            ..Default::default()
+        },
+        target_info: SDL_GPUGraphicsPipelineTargetInfo {
+            color_target_descriptions: std::ptr::null(),
+            num_color_targets: 0,
+            depth_stencil_format: depth_format,
+            has_depth_stencil_target: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let pipeline = unsafe { SDL_CreateGPUGraphicsPipeline(device, &info) };
+    unsafe {
+        SDL_ReleaseGPUShader(device, fragment);
+        SDL_ReleaseGPUShader(device, vertex);
+    }
+    if pipeline.is_null() {
+        Err(last_error(
+            "SDL GPU could not build Lantern's handwritten shadow-depth pipeline",
+        ))
+    } else {
+        Ok(pipeline)
+    }
+}
+
+fn create_shadow_shader(
+    device: *mut SDL_GPUDevice,
+    stage: SDL_GPUShaderStage,
+) -> Result<*mut SDL_GPUShader, String> {
+    let (entrypoint, samplers, uniforms) = if stage == SDL_GPU_SHADERSTAGE_VERTEX {
+        (
+            c"lantern_shadow_vertex".as_ptr(),
+            0,
+            SHADOW_VERTEX_UNIFORM_BUFFER_COUNT,
+        )
+    } else {
+        (
+            c"lantern_shadow_fragment".as_ptr(),
+            SHADOW_FRAGMENT_SAMPLER_COUNT,
+            SHADOW_FRAGMENT_UNIFORM_BUFFER_COUNT,
+        )
+    };
+    let info = SDL_GPUShaderCreateInfo {
+        code_size: SHADOW_METAL_SOURCE.len(),
+        code: SHADOW_METAL_SOURCE.as_ptr(),
+        entrypoint,
+        format: SDL_GPU_SHADERFORMAT_MSL,
+        stage,
+        num_samplers: samplers,
+        num_uniform_buffers: uniforms,
+        ..Default::default()
+    };
+    let shader = unsafe { SDL_CreateGPUShader(device, &info) };
+    if shader.is_null() {
+        Err(last_error(
+            "SDL GPU could not compile Lantern's handwritten shadow-depth Metal shader",
         ))
     } else {
         Ok(shader)

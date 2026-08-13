@@ -5,6 +5,93 @@ use crate::{Color, DirectionalLight, Fog, HemisphereLight, Mat4, PointLight, Spo
 
 use super::{GraphicsResources, MaterialHandle, MeshHandle, ResourceRevision, TextureHandle};
 
+/// Smallest shadow-map edge accepted by [`ShadowMapSettings`].
+pub const MIN_SHADOW_MAP_RESOLUTION: u32 = 64;
+
+/// Largest shadow-map edge accepted by [`ShadowMapSettings`].
+///
+/// Hardware backends may impose a lower device-specific limit and report it
+/// when the shadow target is allocated.
+pub const MAX_SHADOW_MAP_RESOLUTION: u32 = 8_192;
+
+/// The scene light whose direct contribution is attenuated by a shadow map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowLight {
+    /// The single directional light in [`SceneEnvironment`].
+    Directional,
+    /// A spotlight at the given stable environment-array index.
+    SpotLight(usize),
+}
+
+/// Quality and artifact-control settings for one scene shadow map.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowMapSettings {
+    /// Width and height of the square depth map in pixels.
+    pub resolution: u32,
+    /// Constant receiver-depth offset in normalized shadow depth.
+    pub depth_bias: f32,
+    /// Extra receiver-depth offset at grazing surface angles.
+    pub normal_bias: f32,
+    /// Shadow opacity in the inclusive `0..=1` range.
+    pub strength: f32,
+}
+
+impl Default for ShadowMapSettings {
+    fn default() -> Self {
+        Self {
+            resolution: 1_024,
+            depth_bias: 0.0015,
+            normal_bias: 0.0025,
+            strength: 0.85,
+        }
+    }
+}
+
+/// One backend-neutral shadow-map request for a [`ScenePacket`].
+///
+/// The game supplies the light-space view-projection matrix because it owns
+/// the desired shadow volume. Directional lights normally use an orthographic
+/// volume around the visible play area; spotlights normally use a perspective
+/// projection matching the referenced cone. Lantern remaps the existing
+/// OpenGL-style `-w..w` clip depth to the GPU's `0..w` range in its handwritten
+/// native shaders.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneShadow {
+    pub light: ShadowLight,
+    pub light_view_projection: Mat4,
+    pub settings: ShadowMapSettings,
+}
+
+impl SceneShadow {
+    pub const fn new(
+        light: ShadowLight,
+        light_view_projection: Mat4,
+        settings: ShadowMapSettings,
+    ) -> Self {
+        Self {
+            light,
+            light_view_projection,
+            settings,
+        }
+    }
+
+    pub fn directional(light_view_projection: Mat4) -> Self {
+        Self::new(
+            ShadowLight::Directional,
+            light_view_projection,
+            ShadowMapSettings::default(),
+        )
+    }
+
+    pub fn spot_light(light_index: usize, light_view_projection: Mat4) -> Self {
+        Self::new(
+            ShadowLight::SpotLight(light_index),
+            light_view_projection,
+            ShadowMapSettings::default(),
+        )
+    }
+}
+
 /// Frame-wide render state shared by every draw in a [`ScenePacket`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneEnvironment {
@@ -57,6 +144,7 @@ pub struct ScenePacket {
     view_projection: Mat4,
     view_position: Option<Vec3>,
     environment: SceneEnvironment,
+    shadow: Option<SceneShadow>,
     draws: Vec<SceneDraw>,
 }
 
@@ -71,6 +159,10 @@ impl ScenePacket {
 
     pub fn environment(&self) -> &SceneEnvironment {
         &self.environment
+    }
+
+    pub fn shadow(&self) -> Option<SceneShadow> {
+        self.shadow
     }
 
     /// Returns draws in their original submission order.
@@ -94,6 +186,7 @@ impl ScenePacket {
         let mut errors = Vec::new();
         validate_view(self, &mut errors);
         validate_environment(&self.environment, &mut errors);
+        validate_shadow(self.shadow, &self.environment, &mut errors);
 
         for (draw_index, draw) in self.draws.iter().enumerate() {
             if !mat4_finite(draw.transform) {
@@ -187,6 +280,7 @@ impl<'a> SceneEncoder<'a> {
                 view_projection: Mat4::IDENTITY,
                 view_position: None,
                 environment: SceneEnvironment::default(),
+                shadow: None,
                 draws: Vec::with_capacity(draw_capacity),
             },
         }
@@ -238,6 +332,12 @@ impl<'a> SceneEncoder<'a> {
             .environment
             .spot_lights
             .extend_from_slice(lights);
+        self
+    }
+
+    /// Enables or disables the packet's single reusable shadow-map pass.
+    pub fn set_shadow(&mut self, shadow: Option<SceneShadow>) -> &mut Self {
+        self.packet.shadow = shadow;
         self
     }
 
@@ -309,6 +409,14 @@ pub enum SceneValidationError {
         light_index: usize,
         field: &'static str,
     },
+    InvalidShadow {
+        field: &'static str,
+    },
+    MissingDirectionalShadowLight,
+    MissingSpotShadowLight {
+        light_index: usize,
+        light_count: usize,
+    },
     NonFiniteTransform {
         draw_index: usize,
     },
@@ -363,6 +471,19 @@ impl fmt::Display for SceneValidationError {
             Self::InvalidSpotLight { light_index, field } => {
                 write!(formatter, "spot light {light_index} has invalid {field}")
             }
+            Self::InvalidShadow { field } => {
+                write!(formatter, "scene shadow has invalid {field}")
+            }
+            Self::MissingDirectionalShadowLight => {
+                formatter.write_str("scene shadow selects a missing directional light")
+            }
+            Self::MissingSpotShadowLight {
+                light_index,
+                light_count,
+            } => write!(
+                formatter,
+                "scene shadow selects spot light {light_index}, but only {light_count} exist"
+            ),
             Self::NonFiniteTransform { draw_index } => {
                 write!(formatter, "draw {draw_index} transform is not finite")
             }
@@ -547,6 +668,53 @@ fn validate_environment(environment: &SceneEnvironment, errors: &mut Vec<SceneVa
                 field: "cone angles",
             });
         }
+    }
+}
+
+fn validate_shadow(
+    shadow: Option<SceneShadow>,
+    environment: &SceneEnvironment,
+    errors: &mut Vec<SceneValidationError>,
+) {
+    let Some(shadow) = shadow else {
+        return;
+    };
+    if !mat4_finite(shadow.light_view_projection) {
+        errors.push(SceneValidationError::InvalidShadow {
+            field: "light view-projection",
+        });
+    }
+    match shadow.light {
+        ShadowLight::Directional if environment.directional_light.is_none() => {
+            errors.push(SceneValidationError::MissingDirectionalShadowLight);
+        }
+        ShadowLight::SpotLight(light_index) if light_index >= environment.spot_lights.len() => {
+            errors.push(SceneValidationError::MissingSpotShadowLight {
+                light_index,
+                light_count: environment.spot_lights.len(),
+            });
+        }
+        _ => {}
+    }
+    if !(MIN_SHADOW_MAP_RESOLUTION..=MAX_SHADOW_MAP_RESOLUTION)
+        .contains(&shadow.settings.resolution)
+    {
+        errors.push(SceneValidationError::InvalidShadow {
+            field: "resolution",
+        });
+    }
+    if !nonnegative_finite(shadow.settings.depth_bias) {
+        errors.push(SceneValidationError::InvalidShadow {
+            field: "depth bias",
+        });
+    }
+    if !nonnegative_finite(shadow.settings.normal_bias) {
+        errors.push(SceneValidationError::InvalidShadow {
+            field: "normal bias",
+        });
+    }
+    if !shadow.settings.strength.is_finite() || !(0.0..=1.0).contains(&shadow.settings.strength) {
+        errors.push(SceneValidationError::InvalidShadow { field: "strength" });
     }
 }
 
@@ -800,6 +968,81 @@ mod tests {
         assert_eq!(
             report.errors(),
             &[SceneValidationError::InvalidDirectionalLight { field: "direction" }]
+        );
+    }
+
+    #[test]
+    fn shadow_request_is_owned_and_defaults_do_not_change_existing_packets() {
+        let (resources, _, _) = resources();
+        let packet = SceneEncoder::new(&resources).finish().unwrap();
+        assert_eq!(packet.shadow(), None);
+
+        let light_view_projection = Mat4::perspective(0.8, 1.0, 0.1, 40.0)
+            * Mat4::look_at(Vec3::new(3.0, 5.0, 4.0), Vec3::ZERO, Vec3::Y);
+        let shadow = SceneShadow::directional(light_view_projection);
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder.set_shadow(Some(shadow));
+        let packet = encoder.finish().unwrap();
+        assert_eq!(packet.shadow(), Some(shadow));
+    }
+
+    #[test]
+    fn shadow_selection_must_reference_an_environment_light() {
+        let (resources, _, _) = resources();
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder
+            .set_directional_light(None)
+            .set_shadow(Some(SceneShadow::directional(Mat4::IDENTITY)));
+        assert_eq!(
+            encoder.finish().unwrap_err().errors(),
+            &[SceneValidationError::MissingDirectionalShadowLight]
+        );
+
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder.set_shadow(Some(SceneShadow::spot_light(2, Mat4::IDENTITY)));
+        assert_eq!(
+            encoder.finish().unwrap_err().errors(),
+            &[SceneValidationError::MissingSpotShadowLight {
+                light_index: 2,
+                light_count: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn shadow_settings_report_each_invalid_field_in_stable_order() {
+        let (resources, _, _) = resources();
+        let mut invalid_matrix = Mat4::IDENTITY;
+        invalid_matrix.m[1][2] = f32::NAN;
+        let shadow = SceneShadow::new(
+            ShadowLight::Directional,
+            invalid_matrix,
+            ShadowMapSettings {
+                resolution: MAX_SHADOW_MAP_RESOLUTION + 1,
+                depth_bias: -0.1,
+                normal_bias: f32::INFINITY,
+                strength: 1.1,
+            },
+        );
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder.set_shadow(Some(shadow));
+        assert_eq!(
+            encoder.finish().unwrap_err().errors(),
+            &[
+                SceneValidationError::InvalidShadow {
+                    field: "light view-projection",
+                },
+                SceneValidationError::InvalidShadow {
+                    field: "resolution",
+                },
+                SceneValidationError::InvalidShadow {
+                    field: "depth bias",
+                },
+                SceneValidationError::InvalidShadow {
+                    field: "normal bias",
+                },
+                SceneValidationError::InvalidShadow { field: "strength" },
+            ]
         );
     }
 }
