@@ -16,6 +16,6 @@ pub use resources::{
 };
 pub use scene::{
     MAX_SHADOW_MAP_RESOLUTION, MIN_SHADOW_MAP_RESOLUTION, SceneDraw, SceneEncoder,
-    SceneEnvironment, SceneModelDraw, ScenePacket, SceneShadow, SceneValidationError,
-    SceneValidationReport, ShadowLight, ShadowMapSettings,
+    SceneEnvironment, SceneModelDraw, ScenePacket, ScenePostProcess, SceneShadow,
+    SceneValidationError, SceneValidationReport, ShadowLight, ShadowMapSettings, ToneMapper,
 };

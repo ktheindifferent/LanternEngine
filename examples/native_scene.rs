@@ -70,6 +70,15 @@ impl NativeSceneDemo {
         encoder
             .set_view(projection * view, Some(eye))
             .set_clear_color(Color::rgb(8, 11, 16))
+            .set_post_process(Some(ScenePostProcess {
+                exposure_ev: 2.0,
+                bloom_intensity: 0.12,
+                bloom_threshold: 0.9,
+                vignette_intensity: 0.14,
+                grain_intensity: 0.006,
+                grain_seed: 11.0,
+                ..ScenePostProcess::default()
+            }))
             .set_directional_light(Some(DirectionalLight {
                 direction: Vec3::new(-0.4, -1.0, -0.25).normalized(),
                 color: Color::rgb(205, 220, 255),
@@ -150,8 +159,10 @@ fn main() -> Result<(), String> {
     config.scale = 1;
     config.graphics_backend = GraphicsBackendKind::SdlGpu;
     config.high_pixel_density = true;
+    config.native_multisampling = NativeMultisampling::X4;
     config.fixed_timestep = Some(1.0 / 60.0);
     config.target_fps = Some(120);
+    config.startup_capture_path = std::env::var("LANTERN_CAPTURE_FRAME").ok();
     let mut engine = Engine::from_config(config)?;
     let mut demo = NativeSceneDemo::new()?;
     engine.run(&mut demo)

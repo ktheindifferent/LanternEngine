@@ -686,8 +686,8 @@ mod tests {
     };
 
     use crate::{
-        Color, Frame, GraphicsMaterial, GraphicsResources, Mat4, Mesh, SceneEncoder, SceneShadow,
-        TextureAsset, Vec3,
+        Color, Frame, GraphicsMaterial, GraphicsResources, Mat4, Mesh, SceneEncoder,
+        ScenePostProcess, SceneShadow, TextureAsset, Vec3,
     };
 
     #[test]
@@ -827,6 +827,10 @@ mod tests {
             shadow_encoder
                 .set_view(view_projection, Some(eye))
                 .set_clear_color(Color::rgb(12, 18, 28))
+                .set_post_process(Some(ScenePostProcess {
+                    exposure_ev: 1.0,
+                    ..ScenePostProcess::default()
+                }))
                 .set_shadow(Some(SceneShadow::directional(light_view_projection)));
             shadow_encoder.draw(mesh, opaque, Mat4::translation(Vec3::new(-0.65, 0.0, 0.0)));
             shadow_encoder.draw(

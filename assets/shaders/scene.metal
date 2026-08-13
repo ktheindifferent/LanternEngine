@@ -49,6 +49,8 @@ struct LanternFrameUniform {
     float4 shadow_parameters;
     // xy inverse map resolution, z selected spotlight index, w reserved.
     float4 shadow_map;
+    // x linear HDR output enabled; yzw reserved.
+    float4 post_parameters;
 };
 
 struct LanternDrawUniform {
@@ -617,9 +619,9 @@ LanternShadingResult lantern_shade_scene(
             fog_amount);
     }
 
-    output.color = float4(
-        lantern_linear_to_srgb(clamp(lit, 0.0, 1.0)),
-        alpha.alpha);
+    output.color = frame.post_parameters.x > 0.5
+        ? float4(max(lit, float3(0.0)), alpha.alpha)
+        : float4(lantern_linear_to_srgb(clamp(lit, 0.0, 1.0)), alpha.alpha);
     return output;
 }
 

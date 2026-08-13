@@ -13,6 +13,7 @@ pub mod engine;
 pub mod frame;
 pub mod frustum;
 pub mod gpu;
+mod gpu_post;
 pub mod gpu_shader;
 pub mod graphics;
 pub mod input;
@@ -67,8 +68,9 @@ pub use gpu::{GpuAdapterInfo, NativeShaderFormat};
 pub use graphics::{
     GraphicsMaterial, GraphicsResourceError, GraphicsResources, MAX_SHADOW_MAP_RESOLUTION,
     MIN_SHADOW_MAP_RESOLUTION, MaterialHandle, MeshHandle, ModelHandle, ResourceRevision,
-    SceneDraw, SceneEncoder, SceneEnvironment, SceneModelDraw, ScenePacket, SceneShadow,
-    SceneValidationError, SceneValidationReport, ShadowLight, ShadowMapSettings, TextureHandle,
+    SceneDraw, SceneEncoder, SceneEnvironment, SceneModelDraw, ScenePacket, ScenePostProcess,
+    SceneShadow, SceneValidationError, SceneValidationReport, ShadowLight, ShadowMapSettings,
+    TextureHandle, ToneMapper,
 };
 pub use input::{Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton};
 pub use log::Log;

@@ -46,6 +46,7 @@ struct LanternFrameUniform {
     float4x4 shadow_view_projection;
     float4 shadow_parameters;
     float4 shadow_map;
+    float4 post_parameters;
 };
 
 struct LanternDrawUniform {

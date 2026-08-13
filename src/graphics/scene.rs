@@ -21,6 +21,59 @@ pub const MIN_SHADOW_MAP_RESOLUTION: u32 = 64;
 /// when the shadow target is allocated.
 pub const MAX_SHADOW_MAP_RESOLUTION: u32 = 8_192;
 
+/// Filmic curve applied when a scene opts into native HDR post-processing.
+///
+/// Both curves consume linear HDR color. [`Self::Aces`] preserves more
+/// highlight color and contrast, while [`Self::Reinhard`] produces a softer,
+/// lower-contrast shoulder that is useful for brightly lit scenes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToneMapper {
+    Reinhard,
+    #[default]
+    Aces,
+}
+
+/// Backend-neutral controls for the native HDR presentation pass.
+///
+/// Supplying this through [`SceneEncoder::set_post_process`] makes native
+/// backends shade the 3D scene into a linear floating-point target before
+/// presentation. CPU overlays are composited after the pass, so their colors
+/// and text are not tone-mapped or blurred. Software renderers may ignore this
+/// optional request until they implement an equivalent HDR path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScenePostProcess {
+    /// Exposure compensation in photographic stops. Zero is neutral.
+    pub exposure_ev: f32,
+    pub tone_mapper: ToneMapper,
+    /// Strength of thresholded, single-pass highlight bloom in `0..=4`.
+    pub bloom_intensity: f32,
+    /// Linear scene value above which pixels contribute to bloom.
+    pub bloom_threshold: f32,
+    /// Edge darkening strength in `0..=1`.
+    pub vignette_intensity: f32,
+    /// Shape exponent in `0.25..=4`; larger values keep the center clearer.
+    pub vignette_roundness: f32,
+    /// Monochromatic film-grain strength in `0..=1`.
+    pub grain_intensity: f32,
+    /// Finite, application-controlled phase for deterministic or animated grain.
+    pub grain_seed: f32,
+}
+
+impl Default for ScenePostProcess {
+    fn default() -> Self {
+        Self {
+            exposure_ev: 0.0,
+            tone_mapper: ToneMapper::Aces,
+            bloom_intensity: 0.08,
+            bloom_threshold: 1.0,
+            vignette_intensity: 0.12,
+            vignette_roundness: 1.4,
+            grain_intensity: 0.012,
+            grain_seed: 0.0,
+        }
+    }
+}
+
 /// The scene light whose direct contribution is attenuated by a shadow map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShadowLight {
@@ -183,6 +236,7 @@ pub struct ScenePacket {
     view_projection: Mat4,
     view_position: Option<Vec3>,
     environment: SceneEnvironment,
+    post_process: Option<ScenePostProcess>,
     shadow: Option<SceneShadow>,
     draws: Vec<SceneDraw>,
     model_draws: Vec<SceneModelDraw>,
@@ -199,6 +253,11 @@ impl ScenePacket {
 
     pub fn environment(&self) -> &SceneEnvironment {
         &self.environment
+    }
+
+    /// Optional native HDR and presentation treatment for this packet.
+    pub fn post_process(&self) -> Option<ScenePostProcess> {
+        self.post_process
     }
 
     pub fn shadow(&self) -> Option<SceneShadow> {
@@ -234,6 +293,7 @@ impl ScenePacket {
         let mut errors = Vec::new();
         validate_view(self, &mut errors);
         validate_environment(&self.environment, &mut errors);
+        validate_post_process(self.post_process, &mut errors);
         validate_shadow(self.shadow, &self.environment, &mut errors);
 
         for (draw_index, draw) in self.draws.iter().enumerate() {
@@ -361,6 +421,7 @@ impl<'a> SceneEncoder<'a> {
                 view_projection: Mat4::IDENTITY,
                 view_position: None,
                 environment: SceneEnvironment::default(),
+                post_process: None,
                 shadow: None,
                 draws: Vec::with_capacity(draw_capacity),
                 model_draws: Vec::new(),
@@ -377,6 +438,16 @@ impl<'a> SceneEncoder<'a> {
 
     pub fn set_environment(&mut self, environment: SceneEnvironment) -> &mut Self {
         self.packet.environment = environment;
+        self
+    }
+
+    /// Enables or disables native HDR post-processing for the packet.
+    ///
+    /// `None` is the compatibility default and preserves direct swapchain
+    /// rendering. Passing `Some` requests an RGBA16F scene target followed by
+    /// the selected filmic curve and presentation effects.
+    pub fn set_post_process(&mut self, post_process: Option<ScenePostProcess>) -> &mut Self {
+        self.packet.post_process = post_process;
         self
     }
 
@@ -573,6 +644,9 @@ pub enum SceneValidationError {
     InvalidShadow {
         field: &'static str,
     },
+    InvalidPostProcess {
+        field: &'static str,
+    },
     MissingDirectionalShadowLight,
     MissingSpotShadowLight {
         light_index: usize,
@@ -676,6 +750,9 @@ impl fmt::Display for SceneValidationError {
             }
             Self::InvalidShadow { field } => {
                 write!(formatter, "scene shadow has invalid {field}")
+            }
+            Self::InvalidPostProcess { field } => {
+                write!(formatter, "scene post-process has invalid {field}")
             }
             Self::MissingDirectionalShadowLight => {
                 formatter.write_str("scene shadow selects a missing directional light")
@@ -1104,6 +1181,59 @@ fn validate_environment(environment: &SceneEnvironment, errors: &mut Vec<SceneVa
     }
 }
 
+fn validate_post_process(
+    post_process: Option<ScenePostProcess>,
+    errors: &mut Vec<SceneValidationError>,
+) {
+    let Some(post_process) = post_process else {
+        return;
+    };
+    if !post_process.exposure_ev.is_finite() || !(-24.0..=24.0).contains(&post_process.exposure_ev)
+    {
+        errors.push(SceneValidationError::InvalidPostProcess { field: "exposure" });
+    }
+    if !post_process.bloom_intensity.is_finite()
+        || !(0.0..=4.0).contains(&post_process.bloom_intensity)
+    {
+        errors.push(SceneValidationError::InvalidPostProcess {
+            field: "bloom intensity",
+        });
+    }
+    if !post_process.bloom_threshold.is_finite()
+        || !(0.0..=65_504.0).contains(&post_process.bloom_threshold)
+    {
+        errors.push(SceneValidationError::InvalidPostProcess {
+            field: "bloom threshold",
+        });
+    }
+    if !post_process.vignette_intensity.is_finite()
+        || !(0.0..=1.0).contains(&post_process.vignette_intensity)
+    {
+        errors.push(SceneValidationError::InvalidPostProcess {
+            field: "vignette intensity",
+        });
+    }
+    if !post_process.vignette_roundness.is_finite()
+        || !(0.25..=4.0).contains(&post_process.vignette_roundness)
+    {
+        errors.push(SceneValidationError::InvalidPostProcess {
+            field: "vignette roundness",
+        });
+    }
+    if !post_process.grain_intensity.is_finite()
+        || !(0.0..=1.0).contains(&post_process.grain_intensity)
+    {
+        errors.push(SceneValidationError::InvalidPostProcess {
+            field: "grain intensity",
+        });
+    }
+    if !post_process.grain_seed.is_finite() {
+        errors.push(SceneValidationError::InvalidPostProcess {
+            field: "grain seed",
+        });
+    }
+}
+
 fn validate_shadow(
     shadow: Option<SceneShadow>,
     environment: &SceneEnvironment,
@@ -1181,7 +1311,7 @@ mod tests {
     use crate::{
         GraphicsMaterial, Mesh, ModelAsset, ModelMeshAsset, ModelNodeAsset, ModelPose,
         ModelPrimitiveAsset, ModelVertex, MorphTargetAsset, PbrMaterialAsset, PbrTextureRef,
-        SkinAsset, TextureAsset, Vec2,
+        ScenePostProcess, SkinAsset, TextureAsset, ToneMapper, Vec2,
     };
 
     fn resources() -> (GraphicsResources, MeshHandle, MaterialHandle) {
@@ -1602,6 +1732,7 @@ mod tests {
         let (resources, _, _) = resources();
         let packet = SceneEncoder::new(&resources).finish().unwrap();
         assert_eq!(packet.shadow(), None);
+        assert_eq!(packet.post_process(), None);
 
         let light_view_projection = Mat4::perspective(0.8, 1.0, 0.1, 40.0)
             * Mat4::look_at(Vec3::new(3.0, 5.0, 4.0), Vec3::ZERO, Vec3::Y);
@@ -1610,6 +1741,61 @@ mod tests {
         encoder.set_shadow(Some(shadow));
         let packet = encoder.finish().unwrap();
         assert_eq!(packet.shadow(), Some(shadow));
+    }
+
+    #[test]
+    fn post_process_is_opt_in_owned_and_validated_in_stable_order() {
+        let (resources, _, _) = resources();
+        let settings = ScenePostProcess {
+            exposure_ev: 0.65,
+            tone_mapper: ToneMapper::Reinhard,
+            bloom_intensity: 0.16,
+            bloom_threshold: 1.25,
+            vignette_intensity: 0.2,
+            vignette_roundness: 1.7,
+            grain_intensity: 0.025,
+            grain_seed: 42.0,
+        };
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder.set_post_process(Some(settings));
+        let packet = encoder.finish().unwrap();
+        assert_eq!(packet.post_process(), Some(settings));
+
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder.set_post_process(Some(ScenePostProcess {
+            exposure_ev: f32::INFINITY,
+            bloom_intensity: 4.01,
+            bloom_threshold: -0.01,
+            vignette_intensity: 1.01,
+            vignette_roundness: 0.24,
+            grain_intensity: -0.01,
+            grain_seed: f32::NAN,
+            ..ScenePostProcess::default()
+        }));
+        assert_eq!(
+            encoder.finish().unwrap_err().errors(),
+            &[
+                SceneValidationError::InvalidPostProcess { field: "exposure" },
+                SceneValidationError::InvalidPostProcess {
+                    field: "bloom intensity",
+                },
+                SceneValidationError::InvalidPostProcess {
+                    field: "bloom threshold",
+                },
+                SceneValidationError::InvalidPostProcess {
+                    field: "vignette intensity",
+                },
+                SceneValidationError::InvalidPostProcess {
+                    field: "vignette roundness",
+                },
+                SceneValidationError::InvalidPostProcess {
+                    field: "grain intensity",
+                },
+                SceneValidationError::InvalidPostProcess {
+                    field: "grain seed"
+                },
+            ]
+        );
     }
 
     #[test]

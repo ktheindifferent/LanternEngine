@@ -171,6 +171,24 @@ only to the selected light. All shadow-only GPU formats, pipelines, samplers,
 and textures are created lazily, so packets without shadows retain the baseline
 native adapter requirements and command path.
 
+Native scene packets can also opt into an HDR presentation pass with
+`SceneEncoder::set_post_process(Some(ScenePostProcess { .. }))`. Lantern then
+keeps lighting and translucent blending linear in a reusable RGBA16F target,
+resolves native MSAA there, and runs a handwritten Metal fullscreen shader.
+The pass provides exposure in photographic stops, ACES-style or Reinhard tone
+mapping, thresholded highlight bloom, vignette, and deterministic film grain.
+`None` is the compatibility default: it retains direct SDR swapchain rendering
+and creates no HDR textures, pipeline, sampler, or additional pass.
+
+The CPU graphics overlay is composited after tone mapping so HUD colors and
+text stay crisp. Native capture likewise reads the final tone-mapped image with
+the overlay included. The initial bloom is deliberately lightweight: eight
+nearby thresholded taps in the presentation pass, rather than a multi-level
+blur pyramid. This makes it useful for restrained practical-light glow, not
+large cinematic halation. At 1920x1080, the single-sample RGBA16F target costs
+about 16 MiB; 4x MSAA adds about 63 MiB while enabled. The target is retained
+and reused across frames and reallocated only when the drawable size changes.
+
 ### Native PBR materials
 
 `GraphicsMaterial::texture` remains the optional base-color map for existing
@@ -219,9 +237,9 @@ into Lantern.
 Meshes do not need a tangent attribute. The Metal fragment shader derives a
 mirrored-UV-aware tangent frame from world-position and UV derivatives and
 falls back to the geometric normal for degenerate UV charts. Alpha cutouts and
-shadow casting continue to depend only on the base-color texture. The current
-SDR swapchain blends translucent draws after output encoding; a future linear
-HDR/intermediate target will be needed for fully linear translucent compositing.
+shadow casting continue to depend only on the base-color texture. Packets that
+enable `ScenePostProcess` blend translucent draws in the linear RGBA16F scene
+target; compatibility packets retain the earlier encoded SDR blend path.
 
 Resources are read-only after registration. Hot reload uses `replace_mesh`,
 `replace_model`, `replace_texture`, or `replace_material`; these preserve the handle and advance

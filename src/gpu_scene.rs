@@ -11,6 +11,10 @@ use std::ptr::{copy_nonoverlapping, null_mut};
 
 use sdl3_sys::everything::*;
 
+use crate::gpu_post::{
+    GpuPostUniform, POST_FRAGMENT_SAMPLER_COUNT, POST_FRAGMENT_UNIFORM_BUFFER_COUNT,
+    POST_METAL_SOURCE, POST_UNIFORM_SLOT,
+};
 use crate::gpu_shader::{
     GpuDrawUniform, GpuFrameUniform, GpuShadowDrawUniform, GpuShadowFrameUniform, GpuVertex,
     SCENE_BASE_COLOR_TEXTURE_SLOT, SCENE_COLOR_ATTRIBUTE, SCENE_COLOR_OFFSET,
@@ -35,6 +39,8 @@ mod model;
 use model::{
     DeformationIdentity, ModelFaceMode, NativeModelGeometry, NativeModelRenderer, model_face_mode,
 };
+
+const HDR_SCENE_FORMAT: SDL_GPUTextureFormat = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct MeshCacheKey {
@@ -202,6 +208,12 @@ pub(super) struct SdlSceneRenderer {
     trilinear_sampler: *mut SDL_GPUSampler,
     shadow_sampler: *mut SDL_GPUSampler,
     white_texture: *mut SDL_GPUTexture,
+    post_pipeline: *mut SDL_GPUGraphicsPipeline,
+    post_pipeline_format: SDL_GPUTextureFormat,
+    post_sampler: *mut SDL_GPUSampler,
+    post_texture: *mut SDL_GPUTexture,
+    post_width: u32,
+    post_height: u32,
     multisample_color_texture: *mut SDL_GPUTexture,
     multisample_color_width: u32,
     multisample_color_height: u32,
@@ -240,6 +252,12 @@ impl Default for SdlSceneRenderer {
             trilinear_sampler: null_mut(),
             shadow_sampler: null_mut(),
             white_texture: null_mut(),
+            post_pipeline: null_mut(),
+            post_pipeline_format: SDL_GPUTextureFormat::INVALID,
+            post_sampler: null_mut(),
+            post_texture: null_mut(),
+            post_width: 0,
+            post_height: 0,
             multisample_color_texture: null_mut(),
             multisample_color_width: 0,
             multisample_color_height: 0,
@@ -310,6 +328,7 @@ impl SdlSceneRenderer {
         packet
             .validate(resources)
             .map_err(|report| format!("native scene packet validation failed: {report}"))?;
+        let post_process = packet.post_process();
         let frame_uniform = GpuFrameUniform::from_scene_packet(packet)
             .map_err(|err| format!("native scene uniform packing failed: {err}"))?;
         let prepared = self.prepare_draws(device, packet, resources)?;
@@ -318,14 +337,22 @@ impl SdlSceneRenderer {
         if swapchain_format == SDL_GPUTextureFormat::INVALID {
             return Err(last_error("SDL GPU returned an invalid swapchain format"));
         }
-        self.ensure_pipelines(device, swapchain_format)?;
+        let scene_color_format = if post_process.is_some() {
+            HDR_SCENE_FORMAT
+        } else {
+            swapchain_format
+        };
+        if post_process.is_some() {
+            self.ensure_post_support(device, swapchain_format)?;
+        }
+        self.ensure_pipelines(device, scene_color_format)?;
         if packet.shadow().is_some() {
-            self.ensure_shadow_support(device, swapchain_format)?;
+            self.ensure_shadow_support(device, scene_color_format)?;
         }
         if !packet.model_draws().is_empty() {
             self.model.ensure_color_pipelines(
                 device,
-                swapchain_format,
+                scene_color_format,
                 self.depth_format,
                 self.multisampling,
                 packet.shadow().is_some(),
@@ -398,10 +425,15 @@ impl SdlSceneRenderer {
         if let Err(err) = self.ensure_depth_target(device, width, height) {
             return Err(submit_after_acquire(command_buffer, err));
         }
+        if post_process.is_some()
+            && let Err(err) = self.ensure_post_target(device, width, height)
+        {
+            return Err(submit_after_acquire(command_buffer, err));
+        }
         let multisample_target = if self.multisampling == NativeMultisampling::Off {
             Ok(())
         } else {
-            self.ensure_multisample_color_target(device, width, height, swapchain_format)
+            self.ensure_multisample_color_target(device, width, height, scene_color_format)
         };
         if let Err(err) = multisample_target {
             return Err(submit_after_acquire(command_buffer, err));
@@ -420,10 +452,15 @@ impl SdlSceneRenderer {
         } else {
             None
         };
-        let render_target = if capture_layout.is_some() {
+        let final_target = if capture_layout.is_some() {
             self.capture_texture
         } else {
             target
+        };
+        let scene_target = if post_process.is_some() {
+            self.post_texture
+        } else {
+            final_target
         };
 
         let shadow_frame = GpuShadowFrameUniform::from_scene_packet(packet);
@@ -526,16 +563,11 @@ impl SdlSceneRenderer {
         push_vertex_uniform(command_buffer, 0, &frame_uniform);
         push_fragment_uniform(command_buffer, 0, &frame_uniform);
 
-        let clear = packet.environment().clear_color;
-        let clear_color = SDL_FColor {
-            r: f32::from(clear.r()) / 255.0,
-            g: f32::from(clear.g()) / 255.0,
-            b: f32::from(clear.b()) / 255.0,
-            a: 1.0,
-        };
+        let clear_color =
+            scene_clear_color(packet.environment().clear_color, post_process.is_some());
         let color_target = scene_color_target(
             self.multisample_color_texture,
-            render_target,
+            scene_target,
             clear_color,
             self.multisampling,
         );
@@ -648,9 +680,42 @@ impl SdlSceneRenderer {
 
         unsafe { SDL_EndGPURenderPass(pass) };
 
+        if let Some(post_process) = post_process {
+            let color_target = SDL_GPUColorTargetInfo {
+                texture: final_target,
+                clear_color: SDL_FColor {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                },
+                load_op: SDL_GPU_LOADOP_CLEAR,
+                store_op: SDL_GPU_STOREOP_STORE,
+                ..Default::default()
+            };
+            let post_pass =
+                unsafe { SDL_BeginGPURenderPass(command_buffer, &color_target, 1, null_mut()) };
+            if post_pass.is_null() {
+                let err = last_error("SDL GPU HDR post render-pass creation failed");
+                return Err(submit_after_acquire(command_buffer, err));
+            }
+            let binding = SDL_GPUTextureSamplerBinding {
+                texture: self.post_texture,
+                sampler: self.post_sampler,
+            };
+            let uniform = GpuPostUniform::new(post_process, width, height);
+            push_fragment_uniform(command_buffer, POST_UNIFORM_SLOT, &uniform);
+            unsafe {
+                SDL_BindGPUGraphicsPipeline(post_pass, self.post_pipeline);
+                SDL_BindGPUFragmentSamplers(post_pass, 0, &binding, 1);
+                SDL_DrawGPUPrimitives(post_pass, 3, 1, 0, 0);
+                SDL_EndGPURenderPass(post_pass);
+            }
+        }
+
         if let Some(overlay) = overlay {
             let color_target = SDL_GPUColorTargetInfo {
-                texture: render_target,
+                texture: final_target,
                 load_op: SDL_GPU_LOADOP_LOAD,
                 store_op: SDL_GPU_STOREOP_STORE,
                 ..Default::default()
@@ -1389,6 +1454,73 @@ impl SdlSceneRenderer {
         Ok(())
     }
 
+    fn ensure_post_target(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        if !self.post_texture.is_null() && self.post_width == width && self.post_height == height {
+            return Ok(());
+        }
+        let info = SDL_GPUTextureCreateInfo {
+            r#type: SDL_GPU_TEXTURETYPE_2D,
+            format: HDR_SCENE_FORMAT,
+            usage: SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
+            width,
+            height,
+            layer_count_or_depth: 1,
+            num_levels: 1,
+            sample_count: SDL_GPU_SAMPLECOUNT_1,
+            ..Default::default()
+        };
+        let texture = unsafe { SDL_CreateGPUTexture(device, &info) };
+        if texture.is_null() {
+            return Err(last_error("SDL GPU RGBA16F post target creation failed"));
+        }
+        if !self.post_texture.is_null() {
+            unsafe { SDL_ReleaseGPUTexture(device, self.post_texture) };
+        }
+        self.post_texture = texture;
+        self.post_width = width;
+        self.post_height = height;
+        Ok(())
+    }
+
+    fn ensure_post_support(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        swapchain_format: SDL_GPUTextureFormat,
+    ) -> Result<(), String> {
+        let hdr_usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        if !unsafe {
+            SDL_GPUTextureSupportsFormat(
+                device,
+                HDR_SCENE_FORMAT,
+                SDL_GPU_TEXTURETYPE_2D,
+                hdr_usage,
+            )
+        } {
+            return Err(
+                "SDL GPU adapter does not support Lantern's sampleable RGBA16F HDR target"
+                    .to_string(),
+            );
+        }
+        if self.post_sampler.is_null() {
+            self.post_sampler = create_post_sampler(device)?;
+        }
+        if self.post_pipeline_format == swapchain_format && !self.post_pipeline.is_null() {
+            return Ok(());
+        }
+        let pipeline = create_post_pipeline(device, swapchain_format)?;
+        if !self.post_pipeline.is_null() {
+            unsafe { SDL_ReleaseGPUGraphicsPipeline(device, self.post_pipeline) };
+        }
+        self.post_pipeline = pipeline;
+        self.post_pipeline_format = swapchain_format;
+        Ok(())
+    }
+
     fn ensure_pipelines(
         &mut self,
         device: *mut SDL_GPUDevice,
@@ -1536,6 +1668,18 @@ impl SdlSceneRenderer {
             if !self.capture_texture.is_null() {
                 SDL_ReleaseGPUTexture(device, self.capture_texture);
                 self.capture_texture = null_mut();
+            }
+            if !self.post_texture.is_null() {
+                SDL_ReleaseGPUTexture(device, self.post_texture);
+                self.post_texture = null_mut();
+            }
+            if !self.post_sampler.is_null() {
+                SDL_ReleaseGPUSampler(device, self.post_sampler);
+                self.post_sampler = null_mut();
+            }
+            if !self.post_pipeline.is_null() {
+                SDL_ReleaseGPUGraphicsPipeline(device, self.post_pipeline);
+                self.post_pipeline = null_mut();
             }
             if !self.white_texture.is_null() {
                 SDL_ReleaseGPUTexture(device, self.white_texture);
@@ -1792,6 +1936,20 @@ fn sdl_sample_count(multisampling: NativeMultisampling) -> SDL_GPUSampleCount {
     }
 }
 
+fn scene_clear_color(color: crate::Color, linear_hdr: bool) -> SDL_FColor {
+    let rgb = if linear_hdr {
+        [color.r(), color.g(), color.b()].map(srgb_channel_to_linear)
+    } else {
+        [color.r(), color.g(), color.b()].map(|channel| f32::from(channel) / 255.0)
+    };
+    SDL_FColor {
+        r: rgb[0],
+        g: rgb[1],
+        b: rgb[2],
+        a: 1.0,
+    }
+}
+
 fn scene_color_target(
     multisample_texture: *mut SDL_GPUTexture,
     resolve_texture: *mut SDL_GPUTexture,
@@ -1817,6 +1975,112 @@ fn scene_color_target(
             cycle: true,
             ..Default::default()
         }
+    }
+}
+
+fn create_post_sampler(device: *mut SDL_GPUDevice) -> Result<*mut SDL_GPUSampler, String> {
+    let info = SDL_GPUSamplerCreateInfo {
+        min_filter: SDL_GPU_FILTER_LINEAR,
+        mag_filter: SDL_GPU_FILTER_LINEAR,
+        mipmap_mode: SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,
+        address_mode_u: SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+        address_mode_v: SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+        address_mode_w: SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+        min_lod: 0.0,
+        max_lod: 0.0,
+        ..Default::default()
+    };
+    let sampler = unsafe { SDL_CreateGPUSampler(device, &info) };
+    if sampler.is_null() {
+        Err(last_error("SDL GPU HDR post sampler creation failed"))
+    } else {
+        Ok(sampler)
+    }
+}
+
+fn create_post_pipeline(
+    device: *mut SDL_GPUDevice,
+    color_format: SDL_GPUTextureFormat,
+) -> Result<*mut SDL_GPUGraphicsPipeline, String> {
+    let vertex = create_post_shader(device, SDL_GPU_SHADERSTAGE_VERTEX)?;
+    let fragment = match create_post_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT) {
+        Ok(shader) => shader,
+        Err(err) => {
+            unsafe { SDL_ReleaseGPUShader(device, vertex) };
+            return Err(err);
+        }
+    };
+    let color_target = SDL_GPUColorTargetDescription {
+        format: color_format,
+        blend_state: SDL_GPUColorTargetBlendState::default(),
+    };
+    let info = SDL_GPUGraphicsPipelineCreateInfo {
+        vertex_shader: vertex,
+        fragment_shader: fragment,
+        vertex_input_state: SDL_GPUVertexInputState::default(),
+        primitive_type: SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+        rasterizer_state: SDL_GPURasterizerState {
+            fill_mode: SDL_GPU_FILLMODE_FILL,
+            cull_mode: SDL_GPU_CULLMODE_NONE,
+            front_face: SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
+            enable_depth_clip: true,
+            ..Default::default()
+        },
+        multisample_state: SDL_GPUMultisampleState {
+            sample_count: SDL_GPU_SAMPLECOUNT_1,
+            ..Default::default()
+        },
+        target_info: SDL_GPUGraphicsPipelineTargetInfo {
+            color_target_descriptions: &color_target,
+            num_color_targets: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let pipeline = unsafe { SDL_CreateGPUGraphicsPipeline(device, &info) };
+    unsafe {
+        SDL_ReleaseGPUShader(device, fragment);
+        SDL_ReleaseGPUShader(device, vertex);
+    }
+    if pipeline.is_null() {
+        Err(last_error(
+            "SDL GPU could not build Lantern's handwritten HDR post pipeline",
+        ))
+    } else {
+        Ok(pipeline)
+    }
+}
+
+fn create_post_shader(
+    device: *mut SDL_GPUDevice,
+    stage: SDL_GPUShaderStage,
+) -> Result<*mut SDL_GPUShader, String> {
+    let (entrypoint, samplers, uniforms) = if stage == SDL_GPU_SHADERSTAGE_VERTEX {
+        (c"lantern_post_vertex".as_ptr(), 0, 0)
+    } else {
+        (
+            c"lantern_post_fragment".as_ptr(),
+            POST_FRAGMENT_SAMPLER_COUNT,
+            POST_FRAGMENT_UNIFORM_BUFFER_COUNT,
+        )
+    };
+    let info = SDL_GPUShaderCreateInfo {
+        code_size: POST_METAL_SOURCE.len(),
+        code: POST_METAL_SOURCE.as_ptr(),
+        entrypoint,
+        format: SDL_GPU_SHADERFORMAT_MSL,
+        stage,
+        num_samplers: samplers,
+        num_uniform_buffers: uniforms,
+        ..Default::default()
+    };
+    let shader = unsafe { SDL_CreateGPUShader(device, &info) };
+    if shader.is_null() {
+        Err(last_error(
+            "SDL GPU could not compile Lantern's handwritten HDR post Metal shader",
+        ))
+    } else {
+        Ok(shader)
     }
 }
 
@@ -2810,7 +3074,7 @@ mod tests {
     use super::{
         CaptureChannelOrder, CaptureLayout, MAX_TEXTURE_MIP_LOD, MeshCacheKey, TextureCacheKey,
         TextureColorSpace, build_texture_mip_upload, choose_supported_multisampling,
-        material_needs_blending, mesh_cache_key_is_current, scene_color_target,
+        material_needs_blending, mesh_cache_key_is_current, scene_clear_color, scene_color_target,
         scene_sampler_descriptors, sdl_sample_count, texture_byte_len,
         texture_cache_key_is_current, texture_mip_chain_byte_len, texture_mip_level_count,
         texture_rgba_bytes,
@@ -2869,6 +3133,21 @@ mod tests {
         assert_eq!(target.texture, resolved);
         assert!(target.resolve_texture.is_null());
         assert!(target.store_op == super::SDL_GPU_STOREOP_STORE);
+    }
+
+    #[test]
+    fn hdr_clear_color_is_decoded_to_linear_while_compatibility_stays_encoded() {
+        let color = Color::rgb(128, 64, 255);
+        let compatibility = scene_clear_color(color, false);
+        assert!((compatibility.r - 128.0 / 255.0).abs() < 0.0001);
+        assert!((compatibility.g - 64.0 / 255.0).abs() < 0.0001);
+        assert_eq!(compatibility.b, 1.0);
+
+        let hdr = scene_clear_color(color, true);
+        assert!((hdr.r - 0.215_86).abs() < 0.0001);
+        assert!((hdr.g - 0.051_27).abs() < 0.0001);
+        assert_eq!(hdr.b, 1.0);
+        assert_eq!(hdr.a, 1.0);
     }
 
     #[test]

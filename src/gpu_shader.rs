@@ -437,6 +437,8 @@ pub struct GpuFrameUniform {
     pub shadow_parameters: [f32; 4],
     /// Inverse map size in xy and selected spotlight index in z.
     pub shadow_map: [f32; 4],
+    /// x is one when fragments must retain linear HDR output for post-process.
+    pub post_parameters: [f32; 4],
 }
 
 impl Default for GpuFrameUniform {
@@ -453,6 +455,7 @@ impl Default for GpuFrameUniform {
             shadow_view_projection: GpuMatrix4::IDENTITY,
             shadow_parameters: [0.0; 4],
             shadow_map: [1.0, 1.0, 0.0, 0.0],
+            post_parameters: [0.0; 4],
         }
     }
 }
@@ -526,6 +529,11 @@ impl GpuFrameUniform {
             ];
             packed.shadow_map = [inverse_resolution, inverse_resolution, light_index, 0.0];
         }
+        packed.post_parameters[0] = if packet.post_process().is_some() {
+            1.0
+        } else {
+            0.0
+        };
         Ok(packed)
     }
 }
@@ -847,7 +855,8 @@ mod tests {
         Color, Fog, GraphicsMaterial, GraphicsResources, HemisphereLight, Mat4, ModelAsset,
         ModelGraphicsBindings, ModelMeshAsset, ModelNodeAsset, ModelPose, ModelPrimitiveAsset,
         ModelVertex, MorphTargetAsset, PbrAlphaMode, PbrMaterialAsset, PointLight, SceneEncoder,
-        SceneShadow, ShadowLight, ShadowMapSettings, SpotLight, Vec2, Vec3, Vertex,
+        ScenePostProcess, SceneShadow, ShadowLight, ShadowMapSettings, SpotLight, Vec2, Vec3,
+        Vertex,
     };
 
     use super::{
@@ -978,7 +987,7 @@ mod tests {
         assert_eq!(size_of::<GpuSpotLight>(), 64);
 
         assert_eq!(align_of::<GpuFrameUniform>(), 16);
-        assert_eq!(size_of::<GpuFrameUniform>(), 1_312);
+        assert_eq!(size_of::<GpuFrameUniform>(), 1_328);
         assert_eq!(offset_of!(GpuFrameUniform, view_projection), 0);
         assert_eq!(offset_of!(GpuFrameUniform, view_position_enabled), 64);
         assert_eq!(offset_of!(GpuFrameUniform, directional_light), 80);
@@ -990,6 +999,7 @@ mod tests {
         assert_eq!(offset_of!(GpuFrameUniform, shadow_view_projection), 1_216);
         assert_eq!(offset_of!(GpuFrameUniform, shadow_parameters), 1_280);
         assert_eq!(offset_of!(GpuFrameUniform, shadow_map), 1_296);
+        assert_eq!(offset_of!(GpuFrameUniform, post_parameters), 1_312);
 
         assert_eq!(align_of::<GpuShadowFrameUniform>(), 16);
         assert_eq!(size_of::<GpuShadowFrameUniform>(), 64);
@@ -1240,6 +1250,17 @@ mod tests {
         );
         assert!((packed.fog.range[2] - 0.025).abs() < 0.0001);
         assert_eq!(packed.shadow_parameters, [0.0; 4]);
+        assert_eq!(packed.post_parameters, [0.0; 4]);
+
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder.set_post_process(Some(ScenePostProcess::default()));
+        let packet = encoder.finish().unwrap();
+        assert_eq!(
+            GpuFrameUniform::from_scene_packet(&packet)
+                .unwrap()
+                .post_parameters,
+            [1.0, 0.0, 0.0, 0.0]
+        );
     }
 
     #[test]
