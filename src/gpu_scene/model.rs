@@ -1,4 +1,4 @@
-//! Native animated-model resources and handwritten Metal pipelines.
+//! Native animated-model resources and backend-specific pipelines.
 //!
 //! This is a child of `gpu_scene`, allowing it to reuse the scene fragment
 //! shader and raw upload helpers without exposing SDL GPU objects publicly.
@@ -10,10 +10,11 @@ use sdl3_sys::everything::*;
 
 use crate::gpu_shader::{
     GpuMatrix4, GpuModelDeformationUniform, GpuModelMorphDelta, GpuModelVertex,
-    MODEL_COLOR_ATTRIBUTE, MODEL_COLOR_OFFSET, MODEL_JOINTS_ATTRIBUTE, MODEL_JOINTS_OFFSET,
-    MODEL_METAL_SOURCE, MODEL_NORMAL_OFFSET, MODEL_POSITION_OFFSET, MODEL_TANGENT_ATTRIBUTE,
+    MODEL_COLOR_ATTRIBUTE, MODEL_COLOR_OFFSET, MODEL_FRAGMENT_SPIRV, MODEL_JOINTS_ATTRIBUTE,
+    MODEL_JOINTS_OFFSET, MODEL_METAL_SOURCE, MODEL_NORMAL_OFFSET, MODEL_POSITION_OFFSET,
+    MODEL_SHADOW_FRAGMENT_SPIRV, MODEL_SHADOW_VERTEX_SPIRV, MODEL_TANGENT_ATTRIBUTE,
     MODEL_TANGENT_OFFSET, MODEL_UV0_ATTRIBUTE, MODEL_UV0_OFFSET, MODEL_UV1_ATTRIBUTE,
-    MODEL_UV1_OFFSET, MODEL_VERTEX_STORAGE_BUFFER_COUNT, MODEL_VERTEX_STRIDE,
+    MODEL_UV1_OFFSET, MODEL_VERTEX_SPIRV, MODEL_VERTEX_STORAGE_BUFFER_COUNT, MODEL_VERTEX_STRIDE,
     MODEL_VERTEX_UNIFORM_BUFFER_COUNT, MODEL_WEIGHTS_ATTRIBUTE, MODEL_WEIGHTS_OFFSET,
     SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT, SCENE_METAL_SOURCE, SCENE_NORMAL_ATTRIBUTE,
     SCENE_POSITION_ATTRIBUTE,
@@ -23,8 +24,8 @@ use crate::{
 };
 
 use super::{
-    as_bytes, create_shadow_shader, last_error, push_vertex_uniform, sdl_sample_count,
-    upload_gpu_buffer,
+    NativeShaderBackend, as_bytes, create_shadow_shader, last_error, push_vertex_uniform,
+    sdl_sample_count, upload_gpu_buffer,
 };
 
 const MODEL_FACE_MODE_COUNT: usize = 4;
@@ -166,6 +167,7 @@ impl NativeModelRenderer {
         depth_format: SDL_GPUTextureFormat,
         multisampling: NativeMultisampling,
         shadows: bool,
+        shader_backend: NativeShaderBackend,
     ) -> Result<(), String> {
         if self.color_format != color_format
             || self.depth_format != depth_format
@@ -177,6 +179,7 @@ impl NativeModelRenderer {
                 depth_format,
                 multisampling,
                 false,
+                shader_backend,
             )?;
             self.release_color_pipelines(device);
             self.color_pipelines = normal;
@@ -191,6 +194,7 @@ impl NativeModelRenderer {
                 depth_format,
                 multisampling,
                 true,
+                shader_backend,
             )?;
             self.shadow_color_pipelines.release(device);
             self.shadow_color_pipelines = pipelines;
@@ -202,11 +206,12 @@ impl NativeModelRenderer {
         &mut self,
         device: *mut SDL_GPUDevice,
         depth_format: SDL_GPUTextureFormat,
+        shader_backend: NativeShaderBackend,
     ) -> Result<(), String> {
         if self.shadow_depth_format == depth_format && self.shadow_depth_pipelines.is_complete() {
             return Ok(());
         }
-        let pipelines = create_model_shadow_depth_pipelines(device, depth_format)?;
+        let pipelines = create_model_shadow_depth_pipelines(device, depth_format, shader_backend)?;
         self.shadow_depth_pipelines.release(device);
         self.shadow_depth_pipelines = pipelines;
         self.shadow_depth_format = depth_format;
@@ -533,13 +538,16 @@ fn create_model_color_pipelines(
     depth_format: SDL_GPUTextureFormat,
     multisampling: NativeMultisampling,
     shadows: bool,
+    shader_backend: NativeShaderBackend,
 ) -> Result<ModelPipelines, String> {
     let vertex = create_model_shader(
         device,
         c"lantern_model_vertex".as_ptr(),
+        MODEL_VERTEX_SPIRV,
         MODEL_VERTEX_UNIFORM_BUFFER_COUNT,
+        shader_backend,
     )?;
-    let fragment = match create_model_fragment_shader(device, shadows) {
+    let fragment = match create_model_fragment_shader(device, shadows, shader_backend) {
         Ok(shader) => shader,
         Err(error) => {
             unsafe { SDL_ReleaseGPUShader(device, vertex) };
@@ -596,16 +604,23 @@ fn create_model_color_pipelines(
 fn create_model_fragment_shader(
     device: *mut SDL_GPUDevice,
     shadows: bool,
+    shader_backend: NativeShaderBackend,
 ) -> Result<*mut SDL_GPUShader, String> {
+    let spirv = if shadows {
+        MODEL_SHADOW_FRAGMENT_SPIRV
+    } else {
+        MODEL_FRAGMENT_SPIRV
+    };
+    let code = shader_backend.code(SCENE_METAL_SOURCE, spirv);
     let info = SDL_GPUShaderCreateInfo {
-        code_size: SCENE_METAL_SOURCE.len(),
-        code: SCENE_METAL_SOURCE.as_ptr(),
-        entrypoint: if shadows {
+        code_size: code.len(),
+        code: code.as_ptr(),
+        entrypoint: shader_backend.entrypoint(if shadows {
             c"lantern_model_shadow_fragment".as_ptr()
         } else {
             c"lantern_model_fragment".as_ptr()
-        },
-        format: SDL_GPU_SHADERFORMAT_MSL,
+        }),
+        format: shader_backend.format(),
         stage: SDL_GPU_SHADERSTAGE_FRAGMENT,
         num_samplers: if shadows { 6 } else { 5 },
         num_uniform_buffers: SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT,
@@ -613,9 +628,10 @@ fn create_model_fragment_shader(
     };
     let shader = unsafe { SDL_CreateGPUShader(device, &info) };
     if shader.is_null() {
-        Err(last_error(
-            "SDL GPU could not compile Lantern's handwritten model PBR Metal shader",
-        ))
+        Err(last_error(&format!(
+            "SDL GPU could not load Lantern's {} model PBR shader",
+            shader_backend.label()
+        )))
     } else {
         Ok(shader)
     }
@@ -624,13 +640,16 @@ fn create_model_fragment_shader(
 fn create_model_shader(
     device: *mut SDL_GPUDevice,
     entrypoint: *const std::ffi::c_char,
+    spirv: &[u8],
     uniform_buffers: u32,
+    shader_backend: NativeShaderBackend,
 ) -> Result<*mut SDL_GPUShader, String> {
+    let code = shader_backend.code(MODEL_METAL_SOURCE, spirv);
     let info = SDL_GPUShaderCreateInfo {
-        code_size: MODEL_METAL_SOURCE.len(),
-        code: MODEL_METAL_SOURCE.as_ptr(),
-        entrypoint,
-        format: SDL_GPU_SHADERFORMAT_MSL,
+        code_size: code.len(),
+        code: code.as_ptr(),
+        entrypoint: shader_backend.entrypoint(entrypoint),
+        format: shader_backend.format(),
         stage: SDL_GPU_SHADERSTAGE_VERTEX,
         num_storage_buffers: MODEL_VERTEX_STORAGE_BUFFER_COUNT,
         num_uniform_buffers: uniform_buffers,
@@ -638,9 +657,10 @@ fn create_model_shader(
     };
     let shader = unsafe { SDL_CreateGPUShader(device, &info) };
     if shader.is_null() {
-        Err(last_error(
-            "SDL GPU could not compile Lantern's handwritten animated-model Metal shader",
-        ))
+        Err(last_error(&format!(
+            "SDL GPU could not load Lantern's {} animated-model shader",
+            shader_backend.label()
+        )))
     } else {
         Ok(shader)
     }
@@ -802,13 +822,17 @@ fn model_rasterizer_state(face_mode: ModelFaceMode) -> SDL_GPURasterizerState {
 fn create_model_shadow_depth_pipelines(
     device: *mut SDL_GPUDevice,
     depth_format: SDL_GPUTextureFormat,
+    shader_backend: NativeShaderBackend,
 ) -> Result<ModelFacePipelines, String> {
     let vertex = create_model_shader(
         device,
         c"lantern_model_shadow_vertex".as_ptr(),
+        MODEL_SHADOW_VERTEX_SPIRV,
         MODEL_VERTEX_UNIFORM_BUFFER_COUNT,
+        shader_backend,
     )?;
-    let fragment = match create_shadow_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT) {
+    let fragment = match create_shadow_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT, shader_backend)
+    {
         Ok(shader) => shader,
         Err(error) => {
             unsafe { SDL_ReleaseGPUShader(device, vertex) };

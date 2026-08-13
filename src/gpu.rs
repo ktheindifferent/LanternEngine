@@ -4,7 +4,7 @@
 //! primitives. Shader programs, resource layouts, and render pipelines remain
 //! explicit Lantern assets. The first pipeline is a compatibility presenter:
 //! it uploads the legacy software [`Frame`] and draws it with a
-//! handwritten full-screen shader. That keeps existing games visible while
+//! backend-specific full-screen shader. That keeps existing games visible while
 //! they migrate individual passes to [`ScenePacket`].
 
 use std::ffi::{CStr, c_void};
@@ -20,6 +20,55 @@ mod scene;
 use scene::SdlSceneRenderer;
 
 const PRESENT_METAL: &[u8] = include_bytes!("../assets/shaders/present.metal");
+const PRESENT_VERTEX_SPIRV: &[u8] = include_bytes!("../assets/shaders/spirv/present.vert.spv");
+const PRESENT_FRAGMENT_SPIRV: &[u8] = include_bytes!("../assets/shaders/spirv/present.frag.spv");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NativeShaderBackend {
+    MetalSource,
+    SpirV,
+}
+
+impl NativeShaderBackend {
+    pub(super) const fn platform() -> Self {
+        if cfg!(target_os = "linux") {
+            Self::SpirV
+        } else {
+            Self::MetalSource
+        }
+    }
+
+    pub(super) const fn format(self) -> SDL_GPUShaderFormat {
+        match self {
+            Self::MetalSource => SDL_GPU_SHADERFORMAT_MSL,
+            Self::SpirV => SDL_GPU_SHADERFORMAT_SPIRV,
+        }
+    }
+
+    pub(super) const fn entrypoint(
+        self,
+        metal_entrypoint: *const std::ffi::c_char,
+    ) -> *const std::ffi::c_char {
+        match self {
+            Self::MetalSource => metal_entrypoint,
+            Self::SpirV => c"main".as_ptr(),
+        }
+    }
+
+    pub(super) const fn code<'a>(self, metal: &'a [u8], spirv: &'a [u8]) -> &'a [u8] {
+        match self {
+            Self::MetalSource => metal,
+            Self::SpirV => spirv,
+        }
+    }
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::MetalSource => "MSL",
+            Self::SpirV => "SPIR-V",
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct SdlSceneOverlay {
@@ -62,6 +111,7 @@ pub struct GpuAdapterInfo {
 pub(crate) struct SdlGpuContext {
     device: *mut SDL_GPUDevice,
     window: *mut SDL_Window,
+    shader_backend: NativeShaderBackend,
     info: GpuAdapterInfo,
     present_pipeline: *mut SDL_GPUGraphicsPipeline,
     overlay_pipeline: *mut SDL_GPUGraphicsPipeline,
@@ -84,10 +134,8 @@ impl SdlGpuContext {
             return Err("SDL GPU requires a valid native window".to_string());
         }
 
-        // Lantern currently ships its canonical presentation shader as
-        // handwritten MSL source. SPIR-V and DXIL packs will be added as
-        // separately authored assets, not generated through WGSL.
-        let requested = SDL_GPU_SHADERFORMAT_MSL;
+        let shader_backend = NativeShaderBackend::platform();
+        let requested = shader_backend.format();
         let device = unsafe { SDL_CreateGPUDevice(requested, cfg!(debug_assertions), null()) };
         if device.is_null() {
             return Err(last_error("SDL GPU device creation failed"));
@@ -116,6 +164,7 @@ impl SdlGpuContext {
         let mut context = Self {
             device,
             window,
+            shader_backend,
             info,
             present_pipeline: null_mut(),
             overlay_pipeline: null_mut(),
@@ -134,6 +183,7 @@ impl SdlGpuContext {
             context.swapchain_format,
             texture_anisotropy,
             native_multisampling,
+            context.shader_backend,
         )?;
         context.info.multisampling = context.scene.multisampling();
         Ok(context)
@@ -471,20 +521,27 @@ impl SdlGpuContext {
         stage: SDL_GPUShaderStage,
         samplers: u32,
     ) -> Result<*mut SDL_GPUShader, String> {
+        let spirv = if stage == SDL_GPU_SHADERSTAGE_VERTEX {
+            PRESENT_VERTEX_SPIRV
+        } else {
+            PRESENT_FRAGMENT_SPIRV
+        };
+        let code = self.shader_backend.code(PRESENT_METAL, spirv);
         let info = SDL_GPUShaderCreateInfo {
-            code_size: PRESENT_METAL.len(),
-            code: PRESENT_METAL.as_ptr(),
-            entrypoint,
-            format: SDL_GPU_SHADERFORMAT_MSL,
+            code_size: code.len(),
+            code: code.as_ptr(),
+            entrypoint: self.shader_backend.entrypoint(entrypoint),
+            format: self.shader_backend.format(),
             stage,
             num_samplers: samplers,
             ..Default::default()
         };
         let shader = unsafe { SDL_CreateGPUShader(self.device, &info) };
         if shader.is_null() {
-            Err(last_error(
-                "SDL GPU could not compile Lantern's Metal shader",
-            ))
+            Err(last_error(&format!(
+                "SDL GPU could not load Lantern's {} presentation shader",
+                self.shader_backend.label()
+            )))
         } else {
             Ok(shader)
         }
@@ -675,19 +732,28 @@ fn last_error(context: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        NativeMultisampling, NativeShaderFormat, PRESENT_METAL, SdlGpuContext, frame_byte_len,
-        frame_has_visible_pixels, last_error, shader_formats, straight_alpha_blend_state,
+        NativeShaderBackend, NativeShaderFormat, PRESENT_FRAGMENT_SPIRV, PRESENT_METAL,
+        PRESENT_VERTEX_SPIRV, frame_byte_len, frame_has_visible_pixels, shader_formats,
+        straight_alpha_blend_state,
     };
     use sdl3_sys::everything::{
-        SDL_CreateWindow, SDL_DestroyWindow, SDL_GPU_BLENDFACTOR_ONE,
-        SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_GPU_BLENDFACTOR_SRC_ALPHA,
-        SDL_GPU_BLENDOP_ADD, SDL_GPU_SHADERFORMAT_DXIL, SDL_GPU_SHADERFORMAT_METALLIB,
-        SDL_GPU_SHADERFORMAT_SPIRV, SDL_INIT_VIDEO, SDL_Init, SDL_Quit, SDL_WindowFlags,
+        SDL_GPU_BLENDFACTOR_ONE, SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+        SDL_GPU_BLENDFACTOR_SRC_ALPHA, SDL_GPU_BLENDOP_ADD, SDL_GPU_SHADERFORMAT_DXIL,
+        SDL_GPU_SHADERFORMAT_METALLIB, SDL_GPU_SHADERFORMAT_SPIRV,
     };
 
+    use crate::Frame;
+
+    #[cfg(target_os = "macos")]
+    use super::{NativeMultisampling, SdlGpuContext, last_error};
+    #[cfg(target_os = "macos")]
     use crate::{
-        Color, Frame, GraphicsMaterial, GraphicsResources, Mat4, Mesh, SceneEncoder,
-        ScenePostProcess, SceneShadow, TextureAsset, Vec3,
+        Color, GraphicsMaterial, GraphicsResources, Mat4, Mesh, SceneEncoder, ScenePostProcess,
+        SceneShadow, TextureAsset, Vec3,
+    };
+    #[cfg(target_os = "macos")]
+    use sdl3_sys::everything::{
+        SDL_CreateWindow, SDL_DestroyWindow, SDL_INIT_VIDEO, SDL_Init, SDL_Quit, SDL_WindowFlags,
     };
 
     #[test]
@@ -704,6 +770,25 @@ mod tests {
                 NativeShaderFormat::MetalLibrary,
             ]
         );
+    }
+
+    #[test]
+    fn platform_shader_backend_matches_native_target() {
+        #[cfg(target_os = "linux")]
+        assert_eq!(NativeShaderBackend::platform(), NativeShaderBackend::SpirV);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            NativeShaderBackend::platform(),
+            NativeShaderBackend::MetalSource
+        );
+    }
+
+    #[test]
+    fn presentation_spirv_binaries_have_valid_headers() {
+        for binary in [PRESENT_VERTEX_SPIRV, PRESENT_FRAGMENT_SPIRV] {
+            assert_eq!(&binary[..4], &[0x03, 0x02, 0x23, 0x07]);
+            assert_eq!(binary.len() % 4, 0);
+        }
     }
 
     #[test]

@@ -137,7 +137,7 @@ impl Game for NativeSceneDemo {
             24,
             22,
             2,
-            "LANTERN // NATIVE METAL",
+            "LANTERN // NATIVE SDL GPU",
             Color::rgb(222, 231, 220),
         );
         let center_x = frame.width() as i32 / 2;

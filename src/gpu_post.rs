@@ -1,11 +1,14 @@
-//! CPU-to-Metal ABI for Lantern's opt-in native HDR presentation pass.
+//! CPU-to-native-shader ABI for Lantern's opt-in HDR presentation pass.
 //!
-//! The shader is handwritten MSL. SDL GPU supplies only portable resource and
-//! command primitives; no shader translation layer is involved.
+//! Lantern ships handwritten MSL and precompiled SPIR-V. SDL GPU supplies only
+//! portable resource and command primitives; no runtime translation is used.
 
 use crate::{ScenePostProcess, ToneMapper};
 
 pub(super) const POST_METAL_SOURCE: &[u8] = include_bytes!("../assets/shaders/post.metal");
+pub(super) const POST_VERTEX_SPIRV: &[u8] = include_bytes!("../assets/shaders/spirv/post.vert.spv");
+pub(super) const POST_FRAGMENT_SPIRV: &[u8] =
+    include_bytes!("../assets/shaders/spirv/post.frag.spv");
 #[cfg(test)]
 pub(super) const POST_VERTEX_ENTRY: &str = "lantern_post_vertex";
 #[cfg(test)]
@@ -14,7 +17,7 @@ pub(super) const POST_FRAGMENT_SAMPLER_COUNT: u32 = 1;
 pub(super) const POST_FRAGMENT_UNIFORM_BUFFER_COUNT: u32 = 1;
 pub(super) const POST_UNIFORM_SLOT: u32 = 0;
 
-/// Std140-compatible parameters consumed by `LanternPostUniform` in MSL.
+/// Std140-compatible parameters consumed by `LanternPostUniform` in each pack.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct GpuPostUniform {
@@ -58,9 +61,9 @@ mod tests {
     use crate::{ScenePostProcess, ToneMapper};
 
     use super::{
-        GpuPostUniform, POST_FRAGMENT_ENTRY, POST_FRAGMENT_SAMPLER_COUNT,
+        GpuPostUniform, POST_FRAGMENT_ENTRY, POST_FRAGMENT_SAMPLER_COUNT, POST_FRAGMENT_SPIRV,
         POST_FRAGMENT_UNIFORM_BUFFER_COUNT, POST_METAL_SOURCE, POST_UNIFORM_SLOT,
-        POST_VERTEX_ENTRY,
+        POST_VERTEX_ENTRY, POST_VERTEX_SPIRV,
     };
 
     #[test]
@@ -109,5 +112,13 @@ mod tests {
         assert!(source.contains("lantern_aces"));
         assert!(source.contains("lantern_reinhard"));
         assert!(!source.to_ascii_lowercase().contains("wgsl"));
+    }
+
+    #[test]
+    fn post_spirv_binaries_have_valid_headers() {
+        for binary in [POST_VERTEX_SPIRV, POST_FRAGMENT_SPIRV] {
+            assert_eq!(&binary[..4], &[0x03, 0x02, 0x23, 0x07]);
+            assert_eq!(binary.len() % 4, 0);
+        }
     }
 }

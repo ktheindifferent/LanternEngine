@@ -1,8 +1,7 @@
 //! SDL GPU implementation of Lantern's backend-neutral indexed scene packet.
 //!
-//! This module deliberately owns raw SDL GPU objects instead of hiding them
-//! behind a shader-language abstraction. The matching vertex and fragment
-//! programs are handwritten Metal in `assets/shaders/scene.metal`.
+//! This module deliberately owns raw SDL GPU objects and selects Lantern's MSL
+//! pack on macOS or its precompiled SPIR-V pack on Linux.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -12,19 +11,21 @@ use std::ptr::{copy_nonoverlapping, null_mut};
 use sdl3_sys::everything::*;
 
 use crate::gpu_post::{
-    GpuPostUniform, POST_FRAGMENT_SAMPLER_COUNT, POST_FRAGMENT_UNIFORM_BUFFER_COUNT,
-    POST_METAL_SOURCE, POST_UNIFORM_SLOT,
+    GpuPostUniform, POST_FRAGMENT_SAMPLER_COUNT, POST_FRAGMENT_SPIRV,
+    POST_FRAGMENT_UNIFORM_BUFFER_COUNT, POST_METAL_SOURCE, POST_UNIFORM_SLOT, POST_VERTEX_SPIRV,
 };
 use crate::gpu_shader::{
     GpuDrawUniform, GpuFrameUniform, GpuShadowDrawUniform, GpuShadowFrameUniform, GpuVertex,
     SCENE_BASE_COLOR_TEXTURE_SLOT, SCENE_COLOR_ATTRIBUTE, SCENE_COLOR_OFFSET,
-    SCENE_DRAW_UNIFORM_SLOT, SCENE_FRAGMENT_SAMPLER_COUNT, SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT,
-    SCENE_METAL_SOURCE, SCENE_NORMAL_ATTRIBUTE, SCENE_NORMAL_OFFSET, SCENE_POSITION_ATTRIBUTE,
-    SCENE_POSITION_OFFSET, SCENE_SHADOW_FRAGMENT_SAMPLER_COUNT, SCENE_SHADOW_SAMPLER_SLOT,
-    SCENE_UV_ATTRIBUTE, SCENE_UV_OFFSET, SCENE_VERTEX_BUFFER_SLOT, SCENE_VERTEX_STRIDE,
-    SCENE_VERTEX_UNIFORM_BUFFER_COUNT, SHADOW_DRAW_UNIFORM_SLOT, SHADOW_FRAGMENT_DRAW_UNIFORM_SLOT,
-    SHADOW_FRAGMENT_SAMPLER_COUNT, SHADOW_FRAGMENT_UNIFORM_BUFFER_COUNT, SHADOW_FRAME_UNIFORM_SLOT,
-    SHADOW_METAL_SOURCE, SHADOW_VERTEX_UNIFORM_BUFFER_COUNT,
+    SCENE_DRAW_UNIFORM_SLOT, SCENE_FRAGMENT_SAMPLER_COUNT, SCENE_FRAGMENT_SPIRV,
+    SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT, SCENE_METAL_SOURCE, SCENE_NORMAL_ATTRIBUTE,
+    SCENE_NORMAL_OFFSET, SCENE_POSITION_ATTRIBUTE, SCENE_POSITION_OFFSET,
+    SCENE_SHADOW_FRAGMENT_SAMPLER_COUNT, SCENE_SHADOW_FRAGMENT_SPIRV, SCENE_SHADOW_SAMPLER_SLOT,
+    SCENE_UV_ATTRIBUTE, SCENE_UV_OFFSET, SCENE_VERTEX_BUFFER_SLOT, SCENE_VERTEX_SPIRV,
+    SCENE_VERTEX_STRIDE, SCENE_VERTEX_UNIFORM_BUFFER_COUNT, SHADOW_DRAW_UNIFORM_SLOT,
+    SHADOW_FRAGMENT_DRAW_UNIFORM_SLOT, SHADOW_FRAGMENT_SAMPLER_COUNT, SHADOW_FRAGMENT_SPIRV,
+    SHADOW_FRAGMENT_UNIFORM_BUFFER_COUNT, SHADOW_FRAME_UNIFORM_SLOT, SHADOW_METAL_SOURCE,
+    SHADOW_VERTEX_SPIRV, SHADOW_VERTEX_UNIFORM_BUFFER_COUNT,
 };
 use crate::{
     FrameCapture, GraphicsMaterial, GraphicsResources, Mesh, MeshHandle, NativeMultisampling,
@@ -32,7 +33,7 @@ use crate::{
     TextureAsset, TextureFilter, TextureHandle,
 };
 
-use super::{SdlSceneOverlay, SdlScenePresentation, last_error};
+use super::{NativeShaderBackend, SdlSceneOverlay, SdlScenePresentation, last_error};
 
 #[path = "gpu_scene/model.rs"]
 mod model;
@@ -198,6 +199,7 @@ impl PreparedDraw {
 /// It intentionally has no `Drop` implementation: the parent must release it
 /// before destroying the SDL GPU device.
 pub(super) struct SdlSceneRenderer {
+    shader_backend: NativeShaderBackend,
     opaque_pipeline: *mut SDL_GPUGraphicsPipeline,
     alpha_pipeline: *mut SDL_GPUGraphicsPipeline,
     shadow_opaque_pipeline: *mut SDL_GPUGraphicsPipeline,
@@ -242,6 +244,7 @@ pub(super) struct SdlSceneRenderer {
 impl Default for SdlSceneRenderer {
     fn default() -> Self {
         Self {
+            shader_backend: NativeShaderBackend::platform(),
             opaque_pipeline: null_mut(),
             alpha_pipeline: null_mut(),
             shadow_opaque_pipeline: null_mut(),
@@ -292,7 +295,9 @@ impl SdlSceneRenderer {
         swapchain_format: SDL_GPUTextureFormat,
         texture_anisotropy: f32,
         native_multisampling: NativeMultisampling,
+        shader_backend: NativeShaderBackend,
     ) -> Result<(), String> {
+        self.shader_backend = shader_backend;
         self.requested_multisampling = native_multisampling;
         self.depth_format =
             choose_depth_format(device, swapchain_format, self.requested_multisampling)?;
@@ -356,10 +361,14 @@ impl SdlSceneRenderer {
                 self.depth_format,
                 self.multisampling,
                 packet.shadow().is_some(),
+                self.shader_backend,
             )?;
             if packet.shadow().is_some() {
-                self.model
-                    .ensure_shadow_depth_pipeline(device, self.shadow_depth_format)?;
+                self.model.ensure_shadow_depth_pipeline(
+                    device,
+                    self.shadow_depth_format,
+                    self.shader_backend,
+                )?;
             }
         }
 
@@ -1512,7 +1521,7 @@ impl SdlSceneRenderer {
         if self.post_pipeline_format == swapchain_format && !self.post_pipeline.is_null() {
             return Ok(());
         }
-        let pipeline = create_post_pipeline(device, swapchain_format)?;
+        let pipeline = create_post_pipeline(device, swapchain_format, self.shader_backend)?;
         if !self.post_pipeline.is_null() {
             unsafe { SDL_ReleaseGPUGraphicsPipeline(device, self.post_pipeline) };
         }
@@ -1564,6 +1573,7 @@ impl SdlSceneRenderer {
             self.depth_format,
             self.multisampling,
             false,
+            self.shader_backend,
         )?;
         unsafe {
             if !self.shadow_alpha_pipeline.is_null() {
@@ -1604,7 +1614,11 @@ impl SdlSceneRenderer {
             self.shadow_sampler = sampler;
         }
         if self.shadow_depth_pipeline.is_null() {
-            let pipeline = match create_shadow_depth_pipeline(device, self.shadow_depth_format) {
+            let pipeline = match create_shadow_depth_pipeline(
+                device,
+                self.shadow_depth_format,
+                self.shader_backend,
+            ) {
                 Ok(pipeline) => pipeline,
                 Err(err) => {
                     unsafe { SDL_ReleaseGPUSampler(device, self.shadow_sampler) };
@@ -1621,6 +1635,7 @@ impl SdlSceneRenderer {
                 self.depth_format,
                 self.multisampling,
                 true,
+                self.shader_backend,
             ) {
                 Ok(pipelines) => pipelines,
                 Err(err) => {
@@ -2001,9 +2016,10 @@ fn create_post_sampler(device: *mut SDL_GPUDevice) -> Result<*mut SDL_GPUSampler
 fn create_post_pipeline(
     device: *mut SDL_GPUDevice,
     color_format: SDL_GPUTextureFormat,
+    shader_backend: NativeShaderBackend,
 ) -> Result<*mut SDL_GPUGraphicsPipeline, String> {
-    let vertex = create_post_shader(device, SDL_GPU_SHADERSTAGE_VERTEX)?;
-    let fragment = match create_post_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT) {
+    let vertex = create_post_shader(device, SDL_GPU_SHADERSTAGE_VERTEX, shader_backend)?;
+    let fragment = match create_post_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT, shader_backend) {
         Ok(shader) => shader,
         Err(err) => {
             unsafe { SDL_ReleaseGPUShader(device, vertex) };
@@ -2054,6 +2070,7 @@ fn create_post_pipeline(
 fn create_post_shader(
     device: *mut SDL_GPUDevice,
     stage: SDL_GPUShaderStage,
+    shader_backend: NativeShaderBackend,
 ) -> Result<*mut SDL_GPUShader, String> {
     let (entrypoint, samplers, uniforms) = if stage == SDL_GPU_SHADERSTAGE_VERTEX {
         (c"lantern_post_vertex".as_ptr(), 0, 0)
@@ -2064,11 +2081,17 @@ fn create_post_shader(
             POST_FRAGMENT_UNIFORM_BUFFER_COUNT,
         )
     };
+    let spirv = if stage == SDL_GPU_SHADERSTAGE_VERTEX {
+        POST_VERTEX_SPIRV
+    } else {
+        POST_FRAGMENT_SPIRV
+    };
+    let code = shader_backend.code(POST_METAL_SOURCE, spirv);
     let info = SDL_GPUShaderCreateInfo {
-        code_size: POST_METAL_SOURCE.len(),
-        code: POST_METAL_SOURCE.as_ptr(),
-        entrypoint,
-        format: SDL_GPU_SHADERFORMAT_MSL,
+        code_size: code.len(),
+        code: code.as_ptr(),
+        entrypoint: shader_backend.entrypoint(entrypoint),
+        format: shader_backend.format(),
         stage,
         num_samplers: samplers,
         num_uniform_buffers: uniforms,
@@ -2076,9 +2099,10 @@ fn create_post_shader(
     };
     let shader = unsafe { SDL_CreateGPUShader(device, &info) };
     if shader.is_null() {
-        Err(last_error(
-            "SDL GPU could not compile Lantern's handwritten HDR post Metal shader",
-        ))
+        Err(last_error(&format!(
+            "SDL GPU could not load Lantern's {} HDR post shader",
+            shader_backend.label()
+        )))
     } else {
         Ok(shader)
     }
@@ -2095,9 +2119,15 @@ fn create_scene_pipelines(
     depth_format: SDL_GPUTextureFormat,
     multisampling: NativeMultisampling,
     shadows: bool,
+    shader_backend: NativeShaderBackend,
 ) -> Result<ScenePipelines, String> {
-    let vertex = create_scene_shader(device, SDL_GPU_SHADERSTAGE_VERTEX, false)?;
-    let fragment = match create_scene_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT, shadows) {
+    let vertex = create_scene_shader(device, SDL_GPU_SHADERSTAGE_VERTEX, false, shader_backend)?;
+    let fragment = match create_scene_shader(
+        device,
+        SDL_GPU_SHADERSTAGE_FRAGMENT,
+        shadows,
+        shader_backend,
+    ) {
         Ok(shader) => shader,
         Err(err) => {
             unsafe { SDL_ReleaseGPUShader(device, vertex) };
@@ -2142,6 +2172,7 @@ fn create_scene_shader(
     device: *mut SDL_GPUDevice,
     stage: SDL_GPUShaderStage,
     shadows: bool,
+    shader_backend: NativeShaderBackend,
 ) -> Result<*mut SDL_GPUShader, String> {
     let (entrypoint, samplers, uniforms) = if stage == SDL_GPU_SHADERSTAGE_VERTEX {
         (
@@ -2164,11 +2195,19 @@ fn create_scene_shader(
             SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT,
         )
     };
+    let spirv = if stage == SDL_GPU_SHADERSTAGE_VERTEX {
+        SCENE_VERTEX_SPIRV
+    } else if shadows {
+        SCENE_SHADOW_FRAGMENT_SPIRV
+    } else {
+        SCENE_FRAGMENT_SPIRV
+    };
+    let code = shader_backend.code(SCENE_METAL_SOURCE, spirv);
     let info = SDL_GPUShaderCreateInfo {
-        code_size: SCENE_METAL_SOURCE.len(),
-        code: SCENE_METAL_SOURCE.as_ptr(),
-        entrypoint,
-        format: SDL_GPU_SHADERFORMAT_MSL,
+        code_size: code.len(),
+        code: code.as_ptr(),
+        entrypoint: shader_backend.entrypoint(entrypoint),
+        format: shader_backend.format(),
         stage,
         num_samplers: samplers,
         num_uniform_buffers: uniforms,
@@ -2176,9 +2215,10 @@ fn create_scene_shader(
     };
     let shader = unsafe { SDL_CreateGPUShader(device, &info) };
     if shader.is_null() {
-        Err(last_error(
-            "SDL GPU could not compile Lantern's handwritten indexed-scene Metal shader",
-        ))
+        Err(last_error(&format!(
+            "SDL GPU could not load Lantern's {} indexed-scene shader",
+            shader_backend.label()
+        )))
     } else {
         Ok(shader)
     }
@@ -2187,9 +2227,11 @@ fn create_scene_shader(
 fn create_shadow_depth_pipeline(
     device: *mut SDL_GPUDevice,
     depth_format: SDL_GPUTextureFormat,
+    shader_backend: NativeShaderBackend,
 ) -> Result<*mut SDL_GPUGraphicsPipeline, String> {
-    let vertex = create_shadow_shader(device, SDL_GPU_SHADERSTAGE_VERTEX)?;
-    let fragment = match create_shadow_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT) {
+    let vertex = create_shadow_shader(device, SDL_GPU_SHADERSTAGE_VERTEX, shader_backend)?;
+    let fragment = match create_shadow_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT, shader_backend)
+    {
         Ok(shader) => shader,
         Err(err) => {
             unsafe { SDL_ReleaseGPUShader(device, vertex) };
@@ -2269,6 +2311,7 @@ fn create_shadow_depth_pipeline(
 fn create_shadow_shader(
     device: *mut SDL_GPUDevice,
     stage: SDL_GPUShaderStage,
+    shader_backend: NativeShaderBackend,
 ) -> Result<*mut SDL_GPUShader, String> {
     let (entrypoint, samplers, uniforms) = if stage == SDL_GPU_SHADERSTAGE_VERTEX {
         (
@@ -2283,11 +2326,17 @@ fn create_shadow_shader(
             SHADOW_FRAGMENT_UNIFORM_BUFFER_COUNT,
         )
     };
+    let spirv = if stage == SDL_GPU_SHADERSTAGE_VERTEX {
+        SHADOW_VERTEX_SPIRV
+    } else {
+        SHADOW_FRAGMENT_SPIRV
+    };
+    let code = shader_backend.code(SHADOW_METAL_SOURCE, spirv);
     let info = SDL_GPUShaderCreateInfo {
-        code_size: SHADOW_METAL_SOURCE.len(),
-        code: SHADOW_METAL_SOURCE.as_ptr(),
-        entrypoint,
-        format: SDL_GPU_SHADERFORMAT_MSL,
+        code_size: code.len(),
+        code: code.as_ptr(),
+        entrypoint: shader_backend.entrypoint(entrypoint),
+        format: shader_backend.format(),
         stage,
         num_samplers: samplers,
         num_uniform_buffers: uniforms,
@@ -2295,9 +2344,10 @@ fn create_shadow_shader(
     };
     let shader = unsafe { SDL_CreateGPUShader(device, &info) };
     if shader.is_null() {
-        Err(last_error(
-            "SDL GPU could not compile Lantern's handwritten shadow-depth Metal shader",
-        ))
+        Err(last_error(&format!(
+            "SDL GPU could not load Lantern's {} shadow-depth shader",
+            shader_backend.label()
+        )))
     } else {
         Ok(shader)
     }

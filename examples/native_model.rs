@@ -210,6 +210,7 @@ fn main() -> Result<(), String> {
     config.native_multisampling = NativeMultisampling::X4;
     config.fixed_timestep = Some(1.0 / 60.0);
     config.target_fps = Some(120);
+    config.startup_capture_path = std::env::var("LANTERN_CAPTURE_FRAME").ok();
     let mut engine = Engine::from_config(config)?;
     let mut demo = NativeModelDemo::new()?;
     engine.run(&mut demo)
