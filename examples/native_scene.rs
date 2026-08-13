@@ -3,7 +3,9 @@ use lantern_engine::prelude::*;
 struct NativeSceneDemo {
     resources: GraphicsResources,
     cube: MeshHandle,
+    floor: MeshHandle,
     material: MaterialHandle,
+    floor_material: MaterialHandle,
     angle: f32,
 }
 
@@ -12,6 +14,9 @@ impl NativeSceneDemo {
         let mut resources = GraphicsResources::new();
         let cube = resources
             .insert_mesh(Mesh::cube(1.0, Color::WHITE))
+            .map_err(|error| error.to_string())?;
+        let floor = resources
+            .insert_mesh(Mesh::plane(1.0, Color::WHITE))
             .map_err(|error| error.to_string())?;
         let material = resources
             .insert_material(GraphicsMaterial {
@@ -22,10 +27,21 @@ impl NativeSceneDemo {
                 ..GraphicsMaterial::default()
             })
             .map_err(|error| error.to_string())?;
+        let floor_material = resources
+            .insert_material(GraphicsMaterial {
+                albedo: Color::rgb(62, 66, 72),
+                ambient: 0.12,
+                specular: 0.08,
+                roughness: 0.88,
+                ..GraphicsMaterial::default()
+            })
+            .map_err(|error| error.to_string())?;
         Ok(Self {
             resources,
             cube,
+            floor,
             material,
+            floor_material,
             angle: 0.0,
         })
     }
@@ -34,6 +50,9 @@ impl NativeSceneDemo {
         let eye = Vec3::new(0.0, 1.6, 4.2);
         let view = Mat4::look_at(eye, Vec3::new(0.0, 0.3, 0.0), Vec3::Y);
         let projection = Mat4::perspective(58.0_f32.to_radians(), 16.0 / 9.0, 0.05, 100.0);
+        let shadow_eye = Vec3::new(-3.8, 6.0, 3.2);
+        let shadow_view = Mat4::look_at(shadow_eye, Vec3::ZERO, Vec3::Y);
+        let shadow_projection = Mat4::perspective(52.0_f32.to_radians(), 1.0, 0.1, 18.0);
         let mut encoder = SceneEncoder::new(&self.resources);
         encoder
             .set_view(projection * view, Some(eye))
@@ -57,6 +76,17 @@ impl NativeSceneDemo {
                 inner_angle: 10.0_f32.to_radians(),
                 outer_angle: 27.0_f32.to_radians(),
             }])
+            .set_shadow(Some(SceneShadow::new(
+                ShadowLight::Directional,
+                shadow_projection * shadow_view,
+                ShadowMapSettings::default(),
+            )))
+            .draw(
+                self.floor,
+                self.floor_material,
+                Mat4::translation(Vec3::new(0.0, -0.72, 0.0))
+                    * Mat4::scale(Vec3::new(8.0, 1.0, 8.0)),
+            )
             .draw(
                 self.cube,
                 self.material,
