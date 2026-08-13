@@ -126,6 +126,16 @@ impl Frame {
         self.pixels.fill(color.argb());
     }
 
+    /// Clears every pixel to transparent black.
+    ///
+    /// Lantern stores frame pixels as straight-alpha `0xAARRGGBB`. This is
+    /// primarily useful for CPU-drawn overlays that are composited over a
+    /// native GPU scene; ordinary software frames should continue to use
+    /// [`Self::clear`] with an opaque color.
+    pub fn clear_transparent(&mut self) {
+        self.pixels.fill(0);
+    }
+
     pub fn fade(&mut self, color: Color, amount: f32) {
         let amount = amount.clamp(0.0, 1.0);
         let tint = color.argb();
@@ -424,6 +434,11 @@ impl Frame {
         }
     }
 
+    /// Blits straight-alpha `0xAARRGGBB` pixels using source-over blending.
+    ///
+    /// The destination alpha is preserved correctly, including when this
+    /// frame was initialized with [`Self::clear_transparent`] for native GPU
+    /// overlay composition.
     pub fn blit_argb_alpha(&mut self, x: i32, y: i32, width: usize, height: usize, pixels: &[u32]) {
         if pixels.len() < width * height {
             return;
@@ -439,22 +454,12 @@ impl Frame {
                     continue;
                 }
                 let src = pixels[sy as usize * width + sx as usize];
-                let alpha = ((src >> 24) & 0xff) as f32 / 255.0;
-                if alpha <= 0.0 {
+                let src_alpha = (src >> 24) & 0xff;
+                if src_alpha == 0 {
                     continue;
                 }
                 let dst_index = dy as usize * self.width + dx as usize;
-                let dst = self.pixels[dst_index];
-                let sr = ((src >> 16) & 0xff) as f32;
-                let sg = ((src >> 8) & 0xff) as f32;
-                let sb = (src & 0xff) as f32;
-                let dr = ((dst >> 16) & 0xff) as f32;
-                let dg = ((dst >> 8) & 0xff) as f32;
-                let db = (dst & 0xff) as f32;
-                let r = (dr + (sr - dr) * alpha).clamp(0.0, 255.0) as u32;
-                let g = (dg + (sg - dg) * alpha).clamp(0.0, 255.0) as u32;
-                let b = (db + (sb - db) * alpha).clamp(0.0, 255.0) as u32;
-                self.pixels[dst_index] = 0xff00_0000 | (r << 16) | (g << 8) | b;
+                self.pixels[dst_index] = source_over_argb(src, self.pixels[dst_index]);
             }
         }
     }
@@ -515,6 +520,51 @@ impl Frame {
     }
 }
 
+/// Composites two straight-alpha ARGB pixels with the Porter-Duff source-over
+/// operation. Integer arithmetic keeps transparent destinations from
+/// darkening the source color and makes the packing deterministic.
+fn source_over_argb(source: u32, destination: u32) -> u32 {
+    let source_alpha = u64::from((source >> 24) & 0xff);
+    if source_alpha == 0 {
+        return destination;
+    }
+    if source_alpha == 255 {
+        return source;
+    }
+
+    let destination_alpha = u64::from((destination >> 24) & 0xff);
+    if destination_alpha == 255 {
+        // Preserve the original software-frame blend exactly. In particular,
+        // its float-to-integer conversion truncates rather than rounds.
+        let amount = source_alpha as f32 / 255.0;
+        let blend_channel = |shift: u32| {
+            let source_channel = ((source >> shift) & 0xff) as f32;
+            let destination_channel = ((destination >> shift) & 0xff) as f32;
+            (destination_channel + (source_channel - destination_channel) * amount)
+                .clamp(0.0, 255.0) as u32
+        };
+        return 0xff00_0000
+            | (blend_channel(16) << 16)
+            | (blend_channel(8) << 8)
+            | blend_channel(0);
+    }
+    let inverse_source_alpha = 255 - source_alpha;
+    let alpha_numerator = source_alpha * 255 + destination_alpha * inverse_source_alpha;
+    if alpha_numerator == 0 {
+        return 0;
+    }
+
+    let channel = |shift: u32| {
+        let source_channel = u64::from((source >> shift) & 0xff);
+        let destination_channel = u64::from((destination >> shift) & 0xff);
+        let numerator = source_channel * source_alpha * 255
+            + destination_channel * destination_alpha * inverse_source_alpha;
+        ((numerator + alpha_numerator / 2) / alpha_numerator) as u32
+    };
+    let alpha = ((alpha_numerator + 127) / 255) as u32;
+    (alpha << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
 fn grain_noise(seed: u32, index: u32) -> u8 {
     let mut v = seed ^ index.wrapping_mul(0x9e37_79b9);
     v ^= v >> 16;
@@ -556,6 +606,40 @@ fn gaussian_kernel(radius: usize) -> Vec<f32> {
 mod tests {
     use super::{Bloom, ColorGrade, Frame, Fxaa};
     use crate::Color;
+
+    #[test]
+    fn transparent_clear_and_argb_draws_preserve_overlay_alpha() {
+        let mut frame = Frame::new(2, 1);
+        frame.clear(Color::rgb(10, 20, 30));
+        frame.clear_transparent();
+        frame.set_argb(0, 0, 0x8040_2010);
+        frame.set(1, 0, Color::rgb(7, 8, 9));
+
+        assert_eq!(frame.pixels(), &[0x8040_2010, 0xff07_0809]);
+    }
+
+    #[test]
+    fn alpha_blit_uses_straight_source_over_on_transparent_and_opaque_pixels() {
+        let source = [0x8064_3219];
+        let mut transparent = Frame::new(1, 1);
+        transparent.clear_transparent();
+        transparent.blit_argb_alpha(0, 0, 1, 1, &source);
+        assert_eq!(transparent.pixels()[0], source[0]);
+
+        let mut opaque = Frame::new(1, 1);
+        opaque.clear(Color::rgb(20, 40, 80));
+        opaque.blit_argb_alpha(0, 0, 1, 1, &source);
+        let pixel = opaque.pixels()[0];
+        assert_eq!(pixel >> 24, 0xff);
+        assert_eq!((pixel >> 16) & 0xff, 60);
+        assert_eq!((pixel >> 8) & 0xff, 45);
+        assert_eq!(pixel & 0xff, 52);
+
+        let software_rounding_regression = [0x80fd_0000];
+        opaque.clear(Color::BLACK);
+        opaque.blit_argb_alpha(0, 0, 1, 1, &software_rounding_regression);
+        assert_eq!((opaque.pixels()[0] >> 16) & 0xff, 126);
+    }
 
     #[test]
     fn bloom_spreads_bright_pixels_to_neighbors() {

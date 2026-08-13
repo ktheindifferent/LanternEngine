@@ -27,7 +27,7 @@ use crate::{
     ScenePacket, TextureAsset, TextureFilter, TextureHandle,
 };
 
-use super::last_error;
+use super::{SdlSceneOverlay, last_error};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct MeshCacheKey {
@@ -137,6 +137,7 @@ impl SdlSceneRenderer {
         window: *mut SDL_Window,
         packet: &ScenePacket,
         resources: &GraphicsResources,
+        overlay: Option<SdlSceneOverlay>,
     ) -> Result<(), String> {
         packet
             .validate(resources)
@@ -159,6 +160,35 @@ impl SdlSceneRenderer {
             return Err(last_error(
                 "SDL GPU scene command-buffer acquisition failed",
             ));
+        }
+
+        if let Some(overlay) = overlay {
+            let copy_pass = unsafe { SDL_BeginGPUCopyPass(command_buffer) };
+            if copy_pass.is_null() {
+                unsafe { SDL_CancelGPUCommandBuffer(command_buffer) };
+                return Err(last_error("SDL GPU overlay copy-pass creation failed"));
+            }
+            let source = SDL_GPUTextureTransferInfo {
+                transfer_buffer: overlay.upload,
+                offset: 0,
+                pixels_per_row: overlay.width,
+                rows_per_layer: overlay.height,
+            };
+            let destination = SDL_GPUTextureRegion {
+                texture: overlay.texture,
+                mip_level: 0,
+                layer: 0,
+                x: 0,
+                y: 0,
+                z: 0,
+                w: overlay.width,
+                h: overlay.height,
+                d: 1,
+            };
+            unsafe {
+                SDL_UploadToGPUTexture(copy_pass, &source, &destination, true);
+                SDL_EndGPUCopyPass(copy_pass);
+            }
         }
 
         let mut target = null_mut();
@@ -365,6 +395,31 @@ impl SdlSceneRenderer {
         }
 
         unsafe { SDL_EndGPURenderPass(pass) };
+
+        if let Some(overlay) = overlay {
+            let color_target = SDL_GPUColorTargetInfo {
+                texture: target,
+                load_op: SDL_GPU_LOADOP_LOAD,
+                store_op: SDL_GPU_STOREOP_STORE,
+                ..Default::default()
+            };
+            let overlay_pass =
+                unsafe { SDL_BeginGPURenderPass(command_buffer, &color_target, 1, null_mut()) };
+            if overlay_pass.is_null() {
+                let err = last_error("SDL GPU overlay render-pass creation failed");
+                return Err(submit_after_acquire(command_buffer, err));
+            }
+            let binding = SDL_GPUTextureSamplerBinding {
+                texture: overlay.texture,
+                sampler: overlay.sampler,
+            };
+            unsafe {
+                SDL_BindGPUGraphicsPipeline(overlay_pass, overlay.pipeline);
+                SDL_BindGPUFragmentSamplers(overlay_pass, 0, &binding, 1);
+                SDL_DrawGPUPrimitives(overlay_pass, 3, 1, 0, 0);
+                SDL_EndGPURenderPass(overlay_pass);
+            }
+        }
         submit_command_buffer(command_buffer, "native indexed scene")
     }
 

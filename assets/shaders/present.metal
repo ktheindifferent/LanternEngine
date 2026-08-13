@@ -31,3 +31,14 @@ fragment float4 lantern_present_fragment(
     sampler source_sampler [[sampler(0)]]) {
     return source.sample(source_sampler, input.uv);
 }
+
+// CPU overlays use straight (unpremultiplied) alpha. The matching SDL GPU
+// pipeline applies source.rgb * source.a + destination.rgb * (1 - source.a).
+// Keeping this entry point distinct prevents an accidental blend-state change
+// from altering legacy full-frame presentation.
+fragment float4 lantern_overlay_fragment(
+    LanternPresentVertex input [[stage_in]],
+    texture2d<float> source [[texture(0)]],
+    sampler source_sampler [[sampler(0)]]) {
+    return source.sample(source_sampler, input.uv);
+}

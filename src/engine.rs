@@ -23,6 +23,15 @@ pub trait Game {
     fn update(&mut self, input: &Input, audio: &mut Audio, control: &mut EngineControl, dt: f32);
     fn render(&mut self, frame: &mut Frame);
 
+    /// Draws CPU-side UI over a native GPU scene.
+    ///
+    /// Lantern clears `frame` to transparent black before calling this hook,
+    /// then uploads and straight-alpha composites it over the native scene.
+    /// Existing games need not implement it. Software and headless backends
+    /// continue to call only [`Self::render`], where the game should draw its
+    /// complete scene and interface as before.
+    fn render_graphics_overlay(&mut self, _frame: &mut Frame) {}
+
     /// Optionally builds this frame as a backend-neutral native 3D scene.
     ///
     /// The default keeps existing games on Lantern's software renderer. When
@@ -427,8 +436,17 @@ impl Engine {
         self.audio.clear_queue();
         let mut rendered_software = false;
         if let Some(gpu) = &mut self.gpu {
+            // Build the owned CPU overlay before borrowing game resources for
+            // the native submission. This ordering keeps the API safe for
+            // games that store their GraphicsResources internally.
+            self.frame.clear_transparent();
+            game.render_graphics_overlay(&mut self.frame);
             if let Some(submission) = game.graphics_submission()? {
-                gpu.present_scene(submission.packet(), submission.resources())?;
+                gpu.present_scene_with_overlay(
+                    submission.packet(),
+                    submission.resources(),
+                    &self.frame,
+                )?;
             } else {
                 game.render(&mut self.frame);
                 rendered_software = true;
@@ -499,9 +517,41 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Color, GraphicsMaterial, GraphicsResources, Mat4, Mesh, SceneEncoder};
+    use crate::{
+        Audio, Color, EngineControl, Frame, Game, GraphicsMaterial, GraphicsResources, Input, Mat4,
+        Mesh, SceneEncoder,
+    };
 
     use super::{GraphicsSubmission, accumulate_fixed_steps};
+
+    struct SoftwareOnlyGame;
+
+    impl Game for SoftwareOnlyGame {
+        fn update(
+            &mut self,
+            _input: &Input,
+            _audio: &mut Audio,
+            _control: &mut EngineControl,
+            _dt: f32,
+        ) {
+        }
+
+        fn render(&mut self, frame: &mut Frame) {
+            frame.clear(Color::rgb(23, 47, 89));
+        }
+    }
+
+    #[test]
+    fn software_game_render_contract_remains_complete_and_overlay_is_optional() {
+        let mut game = SoftwareOnlyGame;
+        let mut frame = Frame::new(2, 1);
+        frame.clear_transparent();
+        game.render_graphics_overlay(&mut frame);
+        assert_eq!(frame.pixels(), &[0, 0]);
+
+        game.render(&mut frame);
+        assert_eq!(frame.pixels(), &[Color::rgb(23, 47, 89).argb(); 2]);
+    }
 
     #[test]
     fn fixed_step_accumulates_fractional_render_frames() {

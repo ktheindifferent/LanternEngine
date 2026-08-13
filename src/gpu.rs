@@ -21,6 +21,16 @@ use scene::SdlSceneRenderer;
 
 const PRESENT_METAL: &[u8] = include_bytes!("../assets/shaders/present.metal");
 
+#[derive(Clone, Copy)]
+pub(super) struct SdlSceneOverlay {
+    pub(super) pipeline: *mut SDL_GPUGraphicsPipeline,
+    pub(super) sampler: *mut SDL_GPUSampler,
+    pub(super) texture: *mut SDL_GPUTexture,
+    pub(super) upload: *mut SDL_GPUTransferBuffer,
+    pub(super) width: u32,
+    pub(super) height: u32,
+}
+
 /// Shader binaries or source formats that Lantern can package for SDL GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeShaderFormat {
@@ -46,6 +56,7 @@ pub(crate) struct SdlGpuContext {
     window: *mut SDL_Window,
     info: GpuAdapterInfo,
     present_pipeline: *mut SDL_GPUGraphicsPipeline,
+    overlay_pipeline: *mut SDL_GPUGraphicsPipeline,
     present_sampler: *mut SDL_GPUSampler,
     frame_texture: *mut SDL_GPUTexture,
     frame_upload: *mut SDL_GPUTransferBuffer,
@@ -94,6 +105,7 @@ impl SdlGpuContext {
             window,
             info,
             present_pipeline: null_mut(),
+            overlay_pipeline: null_mut(),
             present_sampler: null_mut(),
             frame_texture: null_mut(),
             frame_upload: null_mut(),
@@ -124,7 +136,46 @@ impl SdlGpuContext {
         resources: &GraphicsResources,
     ) -> Result<(), String> {
         self.scene
-            .present(self.device, self.window, packet, resources)
+            .present(self.device, self.window, packet, resources, None)
+    }
+
+    /// Renders a native scene and composites a transparent CPU frame over it.
+    ///
+    /// The scene renderer owns swapchain acquisition, so it records the upload
+    /// and `LOAD` blend pass into the same command buffer and backbuffer as the
+    /// 3D pass. This avoids both GPU readback and scene copies.
+    pub(crate) fn present_scene_with_overlay(
+        &mut self,
+        packet: &ScenePacket,
+        resources: &GraphicsResources,
+        overlay: &Frame,
+    ) -> Result<(), String> {
+        if !frame_has_visible_pixels(overlay) {
+            return self.present_scene(packet, resources);
+        }
+        let width = u32::try_from(overlay.width())
+            .map_err(|_| "overlay width exceeds SDL GPU limits".to_string())?;
+        let height = u32::try_from(overlay.height())
+            .map_err(|_| "overlay height exceeds SDL GPU limits".to_string())?;
+        if width == 0 || height == 0 {
+            return self.present_scene(packet, resources);
+        }
+        let current_format = unsafe { SDL_GetGPUSwapchainTextureFormat(self.device, self.window) };
+        if current_format != self.swapchain_format {
+            self.create_present_pipeline()?;
+        }
+        self.ensure_frame_resources(width, height)?;
+        self.upload_frame_pixels(overlay)?;
+        let overlay = SdlSceneOverlay {
+            pipeline: self.overlay_pipeline,
+            sampler: self.present_sampler,
+            texture: self.frame_texture,
+            upload: self.frame_upload,
+            width,
+            height,
+        };
+        self.scene
+            .present(self.device, self.window, packet, resources, Some(overlay))
     }
 
     /// Uploads and displays a software frame through the native GPU swapchain.
@@ -134,6 +185,10 @@ impl SdlGpuContext {
     /// native scene packet, the same command stream can render that packet
     /// before this full-screen overlay/presentation pass.
     pub(crate) fn present_frame(&mut self, frame: &Frame) -> Result<(), String> {
+        self.present_uploaded_frame(frame)
+    }
+
+    fn present_uploaded_frame(&mut self, frame: &Frame) -> Result<(), String> {
         let width = u32::try_from(frame.width())
             .map_err(|_| "frame width exceeds SDL GPU limits".to_string())?;
         let height = u32::try_from(frame.height())
@@ -240,6 +295,10 @@ impl SdlGpuContext {
             unsafe { SDL_ReleaseGPUGraphicsPipeline(self.device, self.present_pipeline) };
             self.present_pipeline = null_mut();
         }
+        if !self.overlay_pipeline.is_null() {
+            unsafe { SDL_ReleaseGPUGraphicsPipeline(self.device, self.overlay_pipeline) };
+            self.overlay_pipeline = null_mut();
+        }
         let swapchain_format =
             unsafe { SDL_GetGPUSwapchainTextureFormat(self.device, self.window) };
         if swapchain_format == SDL_GPUTextureFormat::INVALID {
@@ -263,9 +322,76 @@ impl SdlGpuContext {
             }
         };
 
+        let present = self.create_present_graphics_pipeline(
+            vertex,
+            fragment,
+            swapchain_format,
+            SDL_GPUColorTargetBlendState::default(),
+        );
+        unsafe {
+            SDL_ReleaseGPUShader(self.device, fragment);
+            SDL_ReleaseGPUShader(self.device, vertex);
+        }
+        let pipeline = present?;
+
+        let overlay_vertex = match self.create_shader(
+            c"lantern_present_vertex".as_ptr(),
+            SDL_GPU_SHADERSTAGE_VERTEX,
+            0,
+        ) {
+            Ok(shader) => shader,
+            Err(err) => {
+                unsafe { SDL_ReleaseGPUGraphicsPipeline(self.device, pipeline) };
+                return Err(err);
+            }
+        };
+        let overlay_fragment = match self.create_shader(
+            c"lantern_overlay_fragment".as_ptr(),
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            1,
+        ) {
+            Ok(shader) => shader,
+            Err(err) => {
+                unsafe {
+                    SDL_ReleaseGPUShader(self.device, overlay_vertex);
+                    SDL_ReleaseGPUGraphicsPipeline(self.device, pipeline);
+                }
+                return Err(err);
+            }
+        };
+        let overlay = self.create_present_graphics_pipeline(
+            overlay_vertex,
+            overlay_fragment,
+            swapchain_format,
+            straight_alpha_blend_state(),
+        );
+        unsafe {
+            SDL_ReleaseGPUShader(self.device, overlay_fragment);
+            SDL_ReleaseGPUShader(self.device, overlay_vertex);
+        }
+        let overlay = match overlay {
+            Ok(overlay) => overlay,
+            Err(err) => {
+                unsafe { SDL_ReleaseGPUGraphicsPipeline(self.device, pipeline) };
+                return Err(err);
+            }
+        };
+        self.present_pipeline = pipeline;
+        self.overlay_pipeline = overlay;
+        self.swapchain_format = swapchain_format;
+        Ok(())
+    }
+
+    fn create_present_graphics_pipeline(
+        &self,
+        vertex: *mut SDL_GPUShader,
+        fragment: *mut SDL_GPUShader,
+        swapchain_format: SDL_GPUTextureFormat,
+        blend_state: SDL_GPUColorTargetBlendState,
+    ) -> Result<*mut SDL_GPUGraphicsPipeline, String> {
         let color_target = SDL_GPUColorTargetDescription {
             format: swapchain_format,
-            ..Default::default()
+            blend_state,
         };
         let info = SDL_GPUGraphicsPipelineCreateInfo {
             vertex_shader: vertex,
@@ -291,18 +417,12 @@ impl SdlGpuContext {
             ..Default::default()
         };
         let pipeline = unsafe { SDL_CreateGPUGraphicsPipeline(self.device, &info) };
-        unsafe {
-            SDL_ReleaseGPUShader(self.device, fragment);
-            SDL_ReleaseGPUShader(self.device, vertex);
-        }
         if pipeline.is_null() {
             return Err(last_error(
                 "SDL GPU could not build Lantern's handwritten presentation pipeline",
             ));
         }
-        self.present_pipeline = pipeline;
-        self.swapchain_format = swapchain_format;
-        Ok(())
+        Ok(pipeline)
     }
 
     fn create_shader(
@@ -450,6 +570,9 @@ impl Drop for SdlGpuContext {
             if !self.present_pipeline.is_null() {
                 SDL_ReleaseGPUGraphicsPipeline(self.device, self.present_pipeline);
             }
+            if !self.overlay_pipeline.is_null() {
+                SDL_ReleaseGPUGraphicsPipeline(self.device, self.overlay_pipeline);
+            }
             SDL_ReleaseWindowFromGPUDevice(self.device, self.window);
             SDL_DestroyGPUDevice(self.device);
         }
@@ -461,6 +584,23 @@ fn frame_byte_len(width: u32, height: u32) -> Result<u32, String> {
         .checked_mul(height)
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or_else(|| "frame dimensions overflow SDL GPU upload limits".to_string())
+}
+
+fn frame_has_visible_pixels(frame: &Frame) -> bool {
+    frame.pixels().iter().any(|pixel| pixel >> 24 != 0)
+}
+
+fn straight_alpha_blend_state() -> SDL_GPUColorTargetBlendState {
+    SDL_GPUColorTargetBlendState {
+        src_color_blendfactor: SDL_GPU_BLENDFACTOR_SRC_ALPHA,
+        dst_color_blendfactor: SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+        color_blend_op: SDL_GPU_BLENDOP_ADD,
+        src_alpha_blendfactor: SDL_GPU_BLENDFACTOR_ONE,
+        dst_alpha_blendfactor: SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+        alpha_blend_op: SDL_GPU_BLENDOP_ADD,
+        enable_blend: true,
+        ..Default::default()
+    }
 }
 
 fn shader_formats(flags: SDL_GPUShaderFormat) -> Vec<NativeShaderFormat> {
@@ -495,17 +635,18 @@ fn last_error(context: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        NativeShaderFormat, PRESENT_METAL, SdlGpuContext, frame_byte_len, last_error,
-        shader_formats,
+        NativeShaderFormat, PRESENT_METAL, SdlGpuContext, frame_byte_len, frame_has_visible_pixels,
+        last_error, shader_formats, straight_alpha_blend_state,
     };
     use sdl3_sys::everything::{
-        SDL_CreateWindow, SDL_DestroyWindow, SDL_GPU_SHADERFORMAT_DXIL,
-        SDL_GPU_SHADERFORMAT_METALLIB, SDL_GPU_SHADERFORMAT_SPIRV, SDL_INIT_VIDEO, SDL_Init,
-        SDL_Quit, SDL_WindowFlags,
+        SDL_CreateWindow, SDL_DestroyWindow, SDL_GPU_BLENDFACTOR_ONE,
+        SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, SDL_GPU_BLENDFACTOR_SRC_ALPHA,
+        SDL_GPU_BLENDOP_ADD, SDL_GPU_SHADERFORMAT_DXIL, SDL_GPU_SHADERFORMAT_METALLIB,
+        SDL_GPU_SHADERFORMAT_SPIRV, SDL_INIT_VIDEO, SDL_Init, SDL_Quit, SDL_WindowFlags,
     };
 
     use crate::{
-        Color, GraphicsMaterial, GraphicsResources, Mat4, Mesh, SceneEncoder, SceneShadow,
+        Color, Frame, GraphicsMaterial, GraphicsResources, Mat4, Mesh, SceneEncoder, SceneShadow,
         TextureAsset, Vec3,
     };
 
@@ -530,9 +671,31 @@ mod tests {
         let source = std::str::from_utf8(PRESENT_METAL).expect("Metal source is UTF-8");
         assert!(source.contains("lantern_present_vertex"));
         assert!(source.contains("lantern_present_fragment"));
+        assert!(source.contains("lantern_overlay_fragment"));
         assert!(source.contains("[[texture(0)]]"));
         assert!(source.contains("[[sampler(0)]]"));
         assert!(!source.to_ascii_lowercase().contains("wgsl"));
+    }
+
+    #[test]
+    fn overlay_visibility_uses_argb_alpha_channel() {
+        let mut frame = Frame::new(2, 1);
+        frame.clear_transparent();
+        frame.set_argb(0, 0, 0x00ff_ffff);
+        assert!(!frame_has_visible_pixels(&frame));
+        frame.set_argb(1, 0, 0x0100_0000);
+        assert!(frame_has_visible_pixels(&frame));
+    }
+
+    #[test]
+    fn overlay_pipeline_uses_straight_source_over_blending() {
+        let blend = straight_alpha_blend_state();
+        assert!(blend.enable_blend);
+        assert!(blend.src_color_blendfactor == SDL_GPU_BLENDFACTOR_SRC_ALPHA);
+        assert!(blend.dst_color_blendfactor == SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA);
+        assert!(blend.color_blend_op == SDL_GPU_BLENDOP_ADD);
+        assert!(blend.src_alpha_blendfactor == SDL_GPU_BLENDFACTOR_ONE);
+        assert!(blend.dst_alpha_blendfactor == SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA);
     }
 
     #[test]

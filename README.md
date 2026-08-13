@@ -60,6 +60,13 @@ games stay source-compatible. Software/headless runs continue through
 `Game::render`; native runs invoke that CPU path only when a deterministic
 capture is requested.
 
+Native games can keep their existing CPU text, sprite, and HUD code by moving
+it into `Game::render_graphics_overlay`. Lantern clears that frame to
+transparent black, uploads its straight-alpha ARGB pixels, and blends it after
+the indexed 3D pass on the same swapchain image. Empty overlays skip the upload
+and pass entirely. The hook defaults to a no-op and is not used by the software
+path, where `Game::render` remains the complete frame renderer.
+
 Native scene packets may request one shadow map with `SceneShadow`, selecting
 the environment's directional light or a spotlight by stable array index.
 Games provide the light view-projection matrix and tune resolution, constant

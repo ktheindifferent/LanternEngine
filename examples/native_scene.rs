@@ -108,6 +108,21 @@ impl Game for NativeSceneDemo {
         frame.clear(Color::rgb(8, 11, 16));
     }
 
+    fn render_graphics_overlay(&mut self, frame: &mut Frame) {
+        draw_text_scaled(
+            frame,
+            24,
+            22,
+            2,
+            "LANTERN // NATIVE METAL",
+            Color::rgb(222, 231, 220),
+        );
+        let center_x = frame.width() as i32 / 2;
+        let center_y = frame.height() as i32 / 2;
+        frame.line(center_x - 7, center_y, center_x + 7, center_y, Color::WHITE);
+        frame.line(center_x, center_y - 7, center_x, center_y + 7, Color::WHITE);
+    }
+
     fn graphics_submission(&mut self) -> Result<Option<GraphicsSubmission<'_>>, String> {
         let packet = self.scene_packet()?;
         GraphicsSubmission::new(&self.resources, packet)
