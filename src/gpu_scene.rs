@@ -1,0 +1,1115 @@
+//! SDL GPU implementation of Lantern's backend-neutral indexed scene packet.
+//!
+//! This module deliberately owns raw SDL GPU objects instead of hiding them
+//! behind a shader-language abstraction. The matching vertex and fragment
+//! programs are handwritten Metal in `assets/shaders/scene.metal`.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::ptr::{copy_nonoverlapping, null_mut};
+
+use sdl3_sys::everything::*;
+
+use crate::gpu_shader::{
+    GpuDrawUniform, GpuFrameUniform, GpuVertex, SCENE_BASE_COLOR_TEXTURE_SLOT,
+    SCENE_COLOR_ATTRIBUTE, SCENE_COLOR_OFFSET, SCENE_DRAW_UNIFORM_SLOT,
+    SCENE_FRAGMENT_SAMPLER_COUNT, SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT, SCENE_METAL_SOURCE,
+    SCENE_NORMAL_ATTRIBUTE, SCENE_NORMAL_OFFSET, SCENE_POSITION_ATTRIBUTE, SCENE_POSITION_OFFSET,
+    SCENE_UV_ATTRIBUTE, SCENE_UV_OFFSET, SCENE_VERTEX_BUFFER_SLOT, SCENE_VERTEX_STRIDE,
+    SCENE_VERTEX_UNIFORM_BUFFER_COUNT,
+};
+use crate::{
+    GraphicsMaterial, GraphicsResources, Mesh, MeshHandle, ResourceRevision, SceneDraw,
+    ScenePacket, TextureAsset, TextureFilter, TextureHandle,
+};
+
+use super::last_error;
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct MeshCacheKey {
+    handle: MeshHandle,
+    revision: ResourceRevision,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct TextureCacheKey {
+    handle: TextureHandle,
+    revision: ResourceRevision,
+}
+
+#[derive(Clone, Copy)]
+struct CachedMesh {
+    vertex_buffer: *mut SDL_GPUBuffer,
+    index_buffer: *mut SDL_GPUBuffer,
+    index_count: u32,
+}
+
+#[derive(Clone, Copy)]
+struct CachedTexture {
+    texture: *mut SDL_GPUTexture,
+    has_alpha: bool,
+    has_translucency: bool,
+}
+
+struct PreparedDraw {
+    mesh: CachedMesh,
+    texture: CachedTexture,
+    sampler: *mut SDL_GPUSampler,
+    uniform: GpuDrawUniform,
+    blend: bool,
+}
+
+/// Raw resource state owned by [`super::SdlGpuContext`].
+///
+/// It intentionally has no `Drop` implementation: the parent must release it
+/// before destroying the SDL GPU device.
+pub(super) struct SdlSceneRenderer {
+    opaque_pipeline: *mut SDL_GPUGraphicsPipeline,
+    alpha_pipeline: *mut SDL_GPUGraphicsPipeline,
+    nearest_sampler: *mut SDL_GPUSampler,
+    linear_sampler: *mut SDL_GPUSampler,
+    white_texture: *mut SDL_GPUTexture,
+    depth_texture: *mut SDL_GPUTexture,
+    depth_width: u32,
+    depth_height: u32,
+    depth_format: SDL_GPUTextureFormat,
+    swapchain_format: SDL_GPUTextureFormat,
+    meshes: HashMap<MeshCacheKey, CachedMesh>,
+    textures: HashMap<TextureCacheKey, CachedTexture>,
+}
+
+impl Default for SdlSceneRenderer {
+    fn default() -> Self {
+        Self {
+            opaque_pipeline: null_mut(),
+            alpha_pipeline: null_mut(),
+            nearest_sampler: null_mut(),
+            linear_sampler: null_mut(),
+            white_texture: null_mut(),
+            depth_texture: null_mut(),
+            depth_width: 0,
+            depth_height: 0,
+            depth_format: SDL_GPUTextureFormat::INVALID,
+            swapchain_format: SDL_GPUTextureFormat::INVALID,
+            meshes: HashMap::new(),
+            textures: HashMap::new(),
+        }
+    }
+}
+
+impl SdlSceneRenderer {
+    pub(super) fn initialize(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        swapchain_format: SDL_GPUTextureFormat,
+    ) -> Result<(), String> {
+        self.depth_format = choose_depth_format(device)?;
+        let (nearest, linear) = create_scene_samplers(device)?;
+        self.nearest_sampler = nearest;
+        self.linear_sampler = linear;
+
+        self.white_texture = upload_texture_rgba(device, 1, 1, &[255, 255, 255, 255])?;
+        self.ensure_pipelines(device, swapchain_format)
+    }
+
+    pub(super) fn present(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        window: *mut SDL_Window,
+        packet: &ScenePacket,
+        resources: &GraphicsResources,
+    ) -> Result<(), String> {
+        packet
+            .validate(resources)
+            .map_err(|report| format!("native scene packet validation failed: {report}"))?;
+        let frame_uniform = GpuFrameUniform::from_scene_packet(packet)
+            .map_err(|err| format!("native scene uniform packing failed: {err}"))?;
+        let prepared = self.prepare_draws(device, packet, resources)?;
+
+        let swapchain_format = unsafe { SDL_GetGPUSwapchainTextureFormat(device, window) };
+        if swapchain_format == SDL_GPUTextureFormat::INVALID {
+            return Err(last_error("SDL GPU returned an invalid swapchain format"));
+        }
+        self.ensure_pipelines(device, swapchain_format)?;
+
+        let command_buffer = unsafe { SDL_AcquireGPUCommandBuffer(device) };
+        if command_buffer.is_null() {
+            return Err(last_error(
+                "SDL GPU scene command-buffer acquisition failed",
+            ));
+        }
+
+        let mut target = null_mut();
+        let mut width = 0;
+        let mut height = 0;
+        let acquired = unsafe {
+            SDL_WaitAndAcquireGPUSwapchainTexture(
+                command_buffer,
+                window,
+                &mut target,
+                &mut width,
+                &mut height,
+            )
+        };
+        if !acquired {
+            unsafe { SDL_CancelGPUCommandBuffer(command_buffer) };
+            return Err(last_error("SDL GPU scene swapchain acquisition failed"));
+        }
+
+        // Once acquisition succeeds SDL forbids cancelling this command buffer,
+        // even when a minimized window yields no drawable texture.
+        if target.is_null() || width == 0 || height == 0 {
+            return submit_command_buffer(command_buffer, "empty native scene");
+        }
+        if let Err(err) = self.ensure_depth_target(device, width, height) {
+            return Err(submit_after_acquire(command_buffer, err));
+        }
+
+        push_vertex_uniform(command_buffer, 0, &frame_uniform);
+        push_fragment_uniform(command_buffer, 0, &frame_uniform);
+
+        let clear = packet.environment().clear_color;
+        let color_target = SDL_GPUColorTargetInfo {
+            texture: target,
+            clear_color: SDL_FColor {
+                r: f32::from(clear.r()) / 255.0,
+                g: f32::from(clear.g()) / 255.0,
+                b: f32::from(clear.b()) / 255.0,
+                a: 1.0,
+            },
+            load_op: SDL_GPU_LOADOP_CLEAR,
+            store_op: SDL_GPU_STOREOP_STORE,
+            ..Default::default()
+        };
+        let depth_target = SDL_GPUDepthStencilTargetInfo {
+            texture: self.depth_texture,
+            clear_depth: 1.0,
+            load_op: SDL_GPU_LOADOP_CLEAR,
+            store_op: SDL_GPU_STOREOP_DONT_CARE,
+            stencil_load_op: SDL_GPU_LOADOP_DONT_CARE,
+            stencil_store_op: SDL_GPU_STOREOP_DONT_CARE,
+            cycle: true,
+            ..Default::default()
+        };
+        let pass =
+            unsafe { SDL_BeginGPURenderPass(command_buffer, &color_target, 1, &depth_target) };
+        if pass.is_null() {
+            let err = last_error("SDL GPU indexed-scene render-pass creation failed");
+            return Err(submit_after_acquire(command_buffer, err));
+        }
+
+        let mut bound_blend = None;
+        for draw in &prepared {
+            if bound_blend != Some(draw.blend) {
+                let pipeline = if draw.blend {
+                    self.alpha_pipeline
+                } else {
+                    self.opaque_pipeline
+                };
+                unsafe { SDL_BindGPUGraphicsPipeline(pass, pipeline) };
+                bound_blend = Some(draw.blend);
+            }
+
+            let vertex_binding = SDL_GPUBufferBinding {
+                buffer: draw.mesh.vertex_buffer,
+                offset: 0,
+            };
+            let index_binding = SDL_GPUBufferBinding {
+                buffer: draw.mesh.index_buffer,
+                offset: 0,
+            };
+            let texture_binding = SDL_GPUTextureSamplerBinding {
+                texture: draw.texture.texture,
+                sampler: draw.sampler,
+            };
+            push_vertex_uniform(command_buffer, SCENE_DRAW_UNIFORM_SLOT, &draw.uniform);
+            push_fragment_uniform(command_buffer, SCENE_DRAW_UNIFORM_SLOT, &draw.uniform);
+            unsafe {
+                SDL_BindGPUVertexBuffers(pass, SCENE_VERTEX_BUFFER_SLOT, &vertex_binding, 1);
+                SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                SDL_BindGPUFragmentSamplers(
+                    pass,
+                    SCENE_BASE_COLOR_TEXTURE_SLOT,
+                    &texture_binding,
+                    1,
+                );
+                SDL_DrawGPUIndexedPrimitives(pass, draw.mesh.index_count, 1, 0, 0, 0);
+            }
+        }
+
+        unsafe { SDL_EndGPURenderPass(pass) };
+        submit_command_buffer(command_buffer, "native indexed scene")
+    }
+
+    fn prepare_draws(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        packet: &ScenePacket,
+        resources: &GraphicsResources,
+    ) -> Result<Vec<PreparedDraw>, String> {
+        let mut prepared = Vec::with_capacity(packet.len());
+        for (draw_index, draw) in packet.draws().iter().enumerate() {
+            let mesh = resources.mesh(draw.mesh).ok_or_else(|| {
+                format!(
+                    "draw {draw_index} lost {} after scene validation",
+                    draw.mesh
+                )
+            })?;
+            if mesh.indices().is_empty() {
+                continue;
+            }
+            let mesh = self.ensure_mesh(device, draw.mesh, draw.mesh_revision, mesh)?;
+            let material = resources.material(draw.material).ok_or_else(|| {
+                format!(
+                    "draw {draw_index} lost {} after scene validation",
+                    draw.material
+                )
+            })?;
+            let texture = self.resolve_texture(device, draw_index, draw, material, resources)?;
+            let sampler = match material.texture_filter {
+                TextureFilter::Nearest => self.nearest_sampler,
+                TextureFilter::Linear | TextureFilter::Trilinear => self.linear_sampler,
+            };
+            prepared.push(PreparedDraw {
+                mesh,
+                texture,
+                sampler,
+                uniform: GpuDrawUniform::from_scene_draw(draw, material, texture.has_alpha),
+                blend: material_needs_blending(material, texture.has_translucency),
+            });
+        }
+        Ok(prepared)
+    }
+
+    fn resolve_texture(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        draw_index: usize,
+        draw: &SceneDraw,
+        material: &GraphicsMaterial,
+        resources: &GraphicsResources,
+    ) -> Result<CachedTexture, String> {
+        let Some(handle) = material.texture else {
+            return Ok(CachedTexture {
+                texture: self.white_texture,
+                has_alpha: false,
+                has_translucency: false,
+            });
+        };
+        let revision = draw.texture_revision.ok_or_else(|| {
+            format!("draw {draw_index} has a textured material without a texture revision")
+        })?;
+        let texture = resources
+            .texture(handle)
+            .ok_or_else(|| format!("draw {draw_index} lost {handle} after scene validation"))?;
+        self.ensure_texture(device, handle, revision, texture)
+    }
+
+    fn ensure_mesh(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        handle: MeshHandle,
+        revision: ResourceRevision,
+        mesh: &Mesh,
+    ) -> Result<CachedMesh, String> {
+        let key = MeshCacheKey { handle, revision };
+        if let Some(cached) = self.meshes.get(&key).copied() {
+            return Ok(cached);
+        }
+        self.evict_mesh_handle(device, handle);
+
+        let vertices: Vec<GpuVertex> = mesh.vertices().iter().copied().map(Into::into).collect();
+        let indices: Vec<u32> = mesh
+            .indices()
+            .iter()
+            .copied()
+            .map(|index| {
+                u32::try_from(index)
+                    .map_err(|_| format!("{handle} contains an index larger than u32"))
+            })
+            .collect::<Result<_, _>>()?;
+        let vertex_buffer = upload_gpu_buffer(
+            device,
+            as_bytes(&vertices),
+            SDL_GPU_BUFFERUSAGE_VERTEX,
+            "scene vertex",
+        )?;
+        let index_buffer = match upload_gpu_buffer(
+            device,
+            as_bytes(&indices),
+            SDL_GPU_BUFFERUSAGE_INDEX,
+            "scene index",
+        ) {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                unsafe { SDL_ReleaseGPUBuffer(device, vertex_buffer) };
+                return Err(err);
+            }
+        };
+        let cached = CachedMesh {
+            vertex_buffer,
+            index_buffer,
+            index_count: indices.len() as u32,
+        };
+        self.meshes.insert(key, cached);
+        Ok(cached)
+    }
+
+    fn ensure_texture(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        handle: TextureHandle,
+        revision: ResourceRevision,
+        texture: &TextureAsset,
+    ) -> Result<CachedTexture, String> {
+        let key = TextureCacheKey { handle, revision };
+        if let Some(cached) = self.textures.get(&key).copied() {
+            return Ok(cached);
+        }
+        self.evict_texture_handle(device, handle);
+
+        let width = u32::try_from(texture.width)
+            .map_err(|_| format!("{handle} width exceeds SDL GPU limits"))?;
+        let height = u32::try_from(texture.height)
+            .map_err(|_| format!("{handle} height exceeds SDL GPU limits"))?;
+        let rgba = texture_rgba_bytes(texture)?;
+        let gpu_texture = upload_texture_rgba(device, width, height, &rgba)?;
+        let cached = CachedTexture {
+            texture: gpu_texture,
+            has_alpha: texture.has_alpha(),
+            has_translucency: texture.alpha.iter().any(|alpha| *alpha < 255),
+        };
+        self.textures.insert(key, cached);
+        Ok(cached)
+    }
+
+    fn evict_mesh_handle(&mut self, device: *mut SDL_GPUDevice, handle: MeshHandle) {
+        let stale: Vec<_> = self
+            .meshes
+            .keys()
+            .copied()
+            .filter(|key| key.handle == handle)
+            .collect();
+        for key in stale {
+            if let Some(mesh) = self.meshes.remove(&key) {
+                unsafe {
+                    SDL_ReleaseGPUBuffer(device, mesh.index_buffer);
+                    SDL_ReleaseGPUBuffer(device, mesh.vertex_buffer);
+                }
+            }
+        }
+    }
+
+    fn evict_texture_handle(&mut self, device: *mut SDL_GPUDevice, handle: TextureHandle) {
+        let stale: Vec<_> = self
+            .textures
+            .keys()
+            .copied()
+            .filter(|key| key.handle == handle)
+            .collect();
+        for key in stale {
+            if let Some(texture) = self.textures.remove(&key) {
+                unsafe { SDL_ReleaseGPUTexture(device, texture.texture) };
+            }
+        }
+    }
+
+    fn ensure_depth_target(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        if !self.depth_texture.is_null() && self.depth_width == width && self.depth_height == height
+        {
+            return Ok(());
+        }
+        let info = SDL_GPUTextureCreateInfo {
+            r#type: SDL_GPU_TEXTURETYPE_2D,
+            format: self.depth_format,
+            usage: SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
+            width,
+            height,
+            layer_count_or_depth: 1,
+            num_levels: 1,
+            sample_count: SDL_GPU_SAMPLECOUNT_1,
+            ..Default::default()
+        };
+        let texture = unsafe { SDL_CreateGPUTexture(device, &info) };
+        if texture.is_null() {
+            return Err(last_error("SDL GPU scene depth-texture creation failed"));
+        }
+        if !self.depth_texture.is_null() {
+            unsafe { SDL_ReleaseGPUTexture(device, self.depth_texture) };
+        }
+        self.depth_texture = texture;
+        self.depth_width = width;
+        self.depth_height = height;
+        Ok(())
+    }
+
+    fn ensure_pipelines(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        swapchain_format: SDL_GPUTextureFormat,
+    ) -> Result<(), String> {
+        if self.swapchain_format == swapchain_format
+            && !self.opaque_pipeline.is_null()
+            && !self.alpha_pipeline.is_null()
+        {
+            return Ok(());
+        }
+        let (opaque, alpha) = create_scene_pipelines(device, swapchain_format, self.depth_format)?;
+        unsafe {
+            if !self.alpha_pipeline.is_null() {
+                SDL_ReleaseGPUGraphicsPipeline(device, self.alpha_pipeline);
+            }
+            if !self.opaque_pipeline.is_null() {
+                SDL_ReleaseGPUGraphicsPipeline(device, self.opaque_pipeline);
+            }
+        }
+        self.opaque_pipeline = opaque;
+        self.alpha_pipeline = alpha;
+        self.swapchain_format = swapchain_format;
+        Ok(())
+    }
+
+    pub(super) fn release(&mut self, device: *mut SDL_GPUDevice) {
+        unsafe {
+            for (_, mesh) in self.meshes.drain() {
+                SDL_ReleaseGPUBuffer(device, mesh.index_buffer);
+                SDL_ReleaseGPUBuffer(device, mesh.vertex_buffer);
+            }
+            for (_, texture) in self.textures.drain() {
+                SDL_ReleaseGPUTexture(device, texture.texture);
+            }
+            if !self.depth_texture.is_null() {
+                SDL_ReleaseGPUTexture(device, self.depth_texture);
+                self.depth_texture = null_mut();
+            }
+            if !self.white_texture.is_null() {
+                SDL_ReleaseGPUTexture(device, self.white_texture);
+                self.white_texture = null_mut();
+            }
+            if !self.linear_sampler.is_null() {
+                SDL_ReleaseGPUSampler(device, self.linear_sampler);
+                self.linear_sampler = null_mut();
+            }
+            if !self.nearest_sampler.is_null() {
+                SDL_ReleaseGPUSampler(device, self.nearest_sampler);
+                self.nearest_sampler = null_mut();
+            }
+            if !self.alpha_pipeline.is_null() {
+                SDL_ReleaseGPUGraphicsPipeline(device, self.alpha_pipeline);
+                self.alpha_pipeline = null_mut();
+            }
+            if !self.opaque_pipeline.is_null() {
+                SDL_ReleaseGPUGraphicsPipeline(device, self.opaque_pipeline);
+                self.opaque_pipeline = null_mut();
+            }
+        }
+    }
+}
+
+fn create_scene_samplers(
+    device: *mut SDL_GPUDevice,
+) -> Result<(*mut SDL_GPUSampler, *mut SDL_GPUSampler), String> {
+    let nearest_info = SDL_GPUSamplerCreateInfo {
+        min_filter: SDL_GPU_FILTER_NEAREST,
+        mag_filter: SDL_GPU_FILTER_NEAREST,
+        mipmap_mode: SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,
+        address_mode_u: SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+        address_mode_v: SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+        address_mode_w: SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+        min_lod: 0.0,
+        max_lod: 0.0,
+        ..Default::default()
+    };
+    let nearest = unsafe { SDL_CreateGPUSampler(device, &nearest_info) };
+    if nearest.is_null() {
+        return Err(last_error("SDL GPU nearest scene sampler creation failed"));
+    }
+    let linear_info = SDL_GPUSamplerCreateInfo {
+        min_filter: SDL_GPU_FILTER_LINEAR,
+        mag_filter: SDL_GPU_FILTER_LINEAR,
+        mipmap_mode: SDL_GPU_SAMPLERMIPMAPMODE_LINEAR,
+        address_mode_u: SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+        address_mode_v: SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+        address_mode_w: SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+        min_lod: 0.0,
+        max_lod: 0.0,
+        ..Default::default()
+    };
+    let linear = unsafe { SDL_CreateGPUSampler(device, &linear_info) };
+    if linear.is_null() {
+        unsafe { SDL_ReleaseGPUSampler(device, nearest) };
+        return Err(last_error("SDL GPU linear scene sampler creation failed"));
+    }
+    Ok((nearest, linear))
+}
+
+fn choose_depth_format(device: *mut SDL_GPUDevice) -> Result<SDL_GPUTextureFormat, String> {
+    for format in [
+        SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+        SDL_GPU_TEXTUREFORMAT_D24_UNORM,
+        SDL_GPU_TEXTUREFORMAT_D16_UNORM,
+    ] {
+        if unsafe {
+            SDL_GPUTextureSupportsFormat(
+                device,
+                format,
+                SDL_GPU_TEXTURETYPE_2D,
+                SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
+            )
+        } {
+            return Ok(format);
+        }
+    }
+    Err("SDL GPU adapter supports no Lantern scene depth format".to_string())
+}
+
+fn create_scene_pipelines(
+    device: *mut SDL_GPUDevice,
+    color_format: SDL_GPUTextureFormat,
+    depth_format: SDL_GPUTextureFormat,
+) -> Result<(*mut SDL_GPUGraphicsPipeline, *mut SDL_GPUGraphicsPipeline), String> {
+    let vertex = create_scene_shader(device, SDL_GPU_SHADERSTAGE_VERTEX)?;
+    let fragment = match create_scene_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT) {
+        Ok(shader) => shader,
+        Err(err) => {
+            unsafe { SDL_ReleaseGPUShader(device, vertex) };
+            return Err(err);
+        }
+    };
+    let opaque = create_scene_pipeline(device, vertex, fragment, color_format, depth_format, false);
+    let alpha = match opaque {
+        Ok(opaque) => {
+            match create_scene_pipeline(device, vertex, fragment, color_format, depth_format, true)
+            {
+                Ok(alpha) => Ok((opaque, alpha)),
+                Err(err) => {
+                    unsafe { SDL_ReleaseGPUGraphicsPipeline(device, opaque) };
+                    Err(err)
+                }
+            }
+        }
+        Err(err) => Err(err),
+    };
+    unsafe {
+        SDL_ReleaseGPUShader(device, fragment);
+        SDL_ReleaseGPUShader(device, vertex);
+    }
+    alpha
+}
+
+fn create_scene_shader(
+    device: *mut SDL_GPUDevice,
+    stage: SDL_GPUShaderStage,
+) -> Result<*mut SDL_GPUShader, String> {
+    let (entrypoint, samplers, uniforms) = if stage == SDL_GPU_SHADERSTAGE_VERTEX {
+        (
+            c"lantern_scene_vertex".as_ptr(),
+            0,
+            SCENE_VERTEX_UNIFORM_BUFFER_COUNT,
+        )
+    } else {
+        (
+            c"lantern_scene_fragment".as_ptr(),
+            SCENE_FRAGMENT_SAMPLER_COUNT,
+            SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT,
+        )
+    };
+    let info = SDL_GPUShaderCreateInfo {
+        code_size: SCENE_METAL_SOURCE.len(),
+        code: SCENE_METAL_SOURCE.as_ptr(),
+        entrypoint,
+        format: SDL_GPU_SHADERFORMAT_MSL,
+        stage,
+        num_samplers: samplers,
+        num_uniform_buffers: uniforms,
+        ..Default::default()
+    };
+    let shader = unsafe { SDL_CreateGPUShader(device, &info) };
+    if shader.is_null() {
+        Err(last_error(
+            "SDL GPU could not compile Lantern's handwritten indexed-scene Metal shader",
+        ))
+    } else {
+        Ok(shader)
+    }
+}
+
+fn create_scene_pipeline(
+    device: *mut SDL_GPUDevice,
+    vertex_shader: *mut SDL_GPUShader,
+    fragment_shader: *mut SDL_GPUShader,
+    color_format: SDL_GPUTextureFormat,
+    depth_format: SDL_GPUTextureFormat,
+    blend: bool,
+) -> Result<*mut SDL_GPUGraphicsPipeline, String> {
+    let vertex_buffer = SDL_GPUVertexBufferDescription {
+        slot: SCENE_VERTEX_BUFFER_SLOT,
+        pitch: SCENE_VERTEX_STRIDE as u32,
+        input_rate: SDL_GPU_VERTEXINPUTRATE_VERTEX,
+        instance_step_rate: 0,
+    };
+    let attributes = [
+        SDL_GPUVertexAttribute {
+            location: SCENE_POSITION_ATTRIBUTE,
+            buffer_slot: SCENE_VERTEX_BUFFER_SLOT,
+            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
+            offset: SCENE_POSITION_OFFSET as u32,
+        },
+        SDL_GPUVertexAttribute {
+            location: SCENE_NORMAL_ATTRIBUTE,
+            buffer_slot: SCENE_VERTEX_BUFFER_SLOT,
+            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
+            offset: SCENE_NORMAL_OFFSET as u32,
+        },
+        SDL_GPUVertexAttribute {
+            location: SCENE_UV_ATTRIBUTE,
+            buffer_slot: SCENE_VERTEX_BUFFER_SLOT,
+            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
+            offset: SCENE_UV_OFFSET as u32,
+        },
+        SDL_GPUVertexAttribute {
+            location: SCENE_COLOR_ATTRIBUTE,
+            buffer_slot: SCENE_VERTEX_BUFFER_SLOT,
+            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
+            offset: SCENE_COLOR_OFFSET as u32,
+        },
+    ];
+    let blend_state = if blend {
+        SDL_GPUColorTargetBlendState {
+            src_color_blendfactor: SDL_GPU_BLENDFACTOR_SRC_ALPHA,
+            dst_color_blendfactor: SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+            color_blend_op: SDL_GPU_BLENDOP_ADD,
+            src_alpha_blendfactor: SDL_GPU_BLENDFACTOR_ONE,
+            dst_alpha_blendfactor: SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+            alpha_blend_op: SDL_GPU_BLENDOP_ADD,
+            enable_blend: true,
+            ..Default::default()
+        }
+    } else {
+        SDL_GPUColorTargetBlendState::default()
+    };
+    let color_target = SDL_GPUColorTargetDescription {
+        format: color_format,
+        blend_state,
+    };
+    let info = SDL_GPUGraphicsPipelineCreateInfo {
+        vertex_shader,
+        fragment_shader,
+        vertex_input_state: SDL_GPUVertexInputState {
+            vertex_buffer_descriptions: &vertex_buffer,
+            num_vertex_buffers: 1,
+            vertex_attributes: attributes.as_ptr(),
+            num_vertex_attributes: attributes.len() as u32,
+        },
+        primitive_type: SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+        rasterizer_state: SDL_GPURasterizerState {
+            fill_mode: SDL_GPU_FILLMODE_FILL,
+            cull_mode: SDL_GPU_CULLMODE_NONE,
+            front_face: SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
+            enable_depth_clip: true,
+            ..Default::default()
+        },
+        multisample_state: SDL_GPUMultisampleState {
+            sample_count: SDL_GPU_SAMPLECOUNT_1,
+            ..Default::default()
+        },
+        depth_stencil_state: SDL_GPUDepthStencilState {
+            compare_op: SDL_GPU_COMPAREOP_LESS,
+            enable_depth_test: true,
+            enable_depth_write: !blend,
+            ..Default::default()
+        },
+        target_info: SDL_GPUGraphicsPipelineTargetInfo {
+            color_target_descriptions: &color_target,
+            num_color_targets: 1,
+            depth_stencil_format: depth_format,
+            has_depth_stencil_target: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let pipeline = unsafe { SDL_CreateGPUGraphicsPipeline(device, &info) };
+    if pipeline.is_null() {
+        let kind = if blend { "alpha" } else { "opaque" };
+        Err(last_error(&format!(
+            "SDL GPU could not build Lantern's handwritten {kind} indexed-scene pipeline"
+        )))
+    } else {
+        Ok(pipeline)
+    }
+}
+
+fn upload_gpu_buffer(
+    device: *mut SDL_GPUDevice,
+    bytes: &[u8],
+    usage: SDL_GPUBufferUsageFlags,
+    label: &str,
+) -> Result<*mut SDL_GPUBuffer, String> {
+    let size = u32::try_from(bytes.len())
+        .map_err(|_| format!("{label} upload exceeds SDL GPU's 4 GiB buffer limit"))?;
+    if size == 0 {
+        return Err(format!("{label} upload cannot be empty"));
+    }
+    let buffer_info = SDL_GPUBufferCreateInfo {
+        usage,
+        size,
+        ..Default::default()
+    };
+    let buffer = unsafe { SDL_CreateGPUBuffer(device, &buffer_info) };
+    if buffer.is_null() {
+        return Err(last_error(&format!(
+            "SDL GPU {label}-buffer creation failed"
+        )));
+    }
+    let transfer = match create_mapped_upload(device, bytes, label) {
+        Ok(transfer) => transfer,
+        Err(err) => {
+            unsafe { SDL_ReleaseGPUBuffer(device, buffer) };
+            return Err(err);
+        }
+    };
+    let command_buffer = unsafe { SDL_AcquireGPUCommandBuffer(device) };
+    if command_buffer.is_null() {
+        unsafe {
+            SDL_ReleaseGPUTransferBuffer(device, transfer);
+            SDL_ReleaseGPUBuffer(device, buffer);
+        }
+        return Err(last_error(&format!(
+            "SDL GPU {label} upload command-buffer acquisition failed"
+        )));
+    }
+    let copy_pass = unsafe { SDL_BeginGPUCopyPass(command_buffer) };
+    if copy_pass.is_null() {
+        unsafe {
+            SDL_CancelGPUCommandBuffer(command_buffer);
+            SDL_ReleaseGPUTransferBuffer(device, transfer);
+            SDL_ReleaseGPUBuffer(device, buffer);
+        }
+        return Err(last_error(&format!(
+            "SDL GPU {label} upload copy-pass creation failed"
+        )));
+    }
+    let source = SDL_GPUTransferBufferLocation {
+        transfer_buffer: transfer,
+        offset: 0,
+    };
+    let destination = SDL_GPUBufferRegion {
+        buffer,
+        offset: 0,
+        size,
+    };
+    unsafe {
+        SDL_UploadToGPUBuffer(copy_pass, &source, &destination, false);
+        SDL_EndGPUCopyPass(copy_pass);
+    }
+    let submitted = unsafe { SDL_SubmitGPUCommandBuffer(command_buffer) };
+    unsafe { SDL_ReleaseGPUTransferBuffer(device, transfer) };
+    if !submitted {
+        unsafe { SDL_ReleaseGPUBuffer(device, buffer) };
+        return Err(last_error(&format!("SDL GPU {label} upload failed")));
+    }
+    Ok(buffer)
+}
+
+fn upload_texture_rgba(
+    device: *mut SDL_GPUDevice,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<*mut SDL_GPUTexture, String> {
+    let expected = texture_byte_len(width, height)?;
+    if rgba.len() != expected as usize {
+        return Err(format!(
+            "RGBA texture upload has {} bytes but {width}x{height} requires {expected}",
+            rgba.len()
+        ));
+    }
+    let info = SDL_GPUTextureCreateInfo {
+        r#type: SDL_GPU_TEXTURETYPE_2D,
+        format: SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+        usage: SDL_GPU_TEXTUREUSAGE_SAMPLER,
+        width,
+        height,
+        layer_count_or_depth: 1,
+        num_levels: 1,
+        sample_count: SDL_GPU_SAMPLECOUNT_1,
+        ..Default::default()
+    };
+    let texture = unsafe { SDL_CreateGPUTexture(device, &info) };
+    if texture.is_null() {
+        return Err(last_error("SDL GPU scene texture creation failed"));
+    }
+    let transfer = match create_mapped_upload(device, rgba, "scene texture") {
+        Ok(transfer) => transfer,
+        Err(err) => {
+            unsafe { SDL_ReleaseGPUTexture(device, texture) };
+            return Err(err);
+        }
+    };
+    let command_buffer = unsafe { SDL_AcquireGPUCommandBuffer(device) };
+    if command_buffer.is_null() {
+        unsafe {
+            SDL_ReleaseGPUTransferBuffer(device, transfer);
+            SDL_ReleaseGPUTexture(device, texture);
+        }
+        return Err(last_error(
+            "SDL GPU texture upload command-buffer acquisition failed",
+        ));
+    }
+    let copy_pass = unsafe { SDL_BeginGPUCopyPass(command_buffer) };
+    if copy_pass.is_null() {
+        unsafe {
+            SDL_CancelGPUCommandBuffer(command_buffer);
+            SDL_ReleaseGPUTransferBuffer(device, transfer);
+            SDL_ReleaseGPUTexture(device, texture);
+        }
+        return Err(last_error(
+            "SDL GPU texture upload copy-pass creation failed",
+        ));
+    }
+    let source = SDL_GPUTextureTransferInfo {
+        transfer_buffer: transfer,
+        offset: 0,
+        pixels_per_row: width,
+        rows_per_layer: height,
+    };
+    let destination = SDL_GPUTextureRegion {
+        texture,
+        mip_level: 0,
+        layer: 0,
+        x: 0,
+        y: 0,
+        z: 0,
+        w: width,
+        h: height,
+        d: 1,
+    };
+    unsafe {
+        SDL_UploadToGPUTexture(copy_pass, &source, &destination, false);
+        SDL_EndGPUCopyPass(copy_pass);
+    }
+    let submitted = unsafe { SDL_SubmitGPUCommandBuffer(command_buffer) };
+    unsafe { SDL_ReleaseGPUTransferBuffer(device, transfer) };
+    if !submitted {
+        unsafe { SDL_ReleaseGPUTexture(device, texture) };
+        return Err(last_error("SDL GPU texture upload failed"));
+    }
+    Ok(texture)
+}
+
+fn create_mapped_upload(
+    device: *mut SDL_GPUDevice,
+    bytes: &[u8],
+    label: &str,
+) -> Result<*mut SDL_GPUTransferBuffer, String> {
+    let size = u32::try_from(bytes.len())
+        .map_err(|_| format!("{label} upload exceeds SDL GPU's 4 GiB transfer limit"))?;
+    let info = SDL_GPUTransferBufferCreateInfo {
+        usage: SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+        size,
+        ..Default::default()
+    };
+    let transfer = unsafe { SDL_CreateGPUTransferBuffer(device, &info) };
+    if transfer.is_null() {
+        return Err(last_error(&format!(
+            "SDL GPU {label} transfer-buffer creation failed"
+        )));
+    }
+    let mapped = unsafe { SDL_MapGPUTransferBuffer(device, transfer, false) };
+    if mapped.is_null() {
+        unsafe { SDL_ReleaseGPUTransferBuffer(device, transfer) };
+        return Err(last_error(&format!(
+            "SDL GPU {label} transfer-buffer mapping failed"
+        )));
+    }
+    unsafe {
+        copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), bytes.len());
+        SDL_UnmapGPUTransferBuffer(device, transfer);
+    }
+    Ok(transfer)
+}
+
+fn texture_rgba_bytes(texture: &TextureAsset) -> Result<Vec<u8>, String> {
+    let expected_pixels = texture
+        .width
+        .checked_mul(texture.height)
+        .ok_or_else(|| "texture dimensions overflow host address space".to_string())?;
+    if texture.pixels.len() != expected_pixels {
+        return Err(format!(
+            "texture has {} colors but dimensions require {expected_pixels}",
+            texture.pixels.len()
+        ));
+    }
+    if !texture.alpha.is_empty() && texture.alpha.len() != expected_pixels {
+        return Err(format!(
+            "texture has {} alpha samples but dimensions require {expected_pixels}",
+            texture.alpha.len()
+        ));
+    }
+    let byte_len = expected_pixels
+        .checked_mul(4)
+        .ok_or_else(|| "texture RGBA byte size overflows host address space".to_string())?;
+    let mut rgba = Vec::with_capacity(byte_len);
+    for (index, color) in texture.pixels.iter().copied().enumerate() {
+        rgba.extend_from_slice(&[
+            color.r(),
+            color.g(),
+            color.b(),
+            texture.alpha.get(index).copied().unwrap_or(255),
+        ]);
+    }
+    Ok(rgba)
+}
+
+fn texture_byte_len(width: u32, height: u32) -> Result<u32, String> {
+    width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "texture dimensions overflow SDL GPU upload limits".to_string())
+}
+
+fn material_needs_blending(material: &GraphicsMaterial, texture_translucent: bool) -> bool {
+    material.opacity < 1.0 || (texture_translucent && material.alpha_cutoff <= 0.0)
+}
+
+fn as_bytes<T: Copy>(values: &[T]) -> &[u8] {
+    let len = values.len().saturating_mul(size_of::<T>());
+    // SAFETY: `T: Copy` upload values are read as their stable byte
+    // representation, and the returned slice cannot outlive `values`.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), len) }
+}
+
+fn push_vertex_uniform<T>(command_buffer: *mut SDL_GPUCommandBuffer, slot: u32, value: &T) {
+    unsafe {
+        SDL_PushGPUVertexUniformData(
+            command_buffer,
+            slot,
+            (value as *const T).cast::<c_void>(),
+            size_of::<T>() as u32,
+        )
+    }
+}
+
+fn push_fragment_uniform<T>(command_buffer: *mut SDL_GPUCommandBuffer, slot: u32, value: &T) {
+    unsafe {
+        SDL_PushGPUFragmentUniformData(
+            command_buffer,
+            slot,
+            (value as *const T).cast::<c_void>(),
+            size_of::<T>() as u32,
+        )
+    }
+}
+
+fn submit_command_buffer(
+    command_buffer: *mut SDL_GPUCommandBuffer,
+    label: &str,
+) -> Result<(), String> {
+    if unsafe { SDL_SubmitGPUCommandBuffer(command_buffer) } {
+        Ok(())
+    } else {
+        Err(last_error(&format!(
+            "SDL GPU {label} command-buffer submission failed"
+        )))
+    }
+}
+
+fn submit_after_acquire(command_buffer: *mut SDL_GPUCommandBuffer, original: String) -> String {
+    match submit_command_buffer(command_buffer, "failed scene") {
+        Ok(()) => original,
+        Err(submit) => format!("{original}; additionally, {submit}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Color, GraphicsMaterial, GraphicsResources, TextureAsset};
+
+    use super::{
+        MeshCacheKey, TextureCacheKey, material_needs_blending, texture_byte_len,
+        texture_rgba_bytes,
+    };
+
+    #[test]
+    fn cache_keys_include_typed_handle_and_revision() {
+        let mut resources = GraphicsResources::new();
+        let mesh = resources
+            .insert_mesh(crate::Mesh::cube(1.0, Color::WHITE))
+            .unwrap();
+        let first_mesh_revision = resources.mesh_revision(mesh).unwrap();
+        resources
+            .replace_mesh(mesh, crate::Mesh::cube(2.0, Color::WHITE))
+            .unwrap();
+        let second_mesh_revision = resources.mesh_revision(mesh).unwrap();
+        assert_ne!(
+            MeshCacheKey {
+                handle: mesh,
+                revision: first_mesh_revision,
+            },
+            MeshCacheKey {
+                handle: mesh,
+                revision: second_mesh_revision,
+            }
+        );
+
+        let texture = resources
+            .insert_texture(TextureAsset::solid(1, 1, Color::WHITE))
+            .unwrap();
+        let first_texture_revision = resources.texture_revision(texture).unwrap();
+        resources
+            .replace_texture(texture, TextureAsset::solid(2, 1, Color::BLACK))
+            .unwrap();
+        let second_texture_revision = resources.texture_revision(texture).unwrap();
+        assert_ne!(
+            TextureCacheKey {
+                handle: texture,
+                revision: first_texture_revision,
+            },
+            TextureCacheKey {
+                handle: texture,
+                revision: second_texture_revision,
+            }
+        );
+    }
+
+    #[test]
+    fn texture_upload_interleaves_optional_alpha() {
+        let texture = TextureAsset {
+            width: 2,
+            height: 1,
+            pixels: vec![Color::rgb(1, 2, 3), Color::rgb(4, 5, 6)],
+            alpha: vec![7, 8],
+        };
+        assert_eq!(
+            texture_rgba_bytes(&texture).unwrap(),
+            vec![1, 2, 3, 7, 4, 5, 6, 8]
+        );
+
+        let opaque = TextureAsset::solid(1, 1, Color::rgb(9, 10, 11));
+        assert_eq!(texture_rgba_bytes(&opaque).unwrap(), vec![9, 10, 11, 255]);
+    }
+
+    #[test]
+    fn blend_classification_keeps_cutouts_depth_writing() {
+        let mut material = GraphicsMaterial::default();
+        assert!(!material_needs_blending(&material, false));
+        assert!(material_needs_blending(&material, true));
+
+        material.alpha_cutoff = 0.5;
+        assert!(!material_needs_blending(&material, true));
+        material.opacity = 0.75;
+        assert!(material_needs_blending(&material, true));
+    }
+
+    #[test]
+    fn texture_upload_size_is_checked() {
+        assert_eq!(texture_byte_len(1920, 1080), Ok(8_294_400));
+        assert!(texture_byte_len(u32::MAX, 2).is_err());
+    }
+}

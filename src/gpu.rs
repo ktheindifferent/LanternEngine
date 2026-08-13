@@ -5,14 +5,19 @@
 //! explicit Lantern assets. The first pipeline is a compatibility presenter:
 //! it uploads the legacy software [`Frame`] and draws it with a
 //! handwritten full-screen shader. That keeps existing games visible while
-//! they migrate individual passes to [`ScenePacket`](crate::ScenePacket).
+//! they migrate individual passes to [`ScenePacket`].
 
 use std::ffi::{CStr, c_void};
 use std::ptr::{copy_nonoverlapping, null, null_mut};
 
 use sdl3_sys::everything::*;
 
-use crate::Frame;
+use crate::{Frame, GraphicsResources, ScenePacket};
+
+#[path = "gpu_scene.rs"]
+mod scene;
+
+use scene::SdlSceneRenderer;
 
 const PRESENT_METAL: &[u8] = include_bytes!("../assets/shaders/present.metal");
 
@@ -47,6 +52,7 @@ pub(crate) struct SdlGpuContext {
     frame_width: u32,
     frame_height: u32,
     swapchain_format: SDL_GPUTextureFormat,
+    scene: SdlSceneRenderer,
 }
 
 impl SdlGpuContext {
@@ -94,14 +100,31 @@ impl SdlGpuContext {
             frame_width: 0,
             frame_height: 0,
             swapchain_format: SDL_GPUTextureFormat::INVALID,
+            scene: SdlSceneRenderer::default(),
         };
         context.create_present_pipeline()?;
         context.create_present_sampler()?;
+        context
+            .scene
+            .initialize(context.device, context.swapchain_format)?;
         Ok(context)
     }
 
     pub(crate) fn adapter_info(&self) -> &GpuAdapterInfo {
         &self.info
+    }
+
+    /// Draws a validated backend-neutral scene as native indexed GPU meshes.
+    ///
+    /// Mesh and texture uploads are retained by typed handle and resource
+    /// revision, so unchanged scene packets submit only draw commands.
+    pub(crate) fn present_scene(
+        &mut self,
+        packet: &ScenePacket,
+        resources: &GraphicsResources,
+    ) -> Result<(), String> {
+        self.scene
+            .present(self.device, self.window, packet, resources)
     }
 
     /// Uploads and displays a software frame through the native GPU swapchain.
@@ -413,6 +436,7 @@ impl SdlGpuContext {
 
 impl Drop for SdlGpuContext {
     fn drop(&mut self) {
+        self.scene.release(self.device);
         unsafe {
             if !self.frame_upload.is_null() {
                 SDL_ReleaseGPUTransferBuffer(self.device, self.frame_upload);
@@ -470,9 +494,18 @@ fn last_error(context: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{NativeShaderFormat, PRESENT_METAL, frame_byte_len, shader_formats};
+    use super::{
+        NativeShaderFormat, PRESENT_METAL, SdlGpuContext, frame_byte_len, last_error,
+        shader_formats,
+    };
     use sdl3_sys::everything::{
-        SDL_GPU_SHADERFORMAT_DXIL, SDL_GPU_SHADERFORMAT_METALLIB, SDL_GPU_SHADERFORMAT_SPIRV,
+        SDL_CreateWindow, SDL_DestroyWindow, SDL_GPU_SHADERFORMAT_DXIL,
+        SDL_GPU_SHADERFORMAT_METALLIB, SDL_GPU_SHADERFORMAT_SPIRV, SDL_INIT_VIDEO, SDL_Init,
+        SDL_Quit, SDL_WindowFlags,
+    };
+
+    use crate::{
+        Color, GraphicsMaterial, GraphicsResources, Mat4, Mesh, SceneEncoder, TextureAsset, Vec3,
     };
 
     #[test]
@@ -505,5 +538,91 @@ mod tests {
     fn frame_upload_size_is_checked() {
         assert_eq!(frame_byte_len(640, 360), Ok(921_600));
         assert!(frame_byte_len(u32::MAX, 2).is_err());
+    }
+
+    /// Exercises shader compilation, buffer/texture uploads, depth allocation,
+    /// both scene pipelines, indexed drawing, and swapchain submission on a real
+    /// Metal device. It is ignored in normal CI because SDL requires a desktop
+    /// window and this test must run on the process main thread.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires an interactive macOS Metal desktop"]
+    fn native_indexed_scene_metal_smoke() {
+        assert!(
+            unsafe { SDL_Init(SDL_INIT_VIDEO) },
+            "{}",
+            last_error("SDL init failed")
+        );
+        let window = unsafe {
+            SDL_CreateWindow(
+                c"Lantern native indexed-scene smoke".as_ptr(),
+                480,
+                320,
+                SDL_WindowFlags::default(),
+            )
+        };
+        assert!(
+            !window.is_null(),
+            "{}",
+            last_error("window creation failed")
+        );
+
+        let result = (|| -> Result<(), String> {
+            let mut gpu = SdlGpuContext::new(window.cast())?;
+            let mut resources = GraphicsResources::new();
+            let mesh = resources
+                .insert_mesh(Mesh::cube(1.0, Color::WHITE))
+                .map_err(|err| err.to_string())?;
+            let texture = resources
+                .insert_texture(TextureAsset::checkerboard(
+                    32,
+                    32,
+                    4,
+                    Color::rgb(196, 48, 38),
+                    Color::rgb(238, 206, 152),
+                ))
+                .map_err(|err| err.to_string())?;
+            let opaque = resources
+                .insert_material(GraphicsMaterial {
+                    texture: Some(texture),
+                    specular: 0.35,
+                    roughness: 0.5,
+                    ..GraphicsMaterial::default()
+                })
+                .map_err(|err| err.to_string())?;
+            let alpha = resources
+                .insert_material(GraphicsMaterial {
+                    albedo: Color::rgb(80, 140, 220),
+                    opacity: 0.55,
+                    ambient: 0.55,
+                    ..GraphicsMaterial::default()
+                })
+                .map_err(|err| err.to_string())?;
+
+            let eye = Vec3::new(0.0, 1.4, 4.5);
+            let view_projection = Mat4::perspective(60.0_f32.to_radians(), 1.5, 0.1, 100.0)
+                * Mat4::look_at(eye, Vec3::ZERO, Vec3::Y);
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder
+                .set_view(view_projection, Some(eye))
+                .set_clear_color(Color::rgb(12, 18, 28));
+            encoder.draw(mesh, opaque, Mat4::translation(Vec3::new(-0.65, 0.0, 0.0)));
+            encoder.draw(
+                mesh,
+                alpha,
+                Mat4::translation(Vec3::new(0.65, 0.15, 0.35))
+                    * Mat4::scale(Vec3::new(0.75, 0.75, 0.75)),
+            );
+            let packet = encoder.finish().map_err(|err| err.to_string())?;
+            // The second submission must hit the handle+revision caches.
+            gpu.present_scene(&packet, &resources)?;
+            gpu.present_scene(&packet, &resources)
+        })();
+
+        unsafe {
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+        }
+        result.expect("native indexed-scene Metal smoke failed");
     }
 }
