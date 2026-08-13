@@ -98,6 +98,8 @@ pub struct Engine {
     #[cfg_attr(target_os = "emscripten", allow(dead_code))]
     target_frame: Option<Duration>,
     fixed_timestep: Option<f32>,
+    max_fixed_updates_per_frame: u32,
+    fixed_accumulator: f64,
     graphics_backend: GraphicsBackendKind,
 }
 
@@ -133,7 +135,10 @@ impl RunClock {
         let freq = self.perf_freq.max(1.0);
         let dt = (now.saturating_sub(self.last_ticks)) as f64 / freq;
         self.last_ticks = now;
-        dt.min(0.05) as f32
+        // Keep enough real elapsed time for the fixed-step accumulator to
+        // recover from ordinary stalls. Variable-step games still receive a
+        // tighter clamp at their update call site.
+        dt.min(0.25) as f32
     }
 
     #[cfg(target_os = "emscripten")]
@@ -147,10 +152,33 @@ impl RunClock {
     #[cfg(target_os = "emscripten")]
     fn tick(&mut self) -> f32 {
         let frame_start = Instant::now();
-        let dt = (frame_start - self.last).as_secs_f32().min(0.05);
+        let dt = (frame_start - self.last).as_secs_f32().min(0.25);
         self.last = frame_start;
         dt
     }
+}
+
+fn accumulate_fixed_steps(
+    accumulator: &mut f64,
+    elapsed: f32,
+    fixed_dt: f32,
+    max_updates: u32,
+) -> u32 {
+    if !elapsed.is_finite()
+        || elapsed < 0.0
+        || !fixed_dt.is_finite()
+        || fixed_dt <= 0.0
+        || max_updates == 0
+    {
+        return 0;
+    }
+
+    let fixed_dt = fixed_dt as f64;
+    let budget = fixed_dt * max_updates as f64;
+    *accumulator = (*accumulator + elapsed as f64).min(budget);
+    let updates = (((*accumulator / fixed_dt) + f64::EPSILON).floor() as u32).min(max_updates);
+    *accumulator = (*accumulator - fixed_dt * updates as f64).max(0.0);
+    updates
 }
 
 #[cfg(target_os = "emscripten")]
@@ -249,6 +277,9 @@ impl Engine {
             .target_fps
             .filter(|fps| *fps > 0)
             .map(|fps| Duration::from_secs_f32(1.0 / fps as f32));
+        let fixed_timestep = config
+            .fixed_timestep
+            .filter(|dt| dt.is_finite() && *dt > 0.0);
         let mut engine = Self {
             gpu,
             sdl,
@@ -257,7 +288,9 @@ impl Engine {
             audio: Audio::new(sample_rate, config.audio_volume),
             log,
             target_frame,
-            fixed_timestep: config.fixed_timestep,
+            fixed_timestep,
+            max_fixed_updates_per_frame: config.max_fixed_updates_per_frame.max(1),
+            fixed_accumulator: 0.0,
             graphics_backend,
         };
         engine.log.info("engine initialized");
@@ -278,7 +311,13 @@ impl Engine {
     }
 
     fn run_frame<G: Game>(&mut self, game: &mut G, clock: &mut RunClock) -> Result<(), String> {
-        self.input.begin_frame();
+        // Variable-step input is frame-scoped. Fixed-step input remains
+        // pending across presentation frames until a simulation tick consumes
+        // it, preventing clicks and key presses from disappearing when the
+        // render loop temporarily runs faster than the simulation.
+        if self.fixed_timestep.is_none() {
+            self.input.begin_frame();
+        }
         self.sdl.poll(&mut self.input);
 
         #[cfg(not(target_os = "emscripten"))]
@@ -296,9 +335,21 @@ impl Engine {
             graphics_backend: self.graphics_backend,
         });
         if let Some(fixed_dt) = self.fixed_timestep {
-            game.update(&self.input, &mut self.audio, &mut control, fixed_dt);
+            let max_updates = self.max_fixed_updates_per_frame.max(1);
+            let updates =
+                accumulate_fixed_steps(&mut self.fixed_accumulator, dt, fixed_dt, max_updates);
+
+            for _ in 0..updates {
+                if control.quit {
+                    break;
+                }
+                game.update(&self.input, &mut self.audio, &mut control, fixed_dt);
+                // Edge-triggered input and relative mouse/wheel motion belong
+                // only to the first catch-up tick. Held state remains visible.
+                self.input.consume_transient();
+            }
         } else {
-            game.update(&self.input, &mut self.audio, &mut control, dt);
+            game.update(&self.input, &mut self.audio, &mut control, dt.min(0.05));
         }
         if let Some(fullscreen) = control.requested_fullscreen {
             if let Err(err) = self.sdl.set_fullscreen(fullscreen) {
@@ -387,6 +438,58 @@ impl Engine {
             emscripten_set_main_loop_arg(browser_tick::<G>, ptr, 0, 0);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accumulate_fixed_steps;
+
+    #[test]
+    fn fixed_step_accumulates_fractional_render_frames() {
+        let mut accumulator = 0.0;
+        let step = 1.0 / 60.0;
+
+        assert_eq!(
+            accumulate_fixed_steps(&mut accumulator, step * 0.25, step, 8),
+            0
+        );
+        assert_eq!(
+            accumulate_fixed_steps(&mut accumulator, step * 0.25, step, 8),
+            0
+        );
+        assert_eq!(
+            accumulate_fixed_steps(&mut accumulator, step * 0.50, step, 8),
+            1
+        );
+        assert!(accumulator < step as f64);
+    }
+
+    #[test]
+    fn fixed_step_catches_up_but_caps_overload() {
+        let mut accumulator = 0.0;
+
+        assert_eq!(
+            accumulate_fixed_steps(&mut accumulator, 0.5, 1.0 / 60.0, 4),
+            4
+        );
+        assert!(accumulator < 1.0 / 60.0);
+    }
+
+    #[test]
+    fn fixed_step_rejects_invalid_timing() {
+        let mut accumulator = 0.0;
+
+        assert_eq!(
+            accumulate_fixed_steps(&mut accumulator, f32::NAN, 1.0 / 60.0, 8),
+            0
+        );
+        assert_eq!(accumulate_fixed_steps(&mut accumulator, 0.1, 0.0, 8), 0);
+        assert_eq!(
+            accumulate_fixed_steps(&mut accumulator, 0.1, 1.0 / 60.0, 0),
+            0
+        );
+        assert_eq!(accumulator, 0.0);
     }
 }
 

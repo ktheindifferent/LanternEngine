@@ -263,6 +263,16 @@ impl Input {
     }
 
     pub(crate) fn begin_frame(&mut self) {
+        self.consume_transient();
+    }
+
+    /// Clears input that may be observed only once while preserving held keys,
+    /// held mouse buttons, the cursor position, and the quit request.
+    ///
+    /// The fixed-step engine loop uses this between catch-up updates so a key
+    /// press, click, wheel notch, or mouse delta cannot fire repeatedly merely
+    /// because rendering stalled for a frame.
+    pub(crate) fn consume_transient(&mut self) {
         self.pressed = [false; KEY_COUNT];
         self.mouse_pressed = [false; MOUSE_BUTTON_COUNT];
         self.mouse_released = [false; MOUSE_BUTTON_COUNT];
@@ -278,7 +288,7 @@ impl Input {
 
 #[cfg(test)]
 mod tests {
-    use super::{KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton};
+    use super::{Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton};
 
     #[test]
     fn exposed_key_scancodes_fit_input_storage() {
@@ -335,5 +345,33 @@ mod tests {
         for button in buttons {
             assert!((button as usize) < MOUSE_BUTTON_COUNT);
         }
+    }
+
+    #[test]
+    fn consuming_transient_input_preserves_held_state_and_pointer() {
+        let mut input = Input::default();
+        input.keys[Key::E as usize] = true;
+        input.pressed[Key::E as usize] = true;
+        input.mouse_buttons[MouseButton::Left as usize] = true;
+        input.mouse_pressed[MouseButton::Left as usize] = true;
+        input.mouse_dx = 9;
+        input.mouse_dy = -4;
+        input.mouse_wheel_y = 1;
+        input.mouse_x = 42;
+        input.mouse_y = 17;
+        input.quit = true;
+
+        input.consume_transient();
+
+        assert!(input.down(Key::E));
+        assert!(!input.pressed(Key::E));
+        assert!(input.mouse_down(MouseButton::Left));
+        assert!(!input.mouse_pressed(MouseButton::Left));
+        assert_eq!(
+            (input.mouse_dx, input.mouse_dy, input.mouse_wheel_y),
+            (0, 0, 0)
+        );
+        assert_eq!((input.mouse_x, input.mouse_y), (42, 17));
+        assert!(input.quit);
     }
 }

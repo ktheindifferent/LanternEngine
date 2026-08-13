@@ -22,6 +22,12 @@ pub struct EngineConfig {
     pub log_path: Option<String>,
     pub target_fps: Option<u32>,
     pub fixed_timestep: Option<f32>,
+    /// Maximum fixed simulation steps allowed before one presentation.
+    ///
+    /// This bounds catch-up work after a stall and prevents a permanently
+    /// overloaded game from entering a spiral of death. Excess accumulated
+    /// time is discarded once this budget is exhausted.
+    pub max_fixed_updates_per_frame: u32,
     pub graphics_backend: GraphicsBackendKind,
 }
 
@@ -38,6 +44,7 @@ impl EngineConfig {
             log_path: None,
             target_fps: Some(500),
             fixed_timestep: None,
+            max_fixed_updates_per_frame: 8,
             graphics_backend: GraphicsBackendKind::Auto,
         }
     }

@@ -34,6 +34,13 @@ resource slots synchronized with their Rust ABI declarations and test both;
 runtime compilation is useful during development, while packaged builds may
 replace source with separately compiled backend binaries.
 
+When `EngineConfig::fixed_timestep` is set, Lantern accumulates real elapsed
+time and may run several simulation updates before one render. The default
+`max_fixed_updates_per_frame` of 8 bounds catch-up after stalls. Held input is
+available to every update, while presses, clicks, mouse deltas, and wheel
+motion are consumed after the first catch-up update so one physical action
+cannot trigger several gameplay interactions.
+
 Backend-neutral 3D submission is split into two reusable pieces:
 
 - `GraphicsResources` owns immutable meshes, textures, and `GraphicsMaterial`
