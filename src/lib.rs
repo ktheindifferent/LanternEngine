@@ -12,6 +12,7 @@ pub mod draw;
 pub mod engine;
 pub mod frame;
 pub mod frustum;
+pub mod gpu;
 pub mod graphics;
 pub mod input;
 pub mod log;
@@ -58,6 +59,7 @@ pub use devtools::{
 pub use engine::{Diagnostics, Engine, EngineControl, Game};
 pub use frame::{Bloom, ColorGrade, Frame, Fxaa};
 pub use frustum::{Frustum, Plane};
+pub use gpu::{GpuAdapterInfo, NativeShaderFormat};
 pub use graphics::{
     GraphicsMaterial, GraphicsResourceError, GraphicsResources, MaterialHandle, MeshHandle,
     ResourceRevision, SceneDraw, SceneEncoder, SceneEnvironment, ScenePacket, SceneValidationError,

@@ -8,6 +8,7 @@ build = "build.rs"
 
 [dependencies]
 png = "0.18.1"
+sdl3-sys = { version = "0.6.8", default-features = false, features = ["no-link"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"

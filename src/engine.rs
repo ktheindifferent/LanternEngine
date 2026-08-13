@@ -4,7 +4,9 @@ use std::time::Duration;
 #[cfg(target_os = "emscripten")]
 use std::time::Instant;
 
-use crate::{Audio, EngineConfig, Frame, Input, Log, sdl};
+use crate::{
+    Audio, EngineConfig, Frame, GpuAdapterInfo, GraphicsBackendKind, Input, Log, gpu, sdl,
+};
 
 #[derive(Clone, Copy, Default)]
 pub struct Diagnostics {
@@ -12,6 +14,8 @@ pub struct Diagnostics {
     pub audio_sample_rate: i32,
     pub fullscreen: bool,
     pub mouse_captured: bool,
+    /// The graphics implementation selected for this run.
+    pub graphics_backend: GraphicsBackendKind,
 }
 
 pub trait Game {
@@ -84,6 +88,8 @@ impl EngineControl {
 }
 
 pub struct Engine {
+    // GPU resources must be released before the SDL window in `sdl`.
+    gpu: Option<gpu::SdlGpuContext>,
     sdl: sdl::SdlApp,
     input: Input,
     frame: Frame,
@@ -92,6 +98,7 @@ pub struct Engine {
     #[cfg_attr(target_os = "emscripten", allow(dead_code))]
     target_frame: Option<Duration>,
     fixed_timestep: Option<f32>,
+    graphics_backend: GraphicsBackendKind,
 }
 
 struct RunClock {
@@ -189,13 +196,18 @@ impl Engine {
             config.fullscreen,
             config.capture_mouse
         ));
-        let sdl = match sdl::SdlApp::new(
+        let mut sdl = match sdl::SdlApp::new(
             &config.title,
             config.width as i32,
             config.height as i32,
             config.scale,
             config.fullscreen,
             config.capture_mouse,
+            if config.graphics_backend == GraphicsBackendKind::Software {
+                GraphicsBackendKind::Software
+            } else {
+                GraphicsBackendKind::SdlGpu
+            },
         ) {
             Ok(sdl) => sdl,
             Err(err) => {
@@ -204,11 +216,41 @@ impl Engine {
             }
         };
         let sample_rate = sdl.audio_sample_rate();
+        let (gpu, graphics_backend) = match config.graphics_backend {
+            GraphicsBackendKind::Software => (None, GraphicsBackendKind::Software),
+            GraphicsBackendKind::Auto => match gpu::SdlGpuContext::new(sdl.raw_window()) {
+                Ok(gpu) => {
+                    log.info(&format!(
+                        "SDL GPU initialized backend='{}' shaders={:?}",
+                        gpu.adapter_info().backend,
+                        gpu.adapter_info().shader_formats
+                    ));
+                    (Some(gpu), GraphicsBackendKind::SdlGpu)
+                }
+                Err(err) => {
+                    log.warn(&format!(
+                        "SDL GPU initialization failed; falling back to software: {err}"
+                    ));
+                    sdl.enable_software_presenter(config.height as i32)?;
+                    (None, GraphicsBackendKind::Software)
+                }
+            },
+            GraphicsBackendKind::SdlGpu => {
+                let gpu = gpu::SdlGpuContext::new(sdl.raw_window())?;
+                log.info(&format!(
+                    "SDL GPU initialized backend='{}' shaders={:?}",
+                    gpu.adapter_info().backend,
+                    gpu.adapter_info().shader_formats
+                ));
+                (Some(gpu), GraphicsBackendKind::SdlGpu)
+            }
+        };
         let target_frame = config
             .target_fps
             .filter(|fps| *fps > 0)
             .map(|fps| Duration::from_secs_f32(1.0 / fps as f32));
         let mut engine = Self {
+            gpu,
             sdl,
             input: Input::default(),
             frame: Frame::new(config.width, config.height),
@@ -216,6 +258,7 @@ impl Engine {
             log,
             target_frame,
             fixed_timestep: config.fixed_timestep,
+            graphics_backend,
         };
         engine.log.info("engine initialized");
         engine.log.info("audio initialized");
@@ -250,6 +293,7 @@ impl Engine {
             audio_sample_rate: self.audio.sample_rate(),
             fullscreen: self.sdl.fullscreen(),
             mouse_captured: self.sdl.mouse_captured(),
+            graphics_backend: self.graphics_backend,
         });
         if let Some(fixed_dt) = self.fixed_timestep {
             game.update(&self.input, &mut self.audio, &mut control, fixed_dt);
@@ -288,7 +332,13 @@ impl Engine {
         }
         self.audio.clear_queue();
         game.render(&mut self.frame);
-        if let Err(err) = self.sdl.present(&self.frame) {
+        if let Some(gpu) = &mut self.gpu {
+            // The native scene renderer will consume a validated ScenePacket
+            // here. Until a game opts into that path, keep its deterministic
+            // software frame available for capture while exercising the real
+            // SDL GPU device/swapchain/command submission lifecycle.
+            gpu.present_frame(&self.frame)?;
+        } else if let Err(err) = self.sdl.present(&self.frame) {
             self.log.warn(&format!("present failed: {err}"));
             return Err(err);
         }
@@ -313,6 +363,16 @@ impl Engine {
         }
 
         Ok(())
+    }
+
+    /// Returns the graphics implementation chosen during initialization.
+    pub fn graphics_backend(&self) -> GraphicsBackendKind {
+        self.graphics_backend
+    }
+
+    /// Reports the active hardware adapter without exposing SDL GPU handles.
+    pub fn gpu_adapter_info(&self) -> Option<&GpuAdapterInfo> {
+        self.gpu.as_ref().map(gpu::SdlGpuContext::adapter_info)
     }
 
     #[cfg(target_os = "emscripten")]

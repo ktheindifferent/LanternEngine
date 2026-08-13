@@ -19,6 +19,21 @@ Lantern uses SDL3 for native window, audio, and input plumbing.
 Lantern to prefer the SDL GPU renderer while retaining the software path for
 unsupported machines and deterministic headless tests.
 
+The native backend is deliberately low-level. SDL_GPU supplies the device,
+swapchain, and command submission API, while Lantern owns its shader source,
+binding layouts, pipelines, uploads, and render passes. It does not depend on
+wgpu or WGSL translation. The first handwritten Metal pipeline uploads and
+presents the legacy software `Frame`, so existing games remain visible while
+their 3D passes migrate to native `ScenePacket` rendering. On platforms for
+which Lantern does not yet ship a matching native shader pack, `Auto` falls
+back to the software presenter and an explicit `SdlGpu` request fails with a
+diagnostic.
+
+Native shader sources live under `assets/shaders/`. Keep entry-point names and
+resource slots synchronized with their Rust ABI declarations and test both;
+runtime compilation is useful during development, while packaged builds may
+replace source with separately compiled backend binaries.
+
 Backend-neutral 3D submission is split into two reusable pieces:
 
 - `GraphicsResources` owns immutable meshes, textures, and `GraphicsMaterial`

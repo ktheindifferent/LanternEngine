@@ -1,0 +1,509 @@
+//! Native SDL GPU support.
+//!
+//! Lantern uses SDL only for portable device, swapchain, and command submission
+//! primitives. Shader programs, resource layouts, and render pipelines remain
+//! explicit Lantern assets. The first pipeline is a compatibility presenter:
+//! it uploads the legacy software [`Frame`] and draws it with a
+//! handwritten full-screen shader. That keeps existing games visible while
+//! they migrate individual passes to [`ScenePacket`](crate::ScenePacket).
+
+use std::ffi::{CStr, c_void};
+use std::ptr::{copy_nonoverlapping, null, null_mut};
+
+use sdl3_sys::everything::*;
+
+use crate::Frame;
+
+const PRESENT_METAL: &[u8] = include_bytes!("../assets/shaders/present.metal");
+
+/// Shader binaries or source formats that Lantern can package for SDL GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeShaderFormat {
+    SpirV,
+    Dxil,
+    MetalSource,
+    MetalLibrary,
+}
+
+/// Information reported by the active SDL GPU device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuAdapterInfo {
+    pub backend: String,
+    pub shader_formats: Vec<NativeShaderFormat>,
+}
+
+/// Owns an SDL GPU device claimed against Lantern's native window.
+///
+/// This type remains crate-private because the SDL window must outlive it; the
+/// engine guarantees that the GPU resources are released before the window.
+pub(crate) struct SdlGpuContext {
+    device: *mut SDL_GPUDevice,
+    window: *mut SDL_Window,
+    info: GpuAdapterInfo,
+    present_pipeline: *mut SDL_GPUGraphicsPipeline,
+    present_sampler: *mut SDL_GPUSampler,
+    frame_texture: *mut SDL_GPUTexture,
+    frame_upload: *mut SDL_GPUTransferBuffer,
+    frame_width: u32,
+    frame_height: u32,
+    swapchain_format: SDL_GPUTextureFormat,
+}
+
+impl SdlGpuContext {
+    pub(crate) fn new(window: *mut c_void) -> Result<Self, String> {
+        if window.is_null() {
+            return Err("SDL GPU requires a valid native window".to_string());
+        }
+
+        // Lantern currently ships its canonical presentation shader as
+        // handwritten MSL source. SPIR-V and DXIL packs will be added as
+        // separately authored assets, not generated through WGSL.
+        let requested = SDL_GPU_SHADERFORMAT_MSL;
+        let device = unsafe { SDL_CreateGPUDevice(requested, cfg!(debug_assertions), null()) };
+        if device.is_null() {
+            return Err(last_error("SDL GPU device creation failed"));
+        }
+        let window = window.cast::<SDL_Window>();
+        if !unsafe { SDL_ClaimWindowForGPUDevice(device, window) } {
+            unsafe { SDL_DestroyGPUDevice(device) };
+            return Err(last_error("SDL GPU could not claim the window"));
+        }
+
+        let backend_ptr = unsafe { SDL_GetGPUDeviceDriver(device) };
+        let backend = if backend_ptr.is_null() {
+            "unknown".to_string()
+        } else {
+            unsafe { CStr::from_ptr(backend_ptr) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let formats = unsafe { SDL_GetGPUShaderFormats(device) };
+        let info = GpuAdapterInfo {
+            backend,
+            shader_formats: shader_formats(formats),
+        };
+
+        let mut context = Self {
+            device,
+            window,
+            info,
+            present_pipeline: null_mut(),
+            present_sampler: null_mut(),
+            frame_texture: null_mut(),
+            frame_upload: null_mut(),
+            frame_width: 0,
+            frame_height: 0,
+            swapchain_format: SDL_GPUTextureFormat::INVALID,
+        };
+        context.create_present_pipeline()?;
+        context.create_present_sampler()?;
+        Ok(context)
+    }
+
+    pub(crate) fn adapter_info(&self) -> &GpuAdapterInfo {
+        &self.info
+    }
+
+    /// Uploads and displays a software frame through the native GPU swapchain.
+    ///
+    /// This is deliberately more than a clear-pass smoke test: selecting the
+    /// GPU backend is now safe for every legacy `Game`. Once a game submits a
+    /// native scene packet, the same command stream can render that packet
+    /// before this full-screen overlay/presentation pass.
+    pub(crate) fn present_frame(&mut self, frame: &Frame) -> Result<(), String> {
+        let width = u32::try_from(frame.width())
+            .map_err(|_| "frame width exceeds SDL GPU limits".to_string())?;
+        let height = u32::try_from(frame.height())
+            .map_err(|_| "frame height exceeds SDL GPU limits".to_string())?;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        self.ensure_frame_resources(width, height)?;
+        self.upload_frame_pixels(frame)?;
+
+        let command_buffer = unsafe { SDL_AcquireGPUCommandBuffer(self.device) };
+        if command_buffer.is_null() {
+            return Err(last_error("SDL GPU command-buffer acquisition failed"));
+        }
+
+        let copy_pass = unsafe { SDL_BeginGPUCopyPass(command_buffer) };
+        if copy_pass.is_null() {
+            unsafe { SDL_CancelGPUCommandBuffer(command_buffer) };
+            return Err(last_error("SDL GPU copy-pass creation failed"));
+        }
+        let source = SDL_GPUTextureTransferInfo {
+            transfer_buffer: self.frame_upload,
+            offset: 0,
+            pixels_per_row: width,
+            rows_per_layer: height,
+        };
+        let destination = SDL_GPUTextureRegion {
+            texture: self.frame_texture,
+            mip_level: 0,
+            layer: 0,
+            x: 0,
+            y: 0,
+            z: 0,
+            w: width,
+            h: height,
+            d: 1,
+        };
+        unsafe {
+            SDL_UploadToGPUTexture(copy_pass, &source, &destination, true);
+            SDL_EndGPUCopyPass(copy_pass);
+        }
+
+        let mut target = null_mut();
+        let acquired = unsafe {
+            SDL_WaitAndAcquireGPUSwapchainTexture(
+                command_buffer,
+                self.window,
+                &mut target,
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if !acquired {
+            unsafe { SDL_CancelGPUCommandBuffer(command_buffer) };
+            return Err(last_error("SDL GPU swapchain acquisition failed"));
+        }
+        if target.is_null() {
+            unsafe { SDL_CancelGPUCommandBuffer(command_buffer) };
+            return Ok(());
+        }
+
+        let current_format = unsafe { SDL_GetGPUSwapchainTextureFormat(self.device, self.window) };
+        if current_format != self.swapchain_format {
+            unsafe { SDL_CancelGPUCommandBuffer(command_buffer) };
+            self.create_present_pipeline()?;
+            return Ok(());
+        }
+
+        let color_target = SDL_GPUColorTargetInfo {
+            texture: target,
+            clear_color: SDL_FColor {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            load_op: SDL_GPU_LOADOP_CLEAR,
+            store_op: SDL_GPU_STOREOP_STORE,
+            ..Default::default()
+        };
+        let pass = unsafe { SDL_BeginGPURenderPass(command_buffer, &color_target, 1, null()) };
+        if pass.is_null() {
+            unsafe { SDL_CancelGPUCommandBuffer(command_buffer) };
+            return Err(last_error("SDL GPU render-pass creation failed"));
+        }
+        let texture_binding = SDL_GPUTextureSamplerBinding {
+            texture: self.frame_texture,
+            sampler: self.present_sampler,
+        };
+        unsafe {
+            SDL_BindGPUGraphicsPipeline(pass, self.present_pipeline);
+            SDL_BindGPUFragmentSamplers(pass, 0, &texture_binding, 1);
+            SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+            SDL_EndGPURenderPass(pass);
+        }
+        if !unsafe { SDL_SubmitGPUCommandBuffer(command_buffer) } {
+            return Err(last_error("SDL GPU command-buffer submission failed"));
+        }
+        Ok(())
+    }
+
+    fn create_present_pipeline(&mut self) -> Result<(), String> {
+        if !self.present_pipeline.is_null() {
+            unsafe { SDL_ReleaseGPUGraphicsPipeline(self.device, self.present_pipeline) };
+            self.present_pipeline = null_mut();
+        }
+        let swapchain_format =
+            unsafe { SDL_GetGPUSwapchainTextureFormat(self.device, self.window) };
+        if swapchain_format == SDL_GPUTextureFormat::INVALID {
+            return Err(last_error("SDL GPU returned an invalid swapchain format"));
+        }
+
+        let vertex = self.create_shader(
+            c"lantern_present_vertex".as_ptr(),
+            SDL_GPU_SHADERSTAGE_VERTEX,
+            0,
+        )?;
+        let fragment = match self.create_shader(
+            c"lantern_present_fragment".as_ptr(),
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
+            1,
+        ) {
+            Ok(shader) => shader,
+            Err(err) => {
+                unsafe { SDL_ReleaseGPUShader(self.device, vertex) };
+                return Err(err);
+            }
+        };
+
+        let color_target = SDL_GPUColorTargetDescription {
+            format: swapchain_format,
+            ..Default::default()
+        };
+        let info = SDL_GPUGraphicsPipelineCreateInfo {
+            vertex_shader: vertex,
+            fragment_shader: fragment,
+            vertex_input_state: SDL_GPUVertexInputState::default(),
+            primitive_type: SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+            rasterizer_state: SDL_GPURasterizerState {
+                fill_mode: SDL_GPU_FILLMODE_FILL,
+                cull_mode: SDL_GPU_CULLMODE_NONE,
+                front_face: SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
+                enable_depth_clip: true,
+                ..Default::default()
+            },
+            multisample_state: SDL_GPUMultisampleState {
+                sample_count: SDL_GPU_SAMPLECOUNT_1,
+                ..Default::default()
+            },
+            target_info: SDL_GPUGraphicsPipelineTargetInfo {
+                color_target_descriptions: &color_target,
+                num_color_targets: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pipeline = unsafe { SDL_CreateGPUGraphicsPipeline(self.device, &info) };
+        unsafe {
+            SDL_ReleaseGPUShader(self.device, fragment);
+            SDL_ReleaseGPUShader(self.device, vertex);
+        }
+        if pipeline.is_null() {
+            return Err(last_error(
+                "SDL GPU could not build Lantern's handwritten presentation pipeline",
+            ));
+        }
+        self.present_pipeline = pipeline;
+        self.swapchain_format = swapchain_format;
+        Ok(())
+    }
+
+    fn create_shader(
+        &self,
+        entrypoint: *const std::ffi::c_char,
+        stage: SDL_GPUShaderStage,
+        samplers: u32,
+    ) -> Result<*mut SDL_GPUShader, String> {
+        let info = SDL_GPUShaderCreateInfo {
+            code_size: PRESENT_METAL.len(),
+            code: PRESENT_METAL.as_ptr(),
+            entrypoint,
+            format: SDL_GPU_SHADERFORMAT_MSL,
+            stage,
+            num_samplers: samplers,
+            ..Default::default()
+        };
+        let shader = unsafe { SDL_CreateGPUShader(self.device, &info) };
+        if shader.is_null() {
+            Err(last_error(
+                "SDL GPU could not compile Lantern's Metal shader",
+            ))
+        } else {
+            Ok(shader)
+        }
+    }
+
+    fn create_present_sampler(&mut self) -> Result<(), String> {
+        let info = SDL_GPUSamplerCreateInfo {
+            min_filter: SDL_GPU_FILTER_LINEAR,
+            mag_filter: SDL_GPU_FILTER_LINEAR,
+            mipmap_mode: SDL_GPU_SAMPLERMIPMAPMODE_LINEAR,
+            address_mode_u: SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+            address_mode_v: SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+            address_mode_w: SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+            min_lod: 0.0,
+            max_lod: 0.0,
+            ..Default::default()
+        };
+        self.present_sampler = unsafe { SDL_CreateGPUSampler(self.device, &info) };
+        if self.present_sampler.is_null() {
+            Err(last_error("SDL GPU sampler creation failed"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn ensure_frame_resources(&mut self, width: u32, height: u32) -> Result<(), String> {
+        if self.frame_width == width
+            && self.frame_height == height
+            && !self.frame_texture.is_null()
+            && !self.frame_upload.is_null()
+        {
+            return Ok(());
+        }
+        unsafe {
+            if !self.frame_upload.is_null() {
+                SDL_ReleaseGPUTransferBuffer(self.device, self.frame_upload);
+                self.frame_upload = null_mut();
+            }
+            if !self.frame_texture.is_null() {
+                SDL_ReleaseGPUTexture(self.device, self.frame_texture);
+                self.frame_texture = null_mut();
+            }
+        }
+
+        let byte_len = frame_byte_len(width, height)?;
+        let texture_info = SDL_GPUTextureCreateInfo {
+            r#type: SDL_GPU_TEXTURETYPE_2D,
+            format: SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM,
+            usage: SDL_GPU_TEXTUREUSAGE_SAMPLER,
+            width,
+            height,
+            layer_count_or_depth: 1,
+            num_levels: 1,
+            sample_count: SDL_GPU_SAMPLECOUNT_1,
+            ..Default::default()
+        };
+        self.frame_texture = unsafe { SDL_CreateGPUTexture(self.device, &texture_info) };
+        if self.frame_texture.is_null() {
+            return Err(last_error("SDL GPU frame texture creation failed"));
+        }
+        let upload_info = SDL_GPUTransferBufferCreateInfo {
+            usage: SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+            size: byte_len,
+            ..Default::default()
+        };
+        self.frame_upload = unsafe { SDL_CreateGPUTransferBuffer(self.device, &upload_info) };
+        if self.frame_upload.is_null() {
+            unsafe {
+                SDL_ReleaseGPUTexture(self.device, self.frame_texture);
+                self.frame_texture = null_mut();
+            }
+            return Err(last_error("SDL GPU frame upload buffer creation failed"));
+        }
+        self.frame_width = width;
+        self.frame_height = height;
+        Ok(())
+    }
+
+    fn upload_frame_pixels(&mut self, frame: &Frame) -> Result<(), String> {
+        let byte_len = usize::try_from(frame_byte_len(self.frame_width, self.frame_height)?)
+            .map_err(|_| "frame upload size exceeds host limits".to_string())?;
+        let mapped = unsafe { SDL_MapGPUTransferBuffer(self.device, self.frame_upload, true) };
+        if mapped.is_null() {
+            return Err(last_error("SDL GPU frame upload mapping failed"));
+        }
+        unsafe {
+            #[cfg(target_endian = "little")]
+            copy_nonoverlapping(
+                frame.pixels().as_ptr().cast::<u8>(),
+                mapped.cast::<u8>(),
+                byte_len,
+            );
+
+            #[cfg(target_endian = "big")]
+            for (index, pixel) in frame.pixels().iter().copied().enumerate() {
+                let bytes = [
+                    (pixel & 0xff) as u8,
+                    ((pixel >> 8) & 0xff) as u8,
+                    ((pixel >> 16) & 0xff) as u8,
+                    ((pixel >> 24) & 0xff) as u8,
+                ];
+                copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>().add(index * 4), 4);
+            }
+            SDL_UnmapGPUTransferBuffer(self.device, self.frame_upload);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SdlGpuContext {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.frame_upload.is_null() {
+                SDL_ReleaseGPUTransferBuffer(self.device, self.frame_upload);
+            }
+            if !self.frame_texture.is_null() {
+                SDL_ReleaseGPUTexture(self.device, self.frame_texture);
+            }
+            if !self.present_sampler.is_null() {
+                SDL_ReleaseGPUSampler(self.device, self.present_sampler);
+            }
+            if !self.present_pipeline.is_null() {
+                SDL_ReleaseGPUGraphicsPipeline(self.device, self.present_pipeline);
+            }
+            SDL_ReleaseWindowFromGPUDevice(self.device, self.window);
+            SDL_DestroyGPUDevice(self.device);
+        }
+    }
+}
+
+fn frame_byte_len(width: u32, height: u32) -> Result<u32, String> {
+    width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "frame dimensions overflow SDL GPU upload limits".to_string())
+}
+
+fn shader_formats(flags: SDL_GPUShaderFormat) -> Vec<NativeShaderFormat> {
+    let mut formats = Vec::new();
+    if flags & SDL_GPU_SHADERFORMAT_SPIRV != SDL_GPUShaderFormat::INVALID {
+        formats.push(NativeShaderFormat::SpirV);
+    }
+    if flags & SDL_GPU_SHADERFORMAT_DXIL != SDL_GPUShaderFormat::INVALID {
+        formats.push(NativeShaderFormat::Dxil);
+    }
+    if flags & SDL_GPU_SHADERFORMAT_MSL != SDL_GPUShaderFormat::INVALID {
+        formats.push(NativeShaderFormat::MetalSource);
+    }
+    if flags & SDL_GPU_SHADERFORMAT_METALLIB != SDL_GPUShaderFormat::INVALID {
+        formats.push(NativeShaderFormat::MetalLibrary);
+    }
+    formats
+}
+
+fn last_error(context: &str) -> String {
+    let detail = unsafe {
+        let ptr = SDL_GetError();
+        if ptr.is_null() {
+            "unknown SDL error".into()
+        } else {
+            CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        }
+    };
+    format!("{context}: {detail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NativeShaderFormat, PRESENT_METAL, frame_byte_len, shader_formats};
+    use sdl3_sys::everything::{
+        SDL_GPU_SHADERFORMAT_DXIL, SDL_GPU_SHADERFORMAT_METALLIB, SDL_GPU_SHADERFORMAT_SPIRV,
+    };
+
+    #[test]
+    fn reports_backend_shader_formats_in_stable_order() {
+        assert_eq!(
+            shader_formats(
+                SDL_GPU_SHADERFORMAT_METALLIB
+                    | SDL_GPU_SHADERFORMAT_SPIRV
+                    | SDL_GPU_SHADERFORMAT_DXIL,
+            ),
+            vec![
+                NativeShaderFormat::SpirV,
+                NativeShaderFormat::Dxil,
+                NativeShaderFormat::MetalLibrary,
+            ]
+        );
+    }
+
+    #[test]
+    fn presentation_shader_declares_explicit_entrypoints_and_binding() {
+        let source = std::str::from_utf8(PRESENT_METAL).expect("Metal source is UTF-8");
+        assert!(source.contains("lantern_present_vertex"));
+        assert!(source.contains("lantern_present_fragment"));
+        assert!(source.contains("[[texture(0)]]"));
+        assert!(source.contains("[[sampler(0)]]"));
+        assert!(!source.to_ascii_lowercase().contains("wgsl"));
+    }
+
+    #[test]
+    fn frame_upload_size_is_checked() {
+        assert_eq!(frame_byte_len(640, 360), Ok(921_600));
+        assert!(frame_byte_len(u32::MAX, 2).is_err());
+    }
+}

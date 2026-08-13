@@ -2,7 +2,7 @@ mod native {
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::ptr::null;
 
-    use crate::{Frame, Input, KEY_COUNT};
+    use crate::{Frame, GraphicsBackendKind, Input, KEY_COUNT};
 
     const SDL_INIT_VIDEO: u32 = 0x0000_0020;
     const SDL_INIT_AUDIO: u32 = 0x0000_0010;
@@ -206,13 +206,17 @@ mod native {
 
     pub struct SdlApp {
         window: *mut SDL_Window,
-        renderer: *mut SDL_Renderer,
-        texture: *mut SDL_Texture,
+        renderer: Option<SoftwarePresenter>,
         audio_stream: *mut SDL_AudioStream,
         sample_rate: i32,
         width: i32,
         fullscreen: bool,
         mouse_captured: bool,
+    }
+
+    struct SoftwarePresenter {
+        renderer: *mut SDL_Renderer,
+        texture: *mut SDL_Texture,
     }
 
     impl SdlApp {
@@ -223,6 +227,7 @@ mod native {
             scale: i32,
             fullscreen: bool,
             capture_mouse: bool,
+            graphics_backend: GraphicsBackendKind,
         ) -> Result<Self, String> {
             unsafe {
                 if !SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) {
@@ -236,29 +241,35 @@ mod native {
                     return Err(last_error());
                 }
 
-                let renderer = SDL_CreateRenderer(window, null());
-                if renderer.is_null() {
-                    return Err(last_error());
-                }
-                if !SDL_SetRenderLogicalPresentation(
-                    renderer,
-                    width,
-                    height,
-                    SDL_LOGICAL_PRESENTATION_INTEGER_SCALE,
-                ) {
-                    return Err(last_error());
-                }
-
-                let texture = SDL_CreateTexture(
-                    renderer,
-                    SDL_PIXELFORMAT_ARGB8888,
-                    SDL_TEXTUREACCESS_STREAMING,
-                    width,
-                    height,
-                );
-                if texture.is_null() {
-                    return Err(last_error());
-                }
+                let renderer = if graphics_backend == GraphicsBackendKind::Software {
+                    let renderer = SDL_CreateRenderer(window, null());
+                    if renderer.is_null() {
+                        return Err(last_error());
+                    }
+                    if !SDL_SetRenderLogicalPresentation(
+                        renderer,
+                        width,
+                        height,
+                        SDL_LOGICAL_PRESENTATION_INTEGER_SCALE,
+                    ) {
+                        SDL_DestroyRenderer(renderer);
+                        return Err(last_error());
+                    }
+                    let texture = SDL_CreateTexture(
+                        renderer,
+                        SDL_PIXELFORMAT_ARGB8888,
+                        SDL_TEXTUREACCESS_STREAMING,
+                        width,
+                        height,
+                    );
+                    if texture.is_null() {
+                        SDL_DestroyRenderer(renderer);
+                        return Err(last_error());
+                    }
+                    Some(SoftwarePresenter { renderer, texture })
+                } else {
+                    None
+                };
 
                 if !SDL_SetWindowRelativeMouseMode(window, capture_mouse) {
                     return Err(last_error());
@@ -283,7 +294,6 @@ mod native {
                 Ok(Self {
                     window,
                     renderer,
-                    texture,
                     audio_stream,
                     sample_rate,
                     width,
@@ -295,6 +305,44 @@ mod native {
 
         pub fn fullscreen(&self) -> bool {
             self.fullscreen
+        }
+
+        pub(crate) fn raw_window(&self) -> *mut c_void {
+            self.window.cast()
+        }
+
+        pub(crate) fn enable_software_presenter(&mut self, height: i32) -> Result<(), String> {
+            if self.renderer.is_some() {
+                return Ok(());
+            }
+            unsafe {
+                let renderer = SDL_CreateRenderer(self.window, null());
+                if renderer.is_null() {
+                    return Err(last_error());
+                }
+                if !SDL_SetRenderLogicalPresentation(
+                    renderer,
+                    self.width,
+                    height,
+                    SDL_LOGICAL_PRESENTATION_INTEGER_SCALE,
+                ) {
+                    SDL_DestroyRenderer(renderer);
+                    return Err(last_error());
+                }
+                let texture = SDL_CreateTexture(
+                    renderer,
+                    SDL_PIXELFORMAT_ARGB8888,
+                    SDL_TEXTUREACCESS_STREAMING,
+                    self.width,
+                    height,
+                );
+                if texture.is_null() {
+                    SDL_DestroyRenderer(renderer);
+                    return Err(last_error());
+                }
+                self.renderer = Some(SoftwarePresenter { renderer, texture });
+            }
+            Ok(())
         }
 
         pub fn now_ticks(&self) -> u64 {
@@ -383,22 +431,25 @@ mod native {
         }
 
         pub fn present(&mut self, frame: &Frame) -> Result<(), String> {
+            let Some(presenter) = &self.renderer else {
+                return Err("software presentation requested for an SDL GPU window".to_string());
+            };
             unsafe {
                 if !SDL_UpdateTexture(
-                    self.texture,
+                    presenter.texture,
                     null(),
                     frame.pixels().as_ptr().cast(),
                     self.width * 4,
                 ) {
                     return Err(last_error());
                 }
-                if !SDL_RenderClear(self.renderer) {
+                if !SDL_RenderClear(presenter.renderer) {
                     return Err(last_error());
                 }
-                if !SDL_RenderTexture(self.renderer, self.texture, null(), null()) {
+                if !SDL_RenderTexture(presenter.renderer, presenter.texture, null(), null()) {
                     return Err(last_error());
                 }
-                if !SDL_RenderPresent(self.renderer) {
+                if !SDL_RenderPresent(presenter.renderer) {
                     return Err(last_error());
                 }
             }
@@ -428,8 +479,10 @@ mod native {
                 if !self.audio_stream.is_null() {
                     SDL_DestroyAudioStream(self.audio_stream);
                 }
-                SDL_DestroyTexture(self.texture);
-                SDL_DestroyRenderer(self.renderer);
+                if let Some(presenter) = self.renderer.take() {
+                    SDL_DestroyTexture(presenter.texture);
+                    SDL_DestroyRenderer(presenter.renderer);
+                }
                 SDL_DestroyWindow(self.window);
                 SDL_Quit();
             }
