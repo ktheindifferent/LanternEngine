@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-capture_path="${1:-/tmp/lantern_sdl3_demo.ppm}"
+capture_path="${1:-target/qa/lantern_sdl3_demo.ppm}"
+mkdir -p "$(dirname "$capture_path")"
 
-MR_WANE_CAPTURE_FRAME="$capture_path" cargo run --example sdl3_demo
+LANTERN_CAPTURE_FRAME="$capture_path" cargo run --example sdl3_demo
 
 python3 - "$capture_path" <<'PY'
 import sys

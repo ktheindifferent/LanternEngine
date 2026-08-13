@@ -656,6 +656,7 @@ fn main() -> Result<(), String> {
     config.scale = 4;
     config.capture_mouse = true;
     config.target_fps = Some(60);
+    config.startup_capture_path = std::env::var("LANTERN_CAPTURE_FRAME").ok();
 
     let mut engine = Engine::from_config(config)?;
     let mut demo = Demo::new(320, 180);
