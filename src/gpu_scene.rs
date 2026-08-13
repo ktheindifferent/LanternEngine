@@ -32,7 +32,9 @@ use super::{SdlSceneOverlay, SdlScenePresentation, last_error};
 
 #[path = "gpu_scene/model.rs"]
 mod model;
-use model::{DeformationIdentity, NativeModelGeometry, NativeModelRenderer};
+use model::{
+    DeformationIdentity, ModelFaceMode, NativeModelGeometry, NativeModelRenderer, model_face_mode,
+};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct MeshCacheKey {
@@ -150,7 +152,39 @@ struct PreparedDraw {
     uniform: GpuDrawUniform,
     shadow_uniform: GpuShadowDrawUniform,
     blend: bool,
+    model_face_mode: Option<ModelFaceMode>,
     submission_index: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColorPipelineKey {
+    Static { blend: bool },
+    Model { blend: bool, face: ModelFaceMode },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShadowPipelineKey {
+    Static,
+    Model(ModelFaceMode),
+}
+
+impl PreparedDraw {
+    fn color_pipeline_key(&self) -> ColorPipelineKey {
+        match self.model_face_mode {
+            Some(face) => ColorPipelineKey::Model {
+                blend: self.blend,
+                face,
+            },
+            None => ColorPipelineKey::Static { blend: self.blend },
+        }
+    }
+
+    fn shadow_pipeline_key(&self) -> ShadowPipelineKey {
+        match self.model_face_mode {
+            Some(face) => ShadowPipelineKey::Model(face),
+            None => ShadowPipelineKey::Static,
+        }
+    }
 }
 
 /// Raw resource state owned by [`super::SdlGpuContext`].
@@ -421,17 +455,18 @@ impl SdlSceneRenderer {
                     let err = last_error("SDL GPU shadow render-pass creation failed");
                     return Err(submit_after_acquire(command_buffer, err));
                 }
-                let mut bound_model = None;
+                let mut bound_pipeline = None;
                 for draw in &prepared {
-                    let is_model = draw.geometry.is_model();
-                    if bound_model != Some(is_model) {
-                        let pipeline = if is_model {
-                            self.model.shadow_depth_pipeline()
-                        } else {
-                            self.shadow_depth_pipeline
+                    let pipeline_key = draw.shadow_pipeline_key();
+                    if bound_pipeline != Some(pipeline_key) {
+                        let pipeline = match pipeline_key {
+                            ShadowPipelineKey::Static => self.shadow_depth_pipeline,
+                            ShadowPipelineKey::Model(face) => {
+                                self.model.shadow_depth_pipeline(face)
+                            }
                         };
                         unsafe { SDL_BindGPUGraphicsPipeline(shadow_pass, pipeline) };
-                        bound_model = Some(is_model);
+                        bound_pipeline = Some(pipeline_key);
                     }
                     let vertex_binding = SDL_GPUBufferBinding {
                         buffer: draw.geometry.vertex_buffer(),
@@ -523,21 +558,27 @@ impl SdlSceneRenderer {
 
         let mut bound_pipeline = None;
         for draw in &prepared {
-            let pipeline_key = (draw.geometry.is_model(), draw.blend);
+            let pipeline_key = draw.color_pipeline_key();
             if bound_pipeline != Some(pipeline_key) {
-                let pipeline = if draw.geometry.is_model() {
-                    self.model
-                        .color_pipeline(draw.blend, shadow_frame.is_some())
-                } else if draw.blend {
-                    if shadow_frame.is_some() {
-                        self.shadow_alpha_pipeline
-                    } else {
-                        self.alpha_pipeline
+                let pipeline = match pipeline_key {
+                    ColorPipelineKey::Model { blend, face } => {
+                        self.model
+                            .color_pipeline(blend, shadow_frame.is_some(), face)
                     }
-                } else if shadow_frame.is_some() {
-                    self.shadow_opaque_pipeline
-                } else {
-                    self.opaque_pipeline
+                    ColorPipelineKey::Static { blend: true } => {
+                        if shadow_frame.is_some() {
+                            self.shadow_alpha_pipeline
+                        } else {
+                            self.alpha_pipeline
+                        }
+                    }
+                    ColorPipelineKey::Static { blend: false } => {
+                        if shadow_frame.is_some() {
+                            self.shadow_opaque_pipeline
+                        } else {
+                            self.opaque_pipeline
+                        }
+                    }
                 };
                 unsafe { SDL_BindGPUGraphicsPipeline(pass, pipeline) };
                 bound_pipeline = Some(pipeline_key);
@@ -767,6 +808,7 @@ impl SdlSceneRenderer {
                     textures.base_color.has_alpha,
                 ),
                 blend: material_needs_blending(material, textures.base_color.has_translucency),
+                model_face_mode: None,
                 submission_index: draw.submission_index,
             });
         }
@@ -825,6 +867,10 @@ impl SdlSceneRenderer {
                 ),
                 blend: material
                     .is_some_and(|material| matches!(material.alpha_mode, PbrAlphaMode::Blend)),
+                model_face_mode: Some(model_face_mode(
+                    material.is_some_and(|material| material.double_sided),
+                    draw.transform,
+                )),
                 submission_index: draw.submission_index,
             });
         }

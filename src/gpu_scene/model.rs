@@ -27,6 +27,57 @@ use super::{
     upload_gpu_buffer,
 };
 
+const MODEL_FACE_MODE_COUNT: usize = 4;
+
+/// Native face classification for one animated-model draw.
+///
+/// Mirrored instances use clockwise fronts so their authored outward faces
+/// remain visible and continue to reach the fragment shader as front-facing.
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub(super) enum ModelFaceMode {
+    #[default]
+    FrontCcw,
+    FrontCw,
+    DoubleSidedCcw,
+    DoubleSidedCw,
+}
+
+impl ModelFaceMode {
+    const ALL: [Self; MODEL_FACE_MODE_COUNT] = [
+        Self::FrontCcw,
+        Self::FrontCw,
+        Self::DoubleSidedCcw,
+        Self::DoubleSidedCw,
+    ];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::FrontCcw => 0,
+            Self::FrontCw => 1,
+            Self::DoubleSidedCcw => 2,
+            Self::DoubleSidedCw => 3,
+        }
+    }
+}
+
+pub(super) fn model_face_mode(double_sided: bool, transform: Mat4) -> ModelFaceMode {
+    let determinant = upper_3x3_determinant(transform);
+    let mirrored = determinant.is_finite() && determinant < -0.000_000_01;
+    match (double_sided, mirrored) {
+        (false, false) => ModelFaceMode::FrontCcw,
+        (false, true) => ModelFaceMode::FrontCw,
+        (true, false) => ModelFaceMode::DoubleSidedCcw,
+        (true, true) => ModelFaceMode::DoubleSidedCw,
+    }
+}
+
+fn upper_3x3_determinant(matrix: Mat4) -> f32 {
+    let [a, b, c] = [matrix.m[0][0], matrix.m[0][1], matrix.m[0][2]];
+    let [d, e, f] = [matrix.m[1][0], matrix.m[1][1], matrix.m[1][2]];
+    let [g, h, i] = [matrix.m[2][0], matrix.m[2][1], matrix.m[2][2]];
+    a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+}
+
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct PrimitiveKey {
     handle: ModelHandle,
@@ -80,11 +131,9 @@ impl NativeModelGeometry {
 }
 
 pub(super) struct NativeModelRenderer {
-    opaque_pipeline: *mut SDL_GPUGraphicsPipeline,
-    alpha_pipeline: *mut SDL_GPUGraphicsPipeline,
-    shadow_opaque_pipeline: *mut SDL_GPUGraphicsPipeline,
-    shadow_alpha_pipeline: *mut SDL_GPUGraphicsPipeline,
-    shadow_depth_pipeline: *mut SDL_GPUGraphicsPipeline,
+    color_pipelines: ModelPipelines,
+    shadow_color_pipelines: ModelPipelines,
+    shadow_depth_pipelines: ModelFacePipelines,
     color_format: SDL_GPUTextureFormat,
     depth_format: SDL_GPUTextureFormat,
     multisampling: NativeMultisampling,
@@ -96,11 +145,9 @@ pub(super) struct NativeModelRenderer {
 impl Default for NativeModelRenderer {
     fn default() -> Self {
         Self {
-            opaque_pipeline: null_mut(),
-            alpha_pipeline: null_mut(),
-            shadow_opaque_pipeline: null_mut(),
-            shadow_alpha_pipeline: null_mut(),
-            shadow_depth_pipeline: null_mut(),
+            color_pipelines: ModelPipelines::default(),
+            shadow_color_pipelines: ModelPipelines::default(),
+            shadow_depth_pipelines: ModelFacePipelines::default(),
             color_format: SDL_GPUTextureFormat::INVALID,
             depth_format: SDL_GPUTextureFormat::INVALID,
             multisampling: NativeMultisampling::Off,
@@ -132,15 +179,12 @@ impl NativeModelRenderer {
                 false,
             )?;
             self.release_color_pipelines(device);
-            self.opaque_pipeline = normal.opaque;
-            self.alpha_pipeline = normal.alpha;
+            self.color_pipelines = normal;
             self.color_format = color_format;
             self.depth_format = depth_format;
             self.multisampling = multisampling;
         }
-        if shadows
-            && (self.shadow_opaque_pipeline.is_null() || self.shadow_alpha_pipeline.is_null())
-        {
+        if shadows && !self.shadow_color_pipelines.is_complete() {
             let pipelines = create_model_color_pipelines(
                 device,
                 color_format,
@@ -148,16 +192,8 @@ impl NativeModelRenderer {
                 multisampling,
                 true,
             )?;
-            unsafe {
-                if !self.shadow_opaque_pipeline.is_null() {
-                    SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_opaque_pipeline);
-                }
-                if !self.shadow_alpha_pipeline.is_null() {
-                    SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_alpha_pipeline);
-                }
-            }
-            self.shadow_opaque_pipeline = pipelines.opaque;
-            self.shadow_alpha_pipeline = pipelines.alpha;
+            self.shadow_color_pipelines.release(device);
+            self.shadow_color_pipelines = pipelines;
         }
         Ok(())
     }
@@ -167,16 +203,12 @@ impl NativeModelRenderer {
         device: *mut SDL_GPUDevice,
         depth_format: SDL_GPUTextureFormat,
     ) -> Result<(), String> {
-        if self.shadow_depth_format == depth_format && !self.shadow_depth_pipeline.is_null() {
+        if self.shadow_depth_format == depth_format && self.shadow_depth_pipelines.is_complete() {
             return Ok(());
         }
-        let pipeline = create_model_shadow_depth_pipeline(device, depth_format)?;
-        unsafe {
-            if !self.shadow_depth_pipeline.is_null() {
-                SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_depth_pipeline);
-            }
-        }
-        self.shadow_depth_pipeline = pipeline;
+        let pipelines = create_model_shadow_depth_pipelines(device, depth_format)?;
+        self.shadow_depth_pipelines.release(device);
+        self.shadow_depth_pipelines = pipelines;
         self.shadow_depth_format = depth_format;
         Ok(())
     }
@@ -185,17 +217,21 @@ impl NativeModelRenderer {
         &self,
         blend: bool,
         shadows: bool,
+        face_mode: ModelFaceMode,
     ) -> *mut SDL_GPUGraphicsPipeline {
-        match (blend, shadows) {
-            (false, false) => self.opaque_pipeline,
-            (true, false) => self.alpha_pipeline,
-            (false, true) => self.shadow_opaque_pipeline,
-            (true, true) => self.shadow_alpha_pipeline,
-        }
+        let pipelines = if shadows {
+            &self.shadow_color_pipelines
+        } else {
+            &self.color_pipelines
+        };
+        pipelines.pipeline(blend, face_mode)
     }
 
-    pub(super) fn shadow_depth_pipeline(&self) -> *mut SDL_GPUGraphicsPipeline {
-        self.shadow_depth_pipeline
+    pub(super) fn shadow_depth_pipeline(
+        &self,
+        face_mode: ModelFaceMode,
+    ) -> *mut SDL_GPUGraphicsPipeline {
+        self.shadow_depth_pipelines.pipeline(face_mode)
     }
 
     pub(super) fn begin_frame(&mut self, device: *mut SDL_GPUDevice) {
@@ -260,12 +296,7 @@ impl NativeModelRenderer {
             release_primitive(device, primitive);
         }
         self.release_color_pipelines(device);
-        unsafe {
-            if !self.shadow_depth_pipeline.is_null() {
-                SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_depth_pipeline);
-                self.shadow_depth_pipeline = null_mut();
-            }
-        }
+        self.shadow_depth_pipelines.release(device);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -422,19 +453,8 @@ impl NativeModelRenderer {
     }
 
     fn release_color_pipelines(&mut self, device: *mut SDL_GPUDevice) {
-        unsafe {
-            for pipeline in [
-                &mut self.opaque_pipeline,
-                &mut self.alpha_pipeline,
-                &mut self.shadow_opaque_pipeline,
-                &mut self.shadow_alpha_pipeline,
-            ] {
-                if !(*pipeline).is_null() {
-                    SDL_ReleaseGPUGraphicsPipeline(device, *pipeline);
-                    *pipeline = null_mut();
-                }
-            }
-        }
+        self.color_pipelines.release(device);
+        self.shadow_color_pipelines.release(device);
     }
 }
 
@@ -446,9 +466,65 @@ fn release_primitive(device: *mut SDL_GPUDevice, primitive: NativeModelPrimitive
     }
 }
 
+#[derive(Clone, Copy)]
+struct ModelFacePipelines {
+    values: [*mut SDL_GPUGraphicsPipeline; MODEL_FACE_MODE_COUNT],
+}
+
+impl Default for ModelFacePipelines {
+    fn default() -> Self {
+        Self {
+            values: [null_mut(); MODEL_FACE_MODE_COUNT],
+        }
+    }
+}
+
+impl ModelFacePipelines {
+    fn pipeline(&self, face_mode: ModelFaceMode) -> *mut SDL_GPUGraphicsPipeline {
+        self.values[face_mode.index()]
+    }
+
+    fn set(&mut self, face_mode: ModelFaceMode, pipeline: *mut SDL_GPUGraphicsPipeline) {
+        self.values[face_mode.index()] = pipeline;
+    }
+
+    fn is_complete(&self) -> bool {
+        self.values.iter().all(|pipeline| !pipeline.is_null())
+    }
+
+    fn release(&mut self, device: *mut SDL_GPUDevice) {
+        for pipeline in &mut self.values {
+            if !pipeline.is_null() {
+                unsafe { SDL_ReleaseGPUGraphicsPipeline(device, *pipeline) };
+                *pipeline = null_mut();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 struct ModelPipelines {
-    opaque: *mut SDL_GPUGraphicsPipeline,
-    alpha: *mut SDL_GPUGraphicsPipeline,
+    opaque: ModelFacePipelines,
+    alpha: ModelFacePipelines,
+}
+
+impl ModelPipelines {
+    fn pipeline(&self, blend: bool, face_mode: ModelFaceMode) -> *mut SDL_GPUGraphicsPipeline {
+        if blend {
+            self.alpha.pipeline(face_mode)
+        } else {
+            self.opaque.pipeline(face_mode)
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.opaque.is_complete() && self.alpha.is_complete()
+    }
+
+    fn release(&mut self, device: *mut SDL_GPUDevice) {
+        self.alpha.release(device);
+        self.opaque.release(device);
+    }
 }
 
 fn create_model_color_pipelines(
@@ -471,31 +547,44 @@ fn create_model_color_pipelines(
         }
     };
     let result = (|| {
-        let opaque = create_model_pipeline(
-            device,
-            vertex,
-            fragment,
-            color_format,
-            depth_format,
-            multisampling,
-            false,
-        )?;
-        let alpha = match create_model_pipeline(
-            device,
-            vertex,
-            fragment,
-            color_format,
-            depth_format,
-            multisampling,
-            true,
-        ) {
-            Ok(pipeline) => pipeline,
-            Err(error) => {
-                unsafe { SDL_ReleaseGPUGraphicsPipeline(device, opaque) };
-                return Err(error);
-            }
-        };
-        Ok(ModelPipelines { opaque, alpha })
+        let mut pipelines = ModelPipelines::default();
+        for face_mode in ModelFaceMode::ALL {
+            let opaque = match create_model_pipeline(
+                device,
+                vertex,
+                fragment,
+                color_format,
+                depth_format,
+                multisampling,
+                false,
+                face_mode,
+            ) {
+                Ok(pipeline) => pipeline,
+                Err(error) => {
+                    pipelines.release(device);
+                    return Err(error);
+                }
+            };
+            pipelines.opaque.set(face_mode, opaque);
+            let alpha = match create_model_pipeline(
+                device,
+                vertex,
+                fragment,
+                color_format,
+                depth_format,
+                multisampling,
+                true,
+                face_mode,
+            ) {
+                Ok(pipeline) => pipeline,
+                Err(error) => {
+                    pipelines.release(device);
+                    return Err(error);
+                }
+            };
+            pipelines.alpha.set(face_mode, alpha);
+        }
+        Ok(pipelines)
     })();
     unsafe {
         SDL_ReleaseGPUShader(device, fragment);
@@ -625,6 +714,7 @@ fn create_model_pipeline(
     depth_format: SDL_GPUTextureFormat,
     multisampling: NativeMultisampling,
     blend: bool,
+    face_mode: ModelFaceMode,
 ) -> Result<*mut SDL_GPUGraphicsPipeline, String> {
     let (vertex_buffer, attributes) = model_vertex_input();
     let blend_state = if blend {
@@ -655,13 +745,7 @@ fn create_model_pipeline(
             num_vertex_attributes: attributes.len() as u32,
         },
         primitive_type: SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        rasterizer_state: SDL_GPURasterizerState {
-            fill_mode: SDL_GPU_FILLMODE_FILL,
-            cull_mode: SDL_GPU_CULLMODE_NONE,
-            front_face: SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
-            enable_depth_clip: true,
-            ..Default::default()
-        },
+        rasterizer_state: model_rasterizer_state(face_mode),
         multisample_state: SDL_GPUMultisampleState {
             sample_count: sdl_sample_count(multisampling),
             ..Default::default()
@@ -691,10 +775,34 @@ fn create_model_pipeline(
     }
 }
 
-fn create_model_shadow_depth_pipeline(
+fn model_rasterizer_state(face_mode: ModelFaceMode) -> SDL_GPURasterizerState {
+    SDL_GPURasterizerState {
+        fill_mode: SDL_GPU_FILLMODE_FILL,
+        cull_mode: if matches!(
+            face_mode,
+            ModelFaceMode::DoubleSidedCcw | ModelFaceMode::DoubleSidedCw
+        ) {
+            SDL_GPU_CULLMODE_NONE
+        } else {
+            SDL_GPU_CULLMODE_BACK
+        },
+        front_face: if matches!(
+            face_mode,
+            ModelFaceMode::FrontCw | ModelFaceMode::DoubleSidedCw
+        ) {
+            SDL_GPU_FRONTFACE_CLOCKWISE
+        } else {
+            SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE
+        },
+        enable_depth_clip: true,
+        ..Default::default()
+    }
+}
+
+fn create_model_shadow_depth_pipelines(
     device: *mut SDL_GPUDevice,
     depth_format: SDL_GPUTextureFormat,
-) -> Result<*mut SDL_GPUGraphicsPipeline, String> {
+) -> Result<ModelFacePipelines, String> {
     let vertex = create_model_shader(
         device,
         c"lantern_model_shadow_vertex".as_ptr(),
@@ -707,6 +815,40 @@ fn create_model_shadow_depth_pipeline(
             return Err(error);
         }
     };
+    let result = (|| {
+        let mut pipelines = ModelFacePipelines::default();
+        for face_mode in ModelFaceMode::ALL {
+            let pipeline = match create_model_shadow_depth_pipeline(
+                device,
+                vertex,
+                fragment,
+                depth_format,
+                face_mode,
+            ) {
+                Ok(pipeline) => pipeline,
+                Err(error) => {
+                    pipelines.release(device);
+                    return Err(error);
+                }
+            };
+            pipelines.set(face_mode, pipeline);
+        }
+        Ok(pipelines)
+    })();
+    unsafe {
+        SDL_ReleaseGPUShader(device, fragment);
+        SDL_ReleaseGPUShader(device, vertex);
+    }
+    result
+}
+
+fn create_model_shadow_depth_pipeline(
+    device: *mut SDL_GPUDevice,
+    vertex: *mut SDL_GPUShader,
+    fragment: *mut SDL_GPUShader,
+    depth_format: SDL_GPUTextureFormat,
+    face_mode: ModelFaceMode,
+) -> Result<*mut SDL_GPUGraphicsPipeline, String> {
     let (vertex_buffer, attributes) = model_vertex_input();
     let info = SDL_GPUGraphicsPipelineCreateInfo {
         vertex_shader: vertex,
@@ -718,13 +860,7 @@ fn create_model_shadow_depth_pipeline(
             num_vertex_attributes: attributes.len() as u32,
         },
         primitive_type: SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        rasterizer_state: SDL_GPURasterizerState {
-            fill_mode: SDL_GPU_FILLMODE_FILL,
-            cull_mode: SDL_GPU_CULLMODE_NONE,
-            front_face: SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE,
-            enable_depth_clip: true,
-            ..Default::default()
-        },
+        rasterizer_state: model_rasterizer_state(face_mode),
         multisample_state: SDL_GPUMultisampleState {
             sample_count: SDL_GPU_SAMPLECOUNT_1,
             ..Default::default()
@@ -745,15 +881,96 @@ fn create_model_shadow_depth_pipeline(
         ..Default::default()
     };
     let pipeline = unsafe { SDL_CreateGPUGraphicsPipeline(device, &info) };
-    unsafe {
-        SDL_ReleaseGPUShader(device, fragment);
-        SDL_ReleaseGPUShader(device, vertex);
-    }
     if pipeline.is_null() {
         Err(last_error(
             "SDL GPU could not build Lantern's animated-model shadow pipeline",
         ))
     } else {
         Ok(pipeline)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Mat4, Vec3};
+
+    use super::{ModelFaceMode, ModelPipelines, model_face_mode, model_rasterizer_state};
+
+    #[test]
+    fn model_face_mode_preserves_authored_fronts_for_mirrored_instances() {
+        assert_eq!(
+            model_face_mode(false, Mat4::translation(Vec3::new(4.0, 2.0, -3.0))),
+            ModelFaceMode::FrontCcw
+        );
+        assert_eq!(
+            model_face_mode(false, Mat4::scale(Vec3::new(-1.0, 1.0, 1.0))),
+            ModelFaceMode::FrontCw
+        );
+        assert_eq!(
+            model_face_mode(false, Mat4::scale(Vec3::new(-1.0, -1.0, 1.0))),
+            ModelFaceMode::FrontCcw
+        );
+        assert_eq!(
+            model_face_mode(true, Mat4::scale(Vec3::new(-1.0, 1.0, 1.0))),
+            ModelFaceMode::DoubleSidedCw
+        );
+        assert_eq!(
+            model_face_mode(true, Mat4::IDENTITY),
+            ModelFaceMode::DoubleSidedCcw
+        );
+        assert_eq!(
+            model_face_mode(false, Mat4::scale(Vec3::new(0.0, -1.0, 1.0))),
+            ModelFaceMode::FrontCcw
+        );
+    }
+
+    #[test]
+    fn model_rasterizer_states_match_material_sidedness_and_winding() {
+        let single = model_rasterizer_state(ModelFaceMode::FrontCcw);
+        assert!(single.cull_mode == super::SDL_GPU_CULLMODE_BACK);
+        assert!(single.front_face == super::SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE);
+
+        let mirrored = model_rasterizer_state(ModelFaceMode::FrontCw);
+        assert!(mirrored.cull_mode == super::SDL_GPU_CULLMODE_BACK);
+        assert!(mirrored.front_face == super::SDL_GPU_FRONTFACE_CLOCKWISE);
+
+        let double_sided = model_rasterizer_state(ModelFaceMode::DoubleSidedCcw);
+        assert!(double_sided.cull_mode == super::SDL_GPU_CULLMODE_NONE);
+        assert!(double_sided.front_face == super::SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE);
+
+        let mirrored_double_sided = model_rasterizer_state(ModelFaceMode::DoubleSidedCw);
+        assert!(mirrored_double_sided.cull_mode == super::SDL_GPU_CULLMODE_NONE);
+        assert!(mirrored_double_sided.front_face == super::SDL_GPU_FRONTFACE_CLOCKWISE);
+    }
+
+    #[test]
+    fn model_pipeline_lookup_distinguishes_alpha_and_every_face_mode() {
+        let mut pipelines = ModelPipelines::default();
+        for (index, face_mode) in ModelFaceMode::ALL.into_iter().enumerate() {
+            pipelines.opaque.set(
+                face_mode,
+                std::ptr::without_provenance_mut::<super::SDL_GPUGraphicsPipeline>(index + 1),
+            );
+            pipelines.alpha.set(
+                face_mode,
+                std::ptr::without_provenance_mut::<super::SDL_GPUGraphicsPipeline>(index + 5),
+            );
+        }
+
+        assert!(pipelines.is_complete());
+        assert_eq!(pipelines.pipeline(false, ModelFaceMode::FrontCcw).addr(), 1);
+        assert_eq!(
+            pipelines
+                .pipeline(false, ModelFaceMode::DoubleSidedCw)
+                .addr(),
+            4
+        );
+        assert_eq!(pipelines.pipeline(true, ModelFaceMode::FrontCw).addr(), 6);
+        assert_eq!(
+            pipelines
+                .pipeline(true, ModelFaceMode::DoubleSidedCw)
+                .addr(),
+            8
+        );
     }
 }

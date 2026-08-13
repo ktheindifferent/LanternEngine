@@ -103,6 +103,13 @@ feed the shared PBR lighting path. All populated textures on one primitive must
 currently select the same UV set (0 or 1); mixed per-slot UV sets fail with a
 diagnostic instead of rendering incorrectly.
 
+Animated-model materials honor `PbrMaterialAsset::double_sided` in both the
+native color and shadow passes. Single-sided materials cull back faces, while
+double-sided materials disable culling and shade back faces with reversed
+normals. Mirrored model instances select a clockwise-front pipeline so their
+authored outward faces remain visible. Static `SceneDraw` culling behavior is
+unchanged.
+
 Run the native animated-model example with:
 
 ```sh
@@ -260,6 +267,16 @@ factor, vertex, and base-color texture alpha consistently in both passes;
 `Opaque` deliberately ignores those alpha channels, as the PBR contract
 requires.
 Geometry, palettes, material bindings, and revisions remain backend-neutral.
+
+Offline authoring tools can persist that full renderer-neutral graph with
+`write_model_asset_pack`, then games can call `load_model_asset_pack` instead
+of procedurally rebuilding skinned/morphed geometry during startup. The
+versioned `.lmodel` format preserves indexed UV seams, complete PBR bindings,
+skins, all morph-delta channels, and animation interpolation. Loading is
+checksummed, allocation-bounded by `ModelAssetPackLimits`, and followed by full
+finite/topology/cross-reference validation. See
+[`docs/model_asset_packs.md`](docs/model_asset_packs.md) for the format policy
+and migration example.
 
 Run the focused native model example with:
 
