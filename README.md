@@ -144,6 +144,20 @@ packet with its resource registry. The default returns `None`, so existing
 games stay source-compatible. Software/headless runs continue through
 `Game::render`.
 
+Native submissions can render bounded auxiliary camera packets into materials
+without GPU readback. Register a normal `TextureAsset` as the deterministic
+fallback, reference its `TextureHandle` from a base-color or emissive material,
+then construct the frame with `GraphicsSubmission::with_render_textures` and a
+`GraphicsRenderTexture` for each active camera. Lantern renders those packets
+first and substitutes their GPU outputs anywhere the main packet references the
+same handles. Auxiliary views are capped at 32, cannot sample any active target
+(which prevents feedback/cycles), and intentionally skip presentation
+post-processing so the final scene tone-maps them once. Deactivate cameras that
+are not visible; their materials immediately return to the registered fallback
+texture, including on the software path. Shadowed auxiliary/main packets in one
+submission share one shadow-map resolution so the GPU can safely reuse the
+depth target between ordered passes.
+
 Native games can keep their existing CPU text, sprite, and HUD code by moving
 it into `Game::render_graphics_overlay`. Lantern clears that frame to
 transparent black, uploads its straight-alpha ARGB pixels, and blends it after

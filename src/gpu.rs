@@ -12,7 +12,9 @@ use std::ptr::{copy_nonoverlapping, null, null_mut};
 
 use sdl3_sys::everything::*;
 
-use crate::{Frame, FrameCapture, GraphicsResources, NativeMultisampling, ScenePacket};
+use crate::{
+    Frame, FrameCapture, GraphicsRenderTexture, GraphicsResources, NativeMultisampling, ScenePacket,
+};
 
 #[path = "gpu_scene.rs"]
 mod scene;
@@ -348,6 +350,7 @@ impl SdlGpuContext {
         &mut self,
         packet: &ScenePacket,
         resources: &GraphicsResources,
+        render_textures: &[GraphicsRenderTexture],
     ) -> Result<(), String> {
         let pending_frame = self.take_pending_frame()?;
         let result = self.scene.present(
@@ -355,6 +358,7 @@ impl SdlGpuContext {
             self.window,
             packet,
             resources,
+            render_textures,
             None,
             None,
             pending_frame,
@@ -374,12 +378,15 @@ impl SdlGpuContext {
         &mut self,
         packet: &ScenePacket,
         resources: &GraphicsResources,
+        render_textures: &[GraphicsRenderTexture],
         overlay: &Frame,
         capture: bool,
     ) -> Result<Option<FrameCapture>, String> {
         let overlay_visible = frame_has_visible_pixels(overlay);
         if !overlay_visible && !capture {
-            return self.present_scene(packet, resources).map(|()| None);
+            return self
+                .present_scene(packet, resources, render_textures)
+                .map(|()| None);
         }
         let pending_frame = self.take_pending_frame()?;
         let width = match u32::try_from(overlay.width()) {
@@ -433,6 +440,7 @@ impl SdlGpuContext {
             self.window,
             packet,
             resources,
+            render_textures,
             overlay,
             presentation,
             pending_frame,
@@ -1135,7 +1143,7 @@ mod tests {
             while !gpu.try_begin_present_frame()? {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            gpu.present_scene(&packet, &resources)?;
+            gpu.present_scene(&packet, &resources, &[])?;
             let light_view_projection = Mat4::perspective(65.0_f32.to_radians(), 1.0, 0.1, 20.0)
                 * Mat4::look_at(Vec3::new(4.0, 6.0, 3.0), Vec3::ZERO, Vec3::Y);
             let mut shadow_encoder = SceneEncoder::new(&resources);
@@ -1158,7 +1166,7 @@ mod tests {
             while !gpu.try_begin_present_frame()? {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            gpu.present_scene(&shadow_packet, &resources)?;
+            gpu.present_scene(&shadow_packet, &resources, &[])?;
             let mut overlay = Frame::new(480, 320);
             overlay.clear_transparent();
             overlay.rect(8, 8, 48, 32, Color::rgb(255, 0, 255));
@@ -1166,7 +1174,13 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let capture = gpu
-                .present_scene_with_overlay_capture(&shadow_packet, &resources, &overlay, true)?
+                .present_scene_with_overlay_capture(
+                    &shadow_packet,
+                    &resources,
+                    &[],
+                    &overlay,
+                    true,
+                )?
                 .ok_or_else(|| "interactive Metal capture produced no drawable".to_string())?;
             if capture.width() == 0
                 || capture.height() == 0

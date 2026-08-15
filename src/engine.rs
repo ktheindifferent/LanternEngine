@@ -1,5 +1,8 @@
+use std::collections::HashSet;
+use std::error::Error;
 #[cfg(target_os = "emscripten")]
 use std::ffi::c_void;
+use std::fmt;
 use std::time::Duration;
 #[cfg(target_os = "emscripten")]
 use std::time::Instant;
@@ -7,8 +10,20 @@ use std::time::Instant;
 use crate::{
     Audio, EngineConfig, Frame, FrameCapture, GpuAdapterInfo, GraphicsBackendKind,
     GraphicsOverlayResolution, GraphicsResources, Input, Log, PresentationInput, ScenePacket,
-    SceneValidationReport, gpu, sdl,
+    SceneValidationReport, TextureHandle, gpu, sdl,
 };
+
+/// Maximum number of native camera views that one graphics submission may
+/// render into textures.
+///
+/// Render textures are intentionally capped because every view repeats scene
+/// culling, draw preparation, and GPU rasterization. Games should activate
+/// only the cameras visible in the current room/shot and use the registered
+/// texture as their deterministic fallback.
+pub const MAX_GRAPHICS_RENDER_TEXTURES: usize = 32;
+
+/// Largest width or height accepted for a submission render texture.
+pub const MAX_GRAPHICS_RENDER_TEXTURE_EDGE: u32 = 2_048;
 
 /// Physical pixel extent of the native window drawable.
 ///
@@ -111,6 +126,159 @@ pub trait Game {
     fn frame_captured(&mut self, _capture: FrameCapture) {}
 }
 
+/// One auxiliary scene rendered into a registered texture before the main
+/// scene packet.
+///
+/// `texture` is both the native render-target identity and its fallback. The
+/// registered [`crate::TextureAsset`] remains authoritative for software
+/// rendering and for submissions that do not activate this camera. During a
+/// native submission Lantern substitutes the freshly rendered GPU texture for
+/// base-color and emissive bindings that reference the same handle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphicsRenderTexture {
+    texture: TextureHandle,
+    width: u32,
+    height: u32,
+    packet: ScenePacket,
+}
+
+impl GraphicsRenderTexture {
+    pub const fn new(texture: TextureHandle, width: u32, height: u32, packet: ScenePacket) -> Self {
+        Self {
+            texture,
+            width,
+            height,
+            packet,
+        }
+    }
+
+    /// Registered fallback texture replaced by this camera for the frame.
+    pub const fn texture(&self) -> TextureHandle {
+        self.texture
+    }
+
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub const fn packet(&self) -> &ScenePacket {
+        &self.packet
+    }
+}
+
+/// Cross-packet validation failure for native render textures.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GraphicsSubmissionError {
+    MainScene(SceneValidationReport),
+    RenderTextureScene {
+        render_texture_index: usize,
+        report: SceneValidationReport,
+    },
+    TooManyRenderTextures {
+        count: usize,
+        maximum: usize,
+    },
+    InvalidRenderTextureExtent {
+        render_texture_index: usize,
+        width: u32,
+        height: u32,
+    },
+    DuplicateRenderTexture {
+        render_texture_index: usize,
+        texture: TextureHandle,
+    },
+    MissingRenderTextureFallback {
+        render_texture_index: usize,
+        texture: TextureHandle,
+    },
+    InconsistentRenderTextureShadowResolution {
+        render_texture_index: usize,
+        expected: u32,
+        actual: u32,
+    },
+    RenderTextureFeedback {
+        render_texture_index: usize,
+        texture: TextureHandle,
+    },
+    UnsupportedRenderTextureSlot {
+        draw_kind: &'static str,
+        draw_index: usize,
+        slot: &'static str,
+        texture: TextureHandle,
+    },
+}
+
+impl fmt::Display for GraphicsSubmissionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MainScene(report) => write!(formatter, "main scene is invalid: {report}"),
+            Self::RenderTextureScene {
+                render_texture_index,
+                report,
+            } => write!(
+                formatter,
+                "render texture {render_texture_index} scene is invalid: {report}"
+            ),
+            Self::TooManyRenderTextures { count, maximum } => write!(
+                formatter,
+                "graphics submission requests {count} render textures; maximum is {maximum}"
+            ),
+            Self::InvalidRenderTextureExtent {
+                render_texture_index,
+                width,
+                height,
+            } => write!(
+                formatter,
+                "render texture {render_texture_index} has invalid {width}x{height} extent; each edge must be 1..={MAX_GRAPHICS_RENDER_TEXTURE_EDGE}"
+            ),
+            Self::DuplicateRenderTexture {
+                render_texture_index,
+                texture,
+            } => write!(
+                formatter,
+                "render texture {render_texture_index} duplicates target {texture}"
+            ),
+            Self::MissingRenderTextureFallback {
+                render_texture_index,
+                texture,
+            } => write!(
+                formatter,
+                "render texture {render_texture_index} target {texture} has no registered fallback texture"
+            ),
+            Self::InconsistentRenderTextureShadowResolution {
+                render_texture_index,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "render texture {render_texture_index} requests a {actual}px shadow map, but this submission already uses {expected}px; all passes in one submission must share a shadow resolution"
+            ),
+            Self::RenderTextureFeedback {
+                render_texture_index,
+                texture,
+            } => write!(
+                formatter,
+                "render texture {render_texture_index} samples active target {texture}; feedback and render-texture dependency cycles are unsupported"
+            ),
+            Self::UnsupportedRenderTextureSlot {
+                draw_kind,
+                draw_index,
+                slot,
+                texture,
+            } => write!(
+                formatter,
+                "{draw_kind} {draw_index} binds active render texture {texture} as {slot}; render textures may replace only base-color or emissive slots"
+            ),
+        }
+    }
+}
+
+impl Error for GraphicsSubmissionError {}
+
 /// One scene packet paired with the registry that owns all of its handles.
 ///
 /// The borrow prevents games from mutating or dropping resources until the
@@ -119,6 +287,7 @@ pub trait Game {
 pub struct GraphicsSubmission<'a> {
     resources: &'a GraphicsResources,
     packet: ScenePacket,
+    render_textures: Vec<GraphicsRenderTexture>,
 }
 
 impl<'a> GraphicsSubmission<'a> {
@@ -127,7 +296,36 @@ impl<'a> GraphicsSubmission<'a> {
         packet: ScenePacket,
     ) -> Result<Self, SceneValidationReport> {
         packet.validate(resources)?;
-        Ok(Self { resources, packet })
+        Ok(Self {
+            resources,
+            packet,
+            render_textures: Vec::new(),
+        })
+    }
+
+    /// Builds a main scene with native camera views rendered into registered
+    /// fallback textures first.
+    ///
+    /// Auxiliary packets cannot sample any active render texture. This rules
+    /// out read/write feedback and dependency cycles while retaining a simple,
+    /// deterministic pass order. Camera views remain linear regardless of
+    /// their packet's post-process request; presentation effects are applied
+    /// only once by the main packet.
+    pub fn with_render_textures(
+        resources: &'a GraphicsResources,
+        packet: ScenePacket,
+        render_textures: impl IntoIterator<Item = GraphicsRenderTexture>,
+    ) -> Result<Self, GraphicsSubmissionError> {
+        packet
+            .validate(resources)
+            .map_err(GraphicsSubmissionError::MainScene)?;
+        let render_textures: Vec<_> = render_textures.into_iter().collect();
+        validate_render_textures(resources, &packet, &render_textures)?;
+        Ok(Self {
+            resources,
+            packet,
+            render_textures,
+        })
     }
 
     pub fn resources(&self) -> &'a GraphicsResources {
@@ -138,9 +336,187 @@ impl<'a> GraphicsSubmission<'a> {
         &self.packet
     }
 
+    pub fn render_textures(&self) -> &[GraphicsRenderTexture] {
+        &self.render_textures
+    }
+
     pub fn into_packet(self) -> ScenePacket {
         self.packet
     }
+
+    pub fn into_parts(self) -> (ScenePacket, Vec<GraphicsRenderTexture>) {
+        (self.packet, self.render_textures)
+    }
+}
+
+fn validate_render_textures(
+    resources: &GraphicsResources,
+    main_packet: &ScenePacket,
+    render_textures: &[GraphicsRenderTexture],
+) -> Result<(), GraphicsSubmissionError> {
+    if render_textures.len() > MAX_GRAPHICS_RENDER_TEXTURES {
+        return Err(GraphicsSubmissionError::TooManyRenderTextures {
+            count: render_textures.len(),
+            maximum: MAX_GRAPHICS_RENDER_TEXTURES,
+        });
+    }
+
+    let mut active_targets = HashSet::with_capacity(render_textures.len());
+    let mut shadow_resolution = main_packet
+        .shadow()
+        .map(|shadow| shadow.settings.resolution);
+    for (render_texture_index, render_texture) in render_textures.iter().enumerate() {
+        if render_texture.width == 0
+            || render_texture.height == 0
+            || render_texture.width > MAX_GRAPHICS_RENDER_TEXTURE_EDGE
+            || render_texture.height > MAX_GRAPHICS_RENDER_TEXTURE_EDGE
+        {
+            return Err(GraphicsSubmissionError::InvalidRenderTextureExtent {
+                render_texture_index,
+                width: render_texture.width,
+                height: render_texture.height,
+            });
+        }
+        if !active_targets.insert(render_texture.texture) {
+            return Err(GraphicsSubmissionError::DuplicateRenderTexture {
+                render_texture_index,
+                texture: render_texture.texture,
+            });
+        }
+        if resources.texture(render_texture.texture).is_none() {
+            return Err(GraphicsSubmissionError::MissingRenderTextureFallback {
+                render_texture_index,
+                texture: render_texture.texture,
+            });
+        }
+        render_texture
+            .packet
+            .validate(resources)
+            .map_err(|report| GraphicsSubmissionError::RenderTextureScene {
+                render_texture_index,
+                report,
+            })?;
+        if let Some(actual) = render_texture
+            .packet
+            .shadow()
+            .map(|shadow| shadow.settings.resolution)
+        {
+            if let Some(expected) = shadow_resolution {
+                if actual != expected {
+                    return Err(
+                        GraphicsSubmissionError::InconsistentRenderTextureShadowResolution {
+                            render_texture_index,
+                            expected,
+                            actual,
+                        },
+                    );
+                }
+            } else {
+                shadow_resolution = Some(actual);
+            }
+        }
+    }
+
+    validate_render_texture_slots(resources, main_packet, &active_targets)?;
+    for (render_texture_index, render_texture) in render_textures.iter().enumerate() {
+        if let Some(texture) =
+            first_packet_target_reference(resources, &render_texture.packet, &active_targets)
+        {
+            return Err(GraphicsSubmissionError::RenderTextureFeedback {
+                render_texture_index,
+                texture,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_render_texture_slots(
+    resources: &GraphicsResources,
+    packet: &ScenePacket,
+    active_targets: &HashSet<TextureHandle>,
+) -> Result<(), GraphicsSubmissionError> {
+    for (draw_index, draw) in packet.draws().iter().enumerate() {
+        let Some(material) = resources.material(draw.material) else {
+            continue;
+        };
+        for (slot, texture) in [
+            ("normal", material.normal_texture),
+            ("occlusion/roughness/metallic", material.orm_texture),
+        ] {
+            if let Some(texture) = texture
+                && active_targets.contains(&texture)
+            {
+                return Err(GraphicsSubmissionError::UnsupportedRenderTextureSlot {
+                    draw_kind: "draw",
+                    draw_index,
+                    slot,
+                    texture,
+                });
+            }
+        }
+    }
+    for (draw_index, draw) in packet.model_draws().iter().enumerate() {
+        for (slot, binding) in [
+            ("normal", draw.material_binding.normal),
+            (
+                "occlusion/roughness/metallic",
+                draw.material_binding.metallic_roughness,
+            ),
+            ("occlusion", draw.material_binding.occlusion),
+        ] {
+            if let Some(binding) = binding
+                && active_targets.contains(&binding.texture)
+            {
+                return Err(GraphicsSubmissionError::UnsupportedRenderTextureSlot {
+                    draw_kind: "model draw",
+                    draw_index,
+                    slot,
+                    texture: binding.texture,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn first_packet_target_reference(
+    resources: &GraphicsResources,
+    packet: &ScenePacket,
+    active_targets: &HashSet<TextureHandle>,
+) -> Option<TextureHandle> {
+    for draw in packet.draws() {
+        let material = resources.material(draw.material)?;
+        if let Some(texture) = [
+            material.texture,
+            material.normal_texture,
+            material.orm_texture,
+            material.emissive_texture,
+        ]
+        .into_iter()
+        .flatten()
+        .find(|texture| active_targets.contains(texture))
+        {
+            return Some(texture);
+        }
+    }
+    for draw in packet.model_draws() {
+        if let Some(texture) = [
+            draw.material_binding.base_color,
+            draw.material_binding.normal,
+            draw.material_binding.metallic_roughness,
+            draw.material_binding.emissive,
+            draw.material_binding.occlusion,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|binding| binding.texture)
+        .find(|texture| active_targets.contains(texture))
+        {
+            return Some(texture);
+        }
+    }
+    None
 }
 
 pub struct EngineControl {
@@ -699,6 +1075,7 @@ impl Engine {
                 captured_frame = gpu.present_scene_with_overlay_capture(
                     submission.packet(),
                     submission.resources(),
+                    submission.render_textures(),
                     &self.graphics_overlay_frame,
                     capture_requested,
                 )?;
@@ -797,13 +1174,13 @@ mod tests {
     use crate::{
         Audio, Color, EngineControl, Frame, Game, GraphicsBackendKind, GraphicsMaterial,
         GraphicsOverlayResolution, GraphicsResources, Input, Mat4, Mesh, PresentationInput,
-        SceneEncoder,
+        SceneEncoder, SceneShadow, ShadowMapSettings, TextureAsset,
     };
 
     use super::{
-        DrawableExtent, GraphicsSubmission, PendingCaptureRequests, RunClock,
-        accumulate_fixed_steps, graphics_overlay_extent, resize_frame_if_needed,
-        update_game_for_presentation,
+        DrawableExtent, GraphicsRenderTexture, GraphicsSubmission, GraphicsSubmissionError,
+        PendingCaptureRequests, RunClock, accumulate_fixed_steps, graphics_overlay_extent,
+        resize_frame_if_needed, update_game_for_presentation,
     };
 
     struct SoftwareOnlyGame;
@@ -1077,6 +1454,205 @@ mod tests {
         assert_eq!(submission.resources().domain(), resources.domain());
         assert_eq!(submission.packet().len(), 1);
         assert_eq!(submission.into_packet().draws()[0].mesh, mesh);
+    }
+
+    #[test]
+    fn render_texture_submission_keeps_registered_fallback_and_camera_packet() {
+        let mut resources = GraphicsResources::new();
+        let mesh = resources
+            .insert_mesh(Mesh::cube(1.0, Color::WHITE))
+            .unwrap();
+        let fallback = resources
+            .insert_texture(TextureAsset::solid(4, 4, Color::rgb(20, 40, 60)))
+            .unwrap();
+        let camera_material = resources
+            .insert_material(GraphicsMaterial::default())
+            .unwrap();
+        let window_material = resources
+            .insert_material(GraphicsMaterial {
+                albedo: Color::BLACK,
+                emissive: Color::WHITE,
+                emissive_texture: Some(fallback),
+                emissive_intensity: 1.0,
+                ..GraphicsMaterial::default()
+            })
+            .unwrap();
+
+        let camera_packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.draw(mesh, camera_material, Mat4::IDENTITY);
+            encoder.finish().unwrap()
+        };
+        let main_packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.draw(mesh, window_material, Mat4::IDENTITY);
+            encoder.finish().unwrap()
+        };
+        let render_texture = GraphicsRenderTexture::new(fallback, 320, 180, camera_packet.clone());
+
+        let submission =
+            GraphicsSubmission::with_render_textures(&resources, main_packet, [render_texture])
+                .unwrap();
+
+        assert_eq!(submission.render_textures().len(), 1);
+        assert_eq!(submission.render_textures()[0].texture(), fallback);
+        assert_eq!(submission.render_textures()[0].packet(), &camera_packet);
+        assert_eq!(resources.texture(fallback).unwrap().width, 4);
+    }
+
+    #[test]
+    fn render_texture_submission_rejects_feedback_and_data_texture_slots() {
+        let mut resources = GraphicsResources::new();
+        let mesh = resources
+            .insert_mesh(Mesh::cube(1.0, Color::WHITE))
+            .unwrap();
+        let fallback = resources
+            .insert_texture(TextureAsset::solid(1, 1, Color::BLACK))
+            .unwrap();
+        let feedback_material = resources
+            .insert_material(GraphicsMaterial {
+                texture: Some(fallback),
+                ..GraphicsMaterial::default()
+            })
+            .unwrap();
+        let normal_material = resources
+            .insert_material(GraphicsMaterial {
+                normal_texture: Some(fallback),
+                ..GraphicsMaterial::default()
+            })
+            .unwrap();
+        let camera_packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.draw(mesh, feedback_material, Mat4::IDENTITY);
+            encoder.finish().unwrap()
+        };
+        let main_packet = SceneEncoder::new(&resources).finish().unwrap();
+
+        let error = GraphicsSubmission::with_render_textures(
+            &resources,
+            main_packet,
+            [GraphicsRenderTexture::new(fallback, 160, 90, camera_packet)],
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            error,
+            GraphicsSubmissionError::RenderTextureFeedback { texture, .. }
+                if texture == fallback
+        ));
+
+        let main_packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.draw(mesh, normal_material, Mat4::IDENTITY);
+            encoder.finish().unwrap()
+        };
+        let camera_packet = SceneEncoder::new(&resources).finish().unwrap();
+        let error = GraphicsSubmission::with_render_textures(
+            &resources,
+            main_packet,
+            [GraphicsRenderTexture::new(fallback, 160, 90, camera_packet)],
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            error,
+            GraphicsSubmissionError::UnsupportedRenderTextureSlot {
+                draw_kind: "draw",
+                draw_index: 0,
+                slot: "normal",
+                texture,
+            } if texture == fallback
+        ));
+    }
+
+    #[test]
+    fn render_texture_submission_rejects_invalid_extent_and_mismatched_shadows() {
+        let mut resources = GraphicsResources::new();
+        let fallback = resources
+            .insert_texture(TextureAsset::solid(1, 1, Color::BLACK))
+            .unwrap();
+        let main_packet = SceneEncoder::new(&resources).finish().unwrap();
+        let camera_packet = SceneEncoder::new(&resources).finish().unwrap();
+        let error = GraphicsSubmission::with_render_textures(
+            &resources,
+            main_packet.clone(),
+            [GraphicsRenderTexture::new(fallback, 0, 90, camera_packet)],
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            error,
+            GraphicsSubmissionError::InvalidRenderTextureExtent {
+                render_texture_index: 0,
+                width: 0,
+                height: 90,
+            }
+        ));
+
+        let camera_packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.set_post_process(Some(Default::default()));
+            encoder.finish().unwrap()
+        };
+        let submission = GraphicsSubmission::with_render_textures(
+            &resources,
+            main_packet,
+            [GraphicsRenderTexture::new(fallback, 160, 90, camera_packet)],
+        )
+        .unwrap();
+        assert!(
+            submission.render_textures()[0]
+                .packet()
+                .post_process()
+                .is_some()
+        );
+
+        let main_packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.set_shadow(Some(SceneShadow::directional(Mat4::IDENTITY)));
+            encoder.finish().unwrap()
+        };
+        let camera_packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            let mut shadow = SceneShadow::directional(Mat4::IDENTITY);
+            shadow.settings = ShadowMapSettings {
+                resolution: 512,
+                ..ShadowMapSettings::default()
+            };
+            encoder.set_shadow(Some(shadow));
+            encoder.finish().unwrap()
+        };
+        let error = GraphicsSubmission::with_render_textures(
+            &resources,
+            main_packet,
+            [GraphicsRenderTexture::new(fallback, 160, 90, camera_packet)],
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            error,
+            GraphicsSubmissionError::InconsistentRenderTextureShadowResolution {
+                render_texture_index: 0,
+                expected: 1_024,
+                actual: 512,
+            }
+        );
+
+        let main_packet = SceneEncoder::new(&resources).finish().unwrap();
+        let camera_packet = SceneEncoder::new(&resources).finish().unwrap();
+        let render_textures = (0..=super::MAX_GRAPHICS_RENDER_TEXTURES)
+            .map(|_| GraphicsRenderTexture::new(fallback, 64, 64, camera_packet.clone()));
+        let error =
+            GraphicsSubmission::with_render_textures(&resources, main_packet, render_textures)
+                .err()
+                .unwrap();
+        assert_eq!(
+            error,
+            GraphicsSubmissionError::TooManyRenderTextures {
+                count: super::MAX_GRAPHICS_RENDER_TEXTURES + 1,
+                maximum: super::MAX_GRAPHICS_RENDER_TEXTURES,
+            }
+        );
     }
 }
 

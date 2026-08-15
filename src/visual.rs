@@ -130,7 +130,13 @@ impl VisualAsset {
         entry: &VisualMaterialEntry,
         base_dir: impl AsRef<Path>,
     ) -> Result<Self, String> {
-        let mesh = load_visual_mesh(&entry.mesh, entry.albedo, base_dir)?;
+        // Keep authored albedo in the material channel. Baking the same tint
+        // into every vertex makes the graphics path multiply it twice
+        // (`material * vertex`), which is especially destructive once sRGB
+        // colors are decoded for linear PBR lighting. Vertex colors remain
+        // white here so callers can still supply deliberate per-vertex color
+        // on meshes built outside the visual catalog.
+        let mesh = load_visual_mesh(&entry.mesh, Color::WHITE, base_dir)?;
         let bounds = mesh.bounds();
         Ok(Self {
             id: entry.id.clone(),
@@ -831,6 +837,15 @@ mod tests {
 
         assert_eq!(marker.mesh.indices().len(), 6);
         assert_eq!(marker.texture.as_deref(), Some("trail_sign"));
+        assert_eq!(marker.albedo, Color::rgb(146, 116, 71));
+        assert!(
+            marker
+                .mesh
+                .vertices()
+                .iter()
+                .all(|vertex| vertex.color == Color::WHITE),
+            "catalog albedo must not be baked into vertices and multiplied twice"
+        );
         assert_eq!(marker.scale.x, 0.58);
     }
 
