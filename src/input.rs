@@ -144,6 +144,8 @@ pub struct Input {
     pub mouse_x: i32,
     pub mouse_y: i32,
     pub quit: bool,
+    text_input: String,
+    dropped_files: Vec<String>,
 }
 
 impl Default for Input {
@@ -164,6 +166,8 @@ impl Default for Input {
             mouse_x: 0,
             mouse_y: 0,
             quit: false,
+            text_input: String::new(),
+            dropped_files: Vec::new(),
         }
     }
 }
@@ -179,6 +183,23 @@ impl Input {
 
     pub fn set_key_down(&mut self, key: Key, down: bool) {
         self.keys[key as usize] = down;
+    }
+
+    /// Returns UTF-8 text entered during the current input frame.
+    ///
+    /// Unlike physical key state, this respects the active keyboard layout,
+    /// modifiers, compose sequences, and input methods. The value is cleared
+    /// before the next frame.
+    pub fn text_input(&self) -> &str {
+        &self.text_input
+    }
+
+    /// Returns file paths dropped onto the application during this frame.
+    ///
+    /// Paths are copied from SDL while the event is valid and cleared before
+    /// the next frame.
+    pub fn dropped_files(&self) -> &[String] {
+        &self.dropped_files
     }
 
     pub fn mouse_down(&self, button: MouseButton) -> bool {
@@ -262,6 +283,14 @@ impl Input {
         }
     }
 
+    pub(crate) fn push_text_input(&mut self, text: &str) {
+        self.text_input.push_str(text);
+    }
+
+    pub(crate) fn push_dropped_file(&mut self, path: &str) {
+        self.dropped_files.push(path.to_string());
+    }
+
     pub(crate) fn begin_frame(&mut self) {
         self.consume_transient();
     }
@@ -283,6 +312,8 @@ impl Input {
         self.mouse_dy = 0;
         self.mouse_wheel_x = 0;
         self.mouse_wheel_y = 0;
+        self.text_input.clear();
+        self.dropped_files.clear();
     }
 }
 
@@ -373,5 +404,20 @@ mod tests {
         );
         assert_eq!((input.mouse_x, input.mouse_y), (42, 17));
         assert!(input.quit);
+    }
+
+    #[test]
+    fn text_and_file_drop_input_are_frame_scoped() {
+        let mut input = Input::default();
+        input.push_text_input("cafe\u{301}");
+        input.push_dropped_file("/tmp/data.parquet");
+
+        assert_eq!(input.text_input(), "cafe\u{301}");
+        assert_eq!(input.dropped_files(), &["/tmp/data.parquet"]);
+
+        input.consume_transient();
+
+        assert!(input.text_input().is_empty());
+        assert!(input.dropped_files().is_empty());
     }
 }

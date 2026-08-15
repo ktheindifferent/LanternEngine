@@ -19,10 +19,12 @@ mod native {
     const SDL_EVENT_QUIT: u32 = 0x100;
     const SDL_EVENT_KEY_DOWN: u32 = 0x300;
     const SDL_EVENT_KEY_UP: u32 = 0x301;
+    const SDL_EVENT_TEXT_INPUT: u32 = 0x303;
     const SDL_EVENT_MOUSE_MOTION: u32 = 0x400;
     const SDL_EVENT_MOUSE_BUTTON_DOWN: u32 = 0x401;
     const SDL_EVENT_MOUSE_BUTTON_UP: u32 = 0x402;
     const SDL_EVENT_MOUSE_WHEEL: u32 = 0x403;
+    const SDL_EVENT_DROP_FILE: u32 = 0x1000;
 
     #[repr(C)]
     struct SDL_Window {
@@ -57,9 +59,11 @@ mod native {
     union SDL_Event {
         type_: u32,
         key: SDL_KeyboardEvent,
+        text: SDL_TextInputEvent,
         motion: SDL_MouseMotionEvent,
         button: SDL_MouseButtonEvent,
         wheel: SDL_MouseWheelEvent,
+        drop_event: SDL_DropEvent,
         padding: [u8; 128],
     }
 
@@ -77,6 +81,16 @@ mod native {
         raw: u16,
         down: bool,
         repeat: bool,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SDL_TextInputEvent {
+        type_: u32,
+        reserved: u32,
+        timestamp: u64,
+        window_id: SdlWindowId,
+        text: *const c_char,
     }
 
     #[repr(C)]
@@ -128,6 +142,19 @@ mod native {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SDL_DropEvent {
+        type_: u32,
+        reserved: u32,
+        timestamp: u64,
+        window_id: SdlWindowId,
+        x: f32,
+        y: f32,
+        source: *const c_char,
+        data: *const c_char,
+    }
+
+    #[repr(C)]
     struct SDL_AudioSpec {
         format: u16,
         channels: c_int,
@@ -173,6 +200,7 @@ mod native {
         fn SDL_GetWindowSizeInPixels(window: *mut SDL_Window, w: *mut c_int, h: *mut c_int)
         -> bool;
         fn SDL_PollEvent(event: *mut SDL_Event) -> bool;
+        fn SDL_StartTextInput(window: *mut SDL_Window) -> bool;
         fn SDL_GetPerformanceCounter() -> u64;
         fn SDL_GetPerformanceFrequency() -> u64;
         fn SDL_SetWindowRelativeMouseMode(window: *mut SDL_Window, enabled: bool) -> bool;
@@ -278,6 +306,10 @@ mod native {
                 if !SDL_SetWindowRelativeMouseMode(window, capture_mouse) {
                     return Err(last_error());
                 }
+                // SDL 3 leaves text input disabled by default. Keeping it
+                // active lets applications consume layout-aware UTF-8 text
+                // while physical key state continues to work as before.
+                let _ = SDL_StartTextInput(window);
 
                 let sample_rate = 44_100;
                 let desired = SDL_AudioSpec {
@@ -417,6 +449,13 @@ mod native {
                                 input.keys[scancode] = down;
                             }
                         }
+                        SDL_EVENT_TEXT_INPUT => {
+                            let text = event.text;
+                            if !text.text.is_null() {
+                                let value = std::ffi::CStr::from_ptr(text.text).to_string_lossy();
+                                input.push_text_input(&value);
+                            }
+                        }
                         SDL_EVENT_MOUSE_MOTION => {
                             let motion = event.motion;
                             input.mouse_x = motion.x as i32;
@@ -442,6 +481,14 @@ mod native {
                             let wheel = event.wheel;
                             input.mouse_wheel_x += wheel.integer_x;
                             input.mouse_wheel_y += wheel.integer_y;
+                        }
+                        SDL_EVENT_DROP_FILE => {
+                            let drop_event = event.drop_event;
+                            if !drop_event.data.is_null() {
+                                let path =
+                                    std::ffi::CStr::from_ptr(drop_event.data).to_string_lossy();
+                                input.push_dropped_file(&path);
+                            }
                         }
                         _ => {}
                     }
@@ -536,9 +583,9 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::{
-            SDL_Event, SDL_KeyboardEvent, SDL_MouseButtonEvent, SDL_MouseMotionEvent,
-            SDL_MouseWheelEvent, SDL_WINDOW_FULLSCREEN, SDL_WINDOW_HIGH_PIXEL_DENSITY,
-            window_flags,
+            SDL_DropEvent, SDL_Event, SDL_KeyboardEvent, SDL_MouseButtonEvent,
+            SDL_MouseMotionEvent, SDL_MouseWheelEvent, SDL_TextInputEvent, SDL_WINDOW_FULLSCREEN,
+            SDL_WINDOW_HIGH_PIXEL_DENSITY, window_flags,
         };
         use crate::GraphicsBackendKind;
 
@@ -578,6 +625,10 @@ mod native {
             assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, down), 36);
             assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, repeat), 37);
 
+            assert_eq!(std::mem::size_of::<SDL_TextInputEvent>(), 32);
+            assert_eq!(std::mem::offset_of!(SDL_TextInputEvent, window_id), 16);
+            assert_eq!(std::mem::offset_of!(SDL_TextInputEvent, text), 24);
+
             assert_eq!(std::mem::size_of::<SDL_MouseMotionEvent>(), 48);
             assert_eq!(std::mem::offset_of!(SDL_MouseMotionEvent, x), 28);
             assert_eq!(std::mem::offset_of!(SDL_MouseMotionEvent, y), 32);
@@ -594,6 +645,10 @@ mod native {
             assert_eq!(std::mem::offset_of!(SDL_MouseWheelEvent, y), 28);
             assert_eq!(std::mem::offset_of!(SDL_MouseWheelEvent, integer_x), 44);
             assert_eq!(std::mem::offset_of!(SDL_MouseWheelEvent, integer_y), 48);
+
+            assert_eq!(std::mem::size_of::<SDL_DropEvent>(), 48);
+            assert_eq!(std::mem::offset_of!(SDL_DropEvent, source), 32);
+            assert_eq!(std::mem::offset_of!(SDL_DropEvent, data), 40);
         }
     }
 }

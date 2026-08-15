@@ -78,6 +78,11 @@ available to every update, while presses, clicks, mouse deltas, and wheel
 motion are consumed after the first catch-up update so one physical action
 cannot trigger several gameplay interactions.
 
+`Input::text_input()` exposes frame-scoped UTF-8 text from the active keyboard
+layout and input method, while `Input::dropped_files()` exposes owned copies of
+paths dropped on the native window. Like presses and wheel motion, both are
+cleared after the consuming update; held physical key state remains separate.
+
 Backend-neutral 3D submission is split into two reusable pieces:
 
 - `GraphicsResources` owns immutable meshes, animated `ModelAsset`s, textures,
