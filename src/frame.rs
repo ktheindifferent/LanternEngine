@@ -470,6 +470,20 @@ impl Frame {
         }
     }
 
+    /// Blends one color onto a pixel using an 8-bit coverage value.
+    ///
+    /// Coverage is independent of [`Color`], which remains opaque throughout
+    /// Lantern. This is useful for antialiased vector edges and rasterized font
+    /// glyphs without requiring callers to read or rewrite the framebuffer.
+    pub fn blend_pixel(&mut self, x: i32, y: i32, color: Color, coverage: u8) {
+        if coverage == 0 || x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let index = y as usize * self.width + x as usize;
+        let source = (u32::from(coverage) << 24) | (color.argb() & 0x00ff_ffff);
+        self.pixels[index] = source_over_argb(source, self.pixels[index]);
+    }
+
     pub fn set_argb(&mut self, x: i32, y: i32, argb: u32) {
         if x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32 {
             self.pixels[y as usize * self.width + x as usize] = argb;
@@ -616,6 +630,19 @@ mod tests {
         frame.set(1, 0, Color::rgb(7, 8, 9));
 
         assert_eq!(frame.pixels(), &[0x8040_2010, 0xff07_0809]);
+    }
+
+    #[test]
+    fn blend_pixel_applies_coverage_and_clips_to_the_frame() {
+        let mut frame = Frame::new(2, 1);
+        frame.clear(Color::BLACK);
+
+        frame.blend_pixel(0, 0, Color::WHITE, 128);
+        frame.blend_pixel(1, 0, Color::rgb(20, 40, 60), 255);
+        frame.blend_pixel(-1, 0, Color::WHITE, 255);
+
+        assert_eq!(frame.pixels()[0] & 0x00ff_ffff, 0x0080_8080);
+        assert_eq!(frame.pixels()[1], 0xff14_283c);
     }
 
     #[test]

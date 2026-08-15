@@ -25,6 +25,7 @@ mod native {
     const SDL_EVENT_MOUSE_BUTTON_UP: u32 = 0x402;
     const SDL_EVENT_MOUSE_WHEEL: u32 = 0x403;
     const SDL_EVENT_DROP_FILE: u32 = 0x1000;
+    const SDL_MOUSEWHEEL_FLIPPED: c_int = 1;
 
     #[repr(C)]
     struct SDL_Window {
@@ -479,8 +480,13 @@ mod native {
                         }
                         SDL_EVENT_MOUSE_WHEEL => {
                             let wheel = event.wheel;
-                            input.mouse_wheel_x += wheel.integer_x;
-                            input.mouse_wheel_y += wheel.integer_y;
+                            let direction = wheel_direction_multiplier(wheel.direction);
+                            input.mouse_wheel_precise_x += wheel.x * direction as f32;
+                            input.mouse_wheel_precise_y += wheel.y * direction as f32;
+                            input.mouse_wheel_x += wheel.integer_x * direction;
+                            input.mouse_wheel_y += wheel.integer_y * direction;
+                            input.mouse_x = wheel.mouse_x as i32;
+                            input.mouse_y = wheel.mouse_y as i32;
                         }
                         SDL_EVENT_DROP_FILE => {
                             let drop_event = event.drop_event;
@@ -580,12 +586,20 @@ mod native {
         flags
     }
 
+    fn wheel_direction_multiplier(direction: SdlMouseWheelDirection) -> i32 {
+        if direction == SDL_MOUSEWHEEL_FLIPPED {
+            -1
+        } else {
+            1
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::{
             SDL_DropEvent, SDL_Event, SDL_KeyboardEvent, SDL_MouseButtonEvent,
             SDL_MouseMotionEvent, SDL_MouseWheelEvent, SDL_TextInputEvent, SDL_WINDOW_FULLSCREEN,
-            SDL_WINDOW_HIGH_PIXEL_DENSITY, window_flags,
+            SDL_WINDOW_HIGH_PIXEL_DENSITY, wheel_direction_multiplier, window_flags,
         };
         use crate::GraphicsBackendKind;
 
@@ -612,6 +626,12 @@ mod native {
                 window_flags(true, true, GraphicsBackendKind::SdlGpu),
                 SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY
             );
+        }
+
+        #[test]
+        fn wheel_direction_normalizes_natural_scrolling() {
+            assert_eq!(wheel_direction_multiplier(0), 1);
+            assert_eq!(wheel_direction_multiplier(1), -1);
         }
 
         #[test]

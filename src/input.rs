@@ -30,6 +30,10 @@ pub enum Key {
     Y = 28,
     Z = 29,
     F11 = 68,
+    Home = 74,
+    PageUp = 75,
+    End = 77,
+    PageDown = 78,
     Space = 44,
     Return = 40,
     Backspace = 42,
@@ -141,6 +145,10 @@ pub struct Input {
     pub mouse_dy: i32,
     pub mouse_wheel_x: i32,
     pub mouse_wheel_y: i32,
+    /// Fractional horizontal wheel/trackpad motion accumulated this frame.
+    pub mouse_wheel_precise_x: f32,
+    /// Fractional vertical wheel/trackpad motion accumulated this frame.
+    pub mouse_wheel_precise_y: f32,
     pub mouse_x: i32,
     pub mouse_y: i32,
     pub quit: bool,
@@ -163,6 +171,8 @@ impl Default for Input {
             mouse_dy: 0,
             mouse_wheel_x: 0,
             mouse_wheel_y: 0,
+            mouse_wheel_precise_x: 0.0,
+            mouse_wheel_precise_y: 0.0,
             mouse_x: 0,
             mouse_y: 0,
             quit: false,
@@ -312,6 +322,8 @@ impl Input {
         self.mouse_dy = 0;
         self.mouse_wheel_x = 0;
         self.mouse_wheel_y = 0;
+        self.mouse_wheel_precise_x = 0.0;
+        self.mouse_wheel_precise_y = 0.0;
         self.text_input.clear();
         self.dropped_files.clear();
     }
@@ -344,6 +356,10 @@ mod tests {
             Key::X,
             Key::Z,
             Key::F11,
+            Key::Home,
+            Key::PageUp,
+            Key::End,
+            Key::PageDown,
             Key::Space,
             Key::Return,
             Key::Tab,
@@ -388,6 +404,8 @@ mod tests {
         input.mouse_dx = 9;
         input.mouse_dy = -4;
         input.mouse_wheel_y = 1;
+        input.mouse_wheel_precise_x = 0.25;
+        input.mouse_wheel_precise_y = -1.75;
         input.mouse_x = 42;
         input.mouse_y = 17;
         input.quit = true;
@@ -401,6 +419,10 @@ mod tests {
         assert_eq!(
             (input.mouse_dx, input.mouse_dy, input.mouse_wheel_y),
             (0, 0, 0)
+        );
+        assert_eq!(
+            (input.mouse_wheel_precise_x, input.mouse_wheel_precise_y),
+            (0.0, 0.0)
         );
         assert_eq!((input.mouse_x, input.mouse_y), (42, 17));
         assert!(input.quit);
