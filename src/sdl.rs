@@ -212,6 +212,7 @@ mod native {
         fn SDL_DestroyRenderer(renderer: *mut SDL_Renderer);
         fn SDL_DestroyWindow(window: *mut SDL_Window);
         fn SDL_SetWindowFullscreen(window: *mut SDL_Window, fullscreen: bool) -> bool;
+        fn SDL_SyncWindow(window: *mut SDL_Window) -> bool;
         fn SDL_GetWindowSizeInPixels(window: *mut SDL_Window, w: *mut c_int, h: *mut c_int)
         -> bool;
         fn SDL_PollEvent(event: *mut SDL_Event) -> bool;
@@ -451,6 +452,12 @@ mod native {
             unsafe {
                 if !SDL_SetWindowFullscreen(self.window, fullscreen) {
                     return Err(last_error());
+                }
+                // SDL fullscreen requests are asynchronous on macOS. Wait for
+                // Cocoa to finish the Space/window transition before Metal
+                // asks for another drawable or the engine reports success.
+                if !SDL_SyncWindow(self.window) {
+                    return Err("fullscreen transition timed out before the window reached its requested state".to_string());
                 }
             }
             self.fullscreen = fullscreen;
