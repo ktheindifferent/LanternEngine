@@ -973,14 +973,14 @@ fn create_model_shadow_depth_pipelines(
         MODEL_VERTEX_UNIFORM_BUFFER_COUNT,
         shader_backend,
     )?;
-    let fragment = match create_shadow_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT, shader_backend)
-    {
-        Ok(shader) => shader,
-        Err(error) => {
-            unsafe { SDL_ReleaseGPUShader(device, vertex) };
-            return Err(error);
-        }
-    };
+    let fragment =
+        match create_shadow_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT, false, shader_backend) {
+            Ok(shader) => shader,
+            Err(error) => {
+                unsafe { SDL_ReleaseGPUShader(device, vertex) };
+                return Err(error);
+            }
+        };
     let result = (|| {
         let mut pipelines = ModelFacePipelines::default();
         for face_mode in ModelFaceMode::ALL {

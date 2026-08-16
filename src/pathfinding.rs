@@ -86,10 +86,10 @@ impl GridPathfinder {
             }
             let (x, y) = self.point(current);
             let neighbors = [
-                x.checked_sub(1).map(|next_x| (next_x, y)),
                 (x + 1 < self.width).then_some((x + 1, y)),
-                y.checked_sub(1).map(|next_y| (x, next_y)),
+                x.checked_sub(1).map(|next_x| (next_x, y)),
                 (y + 1 < self.height).then_some((x, y + 1)),
+                y.checked_sub(1).map(|next_y| (x, next_y)),
             ];
             for neighbor in neighbors.into_iter().flatten() {
                 let neighbor_index = self.index(neighbor);
@@ -207,6 +207,14 @@ mod tests {
             None
         );
         assert_eq!(finder.next_step((3, 0), (2, 0), |_| false), None);
+    }
+
+    #[test]
+    fn equal_length_routes_have_stable_cardinal_tie_breaking() {
+        let mut finder = GridPathfinder::new(5, 5).unwrap();
+
+        assert_eq!(finder.next_step((2, 2), (3, 3), |_| false), Some((3, 2)));
+        assert_eq!(finder.next_step((2, 2), (1, 1), |_| false), Some((1, 2)));
     }
 
     #[test]

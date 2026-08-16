@@ -82,6 +82,11 @@ binaries with `scripts/compile_spirv.sh` after editing GLSL (the script requires
 synchronized with the Rust ABI declarations. Packaged Linux builds load SPIR-V
 directly and do not require a shader compiler.
 
+The native static-mesh path combines compatible consecutive opaque/cutout
+draws into indexed GPU instances without reordering the scene packet. Set
+`LANTERN_GPU_INSTANCE_DIAGNOSTICS=1` to print each packet's source draw count,
+encoded command count, and instanced-run totals while profiling a capture.
+
 When `EngineConfig::fixed_timestep` is set, Lantern accumulates real elapsed
 time and may run several simulation updates before one render. The default
 `max_fixed_updates_per_frame` of 8 bounds catch-up after stalls. Held input is

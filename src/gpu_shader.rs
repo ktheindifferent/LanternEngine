@@ -25,6 +25,8 @@ use crate::{
 pub const SCENE_METAL_SOURCE: &[u8] = include_bytes!("../assets/shaders/scene.metal");
 pub(crate) const SCENE_VERTEX_SPIRV: &[u8] =
     include_bytes!("../assets/shaders/spirv/scene.vert.spv");
+pub(crate) const SCENE_INSTANCED_VERTEX_SPIRV: &[u8] =
+    include_bytes!("../assets/shaders/spirv/scene_instanced.vert.spv");
 pub(crate) const SCENE_FRAGMENT_SPIRV: &[u8] =
     include_bytes!("../assets/shaders/spirv/scene.frag.spv");
 pub(crate) const SCENE_SHADOW_FRAGMENT_SPIRV: &[u8] =
@@ -41,6 +43,8 @@ pub const SCENE_SHADOW_FRAGMENT_ENTRY: &str = "lantern_scene_shadow_fragment";
 pub const SHADOW_METAL_SOURCE: &[u8] = include_bytes!("../assets/shaders/shadow.metal");
 pub(crate) const SHADOW_VERTEX_SPIRV: &[u8] =
     include_bytes!("../assets/shaders/spirv/shadow.vert.spv");
+pub(crate) const SHADOW_INSTANCED_VERTEX_SPIRV: &[u8] =
+    include_bytes!("../assets/shaders/spirv/shadow_instanced.vert.spv");
 pub(crate) const SHADOW_FRAGMENT_SPIRV: &[u8] =
     include_bytes!("../assets/shaders/spirv/shadow.frag.spv");
 pub const SHADOW_VERTEX_ENTRY: &str = "lantern_shadow_vertex";
@@ -60,6 +64,7 @@ pub const SCENE_EMISSIVE_SAMPLER_SLOT: u32 = 3;
 pub const SCENE_SHADOW_TEXTURE_SLOT: u32 = 4;
 pub const SCENE_SHADOW_SAMPLER_SLOT: u32 = 4;
 pub const SCENE_VERTEX_BUFFER_SLOT: u32 = 0;
+pub const SCENE_INSTANCE_BUFFER_SLOT: u32 = 1;
 pub const SCENE_VERTEX_UNIFORM_BUFFER_COUNT: u32 = 2;
 pub const SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT: u32 = 2;
 pub const SCENE_FRAGMENT_SAMPLER_COUNT: u32 = 4;
@@ -94,6 +99,10 @@ pub const SCENE_POSITION_ATTRIBUTE: u32 = 0;
 pub const SCENE_NORMAL_ATTRIBUTE: u32 = 1;
 pub const SCENE_UV_ATTRIBUTE: u32 = 2;
 pub const SCENE_COLOR_ATTRIBUTE: u32 = 3;
+/// Per-instance static-scene attributes consumed by the instanced color and
+/// shadow vertex variants. Matrices occupy four consecutive column locations.
+pub const SCENE_INSTANCE_MODEL_ATTRIBUTE: u32 = 4;
+pub const SCENE_INSTANCE_NORMAL_ATTRIBUTE: u32 = 8;
 
 /// Additional vertex attributes in the animated-model pipeline.
 pub const MODEL_TANGENT_ATTRIBUTE: u32 = 2;
@@ -254,6 +263,33 @@ pub const SCENE_POSITION_OFFSET: usize = offset_of!(GpuVertex, position);
 pub const SCENE_NORMAL_OFFSET: usize = offset_of!(GpuVertex, normal);
 pub const SCENE_UV_OFFSET: usize = offset_of!(GpuVertex, uv);
 pub const SCENE_COLOR_OFFSET: usize = offset_of!(GpuVertex, color);
+
+/// Per-instance static-scene data streamed by the native GPU backend.
+///
+/// The material remains in the normal per-draw uniform because an instanced
+/// run requires one mesh/material pair. Transform-dependent state lives here
+/// so non-uniform scales remain pixel-equivalent to individual draws.
+/// Instanced runs require identical UV tiling and retain it in the ordinary
+/// draw uniform.
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuSceneInstance {
+    pub model: GpuMatrix4,
+    pub normal_matrix: GpuMatrix4,
+}
+
+impl GpuSceneInstance {
+    pub fn new(transform: Mat4) -> Self {
+        Self {
+            model: transform.into(),
+            normal_matrix: GpuMatrix4::normal_from_mat4(transform),
+        }
+    }
+}
+
+pub const SCENE_INSTANCE_STRIDE: usize = size_of::<GpuSceneInstance>();
+pub const SCENE_INSTANCE_MODEL_OFFSET: usize = offset_of!(GpuSceneInstance, model);
+pub const SCENE_INSTANCE_NORMAL_OFFSET: usize = offset_of!(GpuSceneInstance, normal_matrix);
 
 /// Full authored vertex consumed by the native animated-model pipeline.
 #[repr(C)]
@@ -880,19 +916,21 @@ mod tests {
     use super::{
         GpuDirectionalLight, GpuDrawUniform, GpuFog, GpuFrameUniform, GpuHemisphereLight,
         GpuMatrix4, GpuModelDeformationUniform, GpuModelMorphDelta, GpuModelVertex, GpuPointLight,
-        GpuShaderLayoutError, GpuShadowDrawUniform, GpuShadowFrameUniform, GpuSpotLight, GpuVertex,
-        MODEL_COLOR_OFFSET, MODEL_FRAGMENT_SPIRV, MODEL_JOINTS_OFFSET, MODEL_METAL_SOURCE,
-        MODEL_NORMAL_OFFSET, MODEL_POSITION_OFFSET, MODEL_SHADOW_FRAGMENT_SPIRV,
-        MODEL_SHADOW_VERTEX_SPIRV, MODEL_TANGENT_OFFSET, MODEL_UV0_OFFSET, MODEL_UV1_OFFSET,
-        MODEL_VERTEX_SPIRV, MODEL_VERTEX_STORAGE_BUFFER_COUNT, MODEL_VERTEX_STRIDE,
-        MODEL_VERTEX_UNIFORM_BUFFER_COUNT, MODEL_WEIGHTS_OFFSET, SCENE_BASE_COLOR_SAMPLER_SLOT,
-        SCENE_BASE_COLOR_TEXTURE_SLOT, SCENE_COLOR_OFFSET, SCENE_EMISSIVE_SAMPLER_SLOT,
-        SCENE_EMISSIVE_TEXTURE_SLOT, SCENE_FRAGMENT_SAMPLER_COUNT, SCENE_FRAGMENT_SPIRV,
-        SCENE_MAX_POINT_LIGHTS, SCENE_MAX_SPOT_LIGHTS, SCENE_METAL_SOURCE, SCENE_NORMAL_OFFSET,
-        SCENE_NORMAL_SAMPLER_SLOT, SCENE_NORMAL_TEXTURE_SLOT, SCENE_ORM_SAMPLER_SLOT,
-        SCENE_ORM_TEXTURE_SLOT, SCENE_POSITION_OFFSET, SCENE_SHADOW_FRAGMENT_SAMPLER_COUNT,
-        SCENE_SHADOW_FRAGMENT_SPIRV, SCENE_SHADOW_SAMPLER_SLOT, SCENE_SHADOW_TEXTURE_SLOT,
-        SCENE_UV_OFFSET, SCENE_VERTEX_SPIRV, SCENE_VERTEX_STRIDE, SHADOW_FRAGMENT_SPIRV,
+        GpuSceneInstance, GpuShaderLayoutError, GpuShadowDrawUniform, GpuShadowFrameUniform,
+        GpuSpotLight, GpuVertex, MODEL_COLOR_OFFSET, MODEL_FRAGMENT_SPIRV, MODEL_JOINTS_OFFSET,
+        MODEL_METAL_SOURCE, MODEL_NORMAL_OFFSET, MODEL_POSITION_OFFSET,
+        MODEL_SHADOW_FRAGMENT_SPIRV, MODEL_SHADOW_VERTEX_SPIRV, MODEL_TANGENT_OFFSET,
+        MODEL_UV0_OFFSET, MODEL_UV1_OFFSET, MODEL_VERTEX_SPIRV, MODEL_VERTEX_STORAGE_BUFFER_COUNT,
+        MODEL_VERTEX_STRIDE, MODEL_VERTEX_UNIFORM_BUFFER_COUNT, MODEL_WEIGHTS_OFFSET,
+        SCENE_BASE_COLOR_SAMPLER_SLOT, SCENE_BASE_COLOR_TEXTURE_SLOT, SCENE_COLOR_OFFSET,
+        SCENE_EMISSIVE_SAMPLER_SLOT, SCENE_EMISSIVE_TEXTURE_SLOT, SCENE_FRAGMENT_SAMPLER_COUNT,
+        SCENE_FRAGMENT_SPIRV, SCENE_INSTANCE_MODEL_OFFSET, SCENE_INSTANCE_NORMAL_OFFSET,
+        SCENE_INSTANCE_STRIDE, SCENE_INSTANCED_VERTEX_SPIRV, SCENE_MAX_POINT_LIGHTS,
+        SCENE_MAX_SPOT_LIGHTS, SCENE_METAL_SOURCE, SCENE_NORMAL_OFFSET, SCENE_NORMAL_SAMPLER_SLOT,
+        SCENE_NORMAL_TEXTURE_SLOT, SCENE_ORM_SAMPLER_SLOT, SCENE_ORM_TEXTURE_SLOT,
+        SCENE_POSITION_OFFSET, SCENE_SHADOW_FRAGMENT_SAMPLER_COUNT, SCENE_SHADOW_FRAGMENT_SPIRV,
+        SCENE_SHADOW_SAMPLER_SLOT, SCENE_SHADOW_TEXTURE_SLOT, SCENE_UV_OFFSET, SCENE_VERTEX_SPIRV,
+        SCENE_VERTEX_STRIDE, SHADOW_FRAGMENT_SPIRV, SHADOW_INSTANCED_VERTEX_SPIRV,
         SHADOW_METAL_SOURCE, SHADOW_VERTEX_SPIRV, model_alpha,
     };
 
@@ -905,6 +943,15 @@ mod tests {
         assert_eq!(SCENE_NORMAL_OFFSET, 12);
         assert_eq!(SCENE_UV_OFFSET, 24);
         assert_eq!(SCENE_COLOR_OFFSET, 32);
+    }
+
+    #[test]
+    fn static_instance_layout_is_stable() {
+        assert_eq!(align_of::<GpuSceneInstance>(), 16);
+        assert_eq!(size_of::<GpuSceneInstance>(), 128);
+        assert_eq!(SCENE_INSTANCE_STRIDE, 128);
+        assert_eq!(SCENE_INSTANCE_MODEL_OFFSET, 0);
+        assert_eq!(SCENE_INSTANCE_NORMAL_OFFSET, 64);
     }
 
     #[test]
@@ -949,9 +996,11 @@ mod tests {
     fn native_scene_spirv_pack_has_valid_headers() {
         for binary in [
             SCENE_VERTEX_SPIRV,
+            SCENE_INSTANCED_VERTEX_SPIRV,
             SCENE_FRAGMENT_SPIRV,
             SCENE_SHADOW_FRAGMENT_SPIRV,
             SHADOW_VERTEX_SPIRV,
+            SHADOW_INSTANCED_VERTEX_SPIRV,
             SHADOW_FRAGMENT_SPIRV,
             MODEL_VERTEX_SPIRV,
             MODEL_SHADOW_VERTEX_SPIRV,
@@ -961,6 +1010,17 @@ mod tests {
             assert_eq!(&binary[..4], &[0x03, 0x02, 0x23, 0x07]);
             assert_eq!(binary.len() % 4, 0);
         }
+    }
+
+    #[test]
+    fn metal_scene_pack_declares_instanced_color_and_shadow_entries() {
+        let scene = std::str::from_utf8(SCENE_METAL_SOURCE).expect("scene Metal source is UTF-8");
+        assert!(scene.contains("lantern_scene_instanced_vertex"));
+        assert!(scene.contains("[[attribute(11)]]"));
+        let shadow =
+            std::str::from_utf8(SHADOW_METAL_SOURCE).expect("shadow Metal source is UTF-8");
+        assert!(shadow.contains("lantern_shadow_instanced_vertex"));
+        assert!(shadow.contains("[[attribute(7)]]"));
     }
 
     #[test]

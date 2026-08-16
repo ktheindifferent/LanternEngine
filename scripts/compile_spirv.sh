@@ -19,8 +19,10 @@ compile present.frag.glsl present.frag.spv frag
 compile post.vert.glsl post.vert.spv vert
 compile post.frag.glsl post.frag.spv frag
 compile shadow.vert.glsl shadow.vert.spv vert
+compile shadow_instanced.vert.glsl shadow_instanced.vert.spv vert
 compile shadow.frag.glsl shadow.frag.spv frag
 compile scene.vert.glsl scene.vert.spv vert
+compile scene_instanced.vert.glsl scene_instanced.vert.spv vert
 compile scene.frag.glsl scene.frag.spv frag
 compile scene.frag.glsl scene_shadow.frag.spv frag -DLANTERN_SHADOWS
 compile scene.frag.glsl model.frag.spv frag -DLANTERN_MODEL
