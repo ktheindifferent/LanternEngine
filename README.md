@@ -179,7 +179,7 @@ submission share one shadow-map resolution so the GPU can safely reuse the
 depth target between ordered passes.
 
 Games with transient camera feeds can implement `Game::graphics_maintenance`
-to retire them before Lantern attempts nonblocking swapchain acquisition.
+to retire them before Lantern attempts swapchain acquisition.
 Return `GraphicsMaintenance::auxiliary_targets_inactive` when the native main
 scene remains active, or `GraphicsMaintenance::native_scene_inactive` when the
 game has switched entirely to software/title presentation. Both states prune

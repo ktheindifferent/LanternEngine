@@ -164,7 +164,7 @@ pub trait Game {
 
     /// Optionally maintains native GPU caches before swapchain acquisition.
     ///
-    /// Lantern calls this after the current update and before its nonblocking
+    /// Lantern calls this after the current update and before its swapchain
     /// acquire attempt on the SDL GPU backend. Unlike
     /// [`Self::graphics_submission`], it therefore still runs while a window is
     /// minimized or the compositor has no image ready. Games with transient
@@ -1081,9 +1081,9 @@ impl Engine {
             self.max_fixed_updates_per_frame,
             &mut self.fixed_accumulator,
         );
-        // A nonblocking swapchain retry can skip presentation after the game
-        // requested a one-shot capture. Retain it until an image is actually
-        // rendered instead of silently dropping the request.
+        // An unavailable/minimized swapchain can skip presentation after the
+        // game requested a one-shot capture. Retain it until an image is
+        // actually rendered instead of silently dropping the request.
         self.pending_capture.absorb(&mut control);
         if let Some(fullscreen) = control.requested_fullscreen {
             if let Err(err) = self.sdl.set_fullscreen(fullscreen) {
@@ -1132,13 +1132,13 @@ impl Engine {
             .requested(clock.capture_path.as_deref());
 
         if let Some(gpu) = &mut self.gpu {
-            // Maintenance intentionally precedes nonblocking acquisition. A
-            // minimized or compositor-starved window must not extend a former
-            // interior camera's CPU/GPU resource lifetime.
+            // Maintenance intentionally precedes swapchain acquisition. A
+            // minimized window must not extend a former interior camera's
+            // CPU/GPU resource lifetime.
             let acquired = prepare_native_presentation(game, gpu)?;
-            // Never put event polling or game updates behind a compositor/GPU
-            // fence. Skip this render and retry after a short yield while
-            // continuing to poll and simulate on subsequent iterations.
+            // A minimized or otherwise unavailable window has no drawable.
+            // Skip this render and retry after a short yield while continuing
+            // to poll and simulate on subsequent iterations.
             if !acquired {
                 #[cfg(not(target_os = "emscripten"))]
                 if !self.input.quit {
@@ -1265,7 +1265,7 @@ impl Engine {
 
 trait NativePresentationBackend {
     fn maintain_graphics(&mut self, maintenance: GraphicsMaintenance<'_>);
-    fn try_begin_present_frame(&mut self) -> Result<bool, String>;
+    fn begin_present_frame(&mut self) -> Result<bool, String>;
 }
 
 impl NativePresentationBackend for gpu::SdlGpuContext {
@@ -1273,8 +1273,8 @@ impl NativePresentationBackend for gpu::SdlGpuContext {
         gpu::SdlGpuContext::maintain_graphics(self, maintenance);
     }
 
-    fn try_begin_present_frame(&mut self) -> Result<bool, String> {
-        gpu::SdlGpuContext::try_begin_present_frame(self)
+    fn begin_present_frame(&mut self) -> Result<bool, String> {
+        gpu::SdlGpuContext::begin_present_frame(self)
     }
 }
 
@@ -1285,7 +1285,7 @@ fn prepare_native_presentation<G: Game>(
     if let Some(maintenance) = game.graphics_maintenance()? {
         backend.maintain_graphics(maintenance);
     }
-    backend.try_begin_present_frame()
+    backend.begin_present_frame()
 }
 
 #[cfg(test)]
@@ -1368,7 +1368,7 @@ mod tests {
             self.maintained_lifecycle = Some(maintenance.lifecycle());
         }
 
-        fn try_begin_present_frame(&mut self) -> Result<bool, String> {
+        fn begin_present_frame(&mut self) -> Result<bool, String> {
             self.events.push("acquire");
             Ok(false)
         }

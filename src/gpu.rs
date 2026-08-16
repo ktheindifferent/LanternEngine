@@ -286,13 +286,13 @@ impl SdlGpuContext {
         Ok(context)
     }
 
-    /// Attempts to acquire a swapchain image without blocking the event loop.
+    /// Waits for and acquires the next swapchain image after event polling and
+    /// simulation have completed for this frame.
     ///
-    /// A successful call can still return `false` when the compositor or GPU
-    /// has no image ready. The caller should skip rendering that iteration and
-    /// retry after yielding briefly; input and simulation remain responsive in
-    /// the meantime.
-    pub(crate) fn try_begin_present_frame(&mut self) -> Result<bool, String> {
+    /// SDL recommends the combined wait-and-acquire path for ordinary frame
+    /// loops. Repeatedly cancelling command buffers after the nonblocking path
+    /// reports a full frames-in-flight queue can starve Metal presentation.
+    pub(crate) fn begin_present_frame(&mut self) -> Result<bool, String> {
         if self.pending_frame.is_some() {
             return Err("SDL GPU already has a pending presentation frame".to_string());
         }
@@ -306,7 +306,7 @@ impl SdlGpuContext {
         let mut width = 0;
         let mut height = 0;
         if !unsafe {
-            SDL_AcquireGPUSwapchainTexture(
+            SDL_WaitAndAcquireGPUSwapchainTexture(
                 command_buffer,
                 self.window,
                 &mut target,
@@ -318,9 +318,9 @@ impl SdlGpuContext {
             return Err(last_error("SDL GPU swapchain acquisition failed"));
         }
         if target.is_null() {
-            // SDL explicitly permits cancelling when nonblocking acquisition
-            // returns no texture. No swapchain image was attached to this
-            // command buffer, so there is nothing to submit or present.
+            // A minimized or otherwise unavailable window may still produce
+            // no texture. No swapchain image was attached to this command
+            // buffer, so it remains legal to cancel and skip presentation.
             unsafe { SDL_CancelGPUCommandBuffer(command_buffer) };
             return Ok(false);
         }
@@ -1156,7 +1156,7 @@ mod tests {
             let packet = encoder.finish().map_err(|err| err.to_string())?;
             // Exercise the legacy no-shadow packet first, then use the same
             // cached meshes/textures through the depth pass and PCF pipeline.
-            while !gpu.try_begin_present_frame()? {
+            while !gpu.begin_present_frame()? {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             gpu.present_scene(&packet, &resources, &[])?;
@@ -1179,14 +1179,14 @@ mod tests {
                     * Mat4::scale(Vec3::new(0.75, 0.75, 0.75)),
             );
             let shadow_packet = shadow_encoder.finish().map_err(|err| err.to_string())?;
-            while !gpu.try_begin_present_frame()? {
+            while !gpu.begin_present_frame()? {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             gpu.present_scene(&shadow_packet, &resources, &[])?;
             let mut overlay = Frame::new(480, 320);
             overlay.clear_transparent();
             overlay.rect(8, 8, 48, 32, Color::rgb(255, 0, 255));
-            while !gpu.try_begin_present_frame()? {
+            while !gpu.begin_present_frame()? {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let capture = gpu
