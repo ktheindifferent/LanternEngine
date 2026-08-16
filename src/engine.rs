@@ -63,6 +63,61 @@ pub struct Diagnostics {
     pub drawable_extent: DrawableExtent,
 }
 
+/// GPU scene-cache lifetime declared before Lantern attempts swapchain
+/// acquisition.
+///
+/// Games only need to report transitions that make cached native work
+/// inactive. Omitting maintenance preserves all native scene caches for the
+/// next submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphicsLifecycle {
+    /// No auxiliary camera target can be submitted, but the native main scene
+    /// remains active. Lantern releases camera targets and their extra instance
+    /// streams while retaining one reusable stream for the main scene.
+    AuxiliaryTargetsInactive,
+    /// The game cannot submit any native scene. Lantern releases auxiliary
+    /// targets and every scene instance stream.
+    NativeSceneInactive,
+}
+
+/// A pre-acquire native cache-maintenance request paired with the current
+/// graphics resource registry.
+///
+/// Carrying the registry lets Lantern prune removed or replaced GPU meshes,
+/// models, and textures even while the compositor supplies no swapchain image.
+/// This is intentionally separate from [`GraphicsSubmission`]: maintenance
+/// performs no rendering and is safe to dispatch before image acquisition.
+#[derive(Clone, Copy)]
+pub struct GraphicsMaintenance<'a> {
+    resources: &'a GraphicsResources,
+    lifecycle: GraphicsLifecycle,
+}
+
+impl<'a> GraphicsMaintenance<'a> {
+    pub const fn new(resources: &'a GraphicsResources, lifecycle: GraphicsLifecycle) -> Self {
+        Self {
+            resources,
+            lifecycle,
+        }
+    }
+
+    pub const fn auxiliary_targets_inactive(resources: &'a GraphicsResources) -> Self {
+        Self::new(resources, GraphicsLifecycle::AuxiliaryTargetsInactive)
+    }
+
+    pub const fn native_scene_inactive(resources: &'a GraphicsResources) -> Self {
+        Self::new(resources, GraphicsLifecycle::NativeSceneInactive)
+    }
+
+    pub const fn resources(self) -> &'a GraphicsResources {
+        self.resources
+    }
+
+    pub const fn lifecycle(self) -> GraphicsLifecycle {
+        self.lifecycle
+    }
+}
+
 pub trait Game {
     /// Applies input that should affect the next frame presented.
     ///
@@ -106,6 +161,22 @@ pub trait Game {
     /// continue to call only [`Self::render`], where the game should draw its
     /// complete scene and interface as before.
     fn render_graphics_overlay(&mut self, _frame: &mut Frame) {}
+
+    /// Optionally maintains native GPU caches before swapchain acquisition.
+    ///
+    /// Lantern calls this after the current update and before its nonblocking
+    /// acquire attempt on the SDL GPU backend. Unlike
+    /// [`Self::graphics_submission`], it therefore still runs while a window is
+    /// minimized or the compositor has no image ready. Games with transient
+    /// camera textures should remove their game-side feed resources here and
+    /// return the matching [`GraphicsMaintenance`] state when those cameras or
+    /// the entire native scene become inactive.
+    ///
+    /// Returning `None` preserves all native caches. Software and headless
+    /// backends do not call this hook.
+    fn graphics_maintenance(&mut self) -> Result<Option<GraphicsMaintenance<'_>>, String> {
+        Ok(None)
+    }
 
     /// Optionally builds this frame as a backend-neutral native 3D scene.
     ///
@@ -1041,18 +1112,21 @@ impl Engine {
             .pending_capture
             .requested(clock.capture_path.as_deref());
 
-        // Never put event polling or game updates behind a compositor/GPU
-        // fence. SDL's nonblocking acquire reports an unavailable image with a
-        // null texture; skip this render and retry after a short yield while
-        // continuing to poll and simulate on subsequent iterations.
-        if let Some(gpu) = &mut self.gpu
-            && !gpu.try_begin_present_frame()?
-        {
-            #[cfg(not(target_os = "emscripten"))]
-            if !self.input.quit {
-                std::thread::sleep(Duration::from_millis(1));
+        if let Some(gpu) = &mut self.gpu {
+            // Maintenance intentionally precedes nonblocking acquisition. A
+            // minimized or compositor-starved window must not extend a former
+            // interior camera's CPU/GPU resource lifetime.
+            let acquired = prepare_native_presentation(game, gpu)?;
+            // Never put event polling or game updates behind a compositor/GPU
+            // fence. Skip this render and retry after a short yield while
+            // continuing to poll and simulate on subsequent iterations.
+            if !acquired {
+                #[cfg(not(target_os = "emscripten"))]
+                if !self.input.quit {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                return Ok(());
             }
-            return Ok(());
         }
 
         let mut rendered_software = false;
@@ -1170,6 +1244,31 @@ impl Engine {
     }
 }
 
+trait NativePresentationBackend {
+    fn maintain_graphics(&mut self, maintenance: GraphicsMaintenance<'_>);
+    fn try_begin_present_frame(&mut self) -> Result<bool, String>;
+}
+
+impl NativePresentationBackend for gpu::SdlGpuContext {
+    fn maintain_graphics(&mut self, maintenance: GraphicsMaintenance<'_>) {
+        gpu::SdlGpuContext::maintain_graphics(self, maintenance);
+    }
+
+    fn try_begin_present_frame(&mut self) -> Result<bool, String> {
+        gpu::SdlGpuContext::try_begin_present_frame(self)
+    }
+}
+
+fn prepare_native_presentation<G: Game>(
+    game: &mut G,
+    backend: &mut impl NativePresentationBackend,
+) -> Result<bool, String> {
+    if let Some(maintenance) = game.graphics_maintenance()? {
+        backend.maintain_graphics(maintenance);
+    }
+    backend.try_begin_present_frame()
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -1179,9 +1278,10 @@ mod tests {
     };
 
     use super::{
-        DrawableExtent, GraphicsRenderTexture, GraphicsSubmission, GraphicsSubmissionError,
+        DrawableExtent, GraphicsLifecycle, GraphicsMaintenance, GraphicsRenderTexture,
+        GraphicsSubmission, GraphicsSubmissionError, NativePresentationBackend,
         PendingCaptureRequests, RunClock, accumulate_fixed_steps, graphics_overlay_extent,
-        resize_frame_if_needed, update_game_for_presentation,
+        prepare_native_presentation, resize_frame_if_needed, update_game_for_presentation,
     };
 
     struct SoftwareOnlyGame;
@@ -1198,6 +1298,60 @@ mod tests {
 
         fn render(&mut self, frame: &mut Frame) {
             frame.clear(Color::rgb(23, 47, 89));
+        }
+    }
+
+    struct MaintenanceGame {
+        resources: GraphicsResources,
+        maintenance_calls: usize,
+    }
+
+    impl MaintenanceGame {
+        fn new() -> Self {
+            Self {
+                resources: GraphicsResources::new(),
+                maintenance_calls: 0,
+            }
+        }
+    }
+
+    impl Game for MaintenanceGame {
+        fn update(
+            &mut self,
+            _input: &Input,
+            _audio: &mut Audio,
+            _control: &mut EngineControl,
+            _dt: f32,
+        ) {
+        }
+
+        fn render(&mut self, _frame: &mut Frame) {}
+
+        fn graphics_maintenance(&mut self) -> Result<Option<GraphicsMaintenance<'_>>, String> {
+            self.maintenance_calls += 1;
+            Ok(Some(GraphicsMaintenance::auxiliary_targets_inactive(
+                &self.resources,
+            )))
+        }
+    }
+
+    #[derive(Default)]
+    struct StarvedPresentationBackend {
+        events: Vec<&'static str>,
+        maintained_domain: Option<u64>,
+        maintained_lifecycle: Option<GraphicsLifecycle>,
+    }
+
+    impl NativePresentationBackend for StarvedPresentationBackend {
+        fn maintain_graphics(&mut self, maintenance: GraphicsMaintenance<'_>) {
+            self.events.push("maintenance");
+            self.maintained_domain = Some(maintenance.resources().domain());
+            self.maintained_lifecycle = Some(maintenance.lifecycle());
+        }
+
+        fn try_begin_present_frame(&mut self) -> Result<bool, String> {
+            self.events.push("acquire");
+            Ok(false)
         }
     }
 
@@ -1246,6 +1400,39 @@ mod tests {
 
         game.render(&mut frame);
         assert_eq!(frame.pixels(), &[Color::rgb(23, 47, 89).argb(); 2]);
+    }
+
+    #[test]
+    fn graphics_maintenance_dispatches_before_an_unavailable_acquire() {
+        let mut game = MaintenanceGame::new();
+        let expected_domain = game.resources.domain();
+        let mut backend = StarvedPresentationBackend::default();
+
+        let acquired = prepare_native_presentation(&mut game, &mut backend).unwrap();
+
+        assert!(!acquired);
+        assert_eq!(game.maintenance_calls, 1);
+        assert_eq!(backend.events, ["maintenance", "acquire"]);
+        assert_eq!(backend.maintained_domain, Some(expected_domain));
+        assert_eq!(
+            backend.maintained_lifecycle,
+            Some(GraphicsLifecycle::AuxiliaryTargetsInactive)
+        );
+    }
+
+    #[test]
+    fn graphics_maintenance_constructors_preserve_registry_and_scope() {
+        let resources = GraphicsResources::new();
+        let auxiliary = GraphicsMaintenance::auxiliary_targets_inactive(&resources);
+        let inactive = GraphicsMaintenance::native_scene_inactive(&resources);
+
+        assert_eq!(auxiliary.resources().domain(), resources.domain());
+        assert_eq!(
+            auxiliary.lifecycle(),
+            GraphicsLifecycle::AuxiliaryTargetsInactive
+        );
+        assert_eq!(inactive.resources().domain(), resources.domain());
+        assert_eq!(inactive.lifecycle(), GraphicsLifecycle::NativeSceneInactive);
     }
 
     #[test]

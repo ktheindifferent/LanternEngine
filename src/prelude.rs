@@ -1,3 +1,5 @@
+pub use crate::{GraphicsLifecycle, GraphicsMaintenance};
+
 pub use crate::{
     Aabb, ActionBinding, ActionInput, ActionMap, AmbientOcclusion, AssetLoadDiagnostics,
     AssetManifest, AssetRegistry, Audio, BlockingHttpLanternApiClient, Bloom, BobAnimation,

@@ -32,9 +32,10 @@ use crate::gpu_shader::{
 };
 use crate::graphics::GraphicsResourceStamp;
 use crate::{
-    FrameCapture, GraphicsMaterial, GraphicsRenderTexture, GraphicsResources, MaterialHandle, Mesh,
-    MeshHandle, NativeMultisampling, PbrAlphaMode, PbrTextureBinding, ResourceRevision, SceneDraw,
-    SceneModelDraw, ScenePacket, TextureAsset, TextureFilter, TextureHandle,
+    FrameCapture, GraphicsLifecycle, GraphicsMaterial, GraphicsRenderTexture, GraphicsResources,
+    MaterialHandle, Mesh, MeshHandle, NativeMultisampling, PbrAlphaMode, PbrTextureBinding,
+    ResourceRevision, SceneDraw, SceneModelDraw, ScenePacket, TextureAsset, TextureFilter,
+    TextureHandle,
 };
 
 use super::{
@@ -418,6 +419,21 @@ impl SdlSceneRenderer {
         self.multisampling
     }
 
+    pub(super) fn maintain_graphics(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        resources: &GraphicsResources,
+        lifecycle: GraphicsLifecycle,
+    ) {
+        self.reconcile_native_submission(device, resources, &[]);
+        match lifecycle {
+            GraphicsLifecycle::AuxiliaryTargetsInactive => {}
+            GraphicsLifecycle::NativeSceneInactive => {
+                self.retain_instance_streams(device, 0);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn present(
         &mut self,
@@ -436,6 +452,22 @@ impl SdlSceneRenderer {
         // the latency-sensitive presentation path.
         let post_process = packet.post_process();
         let command_buffer = pending_frame.command_buffer();
+
+        // Resource and auxiliary-view lifetime is independent of drawable
+        // availability. Reconcile before any zero-size or backend error return
+        // so a minimized exterior frame cannot retain a former interior's
+        // targets, fallback uploads, or extra camera streams.
+        self.reconcile_native_submission(device, resources, render_textures);
+
+        let target = pending_frame.target;
+        let width = pending_frame.width;
+        let height = pending_frame.height;
+        // Once acquisition succeeds SDL forbids cancelling this command buffer,
+        // even when a minimized window yields no drawable extent.
+        if target.is_null() || width == 0 || height == 0 {
+            pending_frame.submit("empty native scene")?;
+            return Ok(None);
+        }
 
         let swapchain_format = unsafe { SDL_GetGPUSwapchainTextureFormat(device, window) };
         if swapchain_format == SDL_GPUTextureFormat::INVALID {
@@ -517,16 +549,6 @@ impl SdlSceneRenderer {
             }
         }
 
-        let target = pending_frame.target;
-        let width = pending_frame.width;
-        let height = pending_frame.height;
-
-        // Once acquisition succeeds SDL forbids cancelling this command buffer,
-        // even when a minimized window yields no drawable texture.
-        if target.is_null() || width == 0 || height == 0 {
-            pending_frame.submit("empty native scene")?;
-            return Ok(None);
-        }
         if let Err(err) = self.ensure_depth_target(device, width, height) {
             return Err(pending_frame.submit_after_error(err));
         }
@@ -569,19 +591,6 @@ impl SdlSceneRenderer {
         };
 
         self.model.begin_frame();
-        let resource_stamp = resources.validation_stamp();
-        if self.resource_stamp != Some(resource_stamp) {
-            self.model
-                .prune(device, |handle| resources.model_revision(handle));
-            self.prune_stale_resources(device, resources);
-            self.resource_stamp = Some(resource_stamp);
-        }
-        self.prune_render_texture_targets(device, render_textures, resources);
-        while self.instance_streams.len() > render_textures.len() + 1 {
-            if let Some(mut stream) = self.instance_streams.pop() {
-                stream.release(device);
-            }
-        }
 
         let no_render_texture_overrides = HashMap::new();
         let mut render_texture_overrides = HashMap::with_capacity(render_textures.len());
@@ -1816,8 +1825,42 @@ impl SdlSceneRenderer {
         // There will be no native packet to prune per-camera instance streams
         // after this transition. Release them with their render targets so a
         // former interior's live-window cameras retain no GPU allocations.
-        release_instance_streams(&mut self.instance_streams, device);
+        self.retain_instance_streams(device, 0);
         released
+    }
+
+    fn retain_instance_streams(&mut self, device: *mut SDL_GPUDevice, retained: usize) {
+        while self.instance_streams.len() > retained {
+            if let Some(mut stream) = self.instance_streams.pop() {
+                stream.release(device);
+            }
+        }
+    }
+
+    fn reconcile_native_submission(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        resources: &GraphicsResources,
+        render_textures: &[GraphicsRenderTexture],
+    ) {
+        self.reconcile_resource_registry(device, resources);
+        self.prune_render_texture_targets(device, render_textures, resources);
+        self.retain_instance_streams(device, render_textures.len() + 1);
+    }
+
+    fn reconcile_resource_registry(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        resources: &GraphicsResources,
+    ) {
+        let resource_stamp = resources.validation_stamp();
+        if self.resource_stamp == Some(resource_stamp) {
+            return;
+        }
+        self.model
+            .prune(device, |handle| resources.model_revision(handle));
+        self.prune_stale_resources(device, resources);
+        self.resource_stamp = Some(resource_stamp);
     }
 
     fn evict_mesh_handle(&mut self, device: *mut SDL_GPUDevice, handle: MeshHandle) {

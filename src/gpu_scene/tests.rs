@@ -1,13 +1,18 @@
+use std::ptr::null_mut;
+
 use crate::{
-    Color, GraphicsMaterial, GraphicsResources, NativeMultisampling, TextureAsset, TextureFilter,
+    Color, GraphicsLifecycle, GraphicsMaterial, GraphicsResources, NativeMultisampling,
+    TextureAsset, TextureFilter,
 };
+
+use super::instances::InstanceStream;
 
 use super::mips::{
     build_texture_mip_upload, texture_byte_len, texture_mip_chain_byte_len, texture_mip_level_count,
 };
 use super::{
-    CaptureChannelOrder, CaptureLayout, MAX_TEXTURE_MIP_LOD, MeshCacheKey, TextureCacheKey,
-    TextureColorSpace, choose_supported_multisampling, material_needs_blending,
+    CaptureChannelOrder, CaptureLayout, MAX_TEXTURE_MIP_LOD, MeshCacheKey, SdlSceneRenderer,
+    TextureCacheKey, TextureColorSpace, choose_supported_multisampling, material_needs_blending,
     merge_monotonic_by_key, mesh_cache_key_is_current, render_texture_color_target,
     scene_clear_color, scene_color_target, scene_sampler_descriptors, sdl_sample_count,
     static_vertex_input, texture_cache_key_is_current, texture_rgba_bytes,
@@ -345,6 +350,64 @@ fn cache_keys_include_typed_handle_and_revision() {
         current_texture_key,
         &resources
     ));
+}
+
+#[test]
+fn lifecycle_maintenance_retains_main_stream_only_until_native_scene_stops() {
+    let resources = GraphicsResources::new();
+    let mut renderer = SdlSceneRenderer::default();
+    renderer
+        .instance_streams
+        .resize_with(4, InstanceStream::default);
+    let first_stream = renderer.instance_streams.as_ptr();
+
+    renderer.maintain_graphics(
+        null_mut(),
+        &resources,
+        GraphicsLifecycle::AuxiliaryTargetsInactive,
+    );
+    assert_eq!(renderer.instance_streams.len(), 1);
+    assert_eq!(renderer.instance_streams.as_ptr(), first_stream);
+    assert_eq!(renderer.resource_stamp, Some(resources.validation_stamp()));
+
+    // Repeated main-scene-only maintenance must reuse the surviving stream,
+    // not churn it once per exterior frame.
+    renderer.maintain_graphics(
+        null_mut(),
+        &resources,
+        GraphicsLifecycle::AuxiliaryTargetsInactive,
+    );
+    assert_eq!(renderer.instance_streams.len(), 1);
+    assert_eq!(renderer.instance_streams.as_ptr(), first_stream);
+
+    renderer.maintain_graphics(
+        null_mut(),
+        &resources,
+        GraphicsLifecycle::NativeSceneInactive,
+    );
+    assert!(renderer.instance_streams.is_empty());
+}
+
+#[test]
+fn pre_present_reconciliation_observes_resource_epoch_without_a_drawable() {
+    let mut resources = GraphicsResources::new();
+    let mut renderer = SdlSceneRenderer::default();
+
+    renderer.reconcile_native_submission(null_mut(), &resources, &[]);
+    let initial_stamp = renderer.resource_stamp;
+    assert_eq!(initial_stamp, Some(resources.validation_stamp()));
+
+    let fallback = resources
+        .insert_texture(TextureAsset::solid(2, 2, Color::BLACK))
+        .unwrap();
+    renderer.reconcile_native_submission(null_mut(), &resources, &[]);
+    assert_ne!(renderer.resource_stamp, initial_stamp);
+    assert_eq!(renderer.resource_stamp, Some(resources.validation_stamp()));
+
+    resources.remove_texture(fallback).unwrap();
+    renderer.reconcile_native_submission(null_mut(), &resources, &[]);
+    assert_eq!(renderer.resource_stamp, Some(resources.validation_stamp()));
+    assert_eq!(renderer.instance_streams.len(), 0);
 }
 
 #[test]

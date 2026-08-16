@@ -168,6 +168,16 @@ texture, including on the software path. Shadowed auxiliary/main packets in one
 submission share one shadow-map resolution so the GPU can safely reuse the
 depth target between ordered passes.
 
+Games with transient camera feeds can implement `Game::graphics_maintenance`
+to retire them before Lantern attempts nonblocking swapchain acquisition.
+Return `GraphicsMaintenance::auxiliary_targets_inactive` when the native main
+scene remains active, or `GraphicsMaintenance::native_scene_inactive` when the
+game has switched entirely to software/title presentation. Both states prune
+removed or replaced GPU resources against the supplied `GraphicsResources`;
+the first retains one reusable main-scene instance stream, while the second
+releases every native scene stream. This hook still runs while a window is
+minimized or the compositor has no image available.
+
 Native games can keep their existing CPU text, sprite, and HUD code by moving
 it into `Game::render_graphics_overlay`. Lantern clears that frame to
 transparent black, uploads its straight-alpha ARGB pixels, and blends it after

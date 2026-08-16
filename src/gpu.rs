@@ -13,7 +13,8 @@ use std::ptr::{copy_nonoverlapping, null, null_mut};
 use sdl3_sys::everything::*;
 
 use crate::{
-    Frame, FrameCapture, GraphicsRenderTexture, GraphicsResources, NativeMultisampling, ScenePacket,
+    Frame, FrameCapture, GraphicsMaintenance, GraphicsRenderTexture, GraphicsResources,
+    NativeMultisampling, ScenePacket,
 };
 
 #[path = "gpu_scene.rs"]
@@ -340,6 +341,17 @@ impl SdlGpuContext {
 
     pub(crate) fn adapter_info(&self) -> &GpuAdapterInfo {
         &self.info
+    }
+
+    /// Reconciles native caches without acquiring or presenting a swapchain
+    /// image. SDL defers destruction of resources still referenced by in-flight
+    /// command buffers, so this remains safe during compositor starvation.
+    pub(crate) fn maintain_graphics(&mut self, maintenance: GraphicsMaintenance<'_>) {
+        self.scene.maintain_graphics(
+            self.device,
+            maintenance.resources(),
+            maintenance.lifecycle(),
+        );
     }
 
     /// Draws a validated backend-neutral scene as native indexed GPU meshes.
