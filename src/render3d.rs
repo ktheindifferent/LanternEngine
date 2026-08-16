@@ -804,11 +804,11 @@ impl Renderer3D {
         frustum: Option<Frustum>,
     ) {
         self.stats.instances_submitted += 1;
-        if let Some(frustum) = frustum {
-            if !frustum.intersects_aabb(transform_bounds(bounds, transform)) {
-                self.stats.instances_culled += 1;
-                return;
-            }
+        if let Some(frustum) = frustum
+            && !frustum.intersects_transformed_aabb(bounds, transform)
+        {
+            self.stats.instances_culled += 1;
+            return;
         }
         self.draw_mesh_material(frame, mesh, transform, view_projection, material);
     }
@@ -1330,20 +1330,6 @@ fn color_luma(color: Color) -> f32 {
 fn smoothstep(start: f32, end: f32, value: f32) -> f32 {
     let t = ((value - start) / (end - start)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
-}
-
-fn transform_bounds(bounds: crate::Aabb, transform: Mat4) -> crate::Aabb {
-    let mut corners = bounds.corners().into_iter();
-    let first = corners.next().unwrap_or(Vec3::ZERO);
-    let first = point3(transform.transform_point(first));
-    let mut min = first;
-    let mut max = first;
-    for corner in corners {
-        let point = point3(transform.transform_point(corner));
-        min = Vec3::new(min.x.min(point.x), min.y.min(point.y), min.z.min(point.z));
-        max = Vec3::new(max.x.max(point.x), max.y.max(point.y), max.z.max(point.z));
-    }
-    crate::Aabb::new(min, max)
 }
 
 fn mix3_weighted(a: Color, b: Color, c: Color, w0: f32, w1: f32, w2: f32) -> Color {

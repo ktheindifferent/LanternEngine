@@ -1,8 +1,7 @@
 //! SDL GPU implementation of Lantern's backend-neutral indexed scene packet.
 //!
-//! This module deliberately owns raw SDL GPU objects instead of hiding them
-//! behind a shader-language abstraction. The matching vertex and fragment
-//! programs are handwritten Metal in `assets/shaders/scene.metal`.
+//! This module deliberately owns raw SDL GPU objects and selects Lantern's MSL
+//! pack on macOS or its precompiled SPIR-V pack on Linux.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -12,33 +11,50 @@ use std::ptr::{copy_nonoverlapping, null_mut};
 use sdl3_sys::everything::*;
 
 use crate::gpu_post::{
-    GpuPostUniform, POST_FRAGMENT_SAMPLER_COUNT, POST_FRAGMENT_UNIFORM_BUFFER_COUNT,
-    POST_METAL_SOURCE, POST_UNIFORM_SLOT,
+    GpuPostUniform, POST_FRAGMENT_SAMPLER_COUNT, POST_FRAGMENT_SPIRV,
+    POST_FRAGMENT_UNIFORM_BUFFER_COUNT, POST_METAL_SOURCE, POST_UNIFORM_SLOT, POST_VERTEX_SPIRV,
 };
 use crate::gpu_shader::{
     GpuDrawUniform, GpuFrameUniform, GpuShadowDrawUniform, GpuShadowFrameUniform, GpuVertex,
     SCENE_BASE_COLOR_TEXTURE_SLOT, SCENE_COLOR_ATTRIBUTE, SCENE_COLOR_OFFSET,
-    SCENE_DRAW_UNIFORM_SLOT, SCENE_FRAGMENT_SAMPLER_COUNT, SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT,
+    SCENE_DRAW_UNIFORM_SLOT, SCENE_FRAGMENT_SAMPLER_COUNT, SCENE_FRAGMENT_SPIRV,
+    SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT, SCENE_INSTANCE_BUFFER_SLOT,
+    SCENE_INSTANCE_MODEL_ATTRIBUTE, SCENE_INSTANCE_MODEL_OFFSET, SCENE_INSTANCE_NORMAL_ATTRIBUTE,
+    SCENE_INSTANCE_NORMAL_OFFSET, SCENE_INSTANCE_STRIDE, SCENE_INSTANCED_VERTEX_SPIRV,
     SCENE_METAL_SOURCE, SCENE_NORMAL_ATTRIBUTE, SCENE_NORMAL_OFFSET, SCENE_POSITION_ATTRIBUTE,
-    SCENE_POSITION_OFFSET, SCENE_SHADOW_FRAGMENT_SAMPLER_COUNT, SCENE_SHADOW_SAMPLER_SLOT,
-    SCENE_UV_ATTRIBUTE, SCENE_UV_OFFSET, SCENE_VERTEX_BUFFER_SLOT, SCENE_VERTEX_STRIDE,
-    SCENE_VERTEX_UNIFORM_BUFFER_COUNT, SHADOW_DRAW_UNIFORM_SLOT, SHADOW_FRAGMENT_DRAW_UNIFORM_SLOT,
-    SHADOW_FRAGMENT_SAMPLER_COUNT, SHADOW_FRAGMENT_UNIFORM_BUFFER_COUNT, SHADOW_FRAME_UNIFORM_SLOT,
-    SHADOW_METAL_SOURCE, SHADOW_VERTEX_UNIFORM_BUFFER_COUNT,
+    SCENE_POSITION_OFFSET, SCENE_SHADOW_FRAGMENT_SAMPLER_COUNT, SCENE_SHADOW_FRAGMENT_SPIRV,
+    SCENE_SHADOW_SAMPLER_SLOT, SCENE_UV_ATTRIBUTE, SCENE_UV_OFFSET, SCENE_VERTEX_BUFFER_SLOT,
+    SCENE_VERTEX_SPIRV, SCENE_VERTEX_STRIDE, SCENE_VERTEX_UNIFORM_BUFFER_COUNT,
+    SHADOW_DRAW_UNIFORM_SLOT, SHADOW_FRAGMENT_DRAW_UNIFORM_SLOT, SHADOW_FRAGMENT_SAMPLER_COUNT,
+    SHADOW_FRAGMENT_SPIRV, SHADOW_FRAGMENT_UNIFORM_BUFFER_COUNT, SHADOW_FRAME_UNIFORM_SLOT,
+    SHADOW_INSTANCED_VERTEX_SPIRV, SHADOW_METAL_SOURCE, SHADOW_VERTEX_SPIRV,
+    SHADOW_VERTEX_UNIFORM_BUFFER_COUNT,
 };
+use crate::graphics::GraphicsResourceStamp;
 use crate::{
-    FrameCapture, GraphicsMaterial, GraphicsResources, Mesh, MeshHandle, NativeMultisampling,
-    PbrAlphaMode, PbrTextureBinding, ResourceRevision, SceneDraw, SceneModelDraw, ScenePacket,
-    TextureAsset, TextureFilter, TextureHandle,
+    FrameCapture, GraphicsMaterial, GraphicsRenderTexture, GraphicsResources, MaterialHandle, Mesh,
+    MeshHandle, NativeMultisampling, PbrAlphaMode, PbrTextureBinding, ResourceRevision, SceneDraw,
+    SceneModelDraw, ScenePacket, TextureAsset, TextureFilter, TextureHandle,
 };
 
-use super::{SdlSceneOverlay, SdlScenePresentation, last_error};
+use super::{
+    NativeShaderBackend, PendingSwapchainFrame, SdlSceneOverlay, SdlScenePresentation, last_error,
+};
 
+#[path = "gpu_scene/instances.rs"]
+mod instances;
+#[path = "gpu_scene/mips.rs"]
+mod mips;
 #[path = "gpu_scene/model.rs"]
 mod model;
+#[path = "gpu_scene/targets.rs"]
+mod targets;
+use instances::{DrawCommand, InstanceStream, PreparedDrawPlan, release_instance_streams};
+use mips::{build_texture_mip_upload, srgb_channel_to_linear};
 use model::{
     DeformationIdentity, ModelFaceMode, NativeModelGeometry, NativeModelRenderer, model_face_mode,
 };
+use targets::take_inactive_targets;
 
 const HDR_SCENE_FORMAT: SDL_GPUTextureFormat = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
 
@@ -46,6 +62,14 @@ const HDR_SCENE_FORMAT: SDL_GPUTextureFormat = SDL_GPU_TEXTUREFORMAT_R16G16B16A1
 struct MeshCacheKey {
     handle: MeshHandle,
     revision: ResourceRevision,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StaticInstanceKey {
+    mesh: MeshCacheKey,
+    material: MaterialHandle,
+    material_revision: ResourceRevision,
+    uv_scale_bits: [u32; 2],
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -91,6 +115,29 @@ struct CachedTexture {
     texture: *mut SDL_GPUTexture,
     has_alpha: bool,
     has_translucency: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CachedRenderTexture {
+    texture: *mut SDL_GPUTexture,
+    multisample_texture: *mut SDL_GPUTexture,
+    depth_texture: *mut SDL_GPUTexture,
+    width: u32,
+    height: u32,
+    format: SDL_GPUTextureFormat,
+    depth_format: SDL_GPUTextureFormat,
+    multisampling: NativeMultisampling,
+    fallback_revision: ResourceRevision,
+}
+
+impl CachedRenderTexture {
+    fn sampled(self) -> CachedTexture {
+        CachedTexture {
+            texture: self.texture,
+            has_alpha: false,
+            has_translucency: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -160,37 +207,76 @@ struct PreparedDraw {
     blend: bool,
     model_face_mode: Option<ModelFaceMode>,
     submission_index: u64,
+    static_instance_key: Option<StaticInstanceKey>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColorPipelineKey {
-    Static { blend: bool },
+    Static { blend: bool, instanced: bool },
     Model { blend: bool, face: ModelFaceMode },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShadowPipelineKey {
-    Static,
+    Static { instanced: bool },
     Model(ModelFaceMode),
 }
 
 impl PreparedDraw {
-    fn color_pipeline_key(&self) -> ColorPipelineKey {
+    fn instance_key(&self) -> Option<StaticInstanceKey> {
+        (!self.blend && self.model_face_mode.is_none())
+            .then_some(self.static_instance_key)
+            .flatten()
+    }
+
+    fn color_pipeline_key(&self, instanced: bool) -> ColorPipelineKey {
         match self.model_face_mode {
             Some(face) => ColorPipelineKey::Model {
                 blend: self.blend,
                 face,
             },
-            None => ColorPipelineKey::Static { blend: self.blend },
+            None => ColorPipelineKey::Static {
+                blend: self.blend,
+                instanced,
+            },
         }
     }
 
-    fn shadow_pipeline_key(&self) -> ShadowPipelineKey {
+    fn shadow_pipeline_key(&self, instanced: bool) -> ShadowPipelineKey {
         match self.model_face_mode {
             Some(face) => ShadowPipelineKey::Model(face),
-            None => ShadowPipelineKey::Static,
+            None => ShadowPipelineKey::Static { instanced },
         }
     }
+}
+
+/// Merges two already-monotonic submission streams in linear time. Equal keys
+/// prefer the left stream, matching the former stable sort after static draws
+/// were appended before model draws.
+fn merge_monotonic_by_key<T>(left: Vec<T>, right: Vec<T>, key: impl Fn(&T) -> u64) -> Vec<T> {
+    if left.is_empty() {
+        return right;
+    }
+    if right.is_empty() {
+        return left;
+    }
+
+    debug_assert!(left.windows(2).all(|pair| key(&pair[0]) <= key(&pair[1])));
+    debug_assert!(right.windows(2).all(|pair| key(&pair[0]) <= key(&pair[1])));
+
+    let mut merged = Vec::with_capacity(left.len() + right.len());
+    let mut left = left.into_iter().peekable();
+    let mut right = right.into_iter().peekable();
+    while let (Some(left_item), Some(right_item)) = (left.peek(), right.peek()) {
+        if key(left_item) <= key(right_item) {
+            merged.push(left.next().expect("peeked left item"));
+        } else {
+            merged.push(right.next().expect("peeked right item"));
+        }
+    }
+    merged.extend(left);
+    merged.extend(right);
+    merged
 }
 
 /// Raw resource state owned by [`super::SdlGpuContext`].
@@ -198,11 +284,15 @@ impl PreparedDraw {
 /// It intentionally has no `Drop` implementation: the parent must release it
 /// before destroying the SDL GPU device.
 pub(super) struct SdlSceneRenderer {
+    shader_backend: NativeShaderBackend,
     opaque_pipeline: *mut SDL_GPUGraphicsPipeline,
     alpha_pipeline: *mut SDL_GPUGraphicsPipeline,
+    instanced_opaque_pipeline: *mut SDL_GPUGraphicsPipeline,
     shadow_opaque_pipeline: *mut SDL_GPUGraphicsPipeline,
     shadow_alpha_pipeline: *mut SDL_GPUGraphicsPipeline,
+    instanced_shadow_opaque_pipeline: *mut SDL_GPUGraphicsPipeline,
     shadow_depth_pipeline: *mut SDL_GPUGraphicsPipeline,
+    instanced_shadow_depth_pipeline: *mut SDL_GPUGraphicsPipeline,
     nearest_sampler: *mut SDL_GPUSampler,
     linear_sampler: *mut SDL_GPUSampler,
     trilinear_sampler: *mut SDL_GPUSampler,
@@ -237,16 +327,23 @@ pub(super) struct SdlSceneRenderer {
     capture_format: SDL_GPUTextureFormat,
     meshes: HashMap<MeshCacheKey, CachedMesh>,
     textures: HashMap<TextureCacheKey, CachedTexture>,
+    render_textures: HashMap<TextureHandle, CachedRenderTexture>,
+    instance_streams: Vec<InstanceStream>,
+    resource_stamp: Option<GraphicsResourceStamp>,
 }
 
 impl Default for SdlSceneRenderer {
     fn default() -> Self {
         Self {
+            shader_backend: NativeShaderBackend::platform(),
             opaque_pipeline: null_mut(),
             alpha_pipeline: null_mut(),
+            instanced_opaque_pipeline: null_mut(),
             shadow_opaque_pipeline: null_mut(),
             shadow_alpha_pipeline: null_mut(),
+            instanced_shadow_opaque_pipeline: null_mut(),
             shadow_depth_pipeline: null_mut(),
+            instanced_shadow_depth_pipeline: null_mut(),
             nearest_sampler: null_mut(),
             linear_sampler: null_mut(),
             trilinear_sampler: null_mut(),
@@ -281,6 +378,9 @@ impl Default for SdlSceneRenderer {
             capture_format: SDL_GPUTextureFormat::INVALID,
             meshes: HashMap::new(),
             textures: HashMap::new(),
+            render_textures: HashMap::new(),
+            instance_streams: Vec::new(),
+            resource_stamp: None,
         }
     }
 }
@@ -292,7 +392,9 @@ impl SdlSceneRenderer {
         swapchain_format: SDL_GPUTextureFormat,
         texture_anisotropy: f32,
         native_multisampling: NativeMultisampling,
+        shader_backend: NativeShaderBackend,
     ) -> Result<(), String> {
+        self.shader_backend = shader_backend;
         self.requested_multisampling = native_multisampling;
         self.depth_format =
             choose_depth_format(device, swapchain_format, self.requested_multisampling)?;
@@ -316,65 +418,81 @@ impl SdlSceneRenderer {
         self.multisampling
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn present(
         &mut self,
         device: *mut SDL_GPUDevice,
         window: *mut SDL_Window,
         packet: &ScenePacket,
         resources: &GraphicsResources,
+        render_textures: &[GraphicsRenderTexture],
         overlay: Option<SdlSceneOverlay>,
         capture: Option<SdlScenePresentation>,
+        pending_frame: PendingSwapchainFrame,
     ) -> Result<Option<FrameCapture>, String> {
-        packet
-            .validate(resources)
-            .map_err(|report| format!("native scene packet validation failed: {report}"))?;
+        // Engine-facing submission construction verifies the packet's resource
+        // stamp (and performs a full revision walk when it changed) immediately
+        // before this private backend is called. Avoid another packet walk on
+        // the latency-sensitive presentation path.
         let post_process = packet.post_process();
-        let frame_uniform = GpuFrameUniform::from_scene_packet(packet)
-            .map_err(|err| format!("native scene uniform packing failed: {err}"))?;
-        let prepared = self.prepare_draws(device, packet, resources)?;
+        let command_buffer = pending_frame.command_buffer();
 
         let swapchain_format = unsafe { SDL_GetGPUSwapchainTextureFormat(device, window) };
         if swapchain_format == SDL_GPUTextureFormat::INVALID {
-            return Err(last_error("SDL GPU returned an invalid swapchain format"));
+            let err = last_error("SDL GPU returned an invalid swapchain format");
+            return Err(pending_frame.submit_after_error(err));
         }
         let scene_color_format = if post_process.is_some() {
             HDR_SCENE_FORMAT
         } else {
             swapchain_format
         };
-        if post_process.is_some() {
-            self.ensure_post_support(device, swapchain_format)?;
+        if post_process.is_some()
+            && let Err(err) = self.ensure_post_support(device, swapchain_format)
+        {
+            return Err(pending_frame.submit_after_error(err));
         }
-        self.ensure_pipelines(device, scene_color_format)?;
-        if packet.shadow().is_some() {
-            self.ensure_shadow_support(device, scene_color_format)?;
+        if let Err(err) = self.ensure_pipelines(device, scene_color_format) {
+            return Err(pending_frame.submit_after_error(err));
         }
-        if !packet.model_draws().is_empty() {
-            self.model.ensure_color_pipelines(
+        let any_shadow = packet.shadow().is_some()
+            || render_textures
+                .iter()
+                .any(|render_texture| render_texture.packet().shadow().is_some());
+        let any_models = !packet.model_draws().is_empty()
+            || render_textures
+                .iter()
+                .any(|render_texture| !render_texture.packet().model_draws().is_empty());
+        if any_shadow && let Err(err) = self.ensure_shadow_support(device, scene_color_format) {
+            return Err(pending_frame.submit_after_error(err));
+        }
+        if any_models {
+            if let Err(err) = self.model.ensure_color_pipelines(
                 device,
                 scene_color_format,
                 self.depth_format,
                 self.multisampling,
-                packet.shadow().is_some(),
-            )?;
-            if packet.shadow().is_some() {
-                self.model
-                    .ensure_shadow_depth_pipeline(device, self.shadow_depth_format)?;
+                any_shadow,
+                self.shader_backend,
+            ) {
+                return Err(pending_frame.submit_after_error(err));
             }
-        }
-
-        let command_buffer = unsafe { SDL_AcquireGPUCommandBuffer(device) };
-        if command_buffer.is_null() {
-            return Err(last_error(
-                "SDL GPU scene command-buffer acquisition failed",
-            ));
+            if any_shadow
+                && let Err(err) = self.model.ensure_shadow_depth_pipeline(
+                    device,
+                    self.shadow_depth_format,
+                    self.shader_backend,
+                )
+            {
+                return Err(pending_frame.submit_after_error(err));
+            }
         }
 
         if let Some(overlay) = overlay {
             let copy_pass = unsafe { SDL_BeginGPUCopyPass(command_buffer) };
             if copy_pass.is_null() {
-                unsafe { SDL_CancelGPUCommandBuffer(command_buffer) };
-                return Err(last_error("SDL GPU overlay copy-pass creation failed"));
+                let err = last_error("SDL GPU overlay copy-pass creation failed");
+                return Err(pending_frame.submit_after_error(err));
             }
             let source = SDL_GPUTextureTransferInfo {
                 transfer_buffer: overlay.upload,
@@ -399,36 +517,23 @@ impl SdlSceneRenderer {
             }
         }
 
-        let mut target = null_mut();
-        let mut width = 0;
-        let mut height = 0;
-        let acquired = unsafe {
-            SDL_WaitAndAcquireGPUSwapchainTexture(
-                command_buffer,
-                window,
-                &mut target,
-                &mut width,
-                &mut height,
-            )
-        };
-        if !acquired {
-            unsafe { SDL_CancelGPUCommandBuffer(command_buffer) };
-            return Err(last_error("SDL GPU scene swapchain acquisition failed"));
-        }
+        let target = pending_frame.target;
+        let width = pending_frame.width;
+        let height = pending_frame.height;
 
         // Once acquisition succeeds SDL forbids cancelling this command buffer,
         // even when a minimized window yields no drawable texture.
         if target.is_null() || width == 0 || height == 0 {
-            submit_command_buffer(command_buffer, "empty native scene")?;
+            pending_frame.submit("empty native scene")?;
             return Ok(None);
         }
         if let Err(err) = self.ensure_depth_target(device, width, height) {
-            return Err(submit_after_acquire(command_buffer, err));
+            return Err(pending_frame.submit_after_error(err));
         }
         if post_process.is_some()
             && let Err(err) = self.ensure_post_target(device, width, height)
         {
-            return Err(submit_after_acquire(command_buffer, err));
+            return Err(pending_frame.submit_after_error(err));
         }
         let multisample_target = if self.multisampling == NativeMultisampling::Off {
             Ok(())
@@ -436,17 +541,17 @@ impl SdlSceneRenderer {
             self.ensure_multisample_color_target(device, width, height, scene_color_format)
         };
         if let Err(err) = multisample_target {
-            return Err(submit_after_acquire(command_buffer, err));
+            return Err(pending_frame.submit_after_error(err));
         }
         let capture_layout = if capture.is_some() {
             let layout = match CaptureLayout::new(swapchain_format, width, height) {
                 Ok(layout) => layout,
-                Err(err) => return Err(submit_after_acquire(command_buffer, err)),
+                Err(err) => return Err(pending_frame.submit_after_error(err)),
             };
             if let Err(err) =
                 self.ensure_capture_target(device, width, height, swapchain_format, layout)
             {
-                return Err(submit_after_acquire(command_buffer, err));
+                return Err(pending_frame.submit_after_error(err));
             }
             Some(layout)
         } else {
@@ -463,10 +568,106 @@ impl SdlSceneRenderer {
             final_target
         };
 
+        self.model.begin_frame();
+        let resource_stamp = resources.validation_stamp();
+        if self.resource_stamp != Some(resource_stamp) {
+            self.model
+                .prune(device, |handle| resources.model_revision(handle));
+            self.prune_stale_resources(device, resources);
+            self.resource_stamp = Some(resource_stamp);
+        }
+        self.prune_render_texture_targets(device, render_textures, resources);
+        while self.instance_streams.len() > render_textures.len() + 1 {
+            if let Some(mut stream) = self.instance_streams.pop() {
+                stream.release(device);
+            }
+        }
+
+        let no_render_texture_overrides = HashMap::new();
+        let mut render_texture_overrides = HashMap::with_capacity(render_textures.len());
+        let mut frame_deformations = HashMap::new();
+        for (render_texture_index, render_texture) in render_textures.iter().enumerate() {
+            let target = match self.ensure_render_texture_target(
+                device,
+                render_texture,
+                scene_color_format,
+                resources,
+            ) {
+                Ok(target) => target,
+                Err(err) => {
+                    return Err(pending_frame.submit_after_error(format!(
+                        "render texture {render_texture_index} allocation failed: {err}"
+                    )));
+                }
+            };
+            let target_packet = render_texture.packet();
+            let prepared = match self.prepare_draws(
+                device,
+                command_buffer,
+                target_packet,
+                resources,
+                &no_render_texture_overrides,
+                &mut frame_deformations,
+            ) {
+                Ok(prepared) => prepared,
+                Err(err) => {
+                    return Err(pending_frame.submit_after_error(format!(
+                        "render texture {render_texture_index} draw preparation failed: {err}"
+                    )));
+                }
+            };
+            if let Err(err) = self.record_render_texture_packet(
+                device,
+                command_buffer,
+                target_packet,
+                &prepared,
+                target,
+                render_texture_index,
+            ) {
+                return Err(pending_frame.submit_after_error(format!(
+                    "render texture {render_texture_index} pass failed: {err}"
+                )));
+            }
+            render_texture_overrides.insert(render_texture.texture(), target.sampled());
+        }
+
+        let frame_uniform = match GpuFrameUniform::from_scene_packet(packet) {
+            Ok(frame_uniform) => frame_uniform,
+            Err(err) => {
+                return Err(pending_frame
+                    .submit_after_error(format!("native scene uniform packing failed: {err}")));
+            }
+        };
+        let prepared = match self.prepare_draws(
+            device,
+            command_buffer,
+            packet,
+            resources,
+            &render_texture_overrides,
+            &mut frame_deformations,
+        ) {
+            Ok(prepared) => prepared,
+            Err(err) => return Err(pending_frame.submit_after_error(err)),
+        };
+        let prepared_plan = PreparedDrawPlan::new(&prepared);
+        let main_stream_index = render_textures.len();
+        if self.instance_streams.len() <= main_stream_index {
+            self.instance_streams
+                .resize_with(main_stream_index + 1, InstanceStream::default);
+        }
+        let instance_buffer = match self.instance_streams[main_stream_index].upload(
+            device,
+            command_buffer,
+            prepared_plan.instances(),
+        ) {
+            Ok(buffer) => buffer,
+            Err(err) => return Err(pending_frame.submit_after_error(err)),
+        };
+
         let shadow_frame = GpuShadowFrameUniform::from_scene_packet(packet);
         if let Some(shadow) = packet.shadow() {
             if let Err(err) = self.ensure_shadow_target(device, shadow.settings.resolution) {
-                return Err(submit_after_acquire(command_buffer, err));
+                return Err(pending_frame.submit_after_error(err));
             }
             if let Some(shadow_frame) = shadow_frame {
                 push_vertex_uniform(command_buffer, SHADOW_FRAME_UNIFORM_SLOT, &shadow_frame);
@@ -490,14 +691,21 @@ impl SdlSceneRenderer {
                 };
                 if shadow_pass.is_null() {
                     let err = last_error("SDL GPU shadow render-pass creation failed");
-                    return Err(submit_after_acquire(command_buffer, err));
+                    return Err(pending_frame.submit_after_error(err));
                 }
                 let mut bound_pipeline = None;
-                for draw in &prepared {
-                    let pipeline_key = draw.shadow_pipeline_key();
+                for &command in prepared_plan.commands() {
+                    let draw = &prepared[command.draw_index()];
+                    let instanced = command.instance_offset().is_some();
+                    let pipeline_key = draw.shadow_pipeline_key(instanced);
                     if bound_pipeline != Some(pipeline_key) {
                         let pipeline = match pipeline_key {
-                            ShadowPipelineKey::Static => self.shadow_depth_pipeline,
+                            ShadowPipelineKey::Static { instanced: true } => {
+                                self.instanced_shadow_depth_pipeline
+                            }
+                            ShadowPipelineKey::Static { instanced: false } => {
+                                self.shadow_depth_pipeline
+                            }
                             ShadowPipelineKey::Model(face) => {
                                 self.model.shadow_depth_pipeline(face)
                             }
@@ -505,14 +713,6 @@ impl SdlSceneRenderer {
                         unsafe { SDL_BindGPUGraphicsPipeline(shadow_pass, pipeline) };
                         bound_pipeline = Some(pipeline_key);
                     }
-                    let vertex_binding = SDL_GPUBufferBinding {
-                        buffer: draw.geometry.vertex_buffer(),
-                        offset: 0,
-                    };
-                    let index_binding = SDL_GPUBufferBinding {
-                        buffer: draw.geometry.index_buffer(),
-                        offset: 0,
-                    };
                     let texture_binding = SDL_GPUTextureSamplerBinding {
                         texture: draw.textures.base_color.texture,
                         sampler: draw.sampler,
@@ -529,32 +729,14 @@ impl SdlSceneRenderer {
                     );
                     draw.geometry.bind_deformation(command_buffer, shadow_pass);
                     unsafe {
-                        SDL_BindGPUVertexBuffers(
-                            shadow_pass,
-                            SCENE_VERTEX_BUFFER_SLOT,
-                            &vertex_binding,
-                            1,
-                        );
-                        SDL_BindGPUIndexBuffer(
-                            shadow_pass,
-                            &index_binding,
-                            SDL_GPU_INDEXELEMENTSIZE_32BIT,
-                        );
                         SDL_BindGPUFragmentSamplers(
                             shadow_pass,
                             SCENE_BASE_COLOR_TEXTURE_SLOT,
                             &texture_binding,
                             1,
                         );
-                        SDL_DrawGPUIndexedPrimitives(
-                            shadow_pass,
-                            draw.geometry.index_count(),
-                            1,
-                            0,
-                            0,
-                            0,
-                        );
                     }
+                    draw_prepared_command(shadow_pass, draw, command, instance_buffer);
                 }
                 unsafe { SDL_EndGPURenderPass(shadow_pass) };
             }
@@ -585,45 +767,59 @@ impl SdlSceneRenderer {
             unsafe { SDL_BeginGPURenderPass(command_buffer, &color_target, 1, &depth_target) };
         if pass.is_null() {
             let err = last_error("SDL GPU indexed-scene render-pass creation failed");
-            return Err(submit_after_acquire(command_buffer, err));
+            return Err(pending_frame.submit_after_error(err));
         }
 
         let mut bound_pipeline = None;
-        for draw in &prepared {
-            let pipeline_key = draw.color_pipeline_key();
+        for &command in prepared_plan.commands() {
+            let draw = &prepared[command.draw_index()];
+            let instanced = command.instance_offset().is_some();
+            let pipeline_key = draw.color_pipeline_key(instanced);
             if bound_pipeline != Some(pipeline_key) {
                 let pipeline = match pipeline_key {
                     ColorPipelineKey::Model { blend, face } => {
                         self.model
                             .color_pipeline(blend, shadow_frame.is_some(), face)
                     }
-                    ColorPipelineKey::Static { blend: true } => {
+                    ColorPipelineKey::Static {
+                        blend: true,
+                        instanced: false,
+                    } => {
                         if shadow_frame.is_some() {
                             self.shadow_alpha_pipeline
                         } else {
                             self.alpha_pipeline
                         }
                     }
-                    ColorPipelineKey::Static { blend: false } => {
+                    ColorPipelineKey::Static {
+                        blend: false,
+                        instanced: false,
+                    } => {
                         if shadow_frame.is_some() {
                             self.shadow_opaque_pipeline
                         } else {
                             self.opaque_pipeline
                         }
                     }
+                    ColorPipelineKey::Static {
+                        blend: false,
+                        instanced: true,
+                    } => {
+                        if shadow_frame.is_some() {
+                            self.instanced_shadow_opaque_pipeline
+                        } else {
+                            self.instanced_opaque_pipeline
+                        }
+                    }
+                    ColorPipelineKey::Static {
+                        blend: true,
+                        instanced: true,
+                    } => unreachable!("blended draws are never instanced"),
                 };
                 unsafe { SDL_BindGPUGraphicsPipeline(pass, pipeline) };
                 bound_pipeline = Some(pipeline_key);
             }
 
-            let vertex_binding = SDL_GPUBufferBinding {
-                buffer: draw.geometry.vertex_buffer(),
-                offset: 0,
-            };
-            let index_binding = SDL_GPUBufferBinding {
-                buffer: draw.geometry.index_buffer(),
-                offset: 0,
-            };
             let material_bindings = [
                 SDL_GPUTextureSamplerBinding {
                     texture: draw.textures.base_color.texture,
@@ -650,8 +846,6 @@ impl SdlSceneRenderer {
             push_fragment_uniform(command_buffer, SCENE_DRAW_UNIFORM_SLOT, &draw.uniform);
             draw.geometry.bind_deformation(command_buffer, pass);
             unsafe {
-                SDL_BindGPUVertexBuffers(pass, SCENE_VERTEX_BUFFER_SLOT, &vertex_binding, 1);
-                SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
                 SDL_BindGPUFragmentSamplers(
                     pass,
                     SCENE_BASE_COLOR_TEXTURE_SLOT,
@@ -674,8 +868,8 @@ impl SdlSceneRenderer {
                         1,
                     );
                 }
-                SDL_DrawGPUIndexedPrimitives(pass, draw.geometry.index_count(), 1, 0, 0, 0);
             }
+            draw_prepared_command(pass, draw, command, instance_buffer);
         }
 
         unsafe { SDL_EndGPURenderPass(pass) };
@@ -697,7 +891,7 @@ impl SdlSceneRenderer {
                 unsafe { SDL_BeginGPURenderPass(command_buffer, &color_target, 1, null_mut()) };
             if post_pass.is_null() {
                 let err = last_error("SDL GPU HDR post render-pass creation failed");
-                return Err(submit_after_acquire(command_buffer, err));
+                return Err(pending_frame.submit_after_error(err));
             }
             let binding = SDL_GPUTextureSamplerBinding {
                 texture: self.post_texture,
@@ -724,7 +918,7 @@ impl SdlSceneRenderer {
                 unsafe { SDL_BeginGPURenderPass(command_buffer, &color_target, 1, null_mut()) };
             if overlay_pass.is_null() {
                 let err = last_error("SDL GPU overlay render-pass creation failed");
-                return Err(submit_after_acquire(command_buffer, err));
+                return Err(pending_frame.submit_after_error(err));
             }
             let binding = SDL_GPUTextureSamplerBinding {
                 texture: overlay.texture,
@@ -739,7 +933,7 @@ impl SdlSceneRenderer {
         }
 
         let Some((presentation, layout)) = capture.zip(capture_layout) else {
-            submit_command_buffer(command_buffer, "native indexed scene")?;
+            pending_frame.submit("native indexed scene")?;
             return Ok(None);
         };
 
@@ -759,7 +953,7 @@ impl SdlSceneRenderer {
             unsafe { SDL_BeginGPURenderPass(command_buffer, &present_target, 1, null_mut()) };
         if present_pass.is_null() {
             let err = last_error("SDL GPU capture presentation pass creation failed");
-            return Err(submit_after_acquire(command_buffer, err));
+            return Err(pending_frame.submit_after_error(err));
         }
         let capture_binding = SDL_GPUTextureSamplerBinding {
             texture: self.capture_texture,
@@ -775,7 +969,7 @@ impl SdlSceneRenderer {
         let copy_pass = unsafe { SDL_BeginGPUCopyPass(command_buffer) };
         if copy_pass.is_null() {
             let err = last_error("SDL GPU capture copy-pass creation failed");
-            return Err(submit_after_acquire(command_buffer, err));
+            return Err(pending_frame.submit_after_error(err));
         }
         let source = SDL_GPUTextureRegion {
             texture: self.capture_texture,
@@ -801,7 +995,7 @@ impl SdlSceneRenderer {
 
         submit_and_read_capture(
             device,
-            command_buffer,
+            pending_frame.into_command_buffer(),
             self.capture_download,
             width,
             height,
@@ -810,19 +1004,250 @@ impl SdlSceneRenderer {
         .map(Some)
     }
 
+    fn record_render_texture_packet(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        command_buffer: *mut SDL_GPUCommandBuffer,
+        packet: &ScenePacket,
+        prepared: &[PreparedDraw],
+        target: CachedRenderTexture,
+        stream_index: usize,
+    ) -> Result<(), String> {
+        let prepared_plan = PreparedDrawPlan::new(prepared);
+        if self.instance_streams.len() <= stream_index {
+            self.instance_streams
+                .resize_with(stream_index + 1, InstanceStream::default);
+        }
+        let instance_buffer = self.instance_streams[stream_index].upload(
+            device,
+            command_buffer,
+            prepared_plan.instances(),
+        )?;
+        let mut frame_uniform = GpuFrameUniform::from_scene_packet(packet)
+            .map_err(|err| format!("native scene uniform packing failed: {err}"))?;
+        // A render texture is sampled by a later scene pass, not presented.
+        // Preserve linear light in both the HDR and compatibility paths; the
+        // main packet performs the sole linear-to-sRGB/tone-map conversion.
+        frame_uniform.post_parameters[0] = 1.0;
+        let shadow_frame = GpuShadowFrameUniform::from_scene_packet(packet);
+        if let Some(shadow) = packet.shadow() {
+            self.ensure_shadow_target(device, shadow.settings.resolution)?;
+            if let Some(shadow_frame) = shadow_frame {
+                push_vertex_uniform(command_buffer, SHADOW_FRAME_UNIFORM_SLOT, &shadow_frame);
+                let shadow_depth_target = SDL_GPUDepthStencilTargetInfo {
+                    texture: self.shadow_texture,
+                    clear_depth: 1.0,
+                    load_op: SDL_GPU_LOADOP_CLEAR,
+                    store_op: SDL_GPU_STOREOP_STORE,
+                    stencil_load_op: SDL_GPU_LOADOP_DONT_CARE,
+                    stencil_store_op: SDL_GPU_STOREOP_DONT_CARE,
+                    cycle: true,
+                    ..Default::default()
+                };
+                let shadow_pass = unsafe {
+                    SDL_BeginGPURenderPass(
+                        command_buffer,
+                        std::ptr::null(),
+                        0,
+                        &shadow_depth_target,
+                    )
+                };
+                if shadow_pass.is_null() {
+                    return Err(last_error(
+                        "SDL GPU render-texture shadow render-pass creation failed",
+                    ));
+                }
+                let mut bound_pipeline = None;
+                for &command in prepared_plan.commands() {
+                    let draw = &prepared[command.draw_index()];
+                    let instanced = command.instance_offset().is_some();
+                    let pipeline_key = draw.shadow_pipeline_key(instanced);
+                    if bound_pipeline != Some(pipeline_key) {
+                        let pipeline = match pipeline_key {
+                            ShadowPipelineKey::Static { instanced: true } => {
+                                self.instanced_shadow_depth_pipeline
+                            }
+                            ShadowPipelineKey::Static { instanced: false } => {
+                                self.shadow_depth_pipeline
+                            }
+                            ShadowPipelineKey::Model(face) => {
+                                self.model.shadow_depth_pipeline(face)
+                            }
+                        };
+                        unsafe { SDL_BindGPUGraphicsPipeline(shadow_pass, pipeline) };
+                        bound_pipeline = Some(pipeline_key);
+                    }
+                    let texture_binding = SDL_GPUTextureSamplerBinding {
+                        texture: draw.textures.base_color.texture,
+                        sampler: draw.sampler,
+                    };
+                    push_vertex_uniform(
+                        command_buffer,
+                        SHADOW_DRAW_UNIFORM_SLOT,
+                        &draw.shadow_uniform,
+                    );
+                    push_fragment_uniform(
+                        command_buffer,
+                        SHADOW_FRAGMENT_DRAW_UNIFORM_SLOT,
+                        &draw.shadow_uniform,
+                    );
+                    draw.geometry.bind_deformation(command_buffer, shadow_pass);
+                    unsafe {
+                        SDL_BindGPUFragmentSamplers(
+                            shadow_pass,
+                            SCENE_BASE_COLOR_TEXTURE_SLOT,
+                            &texture_binding,
+                            1,
+                        );
+                    }
+                    draw_prepared_command(shadow_pass, draw, command, instance_buffer);
+                }
+                unsafe { SDL_EndGPURenderPass(shadow_pass) };
+            }
+        }
+
+        push_vertex_uniform(command_buffer, 0, &frame_uniform);
+        push_fragment_uniform(command_buffer, 0, &frame_uniform);
+        let clear_color = scene_clear_color(packet.environment().clear_color, true);
+        let color_target = render_texture_color_target(
+            target.multisample_texture,
+            target.texture,
+            clear_color,
+            target.multisampling,
+        );
+        let depth_target = SDL_GPUDepthStencilTargetInfo {
+            texture: target.depth_texture,
+            clear_depth: 1.0,
+            load_op: SDL_GPU_LOADOP_CLEAR,
+            store_op: SDL_GPU_STOREOP_DONT_CARE,
+            stencil_load_op: SDL_GPU_LOADOP_DONT_CARE,
+            stencil_store_op: SDL_GPU_STOREOP_DONT_CARE,
+            cycle: true,
+            ..Default::default()
+        };
+        let pass =
+            unsafe { SDL_BeginGPURenderPass(command_buffer, &color_target, 1, &depth_target) };
+        if pass.is_null() {
+            return Err(last_error(
+                "SDL GPU render-texture color render-pass creation failed",
+            ));
+        }
+
+        let mut bound_pipeline = None;
+        for &command in prepared_plan.commands() {
+            let draw = &prepared[command.draw_index()];
+            let instanced = command.instance_offset().is_some();
+            let pipeline_key = draw.color_pipeline_key(instanced);
+            if bound_pipeline != Some(pipeline_key) {
+                let pipeline = match pipeline_key {
+                    ColorPipelineKey::Model { blend, face } => {
+                        self.model
+                            .color_pipeline(blend, shadow_frame.is_some(), face)
+                    }
+                    ColorPipelineKey::Static {
+                        blend: true,
+                        instanced: false,
+                    } => {
+                        if shadow_frame.is_some() {
+                            self.shadow_alpha_pipeline
+                        } else {
+                            self.alpha_pipeline
+                        }
+                    }
+                    ColorPipelineKey::Static {
+                        blend: false,
+                        instanced: false,
+                    } => {
+                        if shadow_frame.is_some() {
+                            self.shadow_opaque_pipeline
+                        } else {
+                            self.opaque_pipeline
+                        }
+                    }
+                    ColorPipelineKey::Static {
+                        blend: false,
+                        instanced: true,
+                    } => {
+                        if shadow_frame.is_some() {
+                            self.instanced_shadow_opaque_pipeline
+                        } else {
+                            self.instanced_opaque_pipeline
+                        }
+                    }
+                    ColorPipelineKey::Static {
+                        blend: true,
+                        instanced: true,
+                    } => unreachable!("blended draws are never instanced"),
+                };
+                unsafe { SDL_BindGPUGraphicsPipeline(pass, pipeline) };
+                bound_pipeline = Some(pipeline_key);
+            }
+            let material_bindings = [
+                SDL_GPUTextureSamplerBinding {
+                    texture: draw.textures.base_color.texture,
+                    sampler: draw.sampler,
+                },
+                SDL_GPUTextureSamplerBinding {
+                    texture: draw.textures.normal.texture,
+                    sampler: draw.sampler,
+                },
+                SDL_GPUTextureSamplerBinding {
+                    texture: draw.textures.orm.texture,
+                    sampler: draw.sampler,
+                },
+                SDL_GPUTextureSamplerBinding {
+                    texture: draw.textures.emissive.texture,
+                    sampler: draw.sampler,
+                },
+                SDL_GPUTextureSamplerBinding {
+                    texture: draw.textures.occlusion.texture,
+                    sampler: draw.sampler,
+                },
+            ];
+            push_vertex_uniform(command_buffer, SCENE_DRAW_UNIFORM_SLOT, &draw.uniform);
+            push_fragment_uniform(command_buffer, SCENE_DRAW_UNIFORM_SLOT, &draw.uniform);
+            draw.geometry.bind_deformation(command_buffer, pass);
+            unsafe {
+                SDL_BindGPUFragmentSamplers(
+                    pass,
+                    SCENE_BASE_COLOR_TEXTURE_SLOT,
+                    material_bindings.as_ptr(),
+                    if draw.geometry.is_model() { 5 } else { 4 },
+                );
+                if shadow_frame.is_some() {
+                    let shadow_binding = SDL_GPUTextureSamplerBinding {
+                        texture: self.shadow_texture,
+                        sampler: self.shadow_sampler,
+                    };
+                    SDL_BindGPUFragmentSamplers(
+                        pass,
+                        if draw.geometry.is_model() {
+                            5
+                        } else {
+                            SCENE_SHADOW_SAMPLER_SLOT
+                        },
+                        &shadow_binding,
+                        1,
+                    );
+                }
+            }
+            draw_prepared_command(pass, draw, command, instance_buffer);
+        }
+        unsafe { SDL_EndGPURenderPass(pass) };
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn prepare_draws(
         &mut self,
         device: *mut SDL_GPUDevice,
+        command_buffer: *mut SDL_GPUCommandBuffer,
         packet: &ScenePacket,
         resources: &GraphicsResources,
+        render_texture_overrides: &HashMap<TextureHandle, CachedTexture>,
+        frame_deformations: &mut HashMap<DeformationIdentity, *mut SDL_GPUBuffer>,
     ) -> Result<Vec<PreparedDraw>, String> {
-        self.model.begin_frame(device);
-        self.model
-            .prune(device, |handle| resources.model_revision(handle));
-        self.prune_stale_resources(device, resources);
-        let mut prepared = Vec::with_capacity(packet.len());
-        let mut frame_deformations: HashMap<DeformationIdentity, *mut SDL_GPUBuffer> =
-            HashMap::new();
+        let mut static_prepared = Vec::with_capacity(packet.draws().len());
         for (draw_index, draw) in packet.draws().iter().enumerate() {
             let mesh = resources.mesh(draw.mesh).ok_or_else(|| {
                 format!(
@@ -833,6 +1258,10 @@ impl SdlSceneRenderer {
             if mesh.indices().is_empty() {
                 continue;
             }
+            let mesh_key = MeshCacheKey {
+                handle: draw.mesh,
+                revision: draw.mesh_revision,
+            };
             let mesh = self.ensure_mesh(device, draw.mesh, draw.mesh_revision, mesh)?;
             let material = resources.material(draw.material).ok_or_else(|| {
                 format!(
@@ -852,13 +1281,14 @@ impl SdlSceneRenderer {
                 material,
                 texture_filter,
                 resources,
+                render_texture_overrides,
             )?;
             let sampler = match texture_filter {
                 TextureFilter::Nearest => self.nearest_sampler,
                 TextureFilter::Linear => self.linear_sampler,
                 TextureFilter::Trilinear => self.trilinear_sampler,
             };
-            prepared.push(PreparedDraw {
+            static_prepared.push(PreparedDraw {
                 geometry: PreparedGeometry::Static(mesh),
                 textures,
                 sampler,
@@ -875,8 +1305,15 @@ impl SdlSceneRenderer {
                 blend: material_needs_blending(material, textures.base_color.has_translucency),
                 model_face_mode: None,
                 submission_index: draw.submission_index,
+                static_instance_key: Some(StaticInstanceKey {
+                    mesh: mesh_key,
+                    material: draw.material,
+                    material_revision: draw.material_revision,
+                    uv_scale_bits: [draw.uv_scale.x.to_bits(), draw.uv_scale.y.to_bits()],
+                }),
             });
         }
+        let mut model_prepared = Vec::with_capacity(packet.model_draws().len());
         for (draw_index, draw) in packet.model_draws().iter().enumerate() {
             let model = resources.model(draw.model).ok_or_else(|| {
                 format!(
@@ -903,6 +1340,7 @@ impl SdlSceneRenderer {
                 draw,
                 texture_filter,
                 resources,
+                render_texture_overrides,
             )?;
             let sampler = match texture_filter {
                 TextureFilter::Nearest => self.nearest_sampler,
@@ -911,12 +1349,13 @@ impl SdlSceneRenderer {
             };
             let geometry = self.model.prepare_geometry(
                 device,
+                command_buffer,
                 draw,
                 primitive,
                 uv_set,
-                &mut frame_deformations,
+                frame_deformations,
             )?;
-            prepared.push(PreparedDraw {
+            model_prepared.push(PreparedDraw {
                 geometry: PreparedGeometry::Model(geometry),
                 textures,
                 sampler,
@@ -937,10 +1376,14 @@ impl SdlSceneRenderer {
                     draw.transform,
                 )),
                 submission_index: draw.submission_index,
+                static_instance_key: None,
             });
         }
-        prepared.sort_by_key(|draw| draw.submission_index);
-        Ok(prepared)
+        Ok(merge_monotonic_by_key(
+            static_prepared,
+            model_prepared,
+            |draw| draw.submission_index,
+        ))
     }
 
     fn resolve_model_material_textures(
@@ -950,6 +1393,7 @@ impl SdlSceneRenderer {
         draw: &SceneModelDraw,
         texture_filter: TextureFilter,
         resources: &GraphicsResources,
+        render_texture_overrides: &HashMap<TextureHandle, CachedTexture>,
     ) -> Result<PreparedMaterialTextures, String> {
         let mipmapped = texture_filter == TextureFilter::Trilinear;
         let binding = draw.material_binding;
@@ -962,6 +1406,7 @@ impl SdlSceneRenderer {
                 TextureColorSpace::Srgb,
                 mipmapped,
                 resources,
+                render_texture_overrides,
             )?,
             normal: self.resolve_model_texture(
                 device,
@@ -971,6 +1416,7 @@ impl SdlSceneRenderer {
                 TextureColorSpace::Linear,
                 mipmapped,
                 resources,
+                render_texture_overrides,
             )?,
             orm: self.resolve_model_texture(
                 device,
@@ -980,6 +1426,7 @@ impl SdlSceneRenderer {
                 TextureColorSpace::Linear,
                 mipmapped,
                 resources,
+                render_texture_overrides,
             )?,
             emissive: self.resolve_model_texture(
                 device,
@@ -989,6 +1436,7 @@ impl SdlSceneRenderer {
                 TextureColorSpace::Srgb,
                 mipmapped,
                 resources,
+                render_texture_overrides,
             )?,
             occlusion: self.resolve_model_texture(
                 device,
@@ -998,6 +1446,7 @@ impl SdlSceneRenderer {
                 TextureColorSpace::Linear,
                 mipmapped,
                 resources,
+                render_texture_overrides,
             )?,
         })
     }
@@ -1012,6 +1461,7 @@ impl SdlSceneRenderer {
         color_space: TextureColorSpace,
         mipmapped: bool,
         resources: &GraphicsResources,
+        render_texture_overrides: &HashMap<TextureHandle, CachedTexture>,
     ) -> Result<CachedTexture, String> {
         let Some(binding) = binding else {
             return Ok(CachedTexture {
@@ -1020,6 +1470,9 @@ impl SdlSceneRenderer {
                 has_translucency: false,
             });
         };
+        if let Some(texture) = render_texture_overrides.get(&binding.texture).copied() {
+            return Ok(texture);
+        }
         let texture = resources.texture(binding.texture).ok_or_else(|| {
             format!(
                 "model draw {draw_index} lost {slot_name} {} after scene validation",
@@ -1036,6 +1489,7 @@ impl SdlSceneRenderer {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_material_textures(
         &mut self,
         device: *mut SDL_GPUDevice,
@@ -1044,6 +1498,7 @@ impl SdlSceneRenderer {
         material: &GraphicsMaterial,
         texture_filter: TextureFilter,
         resources: &GraphicsResources,
+        render_texture_overrides: &HashMap<TextureHandle, CachedTexture>,
     ) -> Result<PreparedMaterialTextures, String> {
         let mipmapped = texture_filter == TextureFilter::Trilinear;
         Ok(PreparedMaterialTextures {
@@ -1056,6 +1511,7 @@ impl SdlSceneRenderer {
                 TextureColorSpace::Srgb,
                 mipmapped,
                 resources,
+                render_texture_overrides,
             )?,
             normal: self.resolve_optional_texture(
                 device,
@@ -1066,6 +1522,7 @@ impl SdlSceneRenderer {
                 TextureColorSpace::Linear,
                 mipmapped,
                 resources,
+                render_texture_overrides,
             )?,
             orm: self.resolve_optional_texture(
                 device,
@@ -1076,6 +1533,7 @@ impl SdlSceneRenderer {
                 TextureColorSpace::Linear,
                 mipmapped,
                 resources,
+                render_texture_overrides,
             )?,
             emissive: self.resolve_optional_texture(
                 device,
@@ -1086,6 +1544,7 @@ impl SdlSceneRenderer {
                 TextureColorSpace::Srgb,
                 mipmapped,
                 resources,
+                render_texture_overrides,
             )?,
             occlusion: CachedTexture {
                 texture: self.white_texture,
@@ -1106,6 +1565,7 @@ impl SdlSceneRenderer {
         color_space: TextureColorSpace,
         mipmapped: bool,
         resources: &GraphicsResources,
+        render_texture_overrides: &HashMap<TextureHandle, CachedTexture>,
     ) -> Result<CachedTexture, String> {
         let Some(handle) = handle else {
             return Ok(CachedTexture {
@@ -1114,6 +1574,9 @@ impl SdlSceneRenderer {
                 has_translucency: false,
             });
         };
+        if let Some(texture) = render_texture_overrides.get(&handle).copied() {
+            return Ok(texture);
+        }
         let revision = revision.ok_or_else(|| {
             format!(
                 "draw {draw_index} has a {slot_name}-textured material without a texture revision"
@@ -1209,6 +1672,152 @@ impl SdlSceneRenderer {
         };
         self.textures.insert(key, cached);
         Ok(cached)
+    }
+
+    fn ensure_render_texture_target(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        render_texture: &GraphicsRenderTexture,
+        format: SDL_GPUTextureFormat,
+        resources: &GraphicsResources,
+    ) -> Result<CachedRenderTexture, String> {
+        let handle = render_texture.texture();
+        let fallback_revision = resources
+            .texture_revision(handle)
+            .ok_or_else(|| format!("render texture lost fallback {handle} after validation"))?;
+        if let Some(cached) = self.render_textures.get(&handle).copied()
+            && cached.width == render_texture.width()
+            && cached.height == render_texture.height()
+            && cached.format == format
+            && cached.depth_format == self.depth_format
+            && cached.multisampling == self.multisampling
+            && cached.fallback_revision == fallback_revision
+        {
+            return Ok(cached);
+        }
+
+        let width = render_texture.width();
+        let height = render_texture.height();
+        let usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        if !unsafe { SDL_GPUTextureSupportsFormat(device, format, SDL_GPU_TEXTURETYPE_2D, usage) } {
+            return Err(format!(
+                "SDL GPU scene format {} cannot be used as a sampleable render texture for {handle}",
+                format.value()
+            ));
+        }
+        let texture_info = SDL_GPUTextureCreateInfo {
+            r#type: SDL_GPU_TEXTURETYPE_2D,
+            format,
+            usage,
+            width,
+            height,
+            layer_count_or_depth: 1,
+            num_levels: 1,
+            sample_count: SDL_GPU_SAMPLECOUNT_1,
+            ..Default::default()
+        };
+        let texture = unsafe { SDL_CreateGPUTexture(device, &texture_info) };
+        if texture.is_null() {
+            return Err(last_error(&format!(
+                "SDL GPU {width}x{height} render-texture creation failed for {handle}"
+            )));
+        }
+
+        let depth_info = SDL_GPUTextureCreateInfo {
+            r#type: SDL_GPU_TEXTURETYPE_2D,
+            format: self.depth_format,
+            usage: SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
+            width,
+            height,
+            layer_count_or_depth: 1,
+            num_levels: 1,
+            sample_count: sdl_sample_count(self.multisampling),
+            ..Default::default()
+        };
+        let depth_texture = unsafe { SDL_CreateGPUTexture(device, &depth_info) };
+        if depth_texture.is_null() {
+            unsafe { SDL_ReleaseGPUTexture(device, texture) };
+            return Err(last_error(&format!(
+                "SDL GPU render-texture depth creation failed for {handle}"
+            )));
+        }
+
+        let multisample_texture = if self.multisampling == NativeMultisampling::Off {
+            null_mut()
+        } else {
+            let multisample_info = SDL_GPUTextureCreateInfo {
+                r#type: SDL_GPU_TEXTURETYPE_2D,
+                format,
+                usage: SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
+                width,
+                height,
+                layer_count_or_depth: 1,
+                num_levels: 1,
+                sample_count: sdl_sample_count(self.multisampling),
+                ..Default::default()
+            };
+            let multisample = unsafe { SDL_CreateGPUTexture(device, &multisample_info) };
+            if multisample.is_null() {
+                unsafe {
+                    SDL_ReleaseGPUTexture(device, depth_texture);
+                    SDL_ReleaseGPUTexture(device, texture);
+                }
+                return Err(last_error(&format!(
+                    "SDL GPU render-texture multisample creation failed for {handle}"
+                )));
+            }
+            multisample
+        };
+
+        let cached = CachedRenderTexture {
+            texture,
+            multisample_texture,
+            depth_texture,
+            width,
+            height,
+            format,
+            depth_format: self.depth_format,
+            multisampling: self.multisampling,
+            fallback_revision,
+        };
+        if let Some(previous) = self.render_textures.insert(handle, cached) {
+            release_render_texture(device, previous);
+        }
+        Ok(cached)
+    }
+
+    fn prune_render_texture_targets(
+        &mut self,
+        device: *mut SDL_GPUDevice,
+        active: &[GraphicsRenderTexture],
+        resources: &GraphicsResources,
+    ) {
+        let stale = take_inactive_targets(&mut self.render_textures, |handle, cached| {
+            let requested = active
+                .iter()
+                .any(|render_texture| render_texture.texture() == *handle);
+            let revision_current =
+                resources.texture_revision(*handle) == Some(cached.fallback_revision);
+            requested && revision_current
+        });
+        for (_, cached) in stale {
+            release_render_texture(device, cached);
+        }
+    }
+
+    /// Releases auxiliary camera targets when native scene submission becomes
+    /// inactive (for example, an interior exits to software presentation).
+    pub(super) fn deactivate_render_textures(&mut self, device: *mut SDL_GPUDevice) -> usize {
+        let inactive = take_inactive_targets(&mut self.render_textures, |_, _| false);
+        let released = inactive.len();
+        for (_, cached) in inactive {
+            release_render_texture(device, cached);
+        }
+        // There will be no native packet to prune per-camera instance streams
+        // after this transition. Release them with their render targets so a
+        // former interior's live-window cameras retain no GPU allocations.
+        release_instance_streams(&mut self.instance_streams, device);
+        released
     }
 
     fn evict_mesh_handle(&mut self, device: *mut SDL_GPUDevice, handle: MeshHandle) {
@@ -1512,7 +2121,7 @@ impl SdlSceneRenderer {
         if self.post_pipeline_format == swapchain_format && !self.post_pipeline.is_null() {
             return Ok(());
         }
-        let pipeline = create_post_pipeline(device, swapchain_format)?;
+        let pipeline = create_post_pipeline(device, swapchain_format, self.shader_backend)?;
         if !self.post_pipeline.is_null() {
             unsafe { SDL_ReleaseGPUGraphicsPipeline(device, self.post_pipeline) };
         }
@@ -1555,6 +2164,7 @@ impl SdlSceneRenderer {
             && self.pipeline_multisampling == self.multisampling
             && !self.opaque_pipeline.is_null()
             && !self.alpha_pipeline.is_null()
+            && !self.instanced_opaque_pipeline.is_null()
         {
             return Ok(());
         }
@@ -1564,6 +2174,7 @@ impl SdlSceneRenderer {
             self.depth_format,
             self.multisampling,
             false,
+            self.shader_backend,
         )?;
         unsafe {
             if !self.shadow_alpha_pipeline.is_null() {
@@ -1574,8 +2185,15 @@ impl SdlSceneRenderer {
                 SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_opaque_pipeline);
                 self.shadow_opaque_pipeline = null_mut();
             }
+            if !self.instanced_shadow_opaque_pipeline.is_null() {
+                SDL_ReleaseGPUGraphicsPipeline(device, self.instanced_shadow_opaque_pipeline);
+                self.instanced_shadow_opaque_pipeline = null_mut();
+            }
             if !self.alpha_pipeline.is_null() {
                 SDL_ReleaseGPUGraphicsPipeline(device, self.alpha_pipeline);
+            }
+            if !self.instanced_opaque_pipeline.is_null() {
+                SDL_ReleaseGPUGraphicsPipeline(device, self.instanced_opaque_pipeline);
             }
             if !self.opaque_pipeline.is_null() {
                 SDL_ReleaseGPUGraphicsPipeline(device, self.opaque_pipeline);
@@ -1583,6 +2201,7 @@ impl SdlSceneRenderer {
         }
         self.opaque_pipeline = pipelines.opaque;
         self.alpha_pipeline = pipelines.alpha;
+        self.instanced_opaque_pipeline = pipelines.instanced_opaque;
         self.swapchain_format = swapchain_format;
         self.pipeline_multisampling = self.multisampling;
         Ok(())
@@ -1603,44 +2222,64 @@ impl SdlSceneRenderer {
             let sampler = create_shadow_sampler(device)?;
             self.shadow_sampler = sampler;
         }
-        if self.shadow_depth_pipeline.is_null() {
-            let pipeline = match create_shadow_depth_pipeline(device, self.shadow_depth_format) {
-                Ok(pipeline) => pipeline,
+        if self.shadow_depth_pipeline.is_null() || self.instanced_shadow_depth_pipeline.is_null() {
+            let pipelines = match create_shadow_depth_pipelines(
+                device,
+                self.shadow_depth_format,
+                self.shader_backend,
+            ) {
+                Ok(pipelines) => pipelines,
                 Err(err) => {
                     unsafe { SDL_ReleaseGPUSampler(device, self.shadow_sampler) };
                     self.shadow_sampler = null_mut();
                     return Err(err);
                 }
             };
-            self.shadow_depth_pipeline = pipeline;
+            self.shadow_depth_pipeline = pipelines.single;
+            self.instanced_shadow_depth_pipeline = pipelines.instanced;
         }
-        if self.shadow_opaque_pipeline.is_null() || self.shadow_alpha_pipeline.is_null() {
+        if self.shadow_opaque_pipeline.is_null()
+            || self.shadow_alpha_pipeline.is_null()
+            || self.instanced_shadow_opaque_pipeline.is_null()
+        {
             let pipelines = match create_scene_pipelines(
                 device,
                 swapchain_format,
                 self.depth_format,
                 self.multisampling,
                 true,
+                self.shader_backend,
             ) {
                 Ok(pipelines) => pipelines,
                 Err(err) => {
                     unsafe {
                         SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_depth_pipeline);
+                        SDL_ReleaseGPUGraphicsPipeline(
+                            device,
+                            self.instanced_shadow_depth_pipeline,
+                        );
                         SDL_ReleaseGPUSampler(device, self.shadow_sampler);
                     }
                     self.shadow_depth_pipeline = null_mut();
+                    self.instanced_shadow_depth_pipeline = null_mut();
                     self.shadow_sampler = null_mut();
                     return Err(err);
                 }
             };
             self.shadow_opaque_pipeline = pipelines.opaque;
             self.shadow_alpha_pipeline = pipelines.alpha;
+            self.instanced_shadow_opaque_pipeline = pipelines.instanced_opaque;
         }
         Ok(())
     }
 
     pub(super) fn release(&mut self, device: *mut SDL_GPUDevice) {
         self.model.release(device);
+        self.resource_stamp = None;
+        for (_, render_texture) in self.render_textures.drain() {
+            release_render_texture(device, render_texture);
+        }
+        release_instance_streams(&mut self.instance_streams, device);
         unsafe {
             for (_, mesh) in self.meshes.drain() {
                 SDL_ReleaseGPUBuffer(device, mesh.index_buffer);
@@ -1713,9 +2352,21 @@ impl SdlSceneRenderer {
                 SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_opaque_pipeline);
                 self.shadow_opaque_pipeline = null_mut();
             }
+            if !self.instanced_shadow_opaque_pipeline.is_null() {
+                SDL_ReleaseGPUGraphicsPipeline(device, self.instanced_shadow_opaque_pipeline);
+                self.instanced_shadow_opaque_pipeline = null_mut();
+            }
             if !self.shadow_depth_pipeline.is_null() {
                 SDL_ReleaseGPUGraphicsPipeline(device, self.shadow_depth_pipeline);
                 self.shadow_depth_pipeline = null_mut();
+            }
+            if !self.instanced_shadow_depth_pipeline.is_null() {
+                SDL_ReleaseGPUGraphicsPipeline(device, self.instanced_shadow_depth_pipeline);
+                self.instanced_shadow_depth_pipeline = null_mut();
+            }
+            if !self.instanced_opaque_pipeline.is_null() {
+                SDL_ReleaseGPUGraphicsPipeline(device, self.instanced_opaque_pipeline);
+                self.instanced_opaque_pipeline = null_mut();
             }
             if !self.opaque_pipeline.is_null() {
                 SDL_ReleaseGPUGraphicsPipeline(device, self.opaque_pipeline);
@@ -1978,6 +2629,35 @@ fn scene_color_target(
     }
 }
 
+fn render_texture_color_target(
+    multisample_texture: *mut SDL_GPUTexture,
+    resolve_texture: *mut SDL_GPUTexture,
+    clear_color: SDL_FColor,
+    multisampling: NativeMultisampling,
+) -> SDL_GPUColorTargetInfo {
+    let mut target = scene_color_target(
+        multisample_texture,
+        resolve_texture,
+        clear_color,
+        multisampling,
+    );
+    target.cycle = true;
+    if multisampling != NativeMultisampling::Off {
+        target.cycle_resolve_texture = true;
+    }
+    target
+}
+
+fn release_render_texture(device: *mut SDL_GPUDevice, cached: CachedRenderTexture) {
+    unsafe {
+        if !cached.multisample_texture.is_null() {
+            SDL_ReleaseGPUTexture(device, cached.multisample_texture);
+        }
+        SDL_ReleaseGPUTexture(device, cached.depth_texture);
+        SDL_ReleaseGPUTexture(device, cached.texture);
+    }
+}
+
 fn create_post_sampler(device: *mut SDL_GPUDevice) -> Result<*mut SDL_GPUSampler, String> {
     let info = SDL_GPUSamplerCreateInfo {
         min_filter: SDL_GPU_FILTER_LINEAR,
@@ -2001,9 +2681,10 @@ fn create_post_sampler(device: *mut SDL_GPUDevice) -> Result<*mut SDL_GPUSampler
 fn create_post_pipeline(
     device: *mut SDL_GPUDevice,
     color_format: SDL_GPUTextureFormat,
+    shader_backend: NativeShaderBackend,
 ) -> Result<*mut SDL_GPUGraphicsPipeline, String> {
-    let vertex = create_post_shader(device, SDL_GPU_SHADERSTAGE_VERTEX)?;
-    let fragment = match create_post_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT) {
+    let vertex = create_post_shader(device, SDL_GPU_SHADERSTAGE_VERTEX, shader_backend)?;
+    let fragment = match create_post_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT, shader_backend) {
         Ok(shader) => shader,
         Err(err) => {
             unsafe { SDL_ReleaseGPUShader(device, vertex) };
@@ -2054,6 +2735,7 @@ fn create_post_pipeline(
 fn create_post_shader(
     device: *mut SDL_GPUDevice,
     stage: SDL_GPUShaderStage,
+    shader_backend: NativeShaderBackend,
 ) -> Result<*mut SDL_GPUShader, String> {
     let (entrypoint, samplers, uniforms) = if stage == SDL_GPU_SHADERSTAGE_VERTEX {
         (c"lantern_post_vertex".as_ptr(), 0, 0)
@@ -2064,11 +2746,17 @@ fn create_post_shader(
             POST_FRAGMENT_UNIFORM_BUFFER_COUNT,
         )
     };
+    let spirv = if stage == SDL_GPU_SHADERSTAGE_VERTEX {
+        POST_VERTEX_SPIRV
+    } else {
+        POST_FRAGMENT_SPIRV
+    };
+    let code = shader_backend.code(POST_METAL_SOURCE, spirv);
     let info = SDL_GPUShaderCreateInfo {
-        code_size: POST_METAL_SOURCE.len(),
-        code: POST_METAL_SOURCE.as_ptr(),
-        entrypoint,
-        format: SDL_GPU_SHADERFORMAT_MSL,
+        code_size: code.len(),
+        code: code.as_ptr(),
+        entrypoint: shader_backend.entrypoint(entrypoint),
+        format: shader_backend.format(),
         stage,
         num_samplers: samplers,
         num_uniform_buffers: uniforms,
@@ -2076,9 +2764,10 @@ fn create_post_shader(
     };
     let shader = unsafe { SDL_CreateGPUShader(device, &info) };
     if shader.is_null() {
-        Err(last_error(
-            "SDL GPU could not compile Lantern's handwritten HDR post Metal shader",
-        ))
+        Err(last_error(&format!(
+            "SDL GPU could not load Lantern's {} HDR post shader",
+            shader_backend.label()
+        )))
     } else {
         Ok(shader)
     }
@@ -2087,6 +2776,7 @@ fn create_post_shader(
 struct ScenePipelines {
     opaque: *mut SDL_GPUGraphicsPipeline,
     alpha: *mut SDL_GPUGraphicsPipeline,
+    instanced_opaque: *mut SDL_GPUGraphicsPipeline,
 }
 
 fn create_scene_pipelines(
@@ -2095,12 +2785,41 @@ fn create_scene_pipelines(
     depth_format: SDL_GPUTextureFormat,
     multisampling: NativeMultisampling,
     shadows: bool,
+    shader_backend: NativeShaderBackend,
 ) -> Result<ScenePipelines, String> {
-    let vertex = create_scene_shader(device, SDL_GPU_SHADERSTAGE_VERTEX, false)?;
-    let fragment = match create_scene_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT, shadows) {
+    let vertex = create_scene_shader(
+        device,
+        SDL_GPU_SHADERSTAGE_VERTEX,
+        false,
+        false,
+        shader_backend,
+    )?;
+    let instanced_vertex = match create_scene_shader(
+        device,
+        SDL_GPU_SHADERSTAGE_VERTEX,
+        false,
+        true,
+        shader_backend,
+    ) {
         Ok(shader) => shader,
         Err(err) => {
             unsafe { SDL_ReleaseGPUShader(device, vertex) };
+            return Err(err);
+        }
+    };
+    let fragment = match create_scene_shader(
+        device,
+        SDL_GPU_SHADERSTAGE_FRAGMENT,
+        shadows,
+        false,
+        shader_backend,
+    ) {
+        Ok(shader) => shader,
+        Err(err) => {
+            unsafe {
+                SDL_ReleaseGPUShader(device, instanced_vertex);
+                SDL_ReleaseGPUShader(device, vertex);
+            }
             return Err(err);
         }
     };
@@ -2113,6 +2832,7 @@ fn create_scene_pipelines(
             depth_format,
             multisampling,
             false,
+            false,
         )?;
         let alpha = match create_scene_pipeline(
             device,
@@ -2122,6 +2842,7 @@ fn create_scene_pipelines(
             depth_format,
             multisampling,
             true,
+            false,
         ) {
             Ok(pipeline) => pipeline,
             Err(err) => {
@@ -2129,10 +2850,34 @@ fn create_scene_pipelines(
                 return Err(err);
             }
         };
-        Ok(ScenePipelines { opaque, alpha })
+        let instanced_opaque = match create_scene_pipeline(
+            device,
+            instanced_vertex,
+            fragment,
+            color_format,
+            depth_format,
+            multisampling,
+            false,
+            true,
+        ) {
+            Ok(pipeline) => pipeline,
+            Err(err) => {
+                unsafe {
+                    SDL_ReleaseGPUGraphicsPipeline(device, alpha);
+                    SDL_ReleaseGPUGraphicsPipeline(device, opaque);
+                }
+                return Err(err);
+            }
+        };
+        Ok(ScenePipelines {
+            opaque,
+            alpha,
+            instanced_opaque,
+        })
     })();
     unsafe {
         SDL_ReleaseGPUShader(device, fragment);
+        SDL_ReleaseGPUShader(device, instanced_vertex);
         SDL_ReleaseGPUShader(device, vertex);
     }
     pipelines
@@ -2142,10 +2887,16 @@ fn create_scene_shader(
     device: *mut SDL_GPUDevice,
     stage: SDL_GPUShaderStage,
     shadows: bool,
+    instanced: bool,
+    shader_backend: NativeShaderBackend,
 ) -> Result<*mut SDL_GPUShader, String> {
     let (entrypoint, samplers, uniforms) = if stage == SDL_GPU_SHADERSTAGE_VERTEX {
         (
-            c"lantern_scene_vertex".as_ptr(),
+            if instanced {
+                c"lantern_scene_instanced_vertex".as_ptr()
+            } else {
+                c"lantern_scene_vertex".as_ptr()
+            },
             0,
             SCENE_VERTEX_UNIFORM_BUFFER_COUNT,
         )
@@ -2164,11 +2915,23 @@ fn create_scene_shader(
             SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT,
         )
     };
+    let spirv = if stage == SDL_GPU_SHADERSTAGE_VERTEX {
+        if instanced {
+            SCENE_INSTANCED_VERTEX_SPIRV
+        } else {
+            SCENE_VERTEX_SPIRV
+        }
+    } else if shadows {
+        SCENE_SHADOW_FRAGMENT_SPIRV
+    } else {
+        SCENE_FRAGMENT_SPIRV
+    };
+    let code = shader_backend.code(SCENE_METAL_SOURCE, spirv);
     let info = SDL_GPUShaderCreateInfo {
-        code_size: SCENE_METAL_SOURCE.len(),
-        code: SCENE_METAL_SOURCE.as_ptr(),
-        entrypoint,
-        format: SDL_GPU_SHADERFORMAT_MSL,
+        code_size: code.len(),
+        code: code.as_ptr(),
+        entrypoint: shader_backend.entrypoint(entrypoint),
+        format: shader_backend.format(),
         stage,
         num_samplers: samplers,
         num_uniform_buffers: uniforms,
@@ -2176,52 +2939,84 @@ fn create_scene_shader(
     };
     let shader = unsafe { SDL_CreateGPUShader(device, &info) };
     if shader.is_null() {
-        Err(last_error(
-            "SDL GPU could not compile Lantern's handwritten indexed-scene Metal shader",
-        ))
+        Err(last_error(&format!(
+            "SDL GPU could not load Lantern's {} indexed-scene shader",
+            shader_backend.label()
+        )))
     } else {
         Ok(shader)
     }
 }
 
-fn create_shadow_depth_pipeline(
+struct ShadowDepthPipelines {
+    single: *mut SDL_GPUGraphicsPipeline,
+    instanced: *mut SDL_GPUGraphicsPipeline,
+}
+
+fn create_shadow_depth_pipelines(
     device: *mut SDL_GPUDevice,
     depth_format: SDL_GPUTextureFormat,
+    shader_backend: NativeShaderBackend,
+) -> Result<ShadowDepthPipelines, String> {
+    let vertex = create_shadow_shader(device, SDL_GPU_SHADERSTAGE_VERTEX, false, shader_backend)?;
+    let instanced_vertex =
+        match create_shadow_shader(device, SDL_GPU_SHADERSTAGE_VERTEX, true, shader_backend) {
+            Ok(shader) => shader,
+            Err(err) => {
+                unsafe { SDL_ReleaseGPUShader(device, vertex) };
+                return Err(err);
+            }
+        };
+    let fragment =
+        match create_shadow_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT, false, shader_backend) {
+            Ok(shader) => shader,
+            Err(err) => {
+                unsafe {
+                    SDL_ReleaseGPUShader(device, instanced_vertex);
+                    SDL_ReleaseGPUShader(device, vertex);
+                }
+                return Err(err);
+            }
+        };
+    let pipelines = (|| {
+        let single = create_shadow_depth_pipeline(device, vertex, fragment, depth_format, false)?;
+        let instanced = match create_shadow_depth_pipeline(
+            device,
+            instanced_vertex,
+            fragment,
+            depth_format,
+            true,
+        ) {
+            Ok(pipeline) => pipeline,
+            Err(err) => {
+                unsafe { SDL_ReleaseGPUGraphicsPipeline(device, single) };
+                return Err(err);
+            }
+        };
+        Ok(ShadowDepthPipelines { single, instanced })
+    })();
+    unsafe {
+        SDL_ReleaseGPUShader(device, fragment);
+        SDL_ReleaseGPUShader(device, instanced_vertex);
+        SDL_ReleaseGPUShader(device, vertex);
+    }
+    pipelines
+}
+
+fn create_shadow_depth_pipeline(
+    device: *mut SDL_GPUDevice,
+    vertex: *mut SDL_GPUShader,
+    fragment: *mut SDL_GPUShader,
+    depth_format: SDL_GPUTextureFormat,
+    instanced: bool,
 ) -> Result<*mut SDL_GPUGraphicsPipeline, String> {
-    let vertex = create_shadow_shader(device, SDL_GPU_SHADERSTAGE_VERTEX)?;
-    let fragment = match create_shadow_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT) {
-        Ok(shader) => shader,
-        Err(err) => {
-            unsafe { SDL_ReleaseGPUShader(device, vertex) };
-            return Err(err);
-        }
-    };
-    let vertex_buffer = SDL_GPUVertexBufferDescription {
-        slot: SCENE_VERTEX_BUFFER_SLOT,
-        pitch: SCENE_VERTEX_STRIDE as u32,
-        input_rate: SDL_GPU_VERTEXINPUTRATE_VERTEX,
-        instance_step_rate: 0,
-    };
-    let attributes = [
-        SDL_GPUVertexAttribute {
-            location: SCENE_POSITION_ATTRIBUTE,
-            buffer_slot: SCENE_VERTEX_BUFFER_SLOT,
-            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-            offset: SCENE_POSITION_OFFSET as u32,
-        },
-        SDL_GPUVertexAttribute {
-            location: SCENE_UV_ATTRIBUTE,
-            buffer_slot: SCENE_VERTEX_BUFFER_SLOT,
-            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
-            offset: SCENE_UV_OFFSET as u32,
-        },
-    ];
+    let (vertex_buffers, attributes) = static_vertex_input(instanced, true);
     let info = SDL_GPUGraphicsPipelineCreateInfo {
         vertex_shader: vertex,
         fragment_shader: fragment,
         vertex_input_state: SDL_GPUVertexInputState {
-            vertex_buffer_descriptions: &vertex_buffer,
-            num_vertex_buffers: 1,
+            vertex_buffer_descriptions: vertex_buffers.as_ptr(),
+            num_vertex_buffers: vertex_buffers.len() as u32,
             vertex_attributes: attributes.as_ptr(),
             num_vertex_attributes: attributes.len() as u32,
         },
@@ -2253,14 +3048,11 @@ fn create_shadow_depth_pipeline(
         ..Default::default()
     };
     let pipeline = unsafe { SDL_CreateGPUGraphicsPipeline(device, &info) };
-    unsafe {
-        SDL_ReleaseGPUShader(device, fragment);
-        SDL_ReleaseGPUShader(device, vertex);
-    }
     if pipeline.is_null() {
-        Err(last_error(
-            "SDL GPU could not build Lantern's handwritten shadow-depth pipeline",
-        ))
+        let kind = if instanced { "instanced " } else { "" };
+        Err(last_error(&format!(
+            "SDL GPU could not build Lantern's handwritten {kind}shadow-depth pipeline"
+        )))
     } else {
         Ok(pipeline)
     }
@@ -2269,10 +3061,16 @@ fn create_shadow_depth_pipeline(
 fn create_shadow_shader(
     device: *mut SDL_GPUDevice,
     stage: SDL_GPUShaderStage,
+    instanced: bool,
+    shader_backend: NativeShaderBackend,
 ) -> Result<*mut SDL_GPUShader, String> {
     let (entrypoint, samplers, uniforms) = if stage == SDL_GPU_SHADERSTAGE_VERTEX {
         (
-            c"lantern_shadow_vertex".as_ptr(),
+            if instanced {
+                c"lantern_shadow_instanced_vertex".as_ptr()
+            } else {
+                c"lantern_shadow_vertex".as_ptr()
+            },
             0,
             SHADOW_VERTEX_UNIFORM_BUFFER_COUNT,
         )
@@ -2283,11 +3081,21 @@ fn create_shadow_shader(
             SHADOW_FRAGMENT_UNIFORM_BUFFER_COUNT,
         )
     };
+    let spirv = if stage == SDL_GPU_SHADERSTAGE_VERTEX {
+        if instanced {
+            SHADOW_INSTANCED_VERTEX_SPIRV
+        } else {
+            SHADOW_VERTEX_SPIRV
+        }
+    } else {
+        SHADOW_FRAGMENT_SPIRV
+    };
+    let code = shader_backend.code(SHADOW_METAL_SOURCE, spirv);
     let info = SDL_GPUShaderCreateInfo {
-        code_size: SHADOW_METAL_SOURCE.len(),
-        code: SHADOW_METAL_SOURCE.as_ptr(),
-        entrypoint,
-        format: SDL_GPU_SHADERFORMAT_MSL,
+        code_size: code.len(),
+        code: code.as_ptr(),
+        entrypoint: shader_backend.entrypoint(entrypoint),
+        format: shader_backend.format(),
         stage,
         num_samplers: samplers,
         num_uniform_buffers: uniforms,
@@ -2295,12 +3103,83 @@ fn create_shadow_shader(
     };
     let shader = unsafe { SDL_CreateGPUShader(device, &info) };
     if shader.is_null() {
-        Err(last_error(
-            "SDL GPU could not compile Lantern's handwritten shadow-depth Metal shader",
-        ))
+        Err(last_error(&format!(
+            "SDL GPU could not load Lantern's {} shadow-depth shader",
+            shader_backend.label()
+        )))
     } else {
         Ok(shader)
     }
+}
+
+fn static_vertex_input(
+    instanced: bool,
+    shadow_only: bool,
+) -> (
+    Vec<SDL_GPUVertexBufferDescription>,
+    Vec<SDL_GPUVertexAttribute>,
+) {
+    let mut vertex_buffers = vec![SDL_GPUVertexBufferDescription {
+        slot: SCENE_VERTEX_BUFFER_SLOT,
+        pitch: SCENE_VERTEX_STRIDE as u32,
+        input_rate: SDL_GPU_VERTEXINPUTRATE_VERTEX,
+        instance_step_rate: 0,
+    }];
+    let mut attributes = vec![SDL_GPUVertexAttribute {
+        location: SCENE_POSITION_ATTRIBUTE,
+        buffer_slot: SCENE_VERTEX_BUFFER_SLOT,
+        format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
+        offset: SCENE_POSITION_OFFSET as u32,
+    }];
+    if !shadow_only {
+        attributes.push(SDL_GPUVertexAttribute {
+            location: SCENE_NORMAL_ATTRIBUTE,
+            buffer_slot: SCENE_VERTEX_BUFFER_SLOT,
+            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
+            offset: SCENE_NORMAL_OFFSET as u32,
+        });
+    }
+    attributes.push(SDL_GPUVertexAttribute {
+        location: SCENE_UV_ATTRIBUTE,
+        buffer_slot: SCENE_VERTEX_BUFFER_SLOT,
+        format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
+        offset: SCENE_UV_OFFSET as u32,
+    });
+    if !shadow_only {
+        attributes.push(SDL_GPUVertexAttribute {
+            location: SCENE_COLOR_ATTRIBUTE,
+            buffer_slot: SCENE_VERTEX_BUFFER_SLOT,
+            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
+            offset: SCENE_COLOR_OFFSET as u32,
+        });
+    }
+    if instanced {
+        vertex_buffers.push(SDL_GPUVertexBufferDescription {
+            slot: SCENE_INSTANCE_BUFFER_SLOT,
+            pitch: SCENE_INSTANCE_STRIDE as u32,
+            input_rate: SDL_GPU_VERTEXINPUTRATE_INSTANCE,
+            instance_step_rate: 1,
+        });
+        for column in 0..4 {
+            attributes.push(SDL_GPUVertexAttribute {
+                location: SCENE_INSTANCE_MODEL_ATTRIBUTE + column,
+                buffer_slot: SCENE_INSTANCE_BUFFER_SLOT,
+                format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
+                offset: SCENE_INSTANCE_MODEL_OFFSET as u32 + column * 16,
+            });
+        }
+        if !shadow_only {
+            for column in 0..4 {
+                attributes.push(SDL_GPUVertexAttribute {
+                    location: SCENE_INSTANCE_NORMAL_ATTRIBUTE + column,
+                    buffer_slot: SCENE_INSTANCE_BUFFER_SLOT,
+                    format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
+                    offset: SCENE_INSTANCE_NORMAL_OFFSET as u32 + column * 16,
+                });
+            }
+        }
+    }
+    (vertex_buffers, attributes)
 }
 
 fn create_scene_pipeline(
@@ -2311,39 +3190,10 @@ fn create_scene_pipeline(
     depth_format: SDL_GPUTextureFormat,
     multisampling: NativeMultisampling,
     blend: bool,
+    instanced: bool,
 ) -> Result<*mut SDL_GPUGraphicsPipeline, String> {
-    let vertex_buffer = SDL_GPUVertexBufferDescription {
-        slot: SCENE_VERTEX_BUFFER_SLOT,
-        pitch: SCENE_VERTEX_STRIDE as u32,
-        input_rate: SDL_GPU_VERTEXINPUTRATE_VERTEX,
-        instance_step_rate: 0,
-    };
-    let attributes = [
-        SDL_GPUVertexAttribute {
-            location: SCENE_POSITION_ATTRIBUTE,
-            buffer_slot: SCENE_VERTEX_BUFFER_SLOT,
-            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-            offset: SCENE_POSITION_OFFSET as u32,
-        },
-        SDL_GPUVertexAttribute {
-            location: SCENE_NORMAL_ATTRIBUTE,
-            buffer_slot: SCENE_VERTEX_BUFFER_SLOT,
-            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-            offset: SCENE_NORMAL_OFFSET as u32,
-        },
-        SDL_GPUVertexAttribute {
-            location: SCENE_UV_ATTRIBUTE,
-            buffer_slot: SCENE_VERTEX_BUFFER_SLOT,
-            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
-            offset: SCENE_UV_OFFSET as u32,
-        },
-        SDL_GPUVertexAttribute {
-            location: SCENE_COLOR_ATTRIBUTE,
-            buffer_slot: SCENE_VERTEX_BUFFER_SLOT,
-            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
-            offset: SCENE_COLOR_OFFSET as u32,
-        },
-    ];
+    debug_assert!(!blend || !instanced);
+    let (vertex_buffers, attributes) = static_vertex_input(instanced, false);
     let blend_state = if blend {
         SDL_GPUColorTargetBlendState {
             src_color_blendfactor: SDL_GPU_BLENDFACTOR_SRC_ALPHA,
@@ -2366,8 +3216,8 @@ fn create_scene_pipeline(
         vertex_shader,
         fragment_shader,
         vertex_input_state: SDL_GPUVertexInputState {
-            vertex_buffer_descriptions: &vertex_buffer,
-            num_vertex_buffers: 1,
+            vertex_buffer_descriptions: vertex_buffers.as_ptr(),
+            num_vertex_buffers: vertex_buffers.len() as u32,
             vertex_attributes: attributes.as_ptr(),
             num_vertex_attributes: attributes.len() as u32,
         },
@@ -2400,7 +3250,13 @@ fn create_scene_pipeline(
     };
     let pipeline = unsafe { SDL_CreateGPUGraphicsPipeline(device, &info) };
     if pipeline.is_null() {
-        let kind = if blend { "alpha" } else { "opaque" };
+        let kind = if blend {
+            "alpha"
+        } else if instanced {
+            "instanced opaque"
+        } else {
+            "opaque"
+        };
         Err(last_error(&format!(
             "SDL GPU could not build Lantern's handwritten {kind} indexed-scene pipeline"
         )))
@@ -2565,245 +3421,6 @@ fn upload_texture_rgba(
     Ok(texture)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TextureMipUploadLevel {
-    width: u32,
-    height: u32,
-    offset: u32,
-    row_pitch: u32,
-    byte_len: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TextureMipUpload {
-    bytes: Vec<u8>,
-    levels: Vec<TextureMipUploadLevel>,
-}
-
-fn build_texture_mip_upload(
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-    color_space: TextureColorSpace,
-    mipmapped: bool,
-) -> Result<TextureMipUpload, String> {
-    let expected = texture_byte_len(width, height)?;
-    if width == 0 || height == 0 {
-        return Err("RGBA texture upload dimensions cannot be zero".to_string());
-    }
-    if rgba.len() != expected as usize {
-        return Err(format!(
-            "RGBA texture upload has {} bytes but {width}x{height} requires {expected}",
-            rgba.len()
-        ));
-    }
-
-    let level_count = if mipmapped {
-        texture_mip_level_count(width, height)
-    } else {
-        1
-    };
-    let estimated_len = texture_mip_upload_byte_len(width, height, level_count)?;
-    let mut bytes = Vec::with_capacity(estimated_len as usize);
-    let mut levels = Vec::with_capacity(level_count as usize);
-    let mut level_width = width;
-    let mut level_height = height;
-    let mut level_rgba = rgba.to_vec();
-    loop {
-        let unaligned_offset = u32::try_from(bytes.len())
-            .map_err(|_| "texture mip offsets exceed SDL GPU's 4 GiB limit".to_string())?;
-        let offset = align_texture_upload(unaligned_offset, TEXTURE_UPLOAD_OFFSET_ALIGNMENT)?;
-        bytes.resize(offset as usize, 0);
-        let byte_len = texture_byte_len(level_width, level_height)?;
-        let row_pitch = align_texture_upload(
-            level_width
-                .checked_mul(4)
-                .ok_or_else(|| "texture mip row size exceeds SDL GPU limits".to_string())?,
-            TEXTURE_UPLOAD_ROW_ALIGNMENT,
-        )?;
-        let storage_len = row_pitch
-            .checked_mul(level_height)
-            .ok_or_else(|| "texture mip storage exceeds SDL GPU limits".to_string())?;
-        let storage_end = offset
-            .checked_add(storage_len)
-            .ok_or_else(|| "texture mip chain exceeds SDL GPU upload limits".to_string())?;
-        bytes.resize(storage_end as usize, 0);
-        let packed_row_len = level_width as usize * 4;
-        for row in 0..level_height as usize {
-            let source_start = row * packed_row_len;
-            let destination_start = offset as usize + row * row_pitch as usize;
-            bytes[destination_start..destination_start + packed_row_len]
-                .copy_from_slice(&level_rgba[source_start..source_start + packed_row_len]);
-        }
-        levels.push(TextureMipUploadLevel {
-            width: level_width,
-            height: level_height,
-            offset,
-            row_pitch,
-            byte_len,
-        });
-        if level_width == 1 && level_height == 1 {
-            break;
-        }
-        if levels.len() == level_count as usize {
-            break;
-        }
-
-        let next_width = (level_width / 2).max(1);
-        let next_height = (level_height / 2).max(1);
-        level_rgba = downsample_rgba_level(
-            level_width,
-            level_height,
-            &level_rgba,
-            next_width,
-            next_height,
-            color_space,
-        );
-        level_width = next_width;
-        level_height = next_height;
-    }
-    debug_assert_eq!(levels.len(), level_count as usize);
-    debug_assert_eq!(bytes.len(), estimated_len as usize);
-    Ok(TextureMipUpload { bytes, levels })
-}
-
-fn texture_mip_level_count(width: u32, height: u32) -> u32 {
-    if width == 0 || height == 0 {
-        return 0;
-    }
-    u32::BITS - width.max(height).leading_zeros()
-}
-
-const TEXTURE_UPLOAD_ROW_ALIGNMENT: u32 = 256;
-const TEXTURE_UPLOAD_OFFSET_ALIGNMENT: u32 = 512;
-
-#[cfg(test)]
-fn texture_mip_chain_byte_len(width: u32, height: u32) -> Result<u32, String> {
-    texture_mip_upload_byte_len(width, height, texture_mip_level_count(width, height))
-}
-
-fn texture_mip_upload_byte_len(width: u32, height: u32, level_count: u32) -> Result<u32, String> {
-    let mut width = width;
-    let mut height = height;
-    let mut total = 0_u32;
-    if width == 0 || height == 0 || level_count == 0 {
-        return Err("texture mip-chain dimensions cannot be zero".to_string());
-    }
-    for level in 0..level_count {
-        total = align_texture_upload(total, TEXTURE_UPLOAD_OFFSET_ALIGNMENT)?;
-        let row_pitch = align_texture_upload(
-            width
-                .checked_mul(4)
-                .ok_or_else(|| "texture mip row size exceeds SDL GPU limits".to_string())?,
-            TEXTURE_UPLOAD_ROW_ALIGNMENT,
-        )?;
-        total = total
-            .checked_add(
-                row_pitch
-                    .checked_mul(height)
-                    .ok_or_else(|| "texture mip storage exceeds SDL GPU limits".to_string())?,
-            )
-            .ok_or_else(|| "texture mip chain exceeds SDL GPU upload limits".to_string())?;
-        if level + 1 == level_count {
-            return Ok(total);
-        }
-        width = (width / 2).max(1);
-        height = (height / 2).max(1);
-    }
-    unreachable!("nonzero mip count must return from the loop")
-}
-
-fn align_texture_upload(value: u32, alignment: u32) -> Result<u32, String> {
-    debug_assert!(alignment.is_power_of_two());
-    value
-        .checked_add(alignment - 1)
-        .map(|value| value & !(alignment - 1))
-        .ok_or_else(|| "texture upload alignment exceeds SDL GPU limits".to_string())
-}
-
-fn downsample_rgba_level(
-    source_width: u32,
-    source_height: u32,
-    source: &[u8],
-    width: u32,
-    height: u32,
-    color_space: TextureColorSpace,
-) -> Vec<u8> {
-    let mut output = Vec::with_capacity(width as usize * height as usize * 4);
-    for y in 0..height {
-        let start_y = ((u64::from(y) * u64::from(source_height)) / u64::from(height)) as u32;
-        let end_y = (((u64::from(y) + 1) * u64::from(source_height)) / u64::from(height))
-            .max(u64::from(start_y + 1)) as u32;
-        for x in 0..width {
-            let start_x = ((u64::from(x) * u64::from(source_width)) / u64::from(width)) as u32;
-            let end_x = (((u64::from(x) + 1) * u64::from(source_width)) / u64::from(width))
-                .max(u64::from(start_x + 1)) as u32;
-            let mut rgb = [0.0_f32; 3];
-            let mut alpha_sum = 0.0_f32;
-            let mut color_weight = 0.0_f32;
-            let mut samples = 0_u32;
-            for source_y in start_y..end_y {
-                for source_x in start_x..end_x {
-                    let index = ((source_y * source_width + source_x) * 4) as usize;
-                    let alpha = f32::from(source[index + 3]) / 255.0;
-                    alpha_sum += alpha;
-                    let weight = match color_space {
-                        // Straight-alpha color maps exclude transparent RGB so
-                        // hidden matte colors cannot bleed into mip edges.
-                        TextureColorSpace::Srgb => alpha,
-                        // Normal/ORM maps are data. Their alpha channel is not
-                        // a coverage signal and must not bias RGB reduction.
-                        TextureColorSpace::Linear => 1.0,
-                    };
-                    color_weight += weight;
-                    for channel in 0..3 {
-                        let encoded = source[index + channel];
-                        let value = match color_space {
-                            TextureColorSpace::Linear => f32::from(encoded) / 255.0,
-                            TextureColorSpace::Srgb => srgb_channel_to_linear(encoded),
-                        };
-                        rgb[channel] += value * weight;
-                    }
-                    samples += 1;
-                }
-            }
-            let inverse_color_weight = 1.0 / color_weight.max(f32::EPSILON);
-            for value in &mut rgb {
-                *value *= inverse_color_weight;
-            }
-            output.extend(rgb.map(|value| match color_space {
-                TextureColorSpace::Linear => linear_channel_to_u8(value),
-                TextureColorSpace::Srgb => linear_channel_to_srgb(value),
-            }));
-            output.push(linear_channel_to_u8(alpha_sum / samples as f32));
-        }
-    }
-    output
-}
-
-fn srgb_channel_to_linear(value: u8) -> f32 {
-    let value = f32::from(value) / 255.0;
-    if value <= 0.04045 {
-        value / 12.92
-    } else {
-        ((value + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-fn linear_channel_to_srgb(value: f32) -> u8 {
-    let value = value.clamp(0.0, 1.0);
-    let encoded = if value <= 0.003_130_8 {
-        value * 12.92
-    } else {
-        1.055 * value.powf(1.0 / 2.4) - 0.055
-    };
-    linear_channel_to_u8(encoded)
-}
-
-fn linear_channel_to_u8(value: f32) -> u8 {
-    (value.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
 fn create_mapped_upload(
     device: *mut SDL_GPUDevice,
     bytes: &[u8],
@@ -2868,15 +3485,58 @@ fn texture_rgba_bytes(texture: &TextureAsset) -> Result<Vec<u8>, String> {
     Ok(rgba)
 }
 
-fn texture_byte_len(width: u32, height: u32) -> Result<u32, String> {
-    width
-        .checked_mul(height)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or_else(|| "texture dimensions overflow SDL GPU upload limits".to_string())
-}
-
 fn material_needs_blending(material: &GraphicsMaterial, texture_translucent: bool) -> bool {
     material.opacity < 1.0 || (texture_translucent && material.alpha_cutoff <= 0.0)
+}
+
+fn draw_prepared_command(
+    pass: *mut SDL_GPURenderPass,
+    draw: &PreparedDraw,
+    command: DrawCommand,
+    instance_buffer: *mut SDL_GPUBuffer,
+) {
+    let mut vertex_bindings = [
+        SDL_GPUBufferBinding {
+            buffer: draw.geometry.vertex_buffer(),
+            offset: 0,
+        },
+        SDL_GPUBufferBinding::default(),
+    ];
+    let vertex_binding_count = if let Some(instance_offset) = command.instance_offset() {
+        debug_assert!(!instance_buffer.is_null());
+        let byte_offset = instance_offset
+            .checked_mul(SCENE_INSTANCE_STRIDE)
+            .and_then(|offset| u32::try_from(offset).ok())
+            .expect("validated instance-stream offsets fit SDL GPU's u32 range");
+        vertex_bindings[1] = SDL_GPUBufferBinding {
+            buffer: instance_buffer,
+            offset: byte_offset,
+        };
+        2
+    } else {
+        1
+    };
+    let index_binding = SDL_GPUBufferBinding {
+        buffer: draw.geometry.index_buffer(),
+        offset: 0,
+    };
+    unsafe {
+        SDL_BindGPUVertexBuffers(
+            pass,
+            SCENE_VERTEX_BUFFER_SLOT,
+            vertex_bindings.as_ptr(),
+            vertex_binding_count,
+        );
+        SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        SDL_DrawGPUIndexedPrimitives(
+            pass,
+            draw.geometry.index_count(),
+            command.instance_count(),
+            0,
+            0,
+            0,
+        );
+    }
 }
 
 fn model_draw_uv_set(draw_index: usize, draw: &SceneModelDraw) -> Result<u8, String> {
@@ -3044,383 +3704,6 @@ fn submit_and_read_capture(
     capture
 }
 
-fn submit_command_buffer(
-    command_buffer: *mut SDL_GPUCommandBuffer,
-    label: &str,
-) -> Result<(), String> {
-    if unsafe { SDL_SubmitGPUCommandBuffer(command_buffer) } {
-        Ok(())
-    } else {
-        Err(last_error(&format!(
-            "SDL GPU {label} command-buffer submission failed"
-        )))
-    }
-}
-
-fn submit_after_acquire(command_buffer: *mut SDL_GPUCommandBuffer, original: String) -> String {
-    match submit_command_buffer(command_buffer, "failed scene") {
-        Ok(()) => original,
-        Err(submit) => format!("{original}; additionally, {submit}"),
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use crate::{
-        Color, GraphicsMaterial, GraphicsResources, NativeMultisampling, TextureAsset,
-        TextureFilter,
-    };
-
-    use super::{
-        CaptureChannelOrder, CaptureLayout, MAX_TEXTURE_MIP_LOD, MeshCacheKey, TextureCacheKey,
-        TextureColorSpace, build_texture_mip_upload, choose_supported_multisampling,
-        material_needs_blending, mesh_cache_key_is_current, scene_clear_color, scene_color_target,
-        scene_sampler_descriptors, sdl_sample_count, texture_byte_len,
-        texture_cache_key_is_current, texture_mip_chain_byte_len, texture_mip_level_count,
-        texture_rgba_bytes,
-    };
-
-    #[test]
-    fn multisampling_falls_back_through_supported_quality_levels() {
-        assert_eq!(
-            choose_supported_multisampling(NativeMultisampling::X4, |level| {
-                level == NativeMultisampling::X2
-            }),
-            NativeMultisampling::X2
-        );
-        assert_eq!(
-            choose_supported_multisampling(NativeMultisampling::X4, |_| false),
-            NativeMultisampling::Off
-        );
-        assert_eq!(
-            choose_supported_multisampling(NativeMultisampling::X2, |level| {
-                level == NativeMultisampling::X2
-            }),
-            NativeMultisampling::X2
-        );
-        assert_eq!(
-            choose_supported_multisampling(NativeMultisampling::Off, |_| {
-                panic!("disabled multisampling must not query adapter support")
-            }),
-            NativeMultisampling::Off
-        );
-        assert!(sdl_sample_count(NativeMultisampling::X4) == super::SDL_GPU_SAMPLECOUNT_4);
-    }
-
-    #[test]
-    fn multisample_scene_target_resolves_once_into_single_sample_output() {
-        let multisample = std::ptr::dangling_mut::<super::SDL_GPUTexture>();
-        let resolved = std::ptr::without_provenance_mut::<super::SDL_GPUTexture>(2);
-        let clear = super::SDL_FColor {
-            r: 0.1,
-            g: 0.2,
-            b: 0.3,
-            a: 1.0,
-        };
-
-        let target = scene_color_target(multisample, resolved, clear, NativeMultisampling::X4);
-        assert_eq!(target.texture, multisample);
-        assert_eq!(target.resolve_texture, resolved);
-        assert!(target.store_op == super::SDL_GPU_STOREOP_RESOLVE);
-        assert!(target.cycle);
-
-        let target = scene_color_target(
-            std::ptr::null_mut(),
-            resolved,
-            clear,
-            NativeMultisampling::Off,
-        );
-        assert_eq!(target.texture, resolved);
-        assert!(target.resolve_texture.is_null());
-        assert!(target.store_op == super::SDL_GPU_STOREOP_STORE);
-    }
-
-    #[test]
-    fn hdr_clear_color_is_decoded_to_linear_while_compatibility_stays_encoded() {
-        let color = Color::rgb(128, 64, 255);
-        let compatibility = scene_clear_color(color, false);
-        assert!((compatibility.r - 128.0 / 255.0).abs() < 0.0001);
-        assert!((compatibility.g - 64.0 / 255.0).abs() < 0.0001);
-        assert_eq!(compatibility.b, 1.0);
-
-        let hdr = scene_clear_color(color, true);
-        assert!((hdr.r - 0.215_86).abs() < 0.0001);
-        assert!((hdr.g - 0.051_27).abs() < 0.0001);
-        assert_eq!(hdr.b, 1.0);
-        assert_eq!(hdr.a, 1.0);
-    }
-
-    #[test]
-    fn capture_rows_use_cross_backend_alignment_without_repacking_pixels() {
-        let rgba = CaptureLayout::new(super::SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 65, 3)
-            .expect("RGBA8 capture layout");
-        assert_eq!(rgba.row_pitch, 512);
-        assert_eq!(rgba.pixels_per_row, 128);
-        assert_eq!(rgba.byte_len, 1_536);
-        assert_eq!(rgba.channel_order, CaptureChannelOrder::Rgba);
-
-        let bgra = CaptureLayout::new(super::SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB, 64, 2)
-            .expect("BGRA8 capture layout");
-        assert_eq!(bgra.row_pitch, 256);
-        assert_eq!(bgra.byte_len, 512);
-        assert_eq!(bgra.channel_order, CaptureChannelOrder::Bgra);
-    }
-
-    #[test]
-    fn capture_layout_rejects_hdr_and_overflowing_targets() {
-        assert!(
-            CaptureLayout::new(super::SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, 320, 200).is_err()
-        );
-        assert!(
-            CaptureLayout::new(super::SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, u32::MAX, 2).is_err()
-        );
-    }
-
-    #[test]
-    fn cache_keys_include_typed_handle_and_revision() {
-        let mut resources = GraphicsResources::new();
-        let mesh = resources
-            .insert_mesh(crate::Mesh::cube(1.0, Color::WHITE))
-            .unwrap();
-        let first_mesh_revision = resources.mesh_revision(mesh).unwrap();
-        let first_mesh_key = MeshCacheKey {
-            handle: mesh,
-            revision: first_mesh_revision,
-        };
-        assert!(mesh_cache_key_is_current(first_mesh_key, &resources));
-        resources
-            .replace_mesh(mesh, crate::Mesh::cube(2.0, Color::WHITE))
-            .unwrap();
-        let second_mesh_revision = resources.mesh_revision(mesh).unwrap();
-        assert!(!mesh_cache_key_is_current(first_mesh_key, &resources));
-        assert_ne!(
-            MeshCacheKey {
-                handle: mesh,
-                revision: first_mesh_revision,
-            },
-            MeshCacheKey {
-                handle: mesh,
-                revision: second_mesh_revision,
-            }
-        );
-
-        let texture = resources
-            .insert_texture(TextureAsset::solid(1, 1, Color::WHITE))
-            .unwrap();
-        let first_texture_revision = resources.texture_revision(texture).unwrap();
-        let first_texture_key = TextureCacheKey {
-            handle: texture,
-            revision: first_texture_revision,
-            color_space: TextureColorSpace::Srgb,
-            mipmapped: false,
-        };
-        assert!(texture_cache_key_is_current(first_texture_key, &resources));
-        resources
-            .replace_texture(texture, TextureAsset::solid(2, 1, Color::BLACK))
-            .unwrap();
-        let second_texture_revision = resources.texture_revision(texture).unwrap();
-        assert!(!texture_cache_key_is_current(first_texture_key, &resources));
-        assert_ne!(
-            TextureCacheKey {
-                handle: texture,
-                revision: first_texture_revision,
-                color_space: TextureColorSpace::Linear,
-                mipmapped: false,
-            },
-            TextureCacheKey {
-                handle: texture,
-                revision: second_texture_revision,
-                color_space: TextureColorSpace::Linear,
-                mipmapped: false,
-            }
-        );
-        assert_ne!(
-            TextureCacheKey {
-                handle: texture,
-                revision: second_texture_revision,
-                color_space: TextureColorSpace::Srgb,
-                mipmapped: false,
-            },
-            TextureCacheKey {
-                handle: texture,
-                revision: second_texture_revision,
-                color_space: TextureColorSpace::Srgb,
-                mipmapped: true,
-            }
-        );
-        assert_ne!(
-            TextureCacheKey {
-                handle: texture,
-                revision: second_texture_revision,
-                color_space: TextureColorSpace::Linear,
-                mipmapped: false,
-            },
-            TextureCacheKey {
-                handle: texture,
-                revision: second_texture_revision,
-                color_space: TextureColorSpace::Srgb,
-                mipmapped: false,
-            }
-        );
-
-        let current_mesh_key = MeshCacheKey {
-            handle: mesh,
-            revision: second_mesh_revision,
-        };
-        let current_texture_key = TextureCacheKey {
-            handle: texture,
-            revision: second_texture_revision,
-            color_space: TextureColorSpace::Srgb,
-            mipmapped: false,
-        };
-        resources.remove_mesh(mesh).unwrap();
-        resources.remove_texture(texture).unwrap();
-        assert!(!mesh_cache_key_is_current(current_mesh_key, &resources));
-        assert!(!texture_cache_key_is_current(
-            current_texture_key,
-            &resources
-        ));
-    }
-
-    #[test]
-    fn texture_upload_interleaves_optional_alpha() {
-        let texture = TextureAsset {
-            width: 2,
-            height: 1,
-            pixels: vec![Color::rgb(1, 2, 3), Color::rgb(4, 5, 6)],
-            alpha: vec![7, 8],
-        };
-        assert_eq!(
-            texture_rgba_bytes(&texture).unwrap(),
-            vec![1, 2, 3, 7, 4, 5, 6, 8]
-        );
-
-        let opaque = TextureAsset::solid(1, 1, Color::rgb(9, 10, 11));
-        assert_eq!(texture_rgba_bytes(&opaque).unwrap(), vec![9, 10, 11, 255]);
-    }
-
-    #[test]
-    fn gpu_mip_layout_covers_npot_and_single_texel_textures() {
-        let rgba = vec![255; 7 * 3 * 4];
-        let upload =
-            build_texture_mip_upload(7, 3, &rgba, TextureColorSpace::Linear, true).unwrap();
-        assert_eq!(texture_mip_level_count(7, 3), 3);
-        assert_eq!(texture_mip_chain_byte_len(7, 3), Ok(1_792));
-        assert_eq!(
-            upload
-                .levels
-                .iter()
-                .map(|level| (
-                    level.width,
-                    level.height,
-                    level.offset,
-                    level.row_pitch,
-                    level.byte_len
-                ))
-                .collect::<Vec<_>>(),
-            [
-                (7, 3, 0, 256, 84),
-                (3, 1, 1_024, 256, 12),
-                (1, 1, 1_536, 256, 4)
-            ]
-        );
-        assert_eq!(upload.bytes.len(), 1_792);
-
-        let single =
-            build_texture_mip_upload(1, 1, &[1, 2, 3, 4], TextureColorSpace::Srgb, true).unwrap();
-        assert_eq!(texture_mip_level_count(1, 1), 1);
-        assert_eq!(single.levels.len(), 1);
-        assert_eq!(&single.bytes[..4], &[1, 2, 3, 4]);
-        assert!(single.bytes[4..].iter().all(|byte| *byte == 0));
-
-        let base_only =
-            build_texture_mip_upload(7, 3, &rgba, TextureColorSpace::Linear, false).unwrap();
-        assert_eq!(base_only.levels.len(), 1);
-        assert_eq!(base_only.bytes.len(), 768);
-    }
-
-    #[test]
-    fn gpu_mips_include_npot_edges_and_filter_alpha_without_color_fringes() {
-        let source = [
-            255, 0, 0, 255, // opaque red
-            0, 255, 0, 255, // opaque green
-            0, 0, 255, 0, // transparent blue must not tint the mip
-        ];
-        let linear =
-            build_texture_mip_upload(3, 1, &source, TextureColorSpace::Linear, true).unwrap();
-        let linear_last = linear.levels.last().unwrap();
-        assert_eq!(
-            &linear.bytes[linear_last.offset as usize..linear_last.offset as usize + 4],
-            &[85, 85, 85, 170]
-        );
-
-        let srgb = build_texture_mip_upload(3, 1, &source, TextureColorSpace::Srgb, true).unwrap();
-        let srgb_last = srgb.levels.last().unwrap();
-        assert_eq!(
-            &srgb.bytes[srgb_last.offset as usize..srgb_last.offset as usize + 4],
-            &[188, 188, 0, 170]
-        );
-    }
-
-    #[test]
-    fn gpu_sampler_modes_keep_bilinear_base_only_and_mipmapped_anisotropic_distinct() {
-        let samplers = scene_sampler_descriptors(8.0);
-        assert!(samplers.nearest.min_filter == super::SDL_GPU_FILTER_NEAREST);
-        assert_eq!(samplers.nearest.max_lod, 0.0);
-        assert!(samplers.linear.min_filter == super::SDL_GPU_FILTER_LINEAR);
-        assert!(samplers.linear.mipmap_mode == super::SDL_GPU_SAMPLERMIPMAPMODE_NEAREST);
-        assert_eq!(samplers.linear.max_lod, 0.0);
-        assert!(samplers.trilinear.mipmap_mode == super::SDL_GPU_SAMPLERMIPMAPMODE_LINEAR);
-        assert_eq!(samplers.trilinear.max_lod, MAX_TEXTURE_MIP_LOD);
-        assert_eq!(samplers.trilinear.max_anisotropy, 8.0);
-        assert!(samplers.trilinear.enable_anisotropy);
-
-        let fallback = scene_sampler_descriptors(1.0);
-        assert!(!fallback.trilinear.enable_anisotropy);
-        assert_eq!(fallback.trilinear.max_anisotropy, 1.0);
-        assert_eq!(scene_sampler_descriptors(0.0).trilinear.max_anisotropy, 1.0);
-        assert_eq!(
-            scene_sampler_descriptors(999.0).trilinear.max_anisotropy,
-            16.0
-        );
-        assert_eq!(
-            scene_sampler_descriptors(f32::NAN).trilinear.max_anisotropy,
-            1.0
-        );
-
-        assert_eq!(
-            super::effective_texture_filter(TextureFilter::Trilinear, true),
-            TextureFilter::Linear
-        );
-        assert_eq!(
-            super::effective_texture_filter(TextureFilter::Trilinear, false),
-            TextureFilter::Trilinear
-        );
-    }
-
-    #[test]
-    fn material_color_spaces_choose_srgb_only_for_color_data() {
-        assert!(
-            TextureColorSpace::Srgb.format() == super::SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB
-        );
-        assert!(TextureColorSpace::Linear.format() == super::SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
-    }
-
-    #[test]
-    fn blend_classification_keeps_cutouts_depth_writing() {
-        let mut material = GraphicsMaterial::default();
-        assert!(!material_needs_blending(&material, false));
-        assert!(material_needs_blending(&material, true));
-
-        material.alpha_cutoff = 0.5;
-        assert!(!material_needs_blending(&material, true));
-        material.opacity = 0.75;
-        assert!(material_needs_blending(&material, true));
-    }
-
-    #[test]
-    fn texture_upload_size_is_checked() {
-        assert_eq!(texture_byte_len(1920, 1080), Ok(8_294_400));
-        assert!(texture_byte_len(u32::MAX, 2).is_err());
-    }
-}
+#[path = "gpu_scene/tests.rs"]
+mod tests;

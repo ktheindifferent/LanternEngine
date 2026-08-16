@@ -25,6 +25,7 @@ pub mod model;
 pub mod model_animation;
 pub mod model_asset_pack;
 pub mod model_graphics;
+pub mod pathfinding;
 pub mod prelude;
 pub mod registry;
 pub mod render3d;
@@ -34,6 +35,7 @@ pub mod scene3d;
 mod sdl;
 pub mod settings;
 pub mod storage;
+pub mod terrain;
 pub mod text;
 pub mod typeface;
 pub mod visit;
@@ -62,10 +64,14 @@ pub use devtools::{
     DeveloperConsole, DeveloperConsoleConfig, DeveloperConsoleStats, FileWatcher,
     draw_developer_console_overlay,
 };
-pub use engine::{Diagnostics, DrawableExtent, Engine, EngineControl, Game, GraphicsSubmission};
+pub use engine::{
+    Diagnostics, DrawableExtent, Engine, EngineControl, Game, GraphicsRenderTexture,
+    GraphicsSubmission, GraphicsSubmissionError, MAX_GRAPHICS_RENDER_TEXTURE_EDGE,
+    MAX_GRAPHICS_RENDER_TEXTURES,
+};
 pub use frame::{Bloom, ColorGrade, Frame, Fxaa};
-pub use frustum::{Frustum, Plane};
-pub use gpu::{GpuAdapterInfo, NativeShaderFormat};
+pub use frustum::{Frustum, Plane, transform_aabb};
+pub use gpu::{GpuAdapterInfo, NativePresentMode, NativeShaderFormat};
 pub use graphics::{
     GraphicsMaterial, GraphicsResourceError, GraphicsResources, MAX_SHADOW_MAP_RESOLUTION,
     MIN_SHADOW_MAP_RESOLUTION, MaterialHandle, MeshHandle, ModelHandle, ResourceRevision,
@@ -73,7 +79,7 @@ pub use graphics::{
     SceneShadow, SceneValidationError, SceneValidationReport, ShadowLight, ShadowMapSettings,
     TextureHandle, ToneMapper,
 };
-pub use input::{Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton};
+pub use input::{Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton, PresentationInput};
 pub use log::Log;
 pub use manifest::{AssetEntry, AssetManifest};
 pub use math::{Color, Mat4, Quat, Vec2, Vec3};
@@ -98,6 +104,7 @@ pub use model_graphics::{
     ModelGraphicsBindings, ModelGraphicsError, PbrMaterialBinding, PbrTextureBinding,
     PbrTextureSlot, PreparedModelDraw, prepare_model_draws, prepare_validated_model_draws,
 };
+pub use pathfinding::{GridPathError, GridPathfinder, GridPoint};
 pub use registry::{AssetLoadDiagnostics, AssetRegistry};
 pub use render3d::{
     AmbientOcclusion, DepthBuffer, DirectionalLight, Fog, HemisphereLight, Material, MeshBatch,
@@ -114,8 +121,9 @@ pub use storage::{
     STORAGE_NS_SETTINGS, StorageBackend, StorageDocument, StorageNamespace, StoragePaths,
     StorageProvider, StorageScope,
 };
+pub use terrain::{HeightField2D, HeightFieldError, TerrainChunk, TerrainChunkConfig};
 pub use text::{
-    TextAlign, TextMetrics, TextStyle, draw_text, draw_text_scaled, draw_text_styled,
+    TextAlign, TextFont, TextMetrics, TextStyle, draw_text, draw_text_scaled, draw_text_styled,
     draw_text_wrapped, measure_text, measure_text_styled, measure_text_wrapped,
 };
 pub use typeface::{TextClip, TrueTypeFont, TrueTypeTextMetrics};

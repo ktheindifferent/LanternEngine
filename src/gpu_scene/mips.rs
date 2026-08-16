@@ -1,0 +1,259 @@
+use std::sync::OnceLock;
+
+use super::TextureColorSpace;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TextureMipUploadLevel {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) offset: u32,
+    pub(super) row_pitch: u32,
+    pub(super) byte_len: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TextureMipUpload {
+    pub(super) bytes: Vec<u8>,
+    pub(super) levels: Vec<TextureMipUploadLevel>,
+}
+
+pub(super) fn build_texture_mip_upload(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    color_space: TextureColorSpace,
+    mipmapped: bool,
+) -> Result<TextureMipUpload, String> {
+    let expected = texture_byte_len(width, height)?;
+    if width == 0 || height == 0 {
+        return Err("RGBA texture upload dimensions cannot be zero".to_string());
+    }
+    if rgba.len() != expected as usize {
+        return Err(format!(
+            "RGBA texture upload has {} bytes but {width}x{height} requires {expected}",
+            rgba.len()
+        ));
+    }
+
+    let level_count = if mipmapped {
+        texture_mip_level_count(width, height)
+    } else {
+        1
+    };
+    let estimated_len = texture_mip_upload_byte_len(width, height, level_count)?;
+    let mut bytes = Vec::with_capacity(estimated_len as usize);
+    let mut levels = Vec::with_capacity(level_count as usize);
+    let mut level_width = width;
+    let mut level_height = height;
+    let mut level_rgba = rgba.to_vec();
+    loop {
+        let unaligned_offset = u32::try_from(bytes.len())
+            .map_err(|_| "texture mip offsets exceed SDL GPU's 4 GiB limit".to_string())?;
+        let offset = align_texture_upload(unaligned_offset, TEXTURE_UPLOAD_OFFSET_ALIGNMENT)?;
+        bytes.resize(offset as usize, 0);
+        let byte_len = texture_byte_len(level_width, level_height)?;
+        let row_pitch = align_texture_upload(
+            level_width
+                .checked_mul(4)
+                .ok_or_else(|| "texture mip row size exceeds SDL GPU limits".to_string())?,
+            TEXTURE_UPLOAD_ROW_ALIGNMENT,
+        )?;
+        let storage_len = row_pitch
+            .checked_mul(level_height)
+            .ok_or_else(|| "texture mip storage exceeds SDL GPU limits".to_string())?;
+        let storage_end = offset
+            .checked_add(storage_len)
+            .ok_or_else(|| "texture mip chain exceeds SDL GPU upload limits".to_string())?;
+        bytes.resize(storage_end as usize, 0);
+        let packed_row_len = level_width as usize * 4;
+        for row in 0..level_height as usize {
+            let source_start = row * packed_row_len;
+            let destination_start = offset as usize + row * row_pitch as usize;
+            bytes[destination_start..destination_start + packed_row_len]
+                .copy_from_slice(&level_rgba[source_start..source_start + packed_row_len]);
+        }
+        levels.push(TextureMipUploadLevel {
+            width: level_width,
+            height: level_height,
+            offset,
+            row_pitch,
+            byte_len,
+        });
+        if level_width == 1 && level_height == 1 {
+            break;
+        }
+        if levels.len() == level_count as usize {
+            break;
+        }
+
+        let next_width = (level_width / 2).max(1);
+        let next_height = (level_height / 2).max(1);
+        level_rgba = downsample_rgba_level(
+            level_width,
+            level_height,
+            &level_rgba,
+            next_width,
+            next_height,
+            color_space,
+        );
+        level_width = next_width;
+        level_height = next_height;
+    }
+    debug_assert_eq!(levels.len(), level_count as usize);
+    debug_assert_eq!(bytes.len(), estimated_len as usize);
+    Ok(TextureMipUpload { bytes, levels })
+}
+
+pub(super) fn texture_mip_level_count(width: u32, height: u32) -> u32 {
+    if width == 0 || height == 0 {
+        return 0;
+    }
+    u32::BITS - width.max(height).leading_zeros()
+}
+
+const TEXTURE_UPLOAD_ROW_ALIGNMENT: u32 = 256;
+const TEXTURE_UPLOAD_OFFSET_ALIGNMENT: u32 = 512;
+
+#[cfg(test)]
+pub(super) fn texture_mip_chain_byte_len(width: u32, height: u32) -> Result<u32, String> {
+    texture_mip_upload_byte_len(width, height, texture_mip_level_count(width, height))
+}
+
+fn texture_mip_upload_byte_len(width: u32, height: u32, level_count: u32) -> Result<u32, String> {
+    let mut width = width;
+    let mut height = height;
+    let mut total = 0_u32;
+    if width == 0 || height == 0 || level_count == 0 {
+        return Err("texture mip-chain dimensions cannot be zero".to_string());
+    }
+    for level in 0..level_count {
+        total = align_texture_upload(total, TEXTURE_UPLOAD_OFFSET_ALIGNMENT)?;
+        let row_pitch = align_texture_upload(
+            width
+                .checked_mul(4)
+                .ok_or_else(|| "texture mip row size exceeds SDL GPU limits".to_string())?,
+            TEXTURE_UPLOAD_ROW_ALIGNMENT,
+        )?;
+        total = total
+            .checked_add(
+                row_pitch
+                    .checked_mul(height)
+                    .ok_or_else(|| "texture mip storage exceeds SDL GPU limits".to_string())?,
+            )
+            .ok_or_else(|| "texture mip chain exceeds SDL GPU upload limits".to_string())?;
+        if level + 1 == level_count {
+            return Ok(total);
+        }
+        width = (width / 2).max(1);
+        height = (height / 2).max(1);
+    }
+    unreachable!("nonzero mip count must return from the loop")
+}
+
+fn align_texture_upload(value: u32, alignment: u32) -> Result<u32, String> {
+    debug_assert!(alignment.is_power_of_two());
+    value
+        .checked_add(alignment - 1)
+        .map(|value| value & !(alignment - 1))
+        .ok_or_else(|| "texture upload alignment exceeds SDL GPU limits".to_string())
+}
+
+fn downsample_rgba_level(
+    source_width: u32,
+    source_height: u32,
+    source: &[u8],
+    width: u32,
+    height: u32,
+    color_space: TextureColorSpace,
+) -> Vec<u8> {
+    let mut output = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height {
+        let start_y = ((u64::from(y) * u64::from(source_height)) / u64::from(height)) as u32;
+        let end_y = (((u64::from(y) + 1) * u64::from(source_height)) / u64::from(height))
+            .max(u64::from(start_y + 1)) as u32;
+        for x in 0..width {
+            let start_x = ((u64::from(x) * u64::from(source_width)) / u64::from(width)) as u32;
+            let end_x = (((u64::from(x) + 1) * u64::from(source_width)) / u64::from(width))
+                .max(u64::from(start_x + 1)) as u32;
+            let mut rgb = [0.0_f32; 3];
+            let mut alpha_sum = 0.0_f32;
+            let mut color_weight = 0.0_f32;
+            let mut samples = 0_u32;
+            for source_y in start_y..end_y {
+                for source_x in start_x..end_x {
+                    let index = ((source_y * source_width + source_x) * 4) as usize;
+                    let alpha = f32::from(source[index + 3]) / 255.0;
+                    alpha_sum += alpha;
+                    let weight = match color_space {
+                        // Straight-alpha color maps exclude transparent RGB so
+                        // hidden matte colors cannot bleed into mip edges.
+                        TextureColorSpace::Srgb => alpha,
+                        // Normal/ORM maps are data. Their alpha channel is not
+                        // a coverage signal and must not bias RGB reduction.
+                        TextureColorSpace::Linear => 1.0,
+                    };
+                    color_weight += weight;
+                    for channel in 0..3 {
+                        let encoded = source[index + channel];
+                        let value = match color_space {
+                            TextureColorSpace::Linear => f32::from(encoded) / 255.0,
+                            TextureColorSpace::Srgb => srgb_channel_to_linear(encoded),
+                        };
+                        rgb[channel] += value * weight;
+                    }
+                    samples += 1;
+                }
+            }
+            let inverse_color_weight = 1.0 / color_weight.max(f32::EPSILON);
+            for value in &mut rgb {
+                *value *= inverse_color_weight;
+            }
+            output.extend(rgb.map(|value| match color_space {
+                TextureColorSpace::Linear => linear_channel_to_u8(value),
+                TextureColorSpace::Srgb => linear_channel_to_srgb(value),
+            }));
+            output.push(linear_channel_to_u8(alpha_sum / samples as f32));
+        }
+    }
+    output
+}
+
+pub(super) fn srgb_channel_to_linear(value: u8) -> f32 {
+    // Texture sources are byte encoded, so there are only 256 possible sRGB
+    // inputs. Mip generation samples source texels repeatedly; retaining the
+    // exact transfer-curve result removes millions of redundant `powf` calls
+    // during large asset uploads without approximating or changing mip bytes.
+    static SRGB_TO_LINEAR: OnceLock<[f32; 256]> = OnceLock::new();
+    SRGB_TO_LINEAR.get_or_init(|| std::array::from_fn(|value| decode_srgb_channel(value as u8)))
+        [usize::from(value)]
+}
+
+fn decode_srgb_channel(value: u8) -> f32 {
+    let value = f32::from(value) / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_channel_to_srgb(value: f32) -> u8 {
+    let value = value.clamp(0.0, 1.0);
+    let encoded = if value <= 0.003_130_8 {
+        value * 12.92
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    };
+    linear_channel_to_u8(encoded)
+}
+
+fn linear_channel_to_u8(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+pub(super) fn texture_byte_len(width: u32, height: u32) -> Result<u32, String> {
+    width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "texture dimensions overflow SDL GPU upload limits".to_string())
+}

@@ -1,14 +1,29 @@
+use std::collections::HashSet;
+use std::error::Error;
 #[cfg(target_os = "emscripten")]
 use std::ffi::c_void;
+use std::fmt;
 use std::time::Duration;
 #[cfg(target_os = "emscripten")]
 use std::time::Instant;
 
 use crate::{
     Audio, EngineConfig, Frame, FrameCapture, GpuAdapterInfo, GraphicsBackendKind,
-    GraphicsOverlayResolution, GraphicsResources, Input, Log, ScenePacket, SceneValidationReport,
-    gpu, sdl,
+    GraphicsOverlayResolution, GraphicsResources, Input, Log, PresentationInput, ScenePacket,
+    SceneValidationReport, TextureHandle, gpu, sdl,
 };
+
+/// Maximum number of native camera views that one graphics submission may
+/// render into textures.
+///
+/// Render textures are intentionally capped because every view repeats scene
+/// culling, draw preparation, and GPU rasterization. Games should activate
+/// only the cameras visible in the current room/shot and use the registered
+/// texture as their deterministic fallback.
+pub const MAX_GRAPHICS_RENDER_TEXTURES: usize = 32;
+
+/// Largest width or height accepted for a submission render texture.
+pub const MAX_GRAPHICS_RENDER_TEXTURE_EDGE: u32 = 2_048;
 
 /// Physical pixel extent of the native window drawable.
 ///
@@ -49,6 +64,34 @@ pub struct Diagnostics {
 }
 
 pub trait Game {
+    /// Applies input that should affect the next frame presented.
+    ///
+    /// Lantern calls this exactly once after polling events and before any
+    /// fixed simulation updates. A native compositor can temporarily have no
+    /// swapchain image ready; Lantern still calls this hook while retrying so
+    /// event processing and camera state never wait behind a GPU fence.
+    /// Fixed-step games should handle relative camera look here with
+    /// [`PresentationInput`] so iterations without a simulation tick do not
+    /// accumulate mouse motion into a later jump.
+    /// Relative mouse motion remains available on [`Input`] for compatibility;
+    /// a game that consumes it here must not apply it again in [`Self::update`].
+    fn update_frame(&mut self, _input: &PresentationInput, _control: &mut EngineControl) {}
+
+    /// Applies presentation-rate input with access to held keyboard state.
+    ///
+    /// This additive hook preserves the original [`Self::update_frame`]
+    /// contract while allowing camera controls such as held arrow keys to run
+    /// independently of a fixed simulation tick. Its default implementation
+    /// delegates to `update_frame`, so existing games continue to work.
+    fn update_frame_with_input(
+        &mut self,
+        _input: &Input,
+        presentation_input: &PresentationInput,
+        control: &mut EngineControl,
+    ) {
+        self.update_frame(presentation_input, control);
+    }
+
     fn update(&mut self, input: &Input, audio: &mut Audio, control: &mut EngineControl, dt: f32);
     fn render(&mut self, frame: &mut Frame);
 
@@ -83,14 +126,169 @@ pub trait Game {
     fn frame_captured(&mut self, _capture: FrameCapture) {}
 }
 
+/// One auxiliary scene rendered into a registered texture before the main
+/// scene packet.
+///
+/// `texture` is both the native render-target identity and its fallback. The
+/// registered [`crate::TextureAsset`] remains authoritative for software
+/// rendering and for submissions that do not activate this camera. During a
+/// native submission Lantern substitutes the freshly rendered GPU texture for
+/// base-color and emissive bindings that reference the same handle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphicsRenderTexture {
+    texture: TextureHandle,
+    width: u32,
+    height: u32,
+    packet: ScenePacket,
+}
+
+impl GraphicsRenderTexture {
+    pub const fn new(texture: TextureHandle, width: u32, height: u32, packet: ScenePacket) -> Self {
+        Self {
+            texture,
+            width,
+            height,
+            packet,
+        }
+    }
+
+    /// Registered fallback texture replaced by this camera for the frame.
+    pub const fn texture(&self) -> TextureHandle {
+        self.texture
+    }
+
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub const fn packet(&self) -> &ScenePacket {
+        &self.packet
+    }
+}
+
+/// Cross-packet validation failure for native render textures.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GraphicsSubmissionError {
+    MainScene(SceneValidationReport),
+    RenderTextureScene {
+        render_texture_index: usize,
+        report: SceneValidationReport,
+    },
+    TooManyRenderTextures {
+        count: usize,
+        maximum: usize,
+    },
+    InvalidRenderTextureExtent {
+        render_texture_index: usize,
+        width: u32,
+        height: u32,
+    },
+    DuplicateRenderTexture {
+        render_texture_index: usize,
+        texture: TextureHandle,
+    },
+    MissingRenderTextureFallback {
+        render_texture_index: usize,
+        texture: TextureHandle,
+    },
+    InconsistentRenderTextureShadowResolution {
+        render_texture_index: usize,
+        expected: u32,
+        actual: u32,
+    },
+    RenderTextureFeedback {
+        render_texture_index: usize,
+        texture: TextureHandle,
+    },
+    UnsupportedRenderTextureSlot {
+        draw_kind: &'static str,
+        draw_index: usize,
+        slot: &'static str,
+        texture: TextureHandle,
+    },
+}
+
+impl fmt::Display for GraphicsSubmissionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MainScene(report) => write!(formatter, "main scene is invalid: {report}"),
+            Self::RenderTextureScene {
+                render_texture_index,
+                report,
+            } => write!(
+                formatter,
+                "render texture {render_texture_index} scene is invalid: {report}"
+            ),
+            Self::TooManyRenderTextures { count, maximum } => write!(
+                formatter,
+                "graphics submission requests {count} render textures; maximum is {maximum}"
+            ),
+            Self::InvalidRenderTextureExtent {
+                render_texture_index,
+                width,
+                height,
+            } => write!(
+                formatter,
+                "render texture {render_texture_index} has invalid {width}x{height} extent; each edge must be 1..={MAX_GRAPHICS_RENDER_TEXTURE_EDGE}"
+            ),
+            Self::DuplicateRenderTexture {
+                render_texture_index,
+                texture,
+            } => write!(
+                formatter,
+                "render texture {render_texture_index} duplicates target {texture}"
+            ),
+            Self::MissingRenderTextureFallback {
+                render_texture_index,
+                texture,
+            } => write!(
+                formatter,
+                "render texture {render_texture_index} target {texture} has no registered fallback texture"
+            ),
+            Self::InconsistentRenderTextureShadowResolution {
+                render_texture_index,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "render texture {render_texture_index} requests a {actual}px shadow map, but this submission already uses {expected}px; all passes in one submission must share a shadow resolution"
+            ),
+            Self::RenderTextureFeedback {
+                render_texture_index,
+                texture,
+            } => write!(
+                formatter,
+                "render texture {render_texture_index} samples active target {texture}; feedback and render-texture dependency cycles are unsupported"
+            ),
+            Self::UnsupportedRenderTextureSlot {
+                draw_kind,
+                draw_index,
+                slot,
+                texture,
+            } => write!(
+                formatter,
+                "{draw_kind} {draw_index} binds active render texture {texture} as {slot}; render textures may replace only base-color or emissive slots"
+            ),
+        }
+    }
+}
+
+impl Error for GraphicsSubmissionError {}
+
 /// One scene packet paired with the registry that owns all of its handles.
 ///
 /// The borrow prevents games from mutating or dropping resources until the
-/// active backend has encoded the packet. Construction revalidates revisions,
-/// so stale hot-reload packets fail before reaching backend-specific code.
+/// active backend has encoded the packet. Construction verifies revisions, so
+/// stale hot-reload packets fail before reaching backend-specific code; a
+/// packet finished against an unchanged registry reuses that validation proof.
 pub struct GraphicsSubmission<'a> {
     resources: &'a GraphicsResources,
     packet: ScenePacket,
+    render_textures: Vec<GraphicsRenderTexture>,
 }
 
 impl<'a> GraphicsSubmission<'a> {
@@ -99,7 +297,36 @@ impl<'a> GraphicsSubmission<'a> {
         packet: ScenePacket,
     ) -> Result<Self, SceneValidationReport> {
         packet.validate(resources)?;
-        Ok(Self { resources, packet })
+        Ok(Self {
+            resources,
+            packet,
+            render_textures: Vec::new(),
+        })
+    }
+
+    /// Builds a main scene with native camera views rendered into registered
+    /// fallback textures first.
+    ///
+    /// Auxiliary packets cannot sample any active render texture. This rules
+    /// out read/write feedback and dependency cycles while retaining a simple,
+    /// deterministic pass order. Camera views remain linear regardless of
+    /// their packet's post-process request; presentation effects are applied
+    /// only once by the main packet.
+    pub fn with_render_textures(
+        resources: &'a GraphicsResources,
+        packet: ScenePacket,
+        render_textures: impl IntoIterator<Item = GraphicsRenderTexture>,
+    ) -> Result<Self, GraphicsSubmissionError> {
+        packet
+            .validate(resources)
+            .map_err(GraphicsSubmissionError::MainScene)?;
+        let render_textures: Vec<_> = render_textures.into_iter().collect();
+        validate_render_textures(resources, &packet, &render_textures)?;
+        Ok(Self {
+            resources,
+            packet,
+            render_textures,
+        })
     }
 
     pub fn resources(&self) -> &'a GraphicsResources {
@@ -110,9 +337,187 @@ impl<'a> GraphicsSubmission<'a> {
         &self.packet
     }
 
+    pub fn render_textures(&self) -> &[GraphicsRenderTexture] {
+        &self.render_textures
+    }
+
     pub fn into_packet(self) -> ScenePacket {
         self.packet
     }
+
+    pub fn into_parts(self) -> (ScenePacket, Vec<GraphicsRenderTexture>) {
+        (self.packet, self.render_textures)
+    }
+}
+
+fn validate_render_textures(
+    resources: &GraphicsResources,
+    main_packet: &ScenePacket,
+    render_textures: &[GraphicsRenderTexture],
+) -> Result<(), GraphicsSubmissionError> {
+    if render_textures.len() > MAX_GRAPHICS_RENDER_TEXTURES {
+        return Err(GraphicsSubmissionError::TooManyRenderTextures {
+            count: render_textures.len(),
+            maximum: MAX_GRAPHICS_RENDER_TEXTURES,
+        });
+    }
+
+    let mut active_targets = HashSet::with_capacity(render_textures.len());
+    let mut shadow_resolution = main_packet
+        .shadow()
+        .map(|shadow| shadow.settings.resolution);
+    for (render_texture_index, render_texture) in render_textures.iter().enumerate() {
+        if render_texture.width == 0
+            || render_texture.height == 0
+            || render_texture.width > MAX_GRAPHICS_RENDER_TEXTURE_EDGE
+            || render_texture.height > MAX_GRAPHICS_RENDER_TEXTURE_EDGE
+        {
+            return Err(GraphicsSubmissionError::InvalidRenderTextureExtent {
+                render_texture_index,
+                width: render_texture.width,
+                height: render_texture.height,
+            });
+        }
+        if !active_targets.insert(render_texture.texture) {
+            return Err(GraphicsSubmissionError::DuplicateRenderTexture {
+                render_texture_index,
+                texture: render_texture.texture,
+            });
+        }
+        if resources.texture(render_texture.texture).is_none() {
+            return Err(GraphicsSubmissionError::MissingRenderTextureFallback {
+                render_texture_index,
+                texture: render_texture.texture,
+            });
+        }
+        render_texture
+            .packet
+            .validate(resources)
+            .map_err(|report| GraphicsSubmissionError::RenderTextureScene {
+                render_texture_index,
+                report,
+            })?;
+        if let Some(actual) = render_texture
+            .packet
+            .shadow()
+            .map(|shadow| shadow.settings.resolution)
+        {
+            if let Some(expected) = shadow_resolution {
+                if actual != expected {
+                    return Err(
+                        GraphicsSubmissionError::InconsistentRenderTextureShadowResolution {
+                            render_texture_index,
+                            expected,
+                            actual,
+                        },
+                    );
+                }
+            } else {
+                shadow_resolution = Some(actual);
+            }
+        }
+    }
+
+    validate_render_texture_slots(resources, main_packet, &active_targets)?;
+    for (render_texture_index, render_texture) in render_textures.iter().enumerate() {
+        if let Some(texture) =
+            first_packet_target_reference(resources, &render_texture.packet, &active_targets)
+        {
+            return Err(GraphicsSubmissionError::RenderTextureFeedback {
+                render_texture_index,
+                texture,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_render_texture_slots(
+    resources: &GraphicsResources,
+    packet: &ScenePacket,
+    active_targets: &HashSet<TextureHandle>,
+) -> Result<(), GraphicsSubmissionError> {
+    for (draw_index, draw) in packet.draws().iter().enumerate() {
+        let Some(material) = resources.material(draw.material) else {
+            continue;
+        };
+        for (slot, texture) in [
+            ("normal", material.normal_texture),
+            ("occlusion/roughness/metallic", material.orm_texture),
+        ] {
+            if let Some(texture) = texture
+                && active_targets.contains(&texture)
+            {
+                return Err(GraphicsSubmissionError::UnsupportedRenderTextureSlot {
+                    draw_kind: "draw",
+                    draw_index,
+                    slot,
+                    texture,
+                });
+            }
+        }
+    }
+    for (draw_index, draw) in packet.model_draws().iter().enumerate() {
+        for (slot, binding) in [
+            ("normal", draw.material_binding.normal),
+            (
+                "occlusion/roughness/metallic",
+                draw.material_binding.metallic_roughness,
+            ),
+            ("occlusion", draw.material_binding.occlusion),
+        ] {
+            if let Some(binding) = binding
+                && active_targets.contains(&binding.texture)
+            {
+                return Err(GraphicsSubmissionError::UnsupportedRenderTextureSlot {
+                    draw_kind: "model draw",
+                    draw_index,
+                    slot,
+                    texture: binding.texture,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn first_packet_target_reference(
+    resources: &GraphicsResources,
+    packet: &ScenePacket,
+    active_targets: &HashSet<TextureHandle>,
+) -> Option<TextureHandle> {
+    for draw in packet.draws() {
+        let material = resources.material(draw.material)?;
+        if let Some(texture) = [
+            material.texture,
+            material.normal_texture,
+            material.orm_texture,
+            material.emissive_texture,
+        ]
+        .into_iter()
+        .flatten()
+        .find(|texture| active_targets.contains(texture))
+        {
+            return Some(texture);
+        }
+    }
+    for draw in packet.model_draws() {
+        if let Some(texture) = [
+            draw.material_binding.base_color,
+            draw.material_binding.normal,
+            draw.material_binding.metallic_roughness,
+            draw.material_binding.emissive,
+            draw.material_binding.occlusion,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|binding| binding.texture)
+        .find(|texture| active_targets.contains(texture))
+        {
+            return Some(texture);
+        }
+    }
+    None
 }
 
 pub struct EngineControl {
@@ -187,6 +592,31 @@ impl EngineControl {
     }
 }
 
+#[derive(Default)]
+struct PendingCaptureRequests {
+    path: Option<String>,
+    pixels: bool,
+}
+
+impl PendingCaptureRequests {
+    fn absorb(&mut self, control: &mut EngineControl) {
+        if let Some(path) = control.requested_capture.take() {
+            self.path = Some(path);
+        }
+        self.pixels |= control.requested_capture_pixels;
+        control.requested_capture_pixels = false;
+    }
+
+    fn requested(&self, startup_path: Option<&str>) -> bool {
+        self.path.is_some() || self.pixels || startup_path.is_some()
+    }
+
+    fn clear(&mut self) {
+        self.path = None;
+        self.pixels = false;
+    }
+}
+
 pub struct Engine {
     // GPU resources must be released before the SDL window in `sdl`.
     gpu: Option<gpu::SdlGpuContext>,
@@ -208,6 +638,7 @@ pub struct Engine {
     graphics_backend: GraphicsBackendKind,
     drawable_extent: DrawableExtent,
     startup_capture_path: Option<String>,
+    pending_capture: PendingCaptureRequests,
 }
 
 struct RunClock {
@@ -313,6 +744,43 @@ fn accumulate_fixed_steps(
     updates
 }
 
+fn update_game_for_presentation<G: Game>(
+    game: &mut G,
+    input: &mut Input,
+    presentation_input: &PresentationInput,
+    audio: &mut Audio,
+    control: &mut EngineControl,
+    elapsed: f32,
+    fixed_timestep: Option<f32>,
+    max_fixed_updates_per_frame: u32,
+    fixed_accumulator: &mut f64,
+) -> u32 {
+    game.update_frame_with_input(input, presentation_input, control);
+    if control.quit {
+        return 0;
+    }
+
+    if let Some(fixed_dt) = fixed_timestep {
+        let max_updates = max_fixed_updates_per_frame.max(1);
+        let updates = accumulate_fixed_steps(fixed_accumulator, elapsed, fixed_dt, max_updates);
+        let mut completed = 0;
+        for _ in 0..updates {
+            if control.quit {
+                break;
+            }
+            game.update(input, audio, control, fixed_dt);
+            completed += 1;
+            // Edge-triggered input and relative mouse/wheel motion belong
+            // only to the first catch-up tick. Held state remains visible.
+            input.consume_transient();
+        }
+        completed
+    } else {
+        game.update(input, audio, control, elapsed.min(0.05));
+        1
+    }
+}
+
 #[cfg(target_os = "emscripten")]
 struct BrowserRunLoop<G: Game> {
     engine: Engine,
@@ -348,7 +816,7 @@ impl Engine {
     pub fn from_config(config: EngineConfig) -> Result<Self, String> {
         let mut log = Log::new(config.log_path.as_deref());
         log.info(&format!(
-            "starting SDL title='{}' size={}x{} scale={} fullscreen={} high_pixel_density={} overlay_resolution={:?} native_multisampling={:?} capture_mouse={}",
+            "starting SDL title='{}' size={}x{} scale={} fullscreen={} high_pixel_density={} overlay_resolution={:?} native_multisampling={:?} capture_mouse={} relative_mouse_system_scale={}",
             config.title,
             config.width,
             config.height,
@@ -357,7 +825,8 @@ impl Engine {
             config.high_pixel_density,
             config.graphics_overlay_resolution,
             config.native_multisampling,
-            config.capture_mouse
+            config.capture_mouse,
+            config.relative_mouse_system_scale,
         ));
         let mut sdl = match sdl::SdlApp::new(
             &config.title,
@@ -367,6 +836,7 @@ impl Engine {
             config.fullscreen,
             config.high_pixel_density,
             config.capture_mouse,
+            config.relative_mouse_system_scale,
             if config.graphics_backend == GraphicsBackendKind::Software {
                 GraphicsBackendKind::Software
             } else {
@@ -379,6 +849,13 @@ impl Engine {
                 return Err(err);
             }
         };
+        #[cfg(not(target_os = "emscripten"))]
+        {
+            let (sdl_major, sdl_minor, sdl_micro) = sdl.runtime_version();
+            log.info(&format!(
+                "SDL runtime version={sdl_major}.{sdl_minor}.{sdl_micro}"
+            ));
+        }
         let sample_rate = sdl.audio_sample_rate();
         let (gpu, graphics_backend) = match config.graphics_backend {
             GraphicsBackendKind::Software => (None, GraphicsBackendKind::Software),
@@ -390,10 +867,11 @@ impl Engine {
                 ) {
                     Ok(gpu) => {
                         log.info(&format!(
-                            "SDL GPU initialized backend='{}' shaders={:?} multisampling={:?}",
+                            "SDL GPU initialized backend='{}' shaders={:?} multisampling={:?} present={:?}",
                             gpu.adapter_info().backend,
                             gpu.adapter_info().shader_formats,
                             gpu.adapter_info().multisampling,
+                            gpu.adapter_info().present_mode,
                         ));
                         (Some(gpu), GraphicsBackendKind::SdlGpu)
                     }
@@ -413,10 +891,11 @@ impl Engine {
                     config.native_multisampling,
                 )?;
                 log.info(&format!(
-                    "SDL GPU initialized backend='{}' shaders={:?} multisampling={:?}",
+                    "SDL GPU initialized backend='{}' shaders={:?} multisampling={:?} present={:?}",
                     gpu.adapter_info().backend,
                     gpu.adapter_info().shader_formats,
                     gpu.adapter_info().multisampling,
+                    gpu.adapter_info().present_mode,
                 ));
                 (Some(gpu), GraphicsBackendKind::SdlGpu)
             }
@@ -460,6 +939,7 @@ impl Engine {
             graphics_backend,
             drawable_extent,
             startup_capture_path: config.startup_capture_path,
+            pending_capture: PendingCaptureRequests::default(),
         };
         engine.log.info("engine initialized");
         engine.log.info("audio initialized");
@@ -486,7 +966,7 @@ impl Engine {
         if self.fixed_timestep.is_none() {
             self.input.begin_frame();
         }
-        self.sdl.poll(&mut self.input);
+        let presentation_input = self.sdl.poll(&mut self.input);
 
         #[cfg(not(target_os = "emscripten"))]
         let frame_start = self.sdl.now_ticks();
@@ -506,23 +986,21 @@ impl Engine {
             graphics_backend: self.graphics_backend,
             drawable_extent: self.drawable_extent,
         });
-        if let Some(fixed_dt) = self.fixed_timestep {
-            let max_updates = self.max_fixed_updates_per_frame.max(1);
-            let updates =
-                accumulate_fixed_steps(&mut self.fixed_accumulator, dt, fixed_dt, max_updates);
-
-            for _ in 0..updates {
-                if control.quit {
-                    break;
-                }
-                game.update(&self.input, &mut self.audio, &mut control, fixed_dt);
-                // Edge-triggered input and relative mouse/wheel motion belong
-                // only to the first catch-up tick. Held state remains visible.
-                self.input.consume_transient();
-            }
-        } else {
-            game.update(&self.input, &mut self.audio, &mut control, dt.min(0.05));
-        }
+        update_game_for_presentation(
+            game,
+            &mut self.input,
+            &presentation_input,
+            &mut self.audio,
+            &mut control,
+            dt,
+            self.fixed_timestep,
+            self.max_fixed_updates_per_frame,
+            &mut self.fixed_accumulator,
+        );
+        // A nonblocking swapchain retry can skip presentation after the game
+        // requested a one-shot capture. Retain it until an image is actually
+        // rendered instead of silently dropping the request.
+        self.pending_capture.absorb(&mut control);
         if let Some(fullscreen) = control.requested_fullscreen {
             if let Err(err) = self.sdl.set_fullscreen(fullscreen) {
                 self.log.warn(&format!("fullscreen change failed: {err}"));
@@ -535,16 +1013,21 @@ impl Engine {
             });
         }
         if let Some(captured) = control.requested_mouse_capture {
-            if let Err(err) = self.sdl.set_mouse_capture(captured) {
-                self.log
-                    .warn(&format!("mouse capture change failed: {err}"));
-                return Err(err);
+            if captured != self.sdl.mouse_captured() {
+                if let Err(err) = self.sdl.set_mouse_capture(captured) {
+                    self.log
+                        .warn(&format!("mouse capture change failed: {err}"));
+                    return Err(err);
+                }
+                // Motion sampled in the old cursor mode must never become the
+                // first relative-camera delta after a capture transition.
+                self.input.consume_mouse_motion();
+                self.log.info(if captured {
+                    "mouse captured"
+                } else {
+                    "mouse released"
+                });
             }
-            self.log.info(if captured {
-                "mouse captured"
-            } else {
-                "mouse released"
-            });
         }
         if control.quit {
             self.input.quit = true;
@@ -554,9 +1037,24 @@ impl Engine {
             return Err(err);
         }
         self.audio.clear_queue();
-        let capture_requested = control.requested_capture.is_some()
-            || clock.capture_path.is_some()
-            || control.requested_capture_pixels;
+        let capture_requested = self
+            .pending_capture
+            .requested(clock.capture_path.as_deref());
+
+        // Never put event polling or game updates behind a compositor/GPU
+        // fence. SDL's nonblocking acquire reports an unavailable image with a
+        // null texture; skip this render and retry after a short yield while
+        // continuing to poll and simulate on subsequent iterations.
+        if let Some(gpu) = &mut self.gpu
+            && !gpu.try_begin_present_frame()?
+        {
+            #[cfg(not(target_os = "emscripten"))]
+            if !self.input.quit {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            return Ok(());
+        }
+
         let mut rendered_software = false;
         let mut rendered_native_scene = false;
         let mut captured_frame = None;
@@ -578,6 +1076,7 @@ impl Engine {
                 captured_frame = gpu.present_scene_with_overlay_capture(
                     submission.packet(),
                     submission.resources(),
+                    submission.render_textures(),
                     &self.graphics_overlay_frame,
                     capture_requested,
                 )?;
@@ -601,7 +1100,7 @@ impl Engine {
             );
         }
         for path in [
-            control.requested_capture.as_deref(),
+            self.pending_capture.path.as_deref(),
             clock.capture_path.as_deref(),
         ]
         .into_iter()
@@ -613,12 +1112,13 @@ impl Engine {
                 capture.write_ppm(path).map_err(|err| err.to_string())?;
             }
         }
-        if control.requested_capture_pixels {
+        if self.pending_capture.pixels {
             let capture = captured_frame
                 .take()
                 .unwrap_or_else(|| FrameCapture::from_frame(&self.frame));
             game.frame_captured(capture);
         }
+        self.pending_capture.clear();
         if clock.capture_path.is_some() {
             self.input.quit = true;
         }
@@ -674,12 +1174,14 @@ impl Engine {
 mod tests {
     use crate::{
         Audio, Color, EngineControl, Frame, Game, GraphicsBackendKind, GraphicsMaterial,
-        GraphicsOverlayResolution, GraphicsResources, Input, Mat4, Mesh, SceneEncoder,
+        GraphicsOverlayResolution, GraphicsResources, Input, Mat4, Mesh, PresentationInput,
+        SceneEncoder, SceneShadow, ShadowMapSettings, TextureAsset,
     };
 
     use super::{
-        DrawableExtent, GraphicsSubmission, RunClock, accumulate_fixed_steps,
-        graphics_overlay_extent, resize_frame_if_needed,
+        DrawableExtent, GraphicsRenderTexture, GraphicsSubmission, GraphicsSubmissionError,
+        PendingCaptureRequests, RunClock, accumulate_fixed_steps, graphics_overlay_extent,
+        resize_frame_if_needed, update_game_for_presentation,
     };
 
     struct SoftwareOnlyGame;
@@ -697,6 +1199,41 @@ mod tests {
         fn render(&mut self, frame: &mut Frame) {
             frame.clear(Color::rgb(23, 47, 89));
         }
+    }
+
+    #[derive(Default)]
+    struct PresentationLookGame {
+        yaw: f32,
+        presented_yaw: Vec<f32>,
+        held_right_frames: u32,
+        fixed_updates: u32,
+        fixed_mouse_total: f32,
+    }
+
+    impl Game for PresentationLookGame {
+        fn update_frame_with_input(
+            &mut self,
+            input: &Input,
+            presentation_input: &PresentationInput,
+            _control: &mut EngineControl,
+        ) {
+            self.yaw += presentation_input.mouse_dx;
+            self.presented_yaw.push(self.yaw);
+            self.held_right_frames += u32::from(input.down(crate::Key::Right));
+        }
+
+        fn update(
+            &mut self,
+            input: &Input,
+            _audio: &mut Audio,
+            _control: &mut EngineControl,
+            _dt: f32,
+        ) {
+            self.fixed_updates += 1;
+            self.fixed_mouse_total += input.mouse_dx;
+        }
+
+        fn render(&mut self, _frame: &mut Frame) {}
     }
 
     #[test]
@@ -720,6 +1257,30 @@ mod tests {
 
         assert!(control.requested_capture_pixels);
         assert!(control.requested_capture.is_none());
+    }
+
+    #[test]
+    fn capture_requests_survive_a_skipped_gpu_presentation() {
+        let mut pending = PendingCaptureRequests::default();
+        let mut requested = EngineControl::new(Default::default());
+        requested.capture_frame("target/qa/deferred.ppm");
+        requested.capture_frame_pixels();
+
+        pending.absorb(&mut requested);
+        assert!(pending.requested(None));
+        assert_eq!(pending.path.as_deref(), Some("target/qa/deferred.ppm"));
+        assert!(pending.pixels);
+
+        // Absorbing a later update with no capture request models an
+        // unavailable swapchain retry and must not discard the pending work.
+        let mut retry = EngineControl::new(Default::default());
+        pending.absorb(&mut retry);
+        assert!(pending.requested(None));
+        assert_eq!(pending.path.as_deref(), Some("target/qa/deferred.ppm"));
+        assert!(pending.pixels);
+
+        pending.clear();
+        assert!(!pending.requested(None));
     }
 
     #[test]
@@ -814,6 +1375,42 @@ mod tests {
     }
 
     #[test]
+    fn presentation_mouse_look_advances_on_frames_without_a_fixed_update() {
+        let mut game = PresentationLookGame::default();
+        let mut input = Input::default();
+        input.set_key_down(crate::Key::Right, true);
+        let mut audio = Audio::new(44_100, 0.0);
+        let mut control = EngineControl::new(Default::default());
+        let mut accumulator = 0.0;
+
+        for _ in 0..4 {
+            let frame_input = PresentationInput {
+                mouse_dx: 0.5,
+                mouse_dy: 0.0,
+            };
+            // SDL retains this aggregate for fixed-step compatibility while
+            // exposing only the fresh half-count to update_frame.
+            input.mouse_dx += frame_input.mouse_dx;
+            update_game_for_presentation(
+                &mut game,
+                &mut input,
+                &frame_input,
+                &mut audio,
+                &mut control,
+                1.0 / 120.0,
+                Some(1.0 / 60.0),
+                8,
+                &mut accumulator,
+            );
+        }
+
+        assert_eq!(game.presented_yaw, vec![0.5, 1.0, 1.5, 2.0]);
+        assert_eq!(game.held_right_frames, 4);
+        assert_eq!(game.fixed_updates, 2);
+        assert_eq!(game.fixed_mouse_total, 2.0);
+    }
+
+    #[test]
     fn fixed_step_catches_up_but_caps_overload() {
         let mut accumulator = 0.0;
 
@@ -858,6 +1455,205 @@ mod tests {
         assert_eq!(submission.resources().domain(), resources.domain());
         assert_eq!(submission.packet().len(), 1);
         assert_eq!(submission.into_packet().draws()[0].mesh, mesh);
+    }
+
+    #[test]
+    fn render_texture_submission_keeps_registered_fallback_and_camera_packet() {
+        let mut resources = GraphicsResources::new();
+        let mesh = resources
+            .insert_mesh(Mesh::cube(1.0, Color::WHITE))
+            .unwrap();
+        let fallback = resources
+            .insert_texture(TextureAsset::solid(4, 4, Color::rgb(20, 40, 60)))
+            .unwrap();
+        let camera_material = resources
+            .insert_material(GraphicsMaterial::default())
+            .unwrap();
+        let window_material = resources
+            .insert_material(GraphicsMaterial {
+                albedo: Color::BLACK,
+                emissive: Color::WHITE,
+                emissive_texture: Some(fallback),
+                emissive_intensity: 1.0,
+                ..GraphicsMaterial::default()
+            })
+            .unwrap();
+
+        let camera_packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.draw(mesh, camera_material, Mat4::IDENTITY);
+            encoder.finish().unwrap()
+        };
+        let main_packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.draw(mesh, window_material, Mat4::IDENTITY);
+            encoder.finish().unwrap()
+        };
+        let render_texture = GraphicsRenderTexture::new(fallback, 320, 180, camera_packet.clone());
+
+        let submission =
+            GraphicsSubmission::with_render_textures(&resources, main_packet, [render_texture])
+                .unwrap();
+
+        assert_eq!(submission.render_textures().len(), 1);
+        assert_eq!(submission.render_textures()[0].texture(), fallback);
+        assert_eq!(submission.render_textures()[0].packet(), &camera_packet);
+        assert_eq!(resources.texture(fallback).unwrap().width, 4);
+    }
+
+    #[test]
+    fn render_texture_submission_rejects_feedback_and_data_texture_slots() {
+        let mut resources = GraphicsResources::new();
+        let mesh = resources
+            .insert_mesh(Mesh::cube(1.0, Color::WHITE))
+            .unwrap();
+        let fallback = resources
+            .insert_texture(TextureAsset::solid(1, 1, Color::BLACK))
+            .unwrap();
+        let feedback_material = resources
+            .insert_material(GraphicsMaterial {
+                texture: Some(fallback),
+                ..GraphicsMaterial::default()
+            })
+            .unwrap();
+        let normal_material = resources
+            .insert_material(GraphicsMaterial {
+                normal_texture: Some(fallback),
+                ..GraphicsMaterial::default()
+            })
+            .unwrap();
+        let camera_packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.draw(mesh, feedback_material, Mat4::IDENTITY);
+            encoder.finish().unwrap()
+        };
+        let main_packet = SceneEncoder::new(&resources).finish().unwrap();
+
+        let error = GraphicsSubmission::with_render_textures(
+            &resources,
+            main_packet,
+            [GraphicsRenderTexture::new(fallback, 160, 90, camera_packet)],
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            error,
+            GraphicsSubmissionError::RenderTextureFeedback { texture, .. }
+                if texture == fallback
+        ));
+
+        let main_packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.draw(mesh, normal_material, Mat4::IDENTITY);
+            encoder.finish().unwrap()
+        };
+        let camera_packet = SceneEncoder::new(&resources).finish().unwrap();
+        let error = GraphicsSubmission::with_render_textures(
+            &resources,
+            main_packet,
+            [GraphicsRenderTexture::new(fallback, 160, 90, camera_packet)],
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            error,
+            GraphicsSubmissionError::UnsupportedRenderTextureSlot {
+                draw_kind: "draw",
+                draw_index: 0,
+                slot: "normal",
+                texture,
+            } if texture == fallback
+        ));
+    }
+
+    #[test]
+    fn render_texture_submission_rejects_invalid_extent_and_mismatched_shadows() {
+        let mut resources = GraphicsResources::new();
+        let fallback = resources
+            .insert_texture(TextureAsset::solid(1, 1, Color::BLACK))
+            .unwrap();
+        let main_packet = SceneEncoder::new(&resources).finish().unwrap();
+        let camera_packet = SceneEncoder::new(&resources).finish().unwrap();
+        let error = GraphicsSubmission::with_render_textures(
+            &resources,
+            main_packet.clone(),
+            [GraphicsRenderTexture::new(fallback, 0, 90, camera_packet)],
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            error,
+            GraphicsSubmissionError::InvalidRenderTextureExtent {
+                render_texture_index: 0,
+                width: 0,
+                height: 90,
+            }
+        ));
+
+        let camera_packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.set_post_process(Some(Default::default()));
+            encoder.finish().unwrap()
+        };
+        let submission = GraphicsSubmission::with_render_textures(
+            &resources,
+            main_packet,
+            [GraphicsRenderTexture::new(fallback, 160, 90, camera_packet)],
+        )
+        .unwrap();
+        assert!(
+            submission.render_textures()[0]
+                .packet()
+                .post_process()
+                .is_some()
+        );
+
+        let main_packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.set_shadow(Some(SceneShadow::directional(Mat4::IDENTITY)));
+            encoder.finish().unwrap()
+        };
+        let camera_packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            let mut shadow = SceneShadow::directional(Mat4::IDENTITY);
+            shadow.settings = ShadowMapSettings {
+                resolution: 512,
+                ..ShadowMapSettings::default()
+            };
+            encoder.set_shadow(Some(shadow));
+            encoder.finish().unwrap()
+        };
+        let error = GraphicsSubmission::with_render_textures(
+            &resources,
+            main_packet,
+            [GraphicsRenderTexture::new(fallback, 160, 90, camera_packet)],
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            error,
+            GraphicsSubmissionError::InconsistentRenderTextureShadowResolution {
+                render_texture_index: 0,
+                expected: 1_024,
+                actual: 512,
+            }
+        );
+
+        let main_packet = SceneEncoder::new(&resources).finish().unwrap();
+        let camera_packet = SceneEncoder::new(&resources).finish().unwrap();
+        let render_textures = (0..=super::MAX_GRAPHICS_RENDER_TEXTURES)
+            .map(|_| GraphicsRenderTexture::new(fallback, 64, 64, camera_packet.clone()));
+        let error =
+            GraphicsSubmission::with_render_textures(&resources, main_packet, render_textures)
+                .err()
+                .unwrap();
+        assert_eq!(
+            error,
+            GraphicsSubmissionError::TooManyRenderTextures {
+                count: super::MAX_GRAPHICS_RENDER_TEXTURES + 1,
+                maximum: super::MAX_GRAPHICS_RENDER_TEXTURES,
+            }
+        );
     }
 }
 

@@ -78,6 +78,21 @@ struct LanternSceneVertex {
     float4 color [[attribute(3)]];
 };
 
+struct LanternInstancedSceneVertex {
+    float3 position [[attribute(0)]];
+    float3 normal [[attribute(1)]];
+    float2 uv [[attribute(2)]];
+    float4 color [[attribute(3)]];
+    float4 model_0 [[attribute(4)]];
+    float4 model_1 [[attribute(5)]];
+    float4 model_2 [[attribute(6)]];
+    float4 model_3 [[attribute(7)]];
+    float4 normal_0 [[attribute(8)]];
+    float4 normal_1 [[attribute(9)]];
+    float4 normal_2 [[attribute(10)]];
+    float4 normal_3 [[attribute(11)]];
+};
+
 struct LanternSceneVaryings {
     float4 position [[position]];
     float3 world_position;
@@ -359,6 +374,45 @@ vertex LanternSceneVaryings lantern_scene_vertex(
     output.color = input.color;
     // Perspective-correct interpolation reconstructs the software renderer's
     // positive clip-w view depth for fog.
+    output.view_depth = clip_position.w;
+    output.shadow_position = frame.shadow_view_projection * world_position;
+    return output;
+}
+
+vertex LanternSceneVaryings lantern_scene_instanced_vertex(
+    LanternInstancedSceneVertex input [[stage_in]],
+    constant LanternFrameUniform& frame [[buffer(0)]],
+    constant LanternDrawUniform& draw [[buffer(1)]]) {
+    LanternSceneVaryings output;
+    float4x4 model = float4x4(
+        input.model_0,
+        input.model_1,
+        input.model_2,
+        input.model_3);
+    float4x4 normal_transform = float4x4(
+        input.normal_0,
+        input.normal_1,
+        input.normal_2,
+        input.normal_3);
+    float4 world_position = model * float4(input.position, 1.0);
+    float4 clip_position = frame.view_projection * world_position;
+
+    output.position = float4(
+        clip_position.x,
+        clip_position.y,
+        0.5 * (clip_position.z + clip_position.w),
+        clip_position.w);
+
+    float3x3 normal_matrix = float3x3(
+        normal_transform[0].xyz,
+        normal_transform[1].xyz,
+        normal_transform[2].xyz);
+    output.world_position = world_position.xyz / max(abs(world_position.w), 0.000001);
+    output.world_normal = lantern_safe_normalize(normal_matrix * input.normal);
+    output.world_tangent = float3(0.0);
+    output.tangent_sign = 1.0;
+    output.uv = input.uv * draw.pbr_factors.zw;
+    output.color = input.color;
     output.view_depth = clip_position.w;
     output.shadow_position = frame.shadow_view_projection * world_position;
     return output;

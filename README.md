@@ -12,6 +12,14 @@ counters for route pressure and repeated-area telemetry.
 
 Lantern uses SDL3 for native window, audio, and input plumbing.
 
+On x86_64 and aarch64 GNU/Linux, Lantern builds and statically links the SDL
+3.4.14 source release matched to its Rust bindings. Standalone builds require
+CMake, pkg-config, the usual Wayland/X11 development headers, and a
+Vulkan-capable GPU driver; they do not load a system `libSDL3.so` at runtime.
+The checked-in Cargo configuration disables SDL's unused XTest input-injection
+extension without disabling its normal X11 input backend. macOS and Windows
+retain the system-SDL link path and require SDL3 development files.
+
 ## Graphics backends and scene packets
 
 `EngineConfig::graphics_backend` accepts `GraphicsBackendKind::Auto`,
@@ -57,19 +65,27 @@ resolution and PCF. Software rendering and deterministic headless frames ignore
 the native multisampling setting.
 
 The native backend is deliberately low-level. SDL_GPU supplies the device,
-swapchain, and command submission API, while Lantern owns its shader source,
+swapchain, and command submission API, while Lantern owns its shader assets,
 binding layouts, pipelines, uploads, and render passes. It does not depend on
-wgpu or WGSL translation. The first handwritten Metal pipeline uploads and
-presents the legacy software `Frame`, so existing games remain visible while
-their 3D passes migrate to native `ScenePacket` rendering. On platforms for
-which Lantern does not yet ship a matching native shader pack, `Auto` falls
+wgpu or runtime WGSL translation. Lantern selects handwritten MSL source on
+macOS and checked-in SPIR-V binaries on Linux, causing SDL_GPU to select Metal
+or Vulkan respectively. Both packs cover software-frame presentation, static
+and animated PBR scenes, shadow depth, and HDR post-processing. On platforms
+for which Lantern does not yet ship a matching native shader pack, `Auto` falls
 back to the software presenter and an explicit `SdlGpu` request fails with a
 diagnostic.
 
-Native shader sources live under `assets/shaders/`. Keep entry-point names and
-resource slots synchronized with their Rust ABI declarations and test both;
-runtime compilation is useful during development, while packaged builds may
-replace source with separately compiled backend binaries.
+Native shader sources live under `assets/shaders/`. Linux GLSL and its checked-in
+SPIR-V binaries live in `assets/shaders/spirv/`; regenerate and validate the
+binaries with `scripts/compile_spirv.sh` after editing GLSL (the script requires
+`glslc` and `spirv-val`). Keep entry-point names and SDL resource sets/slots
+synchronized with the Rust ABI declarations. Packaged Linux builds load SPIR-V
+directly and do not require a shader compiler.
+
+The native static-mesh path combines compatible consecutive opaque/cutout
+draws into indexed GPU instances without reordering the scene packet. Set
+`LANTERN_GPU_INSTANCE_DIAGNOSTICS=1` to print each packet's source draw count,
+encoded command count, and instanced-run totals while profiling a capture.
 
 When `EngineConfig::fixed_timestep` is set, Lantern accumulates real elapsed
 time and may run several simulation updates before one render. The default
@@ -82,6 +98,13 @@ cannot trigger several gameplay interactions.
 layout and input method, while `Input::dropped_files()` exposes owned copies of
 paths dropped on the native window. Like presses and wheel motion, both are
 cleared after the consuming update; held physical key state remains separate.
+
+Relative mouse input preserves SDL's floating-point motion units. Applications
+targeting touchpads can opt into the desktop acceleration curve with
+`EngineConfig::relative_mouse_system_scale`; raw relative motion remains the
+engine default. The `SDL_MOUSE_RELATIVE_SYSTEM_SCALE` environment variable has
+priority, so users can override the application choice for device-specific
+testing.
 
 Backend-neutral 3D submission is split into two reusable pieces:
 
@@ -102,7 +125,8 @@ texture IDs once with `ModelGraphicsBindings::resolve`, sample an animation
 into `ModelPose`, then call `SceneEncoder::draw_model`. The packet owns the
 sampled morph weights and skin palette; the native backend retains immutable
 primitive/morph buffers by `ModelHandle` and revision, applies every authored
-morph target, then performs four-influence skinning in handwritten Metal.
+morph target, then performs four-influence skinning in the selected native
+shader pack.
 Base-color, normal, metallic-roughness, occlusion, and emissive model textures
 feed the shared PBR lighting path. All populated textures on one primitive must
 currently select the same UV set (0 or 1); mixed per-slot UV sets fail with a
@@ -129,6 +153,20 @@ Games opt into direct indexed drawing by implementing
 packet with its resource registry. The default returns `None`, so existing
 games stay source-compatible. Software/headless runs continue through
 `Game::render`.
+
+Native submissions can render bounded auxiliary camera packets into materials
+without GPU readback. Register a normal `TextureAsset` as the deterministic
+fallback, reference its `TextureHandle` from a base-color or emissive material,
+then construct the frame with `GraphicsSubmission::with_render_textures` and a
+`GraphicsRenderTexture` for each active camera. Lantern renders those packets
+first and substitutes their GPU outputs anywhere the main packet references the
+same handles. Auxiliary views are capped at 32, cannot sample any active target
+(which prevents feedback/cycles), and intentionally skip presentation
+post-processing so the final scene tone-maps them once. Deactivate cameras that
+are not visible; their materials immediately return to the registered fallback
+texture, including on the software path. Shadowed auxiliary/main packets in one
+submission share one shadow-map resolution so the GPU can safely reuse the
+depth target between ordered passes.
 
 Native games can keep their existing CPU text, sprite, and HUD code by moving
 it into `Game::render_graphics_overlay`. Lantern clears that frame to
@@ -170,7 +208,7 @@ the environment's directional light or a spotlight by stable array index.
 Games provide the light view-projection matrix and tune resolution, constant
 bias, normal bias, and strength with `ShadowMapSettings`; this keeps the
 backend-neutral API useful for both outdoor sun volumes and flashlight-sized
-spotlight cones. Lantern's handwritten Metal depth pass preserves alpha-tested
+spotlight cones. Lantern's native depth pass preserves alpha-tested
 silhouettes, and the matching scene fragment shader applies a 3x3 PCF filter
 only to the selected light. All shadow-only GPU formats, pipelines, samplers,
 and textures are created lazily, so packets without shadows retain the baseline
@@ -179,7 +217,7 @@ native adapter requirements and command path.
 Native scene packets can also opt into an HDR presentation pass with
 `SceneEncoder::set_post_process(Some(ScenePostProcess { .. }))`. Lantern then
 keeps lighting and translucent blending linear in a reusable RGBA16F target,
-resolves native MSAA there, and runs a handwritten Metal fullscreen shader.
+resolves native MSAA there, and runs the native fullscreen post shader.
 The pass provides exposure in photographic stops, ACES-style or Reinhard tone
 mapping, thresholded highlight bloom, vignette, and deterministic film grain.
 `None` is the compatibility default: it retains direct SDR swapchain rendering
@@ -239,7 +277,7 @@ keeps texel density consistent on large floors and walls that share normalized
 primitive UVs, without duplicating meshes or baking game-specific dimensions
 into Lantern.
 
-Meshes do not need a tangent attribute. The Metal fragment shader derives a
+Meshes do not need a tangent attribute. The native fragment shader derives a
 mirrored-UV-aware tangent frame from world-position and UV derivatives and
 falls back to the geometric normal for degenerate UV charts. Alpha cutouts and
 shadow casting continue to depend only on the base-color texture. Packets that
@@ -283,7 +321,7 @@ Lantern includes reusable renderer-neutral model and animation assets.
 four-influence vertex weights, skins, and `AnimationClip`s. Register a model
 with `GraphicsResources::insert_model`, resolve its fixed PBR texture slots
 once with `ModelGraphicsBindings`, sample a `ModelPose`, and submit it through
-`SceneEncoder::draw_model`. The native Metal path applies morph deltas before
+`SceneEncoder::draw_model`. The native GPU path applies morph deltas before
 normalized four-weight skinning and includes deformed models in color and
 shadow passes. Model `Opaque`, `Mask`, and `Blend` alpha modes compose base
 factor, vertex, and base-color texture alpha consistently in both passes;
@@ -307,8 +345,9 @@ Run the focused native model example with:
 cargo run --example native_model --release
 ```
 
-Its MSL is handwritten in `assets/shaders/model.metal`; this path does not use
-WGSL or a runtime shader translator.
+Its MSL is handwritten in `assets/shaders/model.metal`, with the corresponding
+Linux GLSL compiled to SPIR-V; this path does not use WGSL or a runtime shader
+translator.
 
 Lantern also includes reusable rigid-part animation primitives. `TransformRig`
 validates a named, parent-first joint hierarchy, `TransformPose` stores its

@@ -132,6 +132,31 @@ pub enum MouseButton {
     X2 = 5,
 }
 
+/// Input sampled during one engine-loop iteration for the next presentation.
+///
+/// Fixed-step games can render more often than they simulate. Relative mouse
+/// motion lives here as well as in the simulation [`Input`] accumulator so a
+/// game can update its camera after every event poll instead of freezing until
+/// the next fixed tick and applying several samples of motion at once. Native
+/// rendering can skip an iteration when no swapchain image is ready; the
+/// updated camera state then appears in the next available image.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PresentationInput {
+    pub mouse_dx: f32,
+    pub mouse_dy: f32,
+}
+
+impl PresentationInput {
+    pub(crate) fn add_mouse_motion(&mut self, dx: f32, dy: f32) {
+        if dx.is_finite() {
+            self.mouse_dx += dx;
+        }
+        if dy.is_finite() {
+            self.mouse_dy += dy;
+        }
+    }
+}
+
 pub struct Input {
     pub(crate) keys: [bool; KEY_COUNT],
     pub(crate) pressed: [bool; KEY_COUNT],
@@ -141,8 +166,16 @@ pub struct Input {
     pub(crate) mouse_dragged: [bool; MOUSE_BUTTON_COUNT],
     mouse_pressed_pos: [Option<(i32, i32)>; MOUSE_BUTTON_COUNT],
     mouse_released_pos: [Option<(i32, i32)>; MOUSE_BUTTON_COUNT],
-    pub mouse_dx: i32,
-    pub mouse_dy: i32,
+    /// Relative horizontal mouse motion pending for the next simulation update.
+    ///
+    /// SDL3 reports relative motion as floating point values, particularly on
+    /// Wayland and high-resolution pointing devices. Keeping the fractional
+    /// component prevents slow motion from being truncated. In fixed-step
+    /// games this value can aggregate across presentation frames; use
+    /// [`PresentationInput`] for once-per-presented-frame camera look.
+    pub mouse_dx: f32,
+    /// Relative vertical mouse motion pending for the next simulation update.
+    pub mouse_dy: f32,
     pub mouse_wheel_x: i32,
     pub mouse_wheel_y: i32,
     /// Fractional horizontal wheel/trackpad motion accumulated this frame.
@@ -167,8 +200,8 @@ impl Default for Input {
             mouse_dragged: [false; MOUSE_BUTTON_COUNT],
             mouse_pressed_pos: [None; MOUSE_BUTTON_COUNT],
             mouse_released_pos: [None; MOUSE_BUTTON_COUNT],
-            mouse_dx: 0,
-            mouse_dy: 0,
+            mouse_dx: 0.0,
+            mouse_dy: 0.0,
             mouse_wheel_x: 0,
             mouse_wheel_y: 0,
             mouse_wheel_precise_x: 0.0,
@@ -318,14 +351,18 @@ impl Input {
         self.mouse_dragged = [false; MOUSE_BUTTON_COUNT];
         self.mouse_pressed_pos = [None; MOUSE_BUTTON_COUNT];
         self.mouse_released_pos = [None; MOUSE_BUTTON_COUNT];
-        self.mouse_dx = 0;
-        self.mouse_dy = 0;
+        self.consume_mouse_motion();
         self.mouse_wheel_x = 0;
         self.mouse_wheel_y = 0;
         self.mouse_wheel_precise_x = 0.0;
         self.mouse_wheel_precise_y = 0.0;
         self.text_input.clear();
         self.dropped_files.clear();
+    }
+
+    pub(crate) fn consume_mouse_motion(&mut self) {
+        self.mouse_dx = 0.0;
+        self.mouse_dy = 0.0;
     }
 }
 
@@ -401,8 +438,8 @@ mod tests {
         input.pressed[Key::E as usize] = true;
         input.mouse_buttons[MouseButton::Left as usize] = true;
         input.mouse_pressed[MouseButton::Left as usize] = true;
-        input.mouse_dx = 9;
-        input.mouse_dy = -4;
+        input.mouse_dx = 9.0;
+        input.mouse_dy = -4.0;
         input.mouse_wheel_y = 1;
         input.mouse_wheel_precise_x = 0.25;
         input.mouse_wheel_precise_y = -1.75;
@@ -418,7 +455,7 @@ mod tests {
         assert!(!input.mouse_pressed(MouseButton::Left));
         assert_eq!(
             (input.mouse_dx, input.mouse_dy, input.mouse_wheel_y),
-            (0, 0, 0)
+            (0.0, 0.0, 0)
         );
         assert_eq!(
             (input.mouse_wheel_precise_x, input.mouse_wheel_precise_y),

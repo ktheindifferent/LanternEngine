@@ -7,7 +7,14 @@ fn main() {
         .ok()
         .is_some_and(|target| target.contains("emscripten"))
     {
-        println!("cargo:rustc-link-arg=-sUSE_SDL=2");
+        // sdl3-sys builds and links the pinned SDL3 source for Emscripten.
+        // Emscripten's USE_SDL port is SDL2 and is ABI-incompatible here.
+        return;
+    }
+
+    // sdl3-sys owns the pinned source build and static link on Linux. Emitting
+    // another -lSDL3 here would reintroduce the older system runtime beside it.
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux") {
         return;
     }
 

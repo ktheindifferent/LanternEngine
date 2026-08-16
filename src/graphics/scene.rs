@@ -3,11 +3,12 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::{
-    Color, DirectionalLight, Fog, HemisphereLight, Mat4, ModelGraphicsBindings, ModelGraphicsError,
-    ModelPose, PbrMaterialBinding, PbrTextureRef, PbrTextureSlot, PointLight, SpotLight, Vec3,
-    prepare_validated_model_draws,
+    Color, DirectionalLight, Fog, Frustum, HemisphereLight, Mat4, ModelGraphicsBindings,
+    ModelGraphicsError, ModelPose, PbrMaterialBinding, PbrTextureRef, PbrTextureSlot, PointLight,
+    SpotLight, Vec3, prepare_validated_model_draws,
 };
 
+use super::resources::GraphicsResourceStamp;
 use super::{
     GraphicsResources, MaterialHandle, MeshHandle, ModelHandle, ResourceRevision, TextureHandle,
 };
@@ -240,6 +241,7 @@ pub struct ScenePacket {
     shadow: Option<SceneShadow>,
     draws: Vec<SceneDraw>,
     model_draws: Vec<SceneModelDraw>,
+    validated_resources: Option<GraphicsResourceStamp>,
 }
 
 impl ScenePacket {
@@ -290,6 +292,16 @@ impl ScenePacket {
     /// Handles are scoped to the registry that created them. Validation also
     /// catches resources removed after the packet was encoded.
     pub fn validate(&self, resources: &GraphicsResources) -> Result<(), SceneValidationReport> {
+        if self.validated_resources == Some(resources.validation_stamp()) {
+            return Ok(());
+        }
+        self.validate_uncached(resources)
+    }
+
+    fn validate_uncached(
+        &self,
+        resources: &GraphicsResources,
+    ) -> Result<(), SceneValidationReport> {
         let mut errors = Vec::new();
         validate_view(self, &mut errors);
         validate_environment(&self.environment, &mut errors);
@@ -407,6 +419,8 @@ pub struct SceneEncoder<'a> {
     resources: &'a GraphicsResources,
     packet: ScenePacket,
     next_submission_index: u64,
+    view_frustum: Option<Frustum>,
+    shadow_frustum: Option<Frustum>,
 }
 
 impl<'a> SceneEncoder<'a> {
@@ -425,14 +439,39 @@ impl<'a> SceneEncoder<'a> {
                 shadow: None,
                 draws: Vec::with_capacity(draw_capacity),
                 model_draws: Vec::new(),
+                validated_resources: None,
             },
             next_submission_index: 0,
+            view_frustum: None,
+            shadow_frustum: None,
         }
     }
 
     pub fn set_view(&mut self, view_projection: Mat4, view_position: Option<Vec3>) -> &mut Self {
         self.packet.view_projection = view_projection;
         self.packet.view_position = view_position;
+        if self.view_frustum.is_some() {
+            self.view_frustum = Some(Frustum::from_matrix(view_projection));
+        }
+        self
+    }
+
+    /// Enables view-frustum filtering for subsequent static-mesh draws.
+    ///
+    /// Culling is opt-in because a packet may intentionally contain off-camera
+    /// geometry for a shadow pass. When the packet has a shadow map, culling
+    /// retains geometry intersecting either the view or light frustum. The
+    /// color pass clips those off-camera casters normally, while the shadow
+    /// pass keeps silhouettes that can reach the visible scene.
+    pub fn set_frustum_culling(&mut self, enabled: bool) -> &mut Self {
+        self.view_frustum = enabled.then(|| Frustum::from_matrix(self.packet.view_projection));
+        self.shadow_frustum = if enabled {
+            self.packet
+                .shadow
+                .map(|shadow| Frustum::from_matrix(shadow.light_view_projection))
+        } else {
+            None
+        };
         self
     }
 
@@ -492,6 +531,11 @@ impl<'a> SceneEncoder<'a> {
     /// Enables or disables the packet's single reusable shadow-map pass.
     pub fn set_shadow(&mut self, shadow: Option<SceneShadow>) -> &mut Self {
         self.packet.shadow = shadow;
+        self.shadow_frustum = if self.view_frustum.is_some() {
+            shadow.map(|shadow| Frustum::from_matrix(shadow.light_view_projection))
+        } else {
+            None
+        };
         self
     }
 
@@ -501,6 +545,18 @@ impl<'a> SceneEncoder<'a> {
         material: MaterialHandle,
         transform: Mat4,
     ) -> &mut Self {
+        if let Some(view_frustum) = self.view_frustum
+            && let Some(bounds) = self.resources.mesh_bounds(mesh)
+        {
+            let visible_to_view = view_frustum.intersects_transformed_aabb(bounds, transform);
+            let visible_to_shadow = self
+                .shadow_frustum
+                .is_some_and(|frustum| frustum.intersects_transformed_aabb(bounds, transform));
+            if !visible_to_view && !visible_to_shadow {
+                return self;
+            }
+        }
+        let material_resource = self.resources.material(material);
         self.packet.draws.push(SceneDraw {
             mesh,
             material,
@@ -515,24 +571,16 @@ impl<'a> SceneEncoder<'a> {
                 .resources
                 .material_revision(material)
                 .unwrap_or(ResourceRevision::INVALID),
-            texture_revision: self
-                .resources
-                .material(material)
+            texture_revision: material_resource
                 .and_then(|material| material.texture)
                 .and_then(|texture| self.resources.texture_revision(texture)),
-            normal_texture_revision: self
-                .resources
-                .material(material)
+            normal_texture_revision: material_resource
                 .and_then(|material| material.normal_texture)
                 .and_then(|texture| self.resources.texture_revision(texture)),
-            orm_texture_revision: self
-                .resources
-                .material(material)
+            orm_texture_revision: material_resource
                 .and_then(|material| material.orm_texture)
                 .and_then(|texture| self.resources.texture_revision(texture)),
-            emissive_texture_revision: self
-                .resources
-                .material(material)
+            emissive_texture_revision: material_resource
                 .and_then(|material| material.emissive_texture)
                 .and_then(|texture| self.resources.texture_revision(texture)),
         });
@@ -594,8 +642,11 @@ impl<'a> SceneEncoder<'a> {
         transform: Mat4,
         uv_scale: crate::Vec2,
     ) -> &mut Self {
+        let previous_len = self.packet.draws.len();
         self.draw(mesh, material, transform);
-        if let Some(draw) = self.packet.draws.last_mut() {
+        if self.packet.draws.len() > previous_len
+            && let Some(draw) = self.packet.draws.last_mut()
+        {
             draw.uv_scale = uv_scale;
         }
         self
@@ -614,8 +665,10 @@ impl<'a> SceneEncoder<'a> {
     }
 
     pub fn finish(self) -> Result<ScenePacket, SceneValidationReport> {
-        self.packet.validate(self.resources)?;
-        Ok(self.packet)
+        let mut packet = self.packet;
+        packet.validate_uncached(self.resources)?;
+        packet.validated_resources = Some(self.resources.validation_stamp());
+        Ok(packet)
     }
 }
 
@@ -1325,6 +1378,17 @@ mod tests {
         (resources, mesh, material)
     }
 
+    fn triangle_mesh(center_x: f32) -> Mesh {
+        Mesh::new(
+            vec![
+                crate::Vertex::new(Vec3::new(center_x - 0.5, -0.5, 0.0), Color::WHITE),
+                crate::Vertex::new(Vec3::new(center_x + 0.5, -0.5, 0.0), Color::WHITE),
+                crate::Vertex::new(Vec3::new(center_x, 0.5, 0.0), Color::WHITE),
+            ],
+            vec![0, 1, 2],
+        )
+    }
+
     fn animated_model() -> ModelAsset {
         let mut vertices = vec![
             ModelVertex::new(Vec3::ZERO, Vec3::Z, Vec2::new(0.0, 0.0)),
@@ -1397,6 +1461,135 @@ mod tests {
         assert_eq!(first.draws()[0].transform, transforms[0]);
         assert_eq!(first.draws()[1].transform, transforms[1]);
         assert_eq!(first.draws()[2].transform, transforms[2]);
+    }
+
+    #[test]
+    fn finished_packet_caches_only_the_exact_validated_resource_state() {
+        let (mut resources, mesh, material) = resources();
+        let stamp = resources.validation_stamp();
+        let packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.draw(mesh, material, Mat4::IDENTITY);
+            encoder.finish().unwrap()
+        };
+
+        assert_eq!(packet.validated_resources, Some(stamp));
+        assert!(packet.validate(&resources).is_ok());
+
+        resources
+            .insert_mesh(Mesh::cube(2.0, Color::WHITE))
+            .unwrap();
+        assert_ne!(
+            packet.validated_resources,
+            Some(resources.validation_stamp())
+        );
+        assert!(packet.validate(&resources).is_ok());
+    }
+
+    #[test]
+    fn opt_in_frustum_culling_omits_static_meshes_behind_the_camera() {
+        let (resources, mesh, material) = resources();
+        let camera = crate::Camera3D::default();
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder
+            .set_view(camera.view_projection(16.0 / 9.0), Some(camera.pos))
+            .set_frustum_culling(true)
+            .draw(mesh, material, Mat4::translation(Vec3::new(0.0, 0.0, -5.0)))
+            .draw(mesh, material, Mat4::translation(Vec3::new(0.0, 0.0, 5.0)));
+
+        let packet = encoder.finish().unwrap();
+
+        assert_eq!(packet.draws().len(), 1);
+        assert_eq!(
+            packet.draws()[0].transform,
+            Mat4::translation(Vec3::new(0.0, 0.0, -5.0))
+        );
+    }
+
+    #[test]
+    fn frustum_culling_retains_off_camera_shadow_casters_visible_to_the_light() {
+        let (resources, mesh, material) = resources();
+        let camera = crate::Camera3D::default();
+        let light_camera = crate::Camera3D {
+            pos: Vec3::new(0.0, 0.0, 10.0),
+            ..crate::Camera3D::default()
+        };
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder
+            .set_view(camera.view_projection(16.0 / 9.0), Some(camera.pos))
+            .set_directional_light(Some(DirectionalLight::default()))
+            .set_shadow(Some(SceneShadow::directional(
+                light_camera.view_projection(1.0),
+            )))
+            .set_frustum_culling(true)
+            .draw(mesh, material, Mat4::translation(Vec3::new(0.0, 0.0, -5.0)))
+            .draw(mesh, material, Mat4::translation(Vec3::new(0.0, 0.0, 5.0)))
+            .draw(
+                mesh,
+                material,
+                Mat4::translation(Vec3::new(500.0, 0.0, 5.0)),
+            );
+
+        let packet = encoder.finish().unwrap();
+
+        assert_eq!(packet.draws().len(), 2);
+        assert_eq!(
+            packet.draws()[1].transform,
+            Mat4::translation(Vec3::new(0.0, 0.0, 5.0))
+        );
+    }
+
+    #[test]
+    fn frustum_culling_uses_replacement_mesh_bounds() {
+        let mut resources = GraphicsResources::new();
+        let mesh = resources.insert_mesh(triangle_mesh(0.0)).unwrap();
+        let material = resources
+            .insert_material(GraphicsMaterial::default())
+            .unwrap();
+        let camera = crate::Camera3D::default();
+        let transform = Mat4::translation(Vec3::new(0.0, 0.0, -5.0));
+
+        let mut visible_encoder = SceneEncoder::new(&resources);
+        visible_encoder
+            .set_view(camera.view_projection(16.0 / 9.0), Some(camera.pos))
+            .set_frustum_culling(true)
+            .draw(mesh, material, transform);
+        assert_eq!(visible_encoder.finish().unwrap().draws().len(), 1);
+
+        resources.replace_mesh(mesh, triangle_mesh(100.0)).unwrap();
+        let mut culled_encoder = SceneEncoder::new(&resources);
+        culled_encoder
+            .set_view(camera.view_projection(16.0 / 9.0), Some(camera.pos))
+            .set_frustum_culling(true)
+            .draw(mesh, material, transform);
+        assert!(culled_encoder.finish().unwrap().draws().is_empty());
+    }
+
+    #[test]
+    fn culled_tiled_draw_does_not_rewrite_the_previous_draw() {
+        let (resources, mesh, material) = resources();
+        let camera = crate::Camera3D::default();
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder
+            .set_view(camera.view_projection(1.0), Some(camera.pos))
+            .set_frustum_culling(true)
+            .draw_tiled(
+                mesh,
+                material,
+                Mat4::translation(Vec3::new(0.0, 0.0, -5.0)),
+                Vec2::new(2.0, 3.0),
+            )
+            .draw_tiled(
+                mesh,
+                material,
+                Mat4::translation(Vec3::new(0.0, 0.0, 5.0)),
+                Vec2::new(7.0, 9.0),
+            );
+
+        let packet = encoder.finish().unwrap();
+
+        assert_eq!(packet.draws().len(), 1);
+        assert_eq!(packet.draws()[0].uv_scale, Vec2::new(2.0, 3.0));
     }
 
     #[test]

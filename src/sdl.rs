@@ -2,7 +2,12 @@ mod native {
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::ptr::null;
 
-    use crate::{Frame, GraphicsBackendKind, Input, KEY_COUNT};
+    use crate::{Frame, GraphicsBackendKind, Input, KEY_COUNT, PresentationInput};
+    use sdl3_sys::hints::{SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, SDL_SetHint};
+    #[cfg(not(target_os = "emscripten"))]
+    use sdl3_sys::version::{
+        SDL_GetVersion, SDL_VERSIONNUM_MAJOR, SDL_VERSIONNUM_MICRO, SDL_VERSIONNUM_MINOR,
+    };
 
     const SDL_INIT_VIDEO: u32 = 0x0000_0020;
     const SDL_INIT_AUDIO: u32 = 0x0000_0010;
@@ -10,7 +15,7 @@ mod native {
     const SDL_WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x0000_0000_0000_2000;
     const SDL_TEXTUREACCESS_STREAMING: c_int = 1;
     const SDL_PIXELFORMAT_ARGB8888: u32 = 0x1636_2004;
-    const SDL_LOGICAL_PRESENTATION_INTEGER_SCALE: c_int = 4;
+    const SDL_LOGICAL_PRESENTATION_LETTERBOX: c_int = 2;
     #[cfg(target_endian = "little")]
     const SDL_AUDIO_F32: u16 = 0x8120;
     #[cfg(target_endian = "big")]
@@ -194,6 +199,10 @@ mod native {
             h: c_int,
             mode: c_int,
         ) -> bool;
+        fn SDL_ConvertEventToRenderCoordinates(
+            renderer: *mut SDL_Renderer,
+            event: *mut SDL_Event,
+        ) -> bool;
         fn SDL_DestroyTexture(texture: *mut SDL_Texture);
         fn SDL_DestroyRenderer(renderer: *mut SDL_Renderer);
         fn SDL_DestroyWindow(window: *mut SDL_Window);
@@ -260,9 +269,18 @@ mod native {
             fullscreen: bool,
             high_pixel_density: bool,
             capture_mouse: bool,
+            relative_mouse_system_scale: bool,
             graphics_backend: GraphicsBackendKind,
         ) -> Result<Self, String> {
             unsafe {
+                // Set this before mouse initialization so the first relative
+                // event uses a single, deterministic scaling mode. SDL gives
+                // environment variables priority, allowing users to override
+                // the game setting for diagnostics.
+                let _ = SDL_SetHint(
+                    SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE,
+                    relative_mouse_system_scale_value(relative_mouse_system_scale),
+                );
                 if !SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) {
                     return Err(last_error());
                 }
@@ -283,7 +301,7 @@ mod native {
                         renderer,
                         width,
                         height,
-                        SDL_LOGICAL_PRESENTATION_INTEGER_SCALE,
+                        SDL_LOGICAL_PRESENTATION_LETTERBOX,
                     ) {
                         SDL_DestroyRenderer(renderer);
                         return Err(last_error());
@@ -344,6 +362,17 @@ mod native {
             self.fullscreen
         }
 
+        /// Returns the SDL3 runtime actually linked into the native process.
+        #[cfg(not(target_os = "emscripten"))]
+        pub fn runtime_version(&self) -> (i32, i32, i32) {
+            let version = SDL_GetVersion();
+            (
+                SDL_VERSIONNUM_MAJOR(version),
+                SDL_VERSIONNUM_MINOR(version),
+                SDL_VERSIONNUM_MICRO(version),
+            )
+        }
+
         /// Returns the native drawable's current physical pixel extent.
         ///
         /// This can differ from the logical window size on high-density
@@ -376,7 +405,7 @@ mod native {
                     renderer,
                     self.width,
                     height,
-                    SDL_LOGICAL_PRESENTATION_INTEGER_SCALE,
+                    SDL_LOGICAL_PRESENTATION_LETTERBOX,
                 ) {
                     SDL_DestroyRenderer(renderer);
                     return Err(last_error());
@@ -434,10 +463,18 @@ mod native {
             self.sample_rate
         }
 
-        pub fn poll(&mut self, input: &mut Input) {
+        pub fn poll(&mut self, input: &mut Input) -> PresentationInput {
+            let mut presentation_input = PresentationInput::default();
             unsafe {
                 let mut event = SDL_Event { padding: [0; 128] };
                 while SDL_PollEvent(&mut event) {
+                    if let Some(presenter) = &self.renderer {
+                        // SDL mouse coordinates arrive in the window/canvas
+                        // space. Convert them through the renderer's logical
+                        // presentation so game hit regions share frame-space
+                        // coordinates at every native or CSS scale.
+                        let _ = SDL_ConvertEventToRenderCoordinates(presenter.renderer, &mut event);
+                    }
                     let kind = event.type_;
                     match kind {
                         SDL_EVENT_QUIT => input.quit = true,
@@ -459,11 +496,14 @@ mod native {
                         }
                         SDL_EVENT_MOUSE_MOTION => {
                             let motion = event.motion;
-                            input.mouse_x = motion.x as i32;
-                            input.mouse_y = motion.y as i32;
-                            input.mouse_dx += motion.xrel as i32;
-                            input.mouse_dy += motion.yrel as i32;
-                            input.update_drag_state(input.mouse_x, input.mouse_y);
+                            apply_mouse_motion(
+                                input,
+                                &mut presentation_input,
+                                motion.x,
+                                motion.y,
+                                motion.xrel,
+                                motion.yrel,
+                            );
                         }
                         SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
                             let button_event = event.button;
@@ -500,6 +540,7 @@ mod native {
                     }
                 }
             }
+            presentation_input
         }
 
         pub fn present(&mut self, frame: &Frame) -> Result<(), String> {
@@ -594,14 +635,96 @@ mod native {
         }
     }
 
+    fn apply_mouse_motion(
+        input: &mut Input,
+        presentation_input: &mut PresentationInput,
+        x: f32,
+        y: f32,
+        xrel: f32,
+        yrel: f32,
+    ) {
+        input.mouse_x = x as i32;
+        input.mouse_y = y as i32;
+        if xrel.is_finite() {
+            input.mouse_dx += xrel;
+        }
+        if yrel.is_finite() {
+            input.mouse_dy += yrel;
+        }
+        presentation_input.add_mouse_motion(xrel, yrel);
+        input.update_drag_state(input.mouse_x, input.mouse_y);
+    }
+
+    const fn relative_mouse_system_scale_value(enabled: bool) -> *const c_char {
+        if enabled {
+            c"1".as_ptr()
+        } else {
+            c"0".as_ptr()
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::{
             SDL_DropEvent, SDL_Event, SDL_KeyboardEvent, SDL_MouseButtonEvent,
             SDL_MouseMotionEvent, SDL_MouseWheelEvent, SDL_TextInputEvent, SDL_WINDOW_FULLSCREEN,
-            SDL_WINDOW_HIGH_PIXEL_DENSITY, wheel_direction_multiplier, window_flags,
+            SDL_WINDOW_HIGH_PIXEL_DENSITY, apply_mouse_motion, relative_mouse_system_scale_value,
+            wheel_direction_multiplier, window_flags,
         };
-        use crate::GraphicsBackendKind;
+        #[cfg(target_os = "linux")]
+        use super::{
+            SDL_GetVersion, SDL_VERSIONNUM_MAJOR, SDL_VERSIONNUM_MICRO, SDL_VERSIONNUM_MINOR,
+        };
+        use crate::{GraphicsBackendKind, Input, PresentationInput};
+
+        #[test]
+        fn fractional_relative_mouse_motion_is_preserved() {
+            let mut input = Input::default();
+            let mut presentation_input = PresentationInput::default();
+
+            apply_mouse_motion(
+                &mut input,
+                &mut presentation_input,
+                40.25,
+                22.75,
+                0.25,
+                -0.375,
+            );
+            apply_mouse_motion(&mut input, &mut presentation_input, 40.75, 22.25, 0.5, -0.5);
+
+            assert_eq!((input.mouse_x, input.mouse_y), (40, 22));
+            assert_eq!((input.mouse_dx, input.mouse_dy), (0.75, -0.875));
+            assert_eq!(
+                (presentation_input.mouse_dx, presentation_input.mouse_dy),
+                (0.75, -0.875)
+            );
+        }
+
+        #[test]
+        fn relative_mouse_system_scaling_maps_to_sdl_hint_values() {
+            let disabled =
+                unsafe { std::ffi::CStr::from_ptr(relative_mouse_system_scale_value(false)) };
+            let enabled =
+                unsafe { std::ffi::CStr::from_ptr(relative_mouse_system_scale_value(true)) };
+
+            assert_eq!(disabled.to_bytes(), b"0");
+            assert_eq!(enabled.to_bytes(), b"1");
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn linux_links_the_sdl_release_matching_the_bindings() {
+            let version = SDL_GetVersion();
+
+            assert_eq!(
+                (
+                    SDL_VERSIONNUM_MAJOR(version),
+                    SDL_VERSIONNUM_MINOR(version),
+                    SDL_VERSIONNUM_MICRO(version),
+                ),
+                (3, 4, 14)
+            );
+        }
 
         #[test]
         fn window_flags_apply_high_density_only_to_native_graphics() {

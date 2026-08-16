@@ -24,6 +24,15 @@ struct LanternShadowVertex {
     float2 uv [[attribute(2)]];
 };
 
+struct LanternInstancedShadowVertex {
+    float3 position [[attribute(0)]];
+    float2 uv [[attribute(2)]];
+    float4 model_0 [[attribute(4)]];
+    float4 model_1 [[attribute(5)]];
+    float4 model_2 [[attribute(6)]];
+    float4 model_3 [[attribute(7)]];
+};
+
 struct LanternShadowVaryings {
     float4 position [[position]];
     float2 uv;
@@ -36,6 +45,28 @@ vertex LanternShadowVaryings lantern_shadow_vertex(
     constant LanternShadowDrawUniform& draw [[buffer(1)]]) {
     LanternShadowVaryings output;
     float4 world_position = draw.model * float4(input.position, 1.0);
+    float4 clip_position = frame.light_view_projection * world_position;
+    output.position = float4(
+        clip_position.x,
+        clip_position.y,
+        0.5 * (clip_position.z + clip_position.w),
+        clip_position.w);
+    output.uv = input.uv * draw.uv_scale_parameters.xy;
+    output.vertex_alpha = 1.0;
+    return output;
+}
+
+vertex LanternShadowVaryings lantern_shadow_instanced_vertex(
+    LanternInstancedShadowVertex input [[stage_in]],
+    constant LanternShadowFrameUniform& frame [[buffer(0)]],
+    constant LanternShadowDrawUniform& draw [[buffer(1)]]) {
+    LanternShadowVaryings output;
+    float4x4 model = float4x4(
+        input.model_0,
+        input.model_1,
+        input.model_2,
+        input.model_3);
+    float4 world_position = model * float4(input.position, 1.0);
     float4 clip_position = frame.light_view_projection * world_position;
     output.position = float4(
         clip_position.x,

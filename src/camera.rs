@@ -88,9 +88,9 @@ impl Camera3D {
         self.projection_matrix(aspect) * self.view_matrix()
     }
 
-    pub fn add_mouse_look(&mut self, dx: i32, dy: i32, sensitivity: f32) {
-        self.yaw += dx as f32 * sensitivity;
-        self.pitch = (self.pitch - dy as f32 * sensitivity).clamp(-1.5, 1.5);
+    pub fn add_mouse_look(&mut self, dx: f32, dy: f32, sensitivity: f32) {
+        self.yaw += dx * sensitivity;
+        self.pitch = (self.pitch - dy * sensitivity).clamp(-1.5, 1.5);
     }
 }
 
