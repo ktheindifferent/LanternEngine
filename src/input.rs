@@ -186,6 +186,7 @@ pub struct Input {
     pub mouse_y: i32,
     pub quit: bool,
     text_input: String,
+    text_input_fallback: String,
     dropped_files: Vec<String>,
 }
 
@@ -210,6 +211,7 @@ impl Default for Input {
             mouse_y: 0,
             quit: false,
             text_input: String::new(),
+            text_input_fallback: String::new(),
             dropped_files: Vec::new(),
         }
     }
@@ -235,6 +237,16 @@ impl Input {
     /// before the next frame.
     pub fn text_input(&self) -> &str {
         &self.text_input
+    }
+
+    /// Best-effort ASCII text from physical key events received before the
+    /// platform text-input stream became active.
+    ///
+    /// Text fields may use this only when [`Self::text_input`] is empty to
+    /// bridge the single focus-transition frame. Committed text remains the
+    /// authority for layouts, composition, paste, and on-screen keyboards.
+    pub fn text_input_fallback(&self) -> &str {
+        &self.text_input_fallback
     }
 
     /// Returns file paths dropped onto the application during this frame.
@@ -330,6 +342,10 @@ impl Input {
         self.text_input.push_str(text);
     }
 
+    pub(crate) fn push_text_input_fallback(&mut self, text: &str) {
+        self.text_input_fallback.push_str(text);
+    }
+
     pub(crate) fn push_dropped_file(&mut self, path: &str) {
         self.dropped_files.push(path.to_string());
     }
@@ -357,6 +373,7 @@ impl Input {
         self.mouse_wheel_precise_x = 0.0;
         self.mouse_wheel_precise_y = 0.0;
         self.text_input.clear();
+        self.text_input_fallback.clear();
         self.dropped_files.clear();
     }
 
@@ -429,6 +446,20 @@ mod tests {
         for button in buttons {
             assert!((button as usize) < MOUSE_BUTTON_COUNT);
         }
+    }
+
+    #[test]
+    fn committed_text_is_utf8_and_frame_transient() {
+        let mut input = Input::default();
+        input.push_text_input("hé");
+        input.push_text_input("llo 🌙");
+        input.push_text_input_fallback("fallback");
+        assert_eq!(input.text_input(), "héllo 🌙");
+        assert_eq!(input.text_input_fallback(), "fallback");
+
+        input.consume_transient();
+        assert!(input.text_input().is_empty());
+        assert!(input.text_input_fallback().is_empty());
     }
 
     #[test]

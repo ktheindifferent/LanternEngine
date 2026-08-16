@@ -11,6 +11,22 @@ pub enum GraphicsBackendKind {
     Software,
 }
 
+/// Selects how the logical software framebuffer fills the SDL window.
+///
+/// Games normally preserve their authored aspect ratio. Browser-hosted tools
+/// can opt into [`SoftwarePresentation::Stretch`] when using every available
+/// CSS pixel is more important than preserving that ratio.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SoftwarePresentation {
+    /// Fits the complete logical framebuffer inside the window and leaves
+    /// gutters when the two aspect ratios differ.
+    #[default]
+    Letterbox,
+    /// Scales the logical framebuffer independently on each axis so it covers
+    /// the complete window without gutters.
+    Stretch,
+}
+
 /// Selects the pixel extent used by [`crate::Game::render_graphics_overlay`].
 ///
 /// This affects only the CPU overlay composited over a native GPU scene. The
@@ -63,6 +79,9 @@ pub struct EngineConfig {
     pub height: usize,
     pub scale: i32,
     pub fullscreen: bool,
+    /// Controls how the software framebuffer fills a differently shaped
+    /// window or browser canvas.
+    pub software_presentation: SoftwarePresentation,
     /// Requests a native GPU drawable at the display's full pixel density.
     ///
     /// `width`, `height`, and `scale` continue to describe the logical window
@@ -126,6 +145,7 @@ impl EngineConfig {
             height,
             scale: 4,
             fullscreen: false,
+            software_presentation: SoftwarePresentation::Letterbox,
             high_pixel_density: false,
             graphics_overlay_resolution: GraphicsOverlayResolution::Logical,
             texture_anisotropy: 8.0,
@@ -147,6 +167,7 @@ impl EngineConfig {
 mod tests {
     use super::{
         EngineConfig, GraphicsBackendKind, GraphicsOverlayResolution, NativeMultisampling,
+        SoftwarePresentation,
     };
 
     #[test]
@@ -154,6 +175,10 @@ mod tests {
         let config = EngineConfig::new("test", 320, 180);
 
         assert_eq!(config.graphics_backend, GraphicsBackendKind::Auto);
+        assert_eq!(
+            config.software_presentation,
+            SoftwarePresentation::Letterbox
+        );
         assert!(!config.high_pixel_density);
         assert_eq!(
             config.graphics_overlay_resolution,

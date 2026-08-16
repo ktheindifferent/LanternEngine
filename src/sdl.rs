@@ -2,7 +2,9 @@ mod native {
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::ptr::null;
 
-    use crate::{Frame, GraphicsBackendKind, Input, KEY_COUNT, PresentationInput};
+    use crate::{
+        Frame, GraphicsBackendKind, Input, KEY_COUNT, PresentationInput, SoftwarePresentation,
+    };
     use sdl3_sys::hints::{SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, SDL_SetHint};
     #[cfg(not(target_os = "emscripten"))]
     use sdl3_sys::version::{
@@ -15,6 +17,7 @@ mod native {
     const SDL_WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x0000_0000_0000_2000;
     const SDL_TEXTUREACCESS_STREAMING: c_int = 1;
     const SDL_PIXELFORMAT_ARGB8888: u32 = 0x1636_2004;
+    const SDL_LOGICAL_PRESENTATION_STRETCH: c_int = 1;
     const SDL_LOGICAL_PRESENTATION_LETTERBOX: c_int = 2;
     #[cfg(target_endian = "little")]
     const SDL_AUDIO_F32: u16 = 0x8120;
@@ -199,6 +202,8 @@ mod native {
             h: c_int,
             mode: c_int,
         ) -> bool;
+        #[cfg(target_os = "emscripten")]
+        fn SDL_SetRenderVSync(renderer: *mut SDL_Renderer, vsync: c_int) -> bool;
         fn SDL_ConvertEventToRenderCoordinates(
             renderer: *mut SDL_Renderer,
             event: *mut SDL_Event,
@@ -210,10 +215,11 @@ mod native {
         fn SDL_GetWindowSizeInPixels(window: *mut SDL_Window, w: *mut c_int, h: *mut c_int)
         -> bool;
         fn SDL_PollEvent(event: *mut SDL_Event) -> bool;
-        fn SDL_StartTextInput(window: *mut SDL_Window) -> bool;
         fn SDL_GetPerformanceCounter() -> u64;
         fn SDL_GetPerformanceFrequency() -> u64;
         fn SDL_SetWindowRelativeMouseMode(window: *mut SDL_Window, enabled: bool) -> bool;
+        fn SDL_StartTextInput(window: *mut SDL_Window) -> bool;
+        fn SDL_StopTextInput(window: *mut SDL_Window) -> bool;
         fn SDL_UpdateTexture(
             texture: *mut SDL_Texture,
             rect: *const c_void,
@@ -253,6 +259,7 @@ mod native {
         width: i32,
         fullscreen: bool,
         mouse_captured: bool,
+        text_input_active: bool,
     }
 
     struct SoftwarePresenter {
@@ -267,6 +274,7 @@ mod native {
             height: i32,
             scale: i32,
             fullscreen: bool,
+            software_presentation: SoftwarePresentation,
             high_pixel_density: bool,
             capture_mouse: bool,
             relative_mouse_system_scale: bool,
@@ -301,11 +309,13 @@ mod native {
                         renderer,
                         width,
                         height,
-                        SDL_LOGICAL_PRESENTATION_LETTERBOX,
+                        logical_presentation_mode(software_presentation),
                     ) {
                         SDL_DestroyRenderer(renderer);
                         return Err(last_error());
                     }
+                    #[cfg(target_os = "emscripten")]
+                    let _ = SDL_SetRenderVSync(renderer, 1);
                     let texture = SDL_CreateTexture(
                         renderer,
                         SDL_PIXELFORMAT_ARGB8888,
@@ -325,11 +335,6 @@ mod native {
                 if !SDL_SetWindowRelativeMouseMode(window, capture_mouse) {
                     return Err(last_error());
                 }
-                // SDL 3 leaves text input disabled by default. Keeping it
-                // active lets applications consume layout-aware UTF-8 text
-                // while physical key state continues to work as before.
-                let _ = SDL_StartTextInput(window);
-
                 let sample_rate = 44_100;
                 let desired = SDL_AudioSpec {
                     format: SDL_AUDIO_F32,
@@ -354,6 +359,7 @@ mod native {
                     width,
                     fullscreen,
                     mouse_captured: capture_mouse,
+                    text_input_active: false,
                 })
             }
         }
@@ -392,7 +398,11 @@ mod native {
             self.window.cast()
         }
 
-        pub(crate) fn enable_software_presenter(&mut self, height: i32) -> Result<(), String> {
+        pub(crate) fn enable_software_presenter(
+            &mut self,
+            height: i32,
+            software_presentation: SoftwarePresentation,
+        ) -> Result<(), String> {
             if self.renderer.is_some() {
                 return Ok(());
             }
@@ -405,11 +415,13 @@ mod native {
                     renderer,
                     self.width,
                     height,
-                    SDL_LOGICAL_PRESENTATION_LETTERBOX,
+                    logical_presentation_mode(software_presentation),
                 ) {
                     SDL_DestroyRenderer(renderer);
                     return Err(last_error());
                 }
+                #[cfg(target_os = "emscripten")]
+                let _ = SDL_SetRenderVSync(renderer, 1);
                 let texture = SDL_CreateTexture(
                     renderer,
                     SDL_PIXELFORMAT_ARGB8888,
@@ -459,12 +471,32 @@ mod native {
             Ok(())
         }
 
+        pub fn set_text_input(&mut self, active: bool) -> Result<(), String> {
+            if active == self.text_input_active {
+                return Ok(());
+            }
+            unsafe {
+                let changed = if active {
+                    SDL_StartTextInput(self.window)
+                } else {
+                    SDL_StopTextInput(self.window)
+                };
+                if !changed {
+                    return Err(last_error());
+                }
+            }
+            self.text_input_active = active;
+            Ok(())
+        }
+
         pub fn audio_sample_rate(&self) -> i32 {
             self.sample_rate
         }
 
         pub fn poll(&mut self, input: &mut Input) -> PresentationInput {
             let mut presentation_input = PresentationInput::default();
+            let mut committed_text = String::new();
+            let mut key_text_fallback = String::new();
             unsafe {
                 let mut event = SDL_Event { padding: [0; 128] };
                 while SDL_PollEvent(&mut event) {
@@ -480,6 +512,11 @@ mod native {
                         SDL_EVENT_QUIT => input.quit = true,
                         SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => {
                             let key = event.key;
+                            if kind == SDL_EVENT_KEY_DOWN
+                                && let Some(character) = printable_key_event(key)
+                            {
+                                key_text_fallback.push(character);
+                            }
                             let scancode = key.scancode as usize;
                             if scancode < KEY_COUNT {
                                 let down = kind == SDL_EVENT_KEY_DOWN;
@@ -488,10 +525,10 @@ mod native {
                             }
                         }
                         SDL_EVENT_TEXT_INPUT => {
-                            let text = event.text;
-                            if !text.text.is_null() {
-                                let value = std::ffi::CStr::from_ptr(text.text).to_string_lossy();
-                                input.push_text_input(&value);
+                            let text = event.text.text;
+                            if !text.is_null() {
+                                let value = std::ffi::CStr::from_ptr(text).to_string_lossy();
+                                committed_text.push_str(&value);
                             }
                         }
                         SDL_EVENT_MOUSE_MOTION => {
@@ -539,6 +576,12 @@ mod native {
                         _ => {}
                     }
                 }
+            }
+            if self.text_input_active {
+                input.push_text_input(&reconcile_text_input(&committed_text, &key_text_fallback));
+            } else {
+                input.push_text_input(&committed_text);
+                input.push_text_input_fallback(&key_text_fallback);
             }
             presentation_input
         }
@@ -591,6 +634,9 @@ mod native {
             unsafe {
                 if !self.audio_stream.is_null() {
                     SDL_DestroyAudioStream(self.audio_stream);
+                }
+                if self.text_input_active {
+                    let _ = SDL_StopTextInput(self.window);
                 }
                 if let Some(presenter) = self.renderer.take() {
                     SDL_DestroyTexture(presenter.texture);
@@ -655,6 +701,90 @@ mod native {
         input.update_drag_state(input.mouse_x, input.mouse_y);
     }
 
+    fn printable_key_event(event: SDL_KeyboardEvent) -> Option<char> {
+        const SHIFT: SdlKeymod = 0x0001 | 0x0002;
+        const CTRL_ALT_GUI_MODE: SdlKeymod =
+            0x0040 | 0x0080 | 0x0100 | 0x0200 | 0x0400 | 0x0800 | 0x4000;
+        const CAPS: SdlKeymod = 0x2000;
+        if event.keymod & CTRL_ALT_GUI_MODE != 0 {
+            return None;
+        }
+        let scancode = event.scancode;
+        let shifted = event.keymod & SHIFT != 0;
+        if (4..=29).contains(&scancode) {
+            let mut character = (b'a' + (scancode - 4) as u8) as char;
+            if shifted ^ (event.keymod & CAPS != 0) {
+                character = character.to_ascii_uppercase();
+            }
+            return Some(character);
+        }
+        Some(match (scancode, shifted) {
+            (30, false) => '1',
+            (31, false) => '2',
+            (32, false) => '3',
+            (33, false) => '4',
+            (34, false) => '5',
+            (35, false) => '6',
+            (36, false) => '7',
+            (37, false) => '8',
+            (38, false) => '9',
+            (39, false) => '0',
+            (30, true) => '!',
+            (31, true) => '@',
+            (32, true) => '#',
+            (33, true) => '$',
+            (34, true) => '%',
+            (35, true) => '^',
+            (36, true) => '&',
+            (37, true) => '*',
+            (38, true) => '(',
+            (39, true) => ')',
+            (44, _) => ' ',
+            (45, false) => '-',
+            (45, true) => '_',
+            (46, false) => '=',
+            (46, true) => '+',
+            (47, false) => '[',
+            (47, true) => '{',
+            (48, false) => ']',
+            (48, true) => '}',
+            (49, false) => '\\',
+            (49, true) => '|',
+            (51, false) => ';',
+            (51, true) => ':',
+            (52, false) => '\'',
+            (52, true) => '"',
+            (54, false) => ',',
+            (54, true) => '<',
+            (55, false) => '.',
+            (55, true) => '>',
+            (56, false) => '/',
+            (56, true) => '?',
+            _ => return None,
+        })
+    }
+
+    fn reconcile_text_input(committed: &str, fallback: &str) -> String {
+        if fallback.is_empty() {
+            return committed.to_string();
+        }
+        if committed.is_empty() {
+            return fallback.to_string();
+        }
+        let missing = fallback
+            .chars()
+            .count()
+            .saturating_sub(committed.chars().count());
+        if missing <= 2
+            && fallback.len() > committed.len()
+            && (fallback.starts_with(committed) || fallback.ends_with(committed))
+        {
+            fallback.to_string()
+        } else {
+            committed.to_string()
+        }
+    }
+
     const fn relative_mouse_system_scale_value(enabled: bool) -> *const c_char {
         if enabled {
             c"1".as_ptr()
@@ -663,19 +793,36 @@ mod native {
         }
     }
 
+    const fn logical_presentation_mode(presentation: SoftwarePresentation) -> c_int {
+        match presentation {
+            SoftwarePresentation::Letterbox => SDL_LOGICAL_PRESENTATION_LETTERBOX,
+            SoftwarePresentation::Stretch => SDL_LOGICAL_PRESENTATION_STRETCH,
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::{
             SDL_DropEvent, SDL_Event, SDL_KeyboardEvent, SDL_MouseButtonEvent,
             SDL_MouseMotionEvent, SDL_MouseWheelEvent, SDL_TextInputEvent, SDL_WINDOW_FULLSCREEN,
-            SDL_WINDOW_HIGH_PIXEL_DENSITY, apply_mouse_motion, relative_mouse_system_scale_value,
+            SDL_WINDOW_HIGH_PIXEL_DENSITY, apply_mouse_motion, logical_presentation_mode,
+            printable_key_event, reconcile_text_input, relative_mouse_system_scale_value,
             wheel_direction_multiplier, window_flags,
         };
         #[cfg(target_os = "linux")]
         use super::{
             SDL_GetVersion, SDL_VERSIONNUM_MAJOR, SDL_VERSIONNUM_MICRO, SDL_VERSIONNUM_MINOR,
         };
-        use crate::{GraphicsBackendKind, Input, PresentationInput};
+        use crate::{GraphicsBackendKind, Input, PresentationInput, SoftwarePresentation};
+
+        #[test]
+        fn software_presentation_modes_map_to_sdl() {
+            assert_eq!(
+                logical_presentation_mode(SoftwarePresentation::Letterbox),
+                2
+            );
+            assert_eq!(logical_presentation_mode(SoftwarePresentation::Stretch), 1);
+        }
 
         #[test]
         fn fractional_relative_mouse_motion_is_preserved() {
@@ -698,6 +845,40 @@ mod native {
                 (presentation_input.mouse_dx, presentation_input.mouse_dy),
                 (0.75, -0.875)
             );
+        }
+
+        #[test]
+        fn text_input_recovers_a_missing_edge_key_without_corrupting_composition() {
+            assert_eq!(
+                reconcile_text_input("rowser autosave", "Browser autosave"),
+                "Browser autosave"
+            );
+            assert_eq!(
+                reconcile_text_input("quick typ", "quick type"),
+                "quick type"
+            );
+            assert_eq!(reconcile_text_input("é", "'e"), "é");
+            assert_eq!(reconcile_text_input("pasted 🌙", ""), "pasted 🌙");
+        }
+
+        #[test]
+        fn printable_key_fallback_respects_shift_and_shortcut_modifiers() {
+            let mut event = SDL_KeyboardEvent {
+                type_: 0,
+                reserved: 0,
+                timestamp: 0,
+                window_id: 0,
+                which: 0,
+                scancode: 5,
+                key: 0,
+                keymod: 0x0001,
+                raw: 0,
+                down: true,
+                repeat: false,
+            };
+            assert_eq!(printable_key_event(event), Some('B'));
+            event.keymod = 0x0040;
+            assert_eq!(printable_key_event(event), None);
         }
 
         #[test]

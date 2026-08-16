@@ -596,6 +596,7 @@ pub struct EngineControl {
     pub(crate) requested_fullscreen: Option<bool>,
     mouse_captured: bool,
     pub(crate) requested_mouse_capture: Option<bool>,
+    pub(crate) requested_text_input: Option<bool>,
     pub(crate) requested_capture: Option<String>,
     pub(crate) requested_capture_pixels: bool,
     quit: bool,
@@ -610,6 +611,7 @@ impl EngineControl {
             requested_fullscreen: None,
             mouse_captured: diagnostics.mouse_captured,
             requested_mouse_capture: None,
+            requested_text_input: None,
             requested_capture: None,
             requested_capture_pixels: false,
             quit: false,
@@ -638,6 +640,12 @@ impl EngineControl {
     pub fn set_mouse_capture(&mut self, captured: bool) {
         self.mouse_captured = captured;
         self.requested_mouse_capture = Some(captured);
+    }
+
+    /// Enables or disables the platform text-input/IME stream after this
+    /// update. Applications should enable it only while a text field is active.
+    pub fn set_text_input(&mut self, active: bool) {
+        self.requested_text_input = Some(active);
     }
 
     pub fn capture_frame(&mut self, path: impl Into<String>) {
@@ -887,12 +895,13 @@ impl Engine {
     pub fn from_config(config: EngineConfig) -> Result<Self, String> {
         let mut log = Log::new(config.log_path.as_deref());
         log.info(&format!(
-            "starting SDL title='{}' size={}x{} scale={} fullscreen={} high_pixel_density={} overlay_resolution={:?} native_multisampling={:?} capture_mouse={} relative_mouse_system_scale={}",
+            "starting SDL title='{}' size={}x{} scale={} fullscreen={} software_presentation={:?} high_pixel_density={} overlay_resolution={:?} native_multisampling={:?} capture_mouse={} relative_mouse_system_scale={}",
             config.title,
             config.width,
             config.height,
             config.scale,
             config.fullscreen,
+            config.software_presentation,
             config.high_pixel_density,
             config.graphics_overlay_resolution,
             config.native_multisampling,
@@ -905,6 +914,7 @@ impl Engine {
             config.height as i32,
             config.scale,
             config.fullscreen,
+            config.software_presentation,
             config.high_pixel_density,
             config.capture_mouse,
             config.relative_mouse_system_scale,
@@ -950,7 +960,10 @@ impl Engine {
                         log.warn(&format!(
                             "SDL GPU initialization failed; falling back to software: {err}"
                         ));
-                        sdl.enable_software_presenter(config.height as i32)?;
+                        sdl.enable_software_presenter(
+                            config.height as i32,
+                            config.software_presentation,
+                        )?;
                         (None, GraphicsBackendKind::Software)
                     }
                 }
@@ -1099,6 +1112,12 @@ impl Engine {
                     "mouse released"
                 });
             }
+        }
+        if let Some(active) = control.requested_text_input
+            && let Err(err) = self.sdl.set_text_input(active)
+        {
+            self.log.warn(&format!("text input change failed: {err}"));
+            return Err(err);
         }
         if control.quit {
             self.input.quit = true;
@@ -1444,6 +1463,18 @@ mod tests {
 
         assert!(control.requested_capture_pixels);
         assert!(control.requested_capture.is_none());
+    }
+
+    #[test]
+    fn text_input_request_tracks_the_latest_focus_state() {
+        let mut control = EngineControl::new(Default::default());
+        assert_eq!(control.requested_text_input, None);
+
+        control.set_text_input(true);
+        assert_eq!(control.requested_text_input, Some(true));
+
+        control.set_text_input(false);
+        assert_eq!(control.requested_text_input, Some(false));
     }
 
     #[test]
