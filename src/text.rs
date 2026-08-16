@@ -16,6 +16,9 @@ pub enum TextFont {
     Pixel,
     /// A compact anti-aliased Noto Sans Mono UI font.
     Ui,
+    /// A slightly larger anti-aliased Noto Sans Mono raster for dense desktop
+    /// tools rendered at high logical resolutions.
+    UiReadable,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +52,17 @@ impl TextStyle {
     pub const fn ui(scale: i32) -> Self {
         Self {
             font: TextFont::Ui,
+            scale,
+            char_spacing: 0,
+            line_spacing: 1,
+            shadow: None,
+            align: TextAlign::Left,
+        }
+    }
+
+    pub const fn ui_readable(scale: i32) -> Self {
+        Self {
+            font: TextFont::UiReadable,
             scale,
             char_spacing: 0,
             line_spacing: 1,
@@ -337,21 +351,28 @@ fn split_long_word(word: &str, max_width: i32, style: TextStyle) -> Vec<String> 
 fn glyph_width(font: TextFont) -> i32 {
     match font {
         TextFont::Pixel => 5,
-        TextFont::Ui => {
-            ui_dimension(get_raster_width(FontWeight::Regular, RasterHeight::Size16)) as i32
-        }
+        TextFont::Ui | TextFont::UiReadable => ui_dimension(
+            font,
+            get_raster_width(FontWeight::Regular, RasterHeight::Size16),
+        ) as i32,
     }
 }
 
 fn glyph_height(font: TextFont) -> i32 {
     match font {
         TextFont::Pixel => 7,
-        TextFont::Ui => ui_dimension(RasterHeight::Size16.val()) as i32,
+        TextFont::Ui | TextFont::UiReadable => {
+            ui_dimension(font, RasterHeight::Size16.val()) as i32
+        }
     }
 }
 
-const fn ui_dimension(source: usize) -> usize {
-    (source * 5).div_ceil(8)
+const fn ui_dimension(font: TextFont, source: usize) -> usize {
+    match font {
+        TextFont::Ui => (source * 5).div_ceil(8),
+        TextFont::UiReadable => (source * 3).div_ceil(4),
+        TextFont::Pixel => source,
+    }
 }
 
 fn line_height_for(style: TextStyle) -> i32 {
@@ -369,7 +390,7 @@ fn draw_glyph(
 ) {
     match font {
         TextFont::Pixel => draw_pixel_glyph(frame, x, y, ch, color, scale),
-        TextFont::Ui => draw_ui_glyph(frame, x, y, ch, color, scale),
+        TextFont::Ui | TextFont::UiReadable => draw_ui_glyph(frame, x, y, ch, color, scale, font),
     }
 }
 
@@ -388,15 +409,23 @@ fn draw_pixel_glyph(frame: &mut Frame, x: i32, y: i32, ch: char, color: Color, s
     }
 }
 
-fn draw_ui_glyph(frame: &mut Frame, x: i32, y: i32, ch: char, color: Color, scale: i32) {
+fn draw_ui_glyph(
+    frame: &mut Frame,
+    x: i32,
+    y: i32,
+    ch: char,
+    color: Color,
+    scale: i32,
+    font: TextFont,
+) {
     let Some(raster) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16)
         .or_else(|| get_raster('?', FontWeight::Regular, RasterHeight::Size16))
     else {
         return;
     };
     let source = raster.raster();
-    let logical_width = ui_dimension(raster.width());
-    let logical_height = ui_dimension(raster.height());
+    let logical_width = ui_dimension(font, raster.width());
+    let logical_height = ui_dimension(font, raster.height());
 
     for logical_y in 0..logical_height {
         for logical_x in 0..logical_width {
@@ -540,6 +569,13 @@ mod tests {
         let style = TextStyle::ui(1);
         assert_eq!(style.font, TextFont::Ui);
         assert_eq!(measure_text_styled("ABC", style), (15, 11));
+    }
+
+    #[test]
+    fn readable_ui_font_has_larger_predictable_metrics() {
+        let style = TextStyle::ui_readable(1);
+        assert_eq!(style.font, TextFont::UiReadable);
+        assert_eq!(measure_text_styled("ABC", style), (18, 13));
     }
 
     #[test]

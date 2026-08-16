@@ -176,6 +176,8 @@ pub struct Input {
     pub mouse_wheel_y: i32,
     pub mouse_x: i32,
     pub mouse_y: i32,
+    text_input: String,
+    text_input_fallback: String,
     pub quit: bool,
 }
 
@@ -196,6 +198,8 @@ impl Default for Input {
             mouse_wheel_y: 0,
             mouse_x: 0,
             mouse_y: 0,
+            text_input: String::new(),
+            text_input_fallback: String::new(),
             quit: false,
         }
     }
@@ -212,6 +216,33 @@ impl Input {
 
     pub fn set_key_down(&mut self, key: Key, down: bool) {
         self.keys[key as usize] = down;
+    }
+
+    /// UTF-8 text committed by the platform input method during this frame.
+    ///
+    /// This is separate from physical key state so applications can accept
+    /// keyboard layouts, composed characters, paste, and on-screen keyboards
+    /// without reconstructing text from scancodes.
+    pub fn text_input(&self) -> &str {
+        &self.text_input
+    }
+
+    pub(crate) fn push_text_input(&mut self, text: &str) {
+        self.text_input.push_str(text);
+    }
+
+    /// Best-effort ASCII text from physical key events received before the
+    /// platform text-input stream became active.
+    ///
+    /// Text fields may use this only when [`Self::text_input`] is empty to
+    /// bridge the single focus-transition frame. Committed text remains the
+    /// authority for layouts, composition, paste, and on-screen keyboards.
+    pub fn text_input_fallback(&self) -> &str {
+        &self.text_input_fallback
+    }
+
+    pub(crate) fn push_text_input_fallback(&mut self, text: &str) {
+        self.text_input_fallback.push_str(text);
     }
 
     pub fn mouse_down(&self, button: MouseButton) -> bool {
@@ -315,6 +346,8 @@ impl Input {
         self.consume_mouse_motion();
         self.mouse_wheel_x = 0;
         self.mouse_wheel_y = 0;
+        self.text_input.clear();
+        self.text_input_fallback.clear();
     }
 
     pub(crate) fn consume_mouse_motion(&mut self) {
@@ -382,6 +415,20 @@ mod tests {
         for button in buttons {
             assert!((button as usize) < MOUSE_BUTTON_COUNT);
         }
+    }
+
+    #[test]
+    fn committed_text_is_utf8_and_frame_transient() {
+        let mut input = Input::default();
+        input.push_text_input("hé");
+        input.push_text_input("llo 🌙");
+        input.push_text_input_fallback("fallback");
+        assert_eq!(input.text_input(), "héllo 🌙");
+        assert_eq!(input.text_input_fallback(), "fallback");
+
+        input.consume_transient();
+        assert!(input.text_input().is_empty());
+        assert!(input.text_input_fallback().is_empty());
     }
 
     #[test]

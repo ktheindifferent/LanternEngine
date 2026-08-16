@@ -27,6 +27,12 @@ retain the system-SDL link path and require SDL3 development files.
 Lantern to prefer the SDL GPU renderer while retaining the software path for
 unsupported machines and deterministic headless tests.
 
+Software apps preserve their authored aspect ratio by default. Set
+`EngineConfig::software_presentation` to `SoftwarePresentation::Stretch` for a
+browser workspace or other tool that should use every available window pixel.
+SDL maps pointer events back into the configured logical coordinates in either
+mode, so application hit regions do not need a second coordinate system.
+
 Native GPU games can set `EngineConfig::high_pixel_density = true` to request
 the display's full physical pixel density while keeping `width`, `height`, and
 `scale` as logical window dimensions. For example, a logical 640x360 window can

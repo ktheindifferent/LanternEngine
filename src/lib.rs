@@ -57,6 +57,7 @@ pub use capture::{
 pub use collision3d::{Aabb, Ray3, resolve_aabb_move};
 pub use config::{
     EngineConfig, GraphicsBackendKind, GraphicsOverlayResolution, NativeMultisampling,
+    SoftwarePresentation,
 };
 pub use controller3d::FirstPersonController;
 pub use devtools::{
