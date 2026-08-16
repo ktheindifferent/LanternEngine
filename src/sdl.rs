@@ -15,7 +15,7 @@ mod native {
     const SDL_WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x0000_0000_0000_2000;
     const SDL_TEXTUREACCESS_STREAMING: c_int = 1;
     const SDL_PIXELFORMAT_ARGB8888: u32 = 0x1636_2004;
-    const SDL_LOGICAL_PRESENTATION_INTEGER_SCALE: c_int = 4;
+    const SDL_LOGICAL_PRESENTATION_LETTERBOX: c_int = 2;
     #[cfg(target_endian = "little")]
     const SDL_AUDIO_F32: u16 = 0x8120;
     #[cfg(target_endian = "big")]
@@ -171,6 +171,10 @@ mod native {
             h: c_int,
             mode: c_int,
         ) -> bool;
+        fn SDL_ConvertEventToRenderCoordinates(
+            renderer: *mut SDL_Renderer,
+            event: *mut SDL_Event,
+        ) -> bool;
         fn SDL_DestroyTexture(texture: *mut SDL_Texture);
         fn SDL_DestroyRenderer(renderer: *mut SDL_Renderer);
         fn SDL_DestroyWindow(window: *mut SDL_Window);
@@ -268,7 +272,7 @@ mod native {
                         renderer,
                         width,
                         height,
-                        SDL_LOGICAL_PRESENTATION_INTEGER_SCALE,
+                        SDL_LOGICAL_PRESENTATION_LETTERBOX,
                     ) {
                         SDL_DestroyRenderer(renderer);
                         return Err(last_error());
@@ -368,7 +372,7 @@ mod native {
                     renderer,
                     self.width,
                     height,
-                    SDL_LOGICAL_PRESENTATION_INTEGER_SCALE,
+                    SDL_LOGICAL_PRESENTATION_LETTERBOX,
                 ) {
                     SDL_DestroyRenderer(renderer);
                     return Err(last_error());
@@ -431,6 +435,13 @@ mod native {
             unsafe {
                 let mut event = SDL_Event { padding: [0; 128] };
                 while SDL_PollEvent(&mut event) {
+                    if let Some(presenter) = &self.renderer {
+                        // SDL mouse coordinates arrive in the window/canvas
+                        // space. Convert them through the renderer's logical
+                        // presentation so game hit regions share frame-space
+                        // coordinates at every native or CSS scale.
+                        let _ = SDL_ConvertEventToRenderCoordinates(presenter.renderer, &mut event);
+                    }
                     let kind = event.type_;
                     match kind {
                         SDL_EVENT_QUIT => input.quit = true,

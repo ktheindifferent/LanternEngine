@@ -549,7 +549,7 @@ impl LocalStorageBackend {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))]
 impl StorageBackend for LocalStorageBackend {
     fn write_bytes(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
         let key = storage_key_string(key)?;
@@ -596,6 +596,73 @@ impl StorageBackend for LocalStorageBackend {
         }
         keys.sort();
         Ok(keys)
+    }
+}
+
+#[cfg(target_os = "emscripten")]
+impl StorageBackend for LocalStorageBackend {
+    fn write_bytes(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
+        let key = storage_key_string(key)?;
+        let key = format!("{}{}", self.prefix, key);
+        let response = emscripten_eval(&format!(
+            "(function(){{try{{window.localStorage.setItem({},{});return 'ok';}}catch(error){{return 'error:'+String(error);}}}})()",
+            js_string_literal(&key),
+            js_string_literal(&encode_hex(bytes))
+        ))?;
+        emscripten_status(response)
+    }
+
+    fn read_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let key = storage_key_string(key)?;
+        let key = format!("{}{}", self.prefix, key);
+        let response = emscripten_eval(&format!(
+            "(function(){{try{{var value=window.localStorage.getItem({});return value===null?'none':'value:'+value;}}catch(error){{return 'error:'+String(error);}}}})()",
+            js_string_literal(&key)
+        ))?;
+        if response == "none" {
+            return Ok(None);
+        }
+        if let Some(value) = response.strip_prefix("value:") {
+            return decode_hex(value).map(Some);
+        }
+        Err(emscripten_error(response))
+    }
+
+    fn delete(&self, key: &str) -> Result<bool, String> {
+        let key = storage_key_string(key)?;
+        let key = format!("{}{}", self.prefix, key);
+        let response = emscripten_eval(&format!(
+            "(function(){{try{{var storage=window.localStorage;var key={};var existed=storage.getItem(key)!==null;storage.removeItem(key);return existed?'true':'false';}}catch(error){{return 'error:'+String(error);}}}})()",
+            js_string_literal(&key)
+        ))?;
+        match response.as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(emscripten_error(response)),
+        }
+    }
+
+    fn list_keys(&self, prefix: &str) -> Result<Vec<String>, String> {
+        let prefix = storage_prefix_string(prefix)?;
+        let storage_prefix = format!("{}{}", self.prefix, prefix);
+        let response = emscripten_eval(&format!(
+            "(function(){{try{{var storage=window.localStorage;var root={};var app={};var keys=[];var hex=function(value){{var bytes=new TextEncoder().encode(value);var output='';for(var j=0;j<bytes.length;j++){{output+=bytes[j].toString(16).padStart(2,'0');}}return output;}};for(var i=0;i<storage.length;i++){{var key=storage.key(i);if(key!==null&&key.indexOf(root)===0){{keys.push(hex(key.slice(app.length)));}}}}keys.sort();return 'value:'+keys.join(',');}}catch(error){{return 'error:'+String(error);}}}})()",
+            js_string_literal(&storage_prefix),
+            js_string_literal(&self.prefix)
+        ))?;
+        let Some(value) = response.strip_prefix("value:") else {
+            return Err(emscripten_error(response));
+        };
+        if value.is_empty() {
+            return Ok(Vec::new());
+        }
+        value
+            .split(',')
+            .map(|key| {
+                let bytes = decode_hex(key)?;
+                String::from_utf8(bytes).map_err(|err| err.to_string())
+            })
+            .collect()
     }
 }
 
@@ -956,13 +1023,75 @@ fn parse_http_response(response: &[u8]) -> Result<LanternApiResponse, String> {
     })
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))]
 fn web_local_storage() -> Result<web_sys::Storage, String> {
     web_sys::window()
         .ok_or_else(|| "web window is unavailable".to_string())?
         .local_storage()
         .map_err(|err| format!("{err:?}"))?
         .ok_or_else(|| "web localStorage is unavailable".to_string())
+}
+
+#[cfg(target_os = "emscripten")]
+fn emscripten_eval(script: &str) -> Result<String, String> {
+    use std::ffi::{CStr, CString, c_char};
+
+    unsafe extern "C" {
+        fn emscripten_run_script_string(script: *const c_char) -> *const c_char;
+    }
+
+    let script =
+        CString::new(script).map_err(|_| "browser script contains a NUL byte".to_string())?;
+    // Emscripten owns the returned buffer, so copy it before the next JS call.
+    let result = unsafe { emscripten_run_script_string(script.as_ptr()) };
+    if result.is_null() {
+        return Err("browser script returned no result".to_string());
+    }
+    Ok(unsafe { CStr::from_ptr(result) }
+        .to_string_lossy()
+        .into_owned())
+}
+
+#[cfg(target_os = "emscripten")]
+fn emscripten_status(response: String) -> Result<(), String> {
+    if response == "ok" {
+        Ok(())
+    } else {
+        Err(emscripten_error(response))
+    }
+}
+
+#[cfg(target_os = "emscripten")]
+fn emscripten_error(response: String) -> String {
+    response
+        .strip_prefix("error:")
+        .unwrap_or(&response)
+        .to_string()
+}
+
+#[cfg(target_os = "emscripten")]
+fn js_string_literal(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len() + 2);
+    escaped.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            '\u{08}' => escaped.push_str("\\b"),
+            '\u{0c}' => escaped.push_str("\\f"),
+            '\u{2028}' => escaped.push_str("\\u2028"),
+            '\u{2029}' => escaped.push_str("\\u2029"),
+            character if character.is_control() => {
+                escaped.push_str(&format!("\\u{:04x}", character as u32));
+            }
+            character => escaped.push(character),
+        }
+    }
+    escaped.push('"');
+    escaped
 }
 
 fn collect_keys(root: &Path, base: &Path, keys: &mut Vec<String>) -> Result<(), String> {

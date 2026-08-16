@@ -476,6 +476,19 @@ impl Frame {
         }
     }
 
+    /// Blends a color over one pixel with straight alpha coverage.
+    ///
+    /// This preserves the destination alpha, which makes it suitable for
+    /// anti-aliased UI primitives drawn into transparent overlay frames.
+    pub fn blend(&mut self, x: i32, y: i32, color: Color, alpha: u8) {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 || alpha == 0 {
+            return;
+        }
+        let index = y as usize * self.width + x as usize;
+        let source = ((alpha as u32) << 24) | (color.argb() & 0x00ff_ffff);
+        self.pixels[index] = source_over_argb(source, self.pixels[index]);
+    }
+
     pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) {
         let x0 = x.max(0);
         let y0 = y.max(0);

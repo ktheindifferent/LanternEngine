@@ -118,7 +118,7 @@ pub use storage::{
     StorageProvider, StorageScope,
 };
 pub use text::{
-    TextAlign, TextMetrics, TextStyle, draw_text, draw_text_scaled, draw_text_styled,
+    TextAlign, TextFont, TextMetrics, TextStyle, draw_text, draw_text_scaled, draw_text_styled,
     draw_text_wrapped, measure_text, measure_text_styled, measure_text_wrapped,
 };
 pub use visit::VisitCounter;

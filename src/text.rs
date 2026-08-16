@@ -1,4 +1,5 @@
 use crate::{Color, Frame};
+use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster, get_raster_width};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub enum TextAlign {
@@ -8,8 +9,18 @@ pub enum TextAlign {
     Right,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextFont {
+    /// Lantern's crisp built-in 5×7 game font.
+    #[default]
+    Pixel,
+    /// A compact anti-aliased Noto Sans Mono UI font.
+    Ui,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TextStyle {
+    pub font: TextFont,
     pub scale: i32,
     pub char_spacing: i32,
     pub line_spacing: i32,
@@ -26,8 +37,20 @@ pub struct TextMetrics {
 impl TextStyle {
     pub const fn with_scale(scale: i32) -> Self {
         Self {
+            font: TextFont::Pixel,
             scale,
             char_spacing: 1,
+            line_spacing: 1,
+            shadow: None,
+            align: TextAlign::Left,
+        }
+    }
+
+    pub const fn ui(scale: i32) -> Self {
+        Self {
+            font: TextFont::Ui,
+            scale,
+            char_spacing: 0,
             line_spacing: 1,
             shadow: None,
             align: TextAlign::Left,
@@ -62,7 +85,8 @@ pub fn measure_text_styled(text: &str, style: TextStyle) -> (i32, i32) {
     for line in text.split('\n') {
         let chars = line.chars().count() as i32;
         let width = if chars > 0 {
-            chars * glyph_width() * style.scale + (chars - 1) * style.char_spacing * style.scale
+            chars * glyph_width(style.font) * style.scale
+                + (chars - 1) * style.char_spacing * style.scale
         } else {
             0
         };
@@ -160,7 +184,7 @@ pub fn draw_text_styled(
     let mut max_x = x;
     let mut lines = 1;
 
-    let char_advance = glyph_width() * style.scale + style.char_spacing * style.scale;
+    let char_advance = glyph_width(style.font) * style.scale + style.char_spacing * style.scale;
 
     for ch in text.chars() {
         if ch == '\n' {
@@ -177,9 +201,18 @@ pub fn draw_text_styled(
                 ch,
                 shadow,
                 style.scale,
+                style.font,
             );
         }
-        draw_glyph(frame, cursor_x, cursor_y, ch, color, style.scale);
+        draw_glyph(
+            frame,
+            cursor_x,
+            cursor_y,
+            ch,
+            color,
+            style.scale,
+            style.font,
+        );
         cursor_x += char_advance;
         max_x = max_x.max(cursor_x);
     }
@@ -192,6 +225,7 @@ pub fn draw_text_styled(
 
 fn normalized_style(style: TextStyle) -> TextStyle {
     TextStyle {
+        font: style.font,
         scale: style.scale.max(1),
         char_spacing: style.char_spacing.max(0),
         line_spacing: style.line_spacing.max(0),
@@ -300,19 +334,46 @@ fn split_long_word(word: &str, max_width: i32, style: TextStyle) -> Vec<String> 
     lines
 }
 
-fn glyph_width() -> i32 {
-    5
+fn glyph_width(font: TextFont) -> i32 {
+    match font {
+        TextFont::Pixel => 5,
+        TextFont::Ui => {
+            ui_dimension(get_raster_width(FontWeight::Regular, RasterHeight::Size16)) as i32
+        }
+    }
 }
 
-fn glyph_height() -> i32 {
-    7
+fn glyph_height(font: TextFont) -> i32 {
+    match font {
+        TextFont::Pixel => 7,
+        TextFont::Ui => ui_dimension(RasterHeight::Size16.val()) as i32,
+    }
+}
+
+const fn ui_dimension(source: usize) -> usize {
+    (source * 5).div_ceil(8)
 }
 
 fn line_height_for(style: TextStyle) -> i32 {
-    glyph_height() * style.scale + style.line_spacing * style.scale
+    glyph_height(style.font) * style.scale + style.line_spacing * style.scale
 }
 
-fn draw_glyph(frame: &mut Frame, x: i32, y: i32, ch: char, color: Color, scale: i32) {
+fn draw_glyph(
+    frame: &mut Frame,
+    x: i32,
+    y: i32,
+    ch: char,
+    color: Color,
+    scale: i32,
+    font: TextFont,
+) {
+    match font {
+        TextFont::Pixel => draw_pixel_glyph(frame, x, y, ch, color, scale),
+        TextFont::Ui => draw_ui_glyph(frame, x, y, ch, color, scale),
+    }
+}
+
+fn draw_pixel_glyph(frame: &mut Frame, x: i32, y: i32, ch: char, color: Color, scale: i32) {
     let rows = glyph(ch);
     for (yy, row) in rows.iter().enumerate() {
         for xx in 0..5 {
@@ -327,8 +388,55 @@ fn draw_glyph(frame: &mut Frame, x: i32, y: i32, ch: char, color: Color, scale: 
     }
 }
 
+fn draw_ui_glyph(frame: &mut Frame, x: i32, y: i32, ch: char, color: Color, scale: i32) {
+    let Some(raster) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16)
+        .or_else(|| get_raster('?', FontWeight::Regular, RasterHeight::Size16))
+    else {
+        return;
+    };
+    let source = raster.raster();
+    let logical_width = ui_dimension(raster.width());
+    let logical_height = ui_dimension(raster.height());
+
+    for logical_y in 0..logical_height {
+        for logical_x in 0..logical_width {
+            let source_y_start = logical_y * raster.height() / logical_height;
+            let source_y_end = ((logical_y + 1) * raster.height()).div_ceil(logical_height);
+            let source_x_start = logical_x * raster.width() / logical_width;
+            let source_x_end = ((logical_x + 1) * raster.width()).div_ceil(logical_width);
+            let mut coverage = 0u32;
+            let mut samples = 0u32;
+            for source_y in source_y_start..source_y_end {
+                for source_x in source_x_start..source_x_end {
+                    coverage += source[source_y][source_x] as u32;
+                    samples += 1;
+                }
+            }
+            let alpha = ((coverage / samples.max(1)) * 5 / 4).min(u8::MAX as u32) as u8;
+            if alpha == 0 {
+                continue;
+            }
+            for oy in 0..scale {
+                for ox in 0..scale {
+                    blend_pixel(
+                        frame,
+                        x + logical_x as i32 * scale + ox,
+                        y + logical_y as i32 * scale + oy,
+                        color,
+                        alpha,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn blend_pixel(frame: &mut Frame, x: i32, y: i32, color: Color, alpha: u8) {
+    frame.blend(x, y, color, alpha);
+}
+
 fn glyph(ch: char) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
+    match ch {
         'A' => [14, 17, 17, 31, 17, 17, 17],
         'B' => [30, 17, 17, 30, 17, 17, 30],
         'C' => [14, 17, 16, 16, 16, 17, 14],
@@ -355,6 +463,32 @@ fn glyph(ch: char) -> [u8; 7] {
         'X' => [17, 17, 10, 4, 10, 17, 17],
         'Y' => [17, 17, 10, 4, 4, 4, 4],
         'Z' => [31, 1, 2, 4, 8, 16, 31],
+        'a' => [0, 0, 14, 1, 15, 17, 15],
+        'b' => [16, 16, 30, 17, 17, 17, 30],
+        'c' => [0, 0, 14, 17, 16, 17, 14],
+        'd' => [1, 1, 15, 17, 17, 17, 15],
+        'e' => [0, 0, 14, 17, 31, 16, 14],
+        'f' => [6, 9, 8, 28, 8, 8, 8],
+        'g' => [0, 15, 17, 17, 15, 1, 14],
+        'h' => [16, 16, 22, 25, 17, 17, 17],
+        'i' => [4, 0, 12, 4, 4, 4, 14],
+        'j' => [2, 0, 6, 2, 2, 18, 12],
+        'k' => [16, 16, 18, 20, 24, 20, 18],
+        'l' => [12, 4, 4, 4, 4, 4, 14],
+        'm' => [0, 0, 26, 21, 21, 17, 17],
+        'n' => [0, 0, 22, 25, 17, 17, 17],
+        'o' => [0, 0, 14, 17, 17, 17, 14],
+        'p' => [0, 0, 30, 17, 30, 16, 16],
+        'q' => [0, 0, 15, 17, 15, 1, 1],
+        'r' => [0, 0, 22, 25, 16, 16, 16],
+        's' => [0, 0, 15, 16, 14, 1, 30],
+        't' => [8, 8, 28, 8, 8, 9, 6],
+        'u' => [0, 0, 17, 17, 17, 19, 13],
+        'v' => [0, 0, 17, 17, 17, 10, 4],
+        'w' => [0, 0, 17, 17, 21, 21, 10],
+        'x' => [0, 0, 17, 10, 4, 10, 17],
+        'y' => [0, 0, 17, 17, 15, 1, 14],
+        'z' => [0, 0, 31, 2, 4, 8, 31],
         '0' => [14, 17, 19, 21, 25, 17, 14],
         '1' => [4, 12, 4, 4, 4, 4, 14],
         '2' => [14, 17, 1, 2, 4, 8, 31],
@@ -370,13 +504,75 @@ fn glyph(ch: char) -> [u8; 7] {
         ',' => [0, 0, 0, 0, 6, 4, 8],
         ':' => [0, 4, 4, 0, 4, 4, 0],
         ';' => [0, 4, 4, 0, 4, 4, 0],
+        '?' => [14, 17, 1, 2, 4, 0, 4],
+        '\'' => [4, 4, 8, 0, 0, 0, 0],
+        '"' => [10, 10, 10, 0, 0, 0, 0],
         '-' => [0, 0, 0, 31, 0, 0, 0],
         '=' => [0, 31, 0, 0, 31, 0, 0],
+        '+' => [0, 4, 4, 31, 4, 4, 0],
+        '_' => [0, 0, 0, 0, 0, 0, 31],
+        '•' => [0, 0, 4, 14, 4, 0, 0],
+        '✓' => [0, 1, 2, 18, 12, 8, 0],
+        '◻' => [31, 17, 17, 17, 17, 17, 31],
         '/' => [1, 2, 2, 4, 8, 8, 16],
         ' ' => [0, 0, 0, 0, 0, 0, 0],
         '[' => [30, 16, 16, 16, 16, 16, 30],
         ']' => [30, 2, 2, 2, 2, 2, 30],
-        '\\' => [17, 17, 10, 4, 10, 17, 17],
-        _ => [0, 0, 0, 0, 0, 0, 0],
+        '(' => [2, 4, 8, 8, 8, 4, 2],
+        ')' => [8, 4, 2, 2, 2, 4, 8],
+        '\\' => [16, 8, 8, 4, 2, 2, 1],
+        _ => [14, 17, 1, 2, 4, 0, 4],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TextFont, TextStyle, draw_text_styled, measure_text, measure_text_styled};
+    use crate::{Color, Frame};
+
+    #[test]
+    fn default_pixel_metrics_remain_compatible() {
+        assert_eq!(measure_text("AB", 1), (11, 8));
+    }
+
+    #[test]
+    fn ui_font_has_compact_predictable_metrics() {
+        let style = TextStyle::ui(1);
+        assert_eq!(style.font, TextFont::Ui);
+        assert_eq!(measure_text_styled("ABC", style), (15, 11));
+    }
+
+    #[test]
+    fn ui_font_renders_antialiased_coverage() {
+        let mut frame = Frame::new(16, 12);
+        frame.clear(Color::WHITE);
+        let _ = draw_text_styled(&mut frame, 1, 1, "A", Color::BLACK, TextStyle::ui(1));
+
+        assert!(
+            frame
+                .pixels()
+                .iter()
+                .any(|pixel| *pixel != Color::WHITE.argb())
+        );
+        assert!(
+            frame
+                .pixels()
+                .iter()
+                .any(|pixel| *pixel != Color::WHITE.argb() && *pixel != Color::BLACK.argb())
+        );
+    }
+
+    #[test]
+    fn ui_font_preserves_antialiased_alpha_on_transparent_frames() {
+        let mut frame = Frame::new(16, 12);
+        frame.clear_transparent();
+        let _ = draw_text_styled(&mut frame, 1, 1, "A", Color::WHITE, TextStyle::ui(1));
+
+        assert!(
+            frame
+                .pixels()
+                .iter()
+                .any(|pixel| (pixel >> 24) > 0 && (pixel >> 24) < u8::MAX as u32)
+        );
     }
 }
