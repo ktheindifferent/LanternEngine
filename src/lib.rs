@@ -25,6 +25,7 @@ pub mod model;
 pub mod model_animation;
 pub mod model_asset_pack;
 pub mod model_graphics;
+pub mod pathfinding;
 pub mod prelude;
 pub mod registry;
 pub mod render3d;
@@ -34,6 +35,7 @@ pub mod scene3d;
 mod sdl;
 pub mod settings;
 pub mod storage;
+pub mod terrain;
 pub mod text;
 pub mod visit;
 pub mod visual;
@@ -67,7 +69,7 @@ pub use engine::{
     MAX_GRAPHICS_RENDER_TEXTURES,
 };
 pub use frame::{Bloom, ColorGrade, Frame, Fxaa};
-pub use frustum::{Frustum, Plane};
+pub use frustum::{Frustum, Plane, transform_aabb};
 pub use gpu::{GpuAdapterInfo, NativePresentMode, NativeShaderFormat};
 pub use graphics::{
     GraphicsMaterial, GraphicsResourceError, GraphicsResources, MAX_SHADOW_MAP_RESOLUTION,
@@ -101,6 +103,7 @@ pub use model_graphics::{
     ModelGraphicsBindings, ModelGraphicsError, PbrMaterialBinding, PbrTextureBinding,
     PbrTextureSlot, PreparedModelDraw, prepare_model_draws, prepare_validated_model_draws,
 };
+pub use pathfinding::{GridPathError, GridPathfinder, GridPoint};
 pub use registry::{AssetLoadDiagnostics, AssetRegistry};
 pub use render3d::{
     AmbientOcclusion, DepthBuffer, DirectionalLight, Fog, HemisphereLight, Material, MeshBatch,
@@ -117,6 +120,7 @@ pub use storage::{
     STORAGE_NS_SETTINGS, StorageBackend, StorageDocument, StorageNamespace, StoragePaths,
     StorageProvider, StorageScope,
 };
+pub use terrain::{HeightField2D, HeightFieldError, TerrainChunk, TerrainChunkConfig};
 pub use text::{
     TextAlign, TextFont, TextMetrics, TextStyle, draw_text, draw_text_scaled, draw_text_styled,
     draw_text_wrapped, measure_text, measure_text_styled, measure_text_wrapped,

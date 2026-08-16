@@ -89,6 +89,18 @@ impl ResourceRevision {
     }
 }
 
+/// Identifies one immutable state of a graphics resource registry.
+///
+/// Scene packets retain this internally after their full validation pass. Any
+/// successful registry mutation advances the epoch, so stale packets fall back
+/// to normal per-resource revision validation while unchanged packets can be
+/// accepted in constant time.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) struct GraphicsResourceStamp {
+    domain: u64,
+    mutation_epoch: u64,
+}
+
 /// An owned, backend-neutral surface material.
 ///
 /// Lighting and fog are scene state rather than material state; see
@@ -457,6 +469,7 @@ enum ArenaReplaceError {
 /// invalidates the handle generation, including when its arena slot is reused.
 pub struct GraphicsResources {
     domain: u64,
+    mutation_epoch: u64,
     meshes: Arena<Mesh>,
     mesh_bounds: HashMap<MeshHandle, Aabb>,
     models: Arena<ModelAsset>,
@@ -471,6 +484,7 @@ impl Default for GraphicsResources {
         assert_ne!(domain, 0, "graphics resource registry domain exhausted");
         Self {
             domain,
+            mutation_epoch: 0,
             meshes: Arena::default(),
             mesh_bounds: HashMap::new(),
             models: Arena::default(),
@@ -491,6 +505,13 @@ impl GraphicsResources {
         self.domain
     }
 
+    pub(crate) const fn validation_stamp(&self) -> GraphicsResourceStamp {
+        GraphicsResourceStamp {
+            domain: self.domain,
+            mutation_epoch: self.mutation_epoch,
+        }
+    }
+
     pub fn insert_mesh(&mut self, mesh: Mesh) -> Result<MeshHandle, GraphicsResourceError> {
         validate_mesh(&mesh)?;
         let bounds = mesh.bounds();
@@ -498,6 +519,7 @@ impl GraphicsResources {
         let handle = MeshHandle::from_raw(self.domain, raw);
         let previous = self.mesh_bounds.insert(handle, bounds);
         debug_assert!(previous.is_none());
+        self.advance_mutation_epoch();
         Ok(handle)
     }
 
@@ -539,6 +561,7 @@ impl GraphicsResources {
             })
         })?;
         self.mesh_bounds.insert(handle, bounds);
+        self.advance_mutation_epoch();
         Ok(previous)
     }
 
@@ -552,6 +575,7 @@ impl GraphicsResources {
             .ok_or(GraphicsResourceError::InvalidMeshHandle(handle))?;
         let bounds = self.mesh_bounds.remove(&handle);
         debug_assert!(bounds.is_some());
+        self.advance_mutation_epoch();
         Ok(removed)
     }
 
@@ -573,9 +597,12 @@ impl GraphicsResources {
         model
             .require_valid()
             .map_err(GraphicsResourceError::InvalidModel)?;
-        self.models
+        let handle = self
+            .models
             .insert(model)
-            .map(|handle| ModelHandle::from_raw(self.domain, handle))
+            .map(|handle| ModelHandle::from_raw(self.domain, handle))?;
+        self.advance_mutation_epoch();
+        Ok(handle)
     }
 
     pub fn model(&self, handle: ModelHandle) -> Option<&ModelAsset> {
@@ -601,11 +628,13 @@ impl GraphicsResources {
         if !self.owns_model(handle) {
             return Err(GraphicsResourceError::InvalidModelHandle(handle));
         }
-        self.models.replace(handle.raw(), model).map_err(|err| {
+        let previous = self.models.replace(handle.raw(), model).map_err(|err| {
             map_replace_error(err, "model", handle.slot, || {
                 GraphicsResourceError::InvalidModelHandle(handle)
             })
-        })
+        })?;
+        self.advance_mutation_epoch();
+        Ok(previous)
     }
 
     pub fn remove_model(
@@ -615,9 +644,12 @@ impl GraphicsResources {
         if !self.owns_model(handle) {
             return Err(GraphicsResourceError::InvalidModelHandle(handle));
         }
-        self.models
+        let removed = self
+            .models
             .remove(handle.raw())
-            .ok_or(GraphicsResourceError::InvalidModelHandle(handle))
+            .ok_or(GraphicsResourceError::InvalidModelHandle(handle))?;
+        self.advance_mutation_epoch();
+        Ok(removed)
     }
 
     pub fn models(
@@ -637,9 +669,12 @@ impl GraphicsResources {
         texture: TextureAsset,
     ) -> Result<TextureHandle, GraphicsResourceError> {
         validate_texture(&texture)?;
-        self.textures
+        let handle = self
+            .textures
             .insert(texture)
-            .map(|handle| TextureHandle::from_raw(self.domain, handle))
+            .map(|handle| TextureHandle::from_raw(self.domain, handle))?;
+        self.advance_mutation_epoch();
+        Ok(handle)
     }
 
     pub fn texture(&self, handle: TextureHandle) -> Option<&TextureAsset> {
@@ -663,11 +698,16 @@ impl GraphicsResources {
         if !self.owns_texture(handle) {
             return Err(GraphicsResourceError::InvalidTextureHandle(handle));
         }
-        self.textures.replace(handle.raw(), texture).map_err(|err| {
-            map_replace_error(err, "texture", handle.slot, || {
-                GraphicsResourceError::InvalidTextureHandle(handle)
-            })
-        })
+        let previous = self
+            .textures
+            .replace(handle.raw(), texture)
+            .map_err(|err| {
+                map_replace_error(err, "texture", handle.slot, || {
+                    GraphicsResourceError::InvalidTextureHandle(handle)
+                })
+            })?;
+        self.advance_mutation_epoch();
+        Ok(previous)
     }
 
     pub fn remove_texture(
@@ -686,9 +726,12 @@ impl GraphicsResources {
                 material,
             });
         }
-        self.textures
+        let removed = self
+            .textures
             .remove(handle.raw())
-            .ok_or(GraphicsResourceError::InvalidTextureHandle(handle))
+            .ok_or(GraphicsResourceError::InvalidTextureHandle(handle))?;
+        self.advance_mutation_epoch();
+        Ok(removed)
     }
 
     pub fn textures(
@@ -712,9 +755,12 @@ impl GraphicsResources {
         material: GraphicsMaterial,
     ) -> Result<MaterialHandle, GraphicsResourceError> {
         self.validate_material(&material)?;
-        self.materials
+        let handle = self
+            .materials
             .insert(material)
-            .map(|handle| MaterialHandle::from_raw(self.domain, handle))
+            .map(|handle| MaterialHandle::from_raw(self.domain, handle))?;
+        self.advance_mutation_epoch();
+        Ok(handle)
     }
 
     pub fn material(&self, handle: MaterialHandle) -> Option<&GraphicsMaterial> {
@@ -738,13 +784,16 @@ impl GraphicsResources {
         if !self.owns_material(handle) {
             return Err(GraphicsResourceError::InvalidMaterialHandle(handle));
         }
-        self.materials
+        let previous = self
+            .materials
             .replace(handle.raw(), material)
             .map_err(|err| {
                 map_replace_error(err, "material", handle.slot, || {
                     GraphicsResourceError::InvalidMaterialHandle(handle)
                 })
-            })
+            })?;
+        self.advance_mutation_epoch();
+        Ok(previous)
     }
 
     pub fn remove_material(
@@ -754,9 +803,12 @@ impl GraphicsResources {
         if !self.owns_material(handle) {
             return Err(GraphicsResourceError::InvalidMaterialHandle(handle));
         }
-        self.materials
+        let removed = self
+            .materials
             .remove(handle.raw())
-            .ok_or(GraphicsResourceError::InvalidMaterialHandle(handle))
+            .ok_or(GraphicsResourceError::InvalidMaterialHandle(handle))?;
+        self.advance_mutation_epoch();
+        Ok(removed)
     }
 
     pub fn materials(
@@ -799,6 +851,13 @@ impl GraphicsResources {
 
     fn owns_material(&self, handle: MaterialHandle) -> bool {
         handle.domain == self.domain
+    }
+
+    fn advance_mutation_epoch(&mut self) {
+        self.mutation_epoch = self
+            .mutation_epoch
+            .checked_add(1)
+            .expect("graphics resource mutation epoch exhausted");
     }
 }
 
@@ -979,6 +1038,34 @@ mod tests {
             }],
             ..ModelAsset::default()
         }
+    }
+
+    #[test]
+    fn validation_stamp_advances_only_after_successful_mutation() {
+        let mut resources = GraphicsResources::new();
+        let initial = resources.validation_stamp();
+
+        assert!(
+            resources
+                .insert_mesh(Mesh::new(Vec::new(), vec![0]))
+                .is_err()
+        );
+        assert_eq!(resources.validation_stamp(), initial);
+
+        let mesh = resources
+            .insert_mesh(Mesh::cube(1.0, Color::WHITE))
+            .unwrap();
+        let inserted = resources.validation_stamp();
+        assert_ne!(inserted, initial);
+
+        resources
+            .replace_mesh(mesh, Mesh::cube(2.0, Color::WHITE))
+            .unwrap();
+        let replaced = resources.validation_stamp();
+        assert_ne!(replaced, inserted);
+
+        resources.remove_mesh(mesh).unwrap();
+        assert_ne!(resources.validation_stamp(), replaced);
     }
 
     #[test]

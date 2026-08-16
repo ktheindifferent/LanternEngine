@@ -10,6 +10,8 @@
 mod resources;
 mod scene;
 
+pub(crate) use resources::GraphicsResourceStamp;
+
 pub use resources::{
     GraphicsMaterial, GraphicsResourceError, GraphicsResources, MaterialHandle, MeshHandle,
     ModelHandle, ResourceRevision, TextureHandle,

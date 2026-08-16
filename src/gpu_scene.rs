@@ -27,6 +27,7 @@ use crate::gpu_shader::{
     SHADOW_FRAGMENT_UNIFORM_BUFFER_COUNT, SHADOW_FRAME_UNIFORM_SLOT, SHADOW_METAL_SOURCE,
     SHADOW_VERTEX_SPIRV, SHADOW_VERTEX_UNIFORM_BUFFER_COUNT,
 };
+use crate::graphics::GraphicsResourceStamp;
 use crate::{
     FrameCapture, GraphicsMaterial, GraphicsRenderTexture, GraphicsResources, Mesh, MeshHandle,
     NativeMultisampling, PbrAlphaMode, PbrTextureBinding, ResourceRevision, SceneDraw,
@@ -39,9 +40,12 @@ use super::{
 
 #[path = "gpu_scene/model.rs"]
 mod model;
+#[path = "gpu_scene/targets.rs"]
+mod targets;
 use model::{
     DeformationIdentity, ModelFaceMode, NativeModelGeometry, NativeModelRenderer, model_face_mode,
 };
+use targets::take_inactive_targets;
 
 const HDR_SCENE_FORMAT: SDL_GPUTextureFormat = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
 
@@ -265,6 +269,7 @@ pub(super) struct SdlSceneRenderer {
     meshes: HashMap<MeshCacheKey, CachedMesh>,
     textures: HashMap<TextureCacheKey, CachedTexture>,
     render_textures: HashMap<TextureHandle, CachedRenderTexture>,
+    resource_stamp: Option<GraphicsResourceStamp>,
 }
 
 impl Default for SdlSceneRenderer {
@@ -311,6 +316,7 @@ impl Default for SdlSceneRenderer {
             meshes: HashMap::new(),
             textures: HashMap::new(),
             render_textures: HashMap::new(),
+            resource_stamp: None,
         }
     }
 }
@@ -360,9 +366,10 @@ impl SdlSceneRenderer {
         capture: Option<SdlScenePresentation>,
         pending_frame: PendingSwapchainFrame,
     ) -> Result<Option<FrameCapture>, String> {
-        // Engine-facing submission construction revalidates every resource
-        // revision immediately before this private backend is called. Avoid a
-        // third full packet walk on the latency-sensitive presentation path.
+        // Engine-facing submission construction verifies the packet's resource
+        // stamp (and performs a full revision walk when it changed) immediately
+        // before this private backend is called. Avoid another packet walk on
+        // the latency-sensitive presentation path.
         let post_process = packet.post_process();
         let command_buffer = pending_frame.command_buffer();
 
@@ -498,9 +505,13 @@ impl SdlSceneRenderer {
         };
 
         self.model.begin_frame();
-        self.model
-            .prune(device, |handle| resources.model_revision(handle));
-        self.prune_stale_resources(device, resources);
+        let resource_stamp = resources.validation_stamp();
+        if self.resource_stamp != Some(resource_stamp) {
+            self.model
+                .prune(device, |handle| resources.model_revision(handle));
+            self.prune_stale_resources(device, resources);
+            self.resource_stamp = Some(resource_stamp);
+        }
         self.prune_render_texture_targets(device, render_textures, resources);
 
         let no_render_texture_overrides = HashMap::new();
@@ -1685,23 +1696,28 @@ impl SdlSceneRenderer {
         active: &[GraphicsRenderTexture],
         resources: &GraphicsResources,
     ) {
-        let stale: Vec<_> = self
-            .render_textures
-            .iter()
-            .filter_map(|(handle, cached)| {
-                let requested = active
-                    .iter()
-                    .any(|render_texture| render_texture.texture() == *handle);
-                let revision_current =
-                    resources.texture_revision(*handle) == Some(cached.fallback_revision);
-                (!requested || !revision_current).then_some(*handle)
-            })
-            .collect();
-        for handle in stale {
-            if let Some(cached) = self.render_textures.remove(&handle) {
-                release_render_texture(device, cached);
-            }
+        let stale = take_inactive_targets(&mut self.render_textures, |handle, cached| {
+            let requested = active
+                .iter()
+                .any(|render_texture| render_texture.texture() == *handle);
+            let revision_current =
+                resources.texture_revision(*handle) == Some(cached.fallback_revision);
+            requested && revision_current
+        });
+        for (_, cached) in stale {
+            release_render_texture(device, cached);
         }
+    }
+
+    /// Releases auxiliary camera targets when native scene submission becomes
+    /// inactive (for example, an interior exits to software presentation).
+    pub(super) fn deactivate_render_textures(&mut self, device: *mut SDL_GPUDevice) -> usize {
+        let inactive = take_inactive_targets(&mut self.render_textures, |_, _| false);
+        let released = inactive.len();
+        for (_, cached) in inactive {
+            release_render_texture(device, cached);
+        }
+        released
     }
 
     fn evict_mesh_handle(&mut self, device: *mut SDL_GPUDevice, handle: MeshHandle) {
@@ -2140,6 +2156,7 @@ impl SdlSceneRenderer {
 
     pub(super) fn release(&mut self, device: *mut SDL_GPUDevice) {
         self.model.release(device);
+        self.resource_stamp = None;
         for (_, render_texture) in self.render_textures.drain() {
             release_render_texture(device, render_texture);
         }

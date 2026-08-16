@@ -456,6 +456,10 @@ impl SdlGpuContext {
     /// native scene packet, the same command stream can render that packet
     /// before this full-screen overlay/presentation pass.
     pub(crate) fn present_frame(&mut self, frame: &Frame) -> Result<(), String> {
+        // A software-presented frame is also an authoritative empty native
+        // view set. Tear down former live-camera targets immediately instead
+        // of retaining them until some later 3D submission happens to prune.
+        self.scene.deactivate_render_textures(self.device);
         self.present_uploaded_frame(frame)
     }
 

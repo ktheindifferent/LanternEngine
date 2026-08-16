@@ -282,8 +282,9 @@ impl Error for GraphicsSubmissionError {}
 /// One scene packet paired with the registry that owns all of its handles.
 ///
 /// The borrow prevents games from mutating or dropping resources until the
-/// active backend has encoded the packet. Construction revalidates revisions,
-/// so stale hot-reload packets fail before reaching backend-specific code.
+/// active backend has encoded the packet. Construction verifies revisions, so
+/// stale hot-reload packets fail before reaching backend-specific code; a
+/// packet finished against an unchanged registry reuses that validation proof.
 pub struct GraphicsSubmission<'a> {
     resources: &'a GraphicsResources,
     packet: ScenePacket,

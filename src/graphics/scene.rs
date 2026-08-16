@@ -3,11 +3,12 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::{
-    Aabb, Color, DirectionalLight, Fog, Frustum, HemisphereLight, Mat4, ModelGraphicsBindings,
+    Color, DirectionalLight, Fog, Frustum, HemisphereLight, Mat4, ModelGraphicsBindings,
     ModelGraphicsError, ModelPose, PbrMaterialBinding, PbrTextureRef, PbrTextureSlot, PointLight,
     SpotLight, Vec3, prepare_validated_model_draws,
 };
 
+use super::resources::GraphicsResourceStamp;
 use super::{
     GraphicsResources, MaterialHandle, MeshHandle, ModelHandle, ResourceRevision, TextureHandle,
 };
@@ -240,6 +241,7 @@ pub struct ScenePacket {
     shadow: Option<SceneShadow>,
     draws: Vec<SceneDraw>,
     model_draws: Vec<SceneModelDraw>,
+    validated_resources: Option<GraphicsResourceStamp>,
 }
 
 impl ScenePacket {
@@ -290,6 +292,16 @@ impl ScenePacket {
     /// Handles are scoped to the registry that created them. Validation also
     /// catches resources removed after the packet was encoded.
     pub fn validate(&self, resources: &GraphicsResources) -> Result<(), SceneValidationReport> {
+        if self.validated_resources == Some(resources.validation_stamp()) {
+            return Ok(());
+        }
+        self.validate_uncached(resources)
+    }
+
+    fn validate_uncached(
+        &self,
+        resources: &GraphicsResources,
+    ) -> Result<(), SceneValidationReport> {
         let mut errors = Vec::new();
         validate_view(self, &mut errors);
         validate_environment(&self.environment, &mut errors);
@@ -426,6 +438,7 @@ impl<'a> SceneEncoder<'a> {
                 shadow: None,
                 draws: Vec::with_capacity(draw_capacity),
                 model_draws: Vec::new(),
+                validated_resources: None,
             },
             next_submission_index: 0,
             frustum: None,
@@ -517,12 +530,11 @@ impl<'a> SceneEncoder<'a> {
         material: MaterialHandle,
         transform: Mat4,
     ) -> &mut Self {
-        if let Some(frustum) = self.frustum {
-            if let Some(bounds) = self.resources.mesh_bounds(mesh)
-                && !frustum.intersects_aabb(transform_bounds(bounds, transform))
-            {
-                return self;
-            }
+        if let Some(frustum) = self.frustum
+            && let Some(bounds) = self.resources.mesh_bounds(mesh)
+            && !frustum.intersects_transformed_aabb(bounds, transform)
+        {
+            return self;
         }
         self.packet.draws.push(SceneDraw {
             mesh,
@@ -640,34 +652,10 @@ impl<'a> SceneEncoder<'a> {
     }
 
     pub fn finish(self) -> Result<ScenePacket, SceneValidationReport> {
-        self.packet.validate(self.resources)?;
-        Ok(self.packet)
-    }
-}
-
-fn transform_bounds(bounds: Aabb, transform: Mat4) -> Aabb {
-    let mut corners = bounds.corners().into_iter();
-    let first = transformed_point(transform, corners.next().unwrap_or(Vec3::ZERO));
-    let mut min = first;
-    let mut max = first;
-    for corner in corners {
-        let point = transformed_point(transform, corner);
-        min = Vec3::new(min.x.min(point.x), min.y.min(point.y), min.z.min(point.z));
-        max = Vec3::new(max.x.max(point.x), max.y.max(point.y), max.z.max(point.z));
-    }
-    Aabb::new(min, max)
-}
-
-fn transformed_point(transform: Mat4, point: Vec3) -> Vec3 {
-    let point = transform.transform_point(point);
-    if point[3].abs() > 0.0001 {
-        Vec3::new(
-            point[0] / point[3],
-            point[1] / point[3],
-            point[2] / point[3],
-        )
-    } else {
-        Vec3::new(point[0], point[1], point[2])
+        let mut packet = self.packet;
+        packet.validate_uncached(self.resources)?;
+        packet.validated_resources = Some(self.resources.validation_stamp());
+        Ok(packet)
     }
 }
 
@@ -1460,6 +1448,29 @@ mod tests {
         assert_eq!(first.draws()[0].transform, transforms[0]);
         assert_eq!(first.draws()[1].transform, transforms[1]);
         assert_eq!(first.draws()[2].transform, transforms[2]);
+    }
+
+    #[test]
+    fn finished_packet_caches_only_the_exact_validated_resource_state() {
+        let (mut resources, mesh, material) = resources();
+        let stamp = resources.validation_stamp();
+        let packet = {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder.draw(mesh, material, Mat4::IDENTITY);
+            encoder.finish().unwrap()
+        };
+
+        assert_eq!(packet.validated_resources, Some(stamp));
+        assert!(packet.validate(&resources).is_ok());
+
+        resources
+            .insert_mesh(Mesh::cube(2.0, Color::WHITE))
+            .unwrap();
+        assert_ne!(
+            packet.validated_resources,
+            Some(resources.validation_stamp())
+        );
+        assert!(packet.validate(&resources).is_ok());
     }
 
     #[test]

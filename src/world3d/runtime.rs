@@ -491,27 +491,29 @@ impl WorldRuntime {
         self.entity_colliders.get(id).copied()
     }
 
+    /// Iterates static and currently active entity colliders without allocating.
+    pub fn collider_bounds_iter(&self) -> impl Iterator<Item = Aabb> + '_ {
+        self.world.collider_bounds().chain(
+            self.entity_colliders
+                .iter()
+                .filter_map(|(id, bounds)| self.entity_active(id).then_some(*bounds)),
+        )
+    }
+
+    /// Collects every active collider for callers that need owned storage.
+    /// Query methods use [`Self::collider_bounds_iter`] directly to avoid one
+    /// temporary allocation per movement/grounding probe.
     pub fn collider_bounds(&self) -> Vec<Aabb> {
-        let mut bounds: Vec<Aabb> = self.world.collider_bounds().collect();
-        bounds.extend(self.entity_colliders.iter().filter_map(|(id, bounds)| {
-            if self.entity_active(id) {
-                Some(*bounds)
-            } else {
-                None
-            }
-        }));
-        bounds
+        self.collider_bounds_iter().collect()
     }
 
     pub fn collides(&self, bounds: Aabb) -> bool {
-        self.collider_bounds()
-            .into_iter()
+        self.collider_bounds_iter()
             .any(|collider| collider.intersects(bounds))
     }
 
     pub fn ground_height_at(&self, x: f32, z: f32, fallback: f32) -> f32 {
-        self.collider_bounds()
-            .into_iter()
+        self.collider_bounds_iter()
             .filter(|bounds| {
                 x >= bounds.min.x && x <= bounds.max.x && z >= bounds.min.z && z <= bounds.max.z
             })
