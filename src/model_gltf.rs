@@ -249,7 +249,7 @@ pub fn import_glb(
     if let Some(size) = git_lfs_pointer_size(&source_bytes) {
         return Err(GltfImportError::GitLfsPointer {
             path: path.to_path_buf(),
-            size,
+            size: Some(size),
         });
     }
     let gltf = gltf::Gltf::open(path).map_err(|error| GltfImportError::Parse(error.to_string()))?;
