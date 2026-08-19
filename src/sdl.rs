@@ -14,6 +14,7 @@ mod native {
     const SDL_INIT_VIDEO: u32 = 0x0000_0020;
     const SDL_INIT_AUDIO: u32 = 0x0000_0010;
     const SDL_WINDOW_FULLSCREEN: u64 = 0x0000_0000_0000_0001;
+    const SDL_WINDOW_RESIZABLE: u64 = 0x0000_0000_0000_0020;
     const SDL_WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x0000_0000_0000_2000;
     const SDL_TEXTUREACCESS_STREAMING: c_int = 1;
     const SDL_PIXELFORMAT_ARGB8888: u32 = 0x1636_2004;
@@ -670,7 +671,7 @@ mod native {
         high_pixel_density: bool,
         graphics_backend: GraphicsBackendKind,
     ) -> u64 {
-        let mut flags = 0;
+        let mut flags = SDL_WINDOW_RESIZABLE;
         if fullscreen {
             flags |= SDL_WINDOW_FULLSCREEN;
         }
@@ -812,9 +813,9 @@ mod native {
         use super::{
             SDL_DropEvent, SDL_Event, SDL_KeyboardEvent, SDL_MouseButtonEvent,
             SDL_MouseMotionEvent, SDL_MouseWheelEvent, SDL_TextInputEvent, SDL_WINDOW_FULLSCREEN,
-            SDL_WINDOW_HIGH_PIXEL_DENSITY, apply_mouse_motion, logical_presentation_mode,
-            printable_key_event, reconcile_text_input, relative_mouse_system_scale_value,
-            wheel_direction_multiplier, window_flags,
+            SDL_WINDOW_HIGH_PIXEL_DENSITY, SDL_WINDOW_RESIZABLE, apply_mouse_motion,
+            logical_presentation_mode, printable_key_event, reconcile_text_input,
+            relative_mouse_system_scale_value, wheel_direction_multiplier, window_flags,
         };
         #[cfg(target_os = "linux")]
         use super::{
@@ -918,24 +919,27 @@ mod native {
         fn window_flags_apply_high_density_only_to_native_graphics() {
             assert_eq!(
                 window_flags(false, true, GraphicsBackendKind::SdlGpu),
-                SDL_WINDOW_HIGH_PIXEL_DENSITY
+                SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
             );
             assert_eq!(
                 window_flags(false, true, GraphicsBackendKind::Auto),
-                SDL_WINDOW_HIGH_PIXEL_DENSITY
+                SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
             );
-            assert_eq!(window_flags(false, true, GraphicsBackendKind::Software), 0);
+            assert_eq!(
+                window_flags(false, true, GraphicsBackendKind::Software),
+                SDL_WINDOW_RESIZABLE
+            );
         }
 
         #[test]
         fn window_flags_compose_fullscreen_without_changing_default_density() {
             assert_eq!(
                 window_flags(true, false, GraphicsBackendKind::SdlGpu),
-                SDL_WINDOW_FULLSCREEN
+                SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN
             );
             assert_eq!(
                 window_flags(true, true, GraphicsBackendKind::SdlGpu),
-                SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY
+                SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY
             );
         }
 
