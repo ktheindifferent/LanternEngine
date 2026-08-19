@@ -10,6 +10,7 @@ use std::ptr::{copy_nonoverlapping, null_mut};
 
 use sdl3_sys::everything::*;
 
+use crate::assets::TextureMipMode;
 use crate::gpu_post::{
     GpuPostUniform, POST_FRAGMENT_SAMPLER_COUNT, POST_FRAGMENT_SPIRV,
     POST_FRAGMENT_UNIFORM_BUFFER_COUNT, POST_METAL_SOURCE, POST_UNIFORM_SLOT, POST_VERTEX_SPIRV,
@@ -78,7 +79,7 @@ struct TextureCacheKey {
     handle: TextureHandle,
     revision: ResourceRevision,
     color_space: TextureColorSpace,
-    mipmapped: bool,
+    mip_mode: TextureMipMode,
 }
 
 fn mesh_cache_key_is_current(key: MeshCacheKey, resources: &GraphicsResources) -> bool {
@@ -410,7 +411,7 @@ impl SdlSceneRenderer {
             1,
             &[255, 255, 255, 255],
             TextureColorSpace::Linear,
-            false,
+            TextureMipMode::Disabled,
         )?;
         self.ensure_pipelines(device, swapchain_format)
     }
@@ -1282,13 +1283,19 @@ impl SdlSceneRenderer {
                 .texture
                 .and_then(|handle| resources.texture(handle))
                 .is_some_and(TextureAsset::has_alpha);
-            let texture_filter = effective_texture_filter(material.texture_filter, base_has_alpha);
+            let texture_filter = material.texture_filter;
+            let base_mip_mode = base_color_mip_mode(
+                texture_filter,
+                base_has_alpha,
+                (material.alpha_cutoff > 0.0).then_some(material.alpha_cutoff),
+            );
             let textures = self.resolve_material_textures(
                 device,
                 draw_index,
                 draw,
                 material,
                 texture_filter,
+                base_mip_mode,
                 resources,
                 render_texture_overrides,
             )?;
@@ -1342,12 +1349,18 @@ impl SdlSceneRenderer {
                 .base_color
                 .and_then(|binding| resources.texture(binding.texture))
                 .is_some_and(TextureAsset::has_alpha);
-            let texture_filter = effective_texture_filter(TextureFilter::Trilinear, base_has_alpha);
+            let texture_filter = TextureFilter::Trilinear;
+            let alpha_cutoff = material.and_then(|material| match material.alpha_mode {
+                PbrAlphaMode::Mask { cutoff } => Some(cutoff),
+                PbrAlphaMode::Opaque | PbrAlphaMode::Blend => None,
+            });
+            let base_mip_mode = base_color_mip_mode(texture_filter, base_has_alpha, alpha_cutoff);
             let textures = self.resolve_model_material_textures(
                 device,
                 draw_index,
                 draw,
                 texture_filter,
+                base_mip_mode,
                 resources,
                 render_texture_overrides,
             )?;
@@ -1401,10 +1414,12 @@ impl SdlSceneRenderer {
         draw_index: usize,
         draw: &SceneModelDraw,
         texture_filter: TextureFilter,
+        base_mip_mode: TextureMipMode,
         resources: &GraphicsResources,
         render_texture_overrides: &HashMap<TextureHandle, CachedTexture>,
     ) -> Result<PreparedMaterialTextures, String> {
-        let mipmapped = texture_filter == TextureFilter::Trilinear;
+        let standard_mip_mode =
+            TextureMipMode::for_filter(texture_filter == TextureFilter::Trilinear, None);
         let binding = draw.material_binding;
         Ok(PreparedMaterialTextures {
             base_color: self.resolve_model_texture(
@@ -1413,7 +1428,7 @@ impl SdlSceneRenderer {
                 "base-color",
                 binding.base_color,
                 TextureColorSpace::Srgb,
-                mipmapped,
+                base_mip_mode,
                 resources,
                 render_texture_overrides,
             )?,
@@ -1423,7 +1438,7 @@ impl SdlSceneRenderer {
                 "normal",
                 binding.normal,
                 TextureColorSpace::Linear,
-                mipmapped,
+                standard_mip_mode,
                 resources,
                 render_texture_overrides,
             )?,
@@ -1433,7 +1448,7 @@ impl SdlSceneRenderer {
                 "metallic-roughness",
                 binding.metallic_roughness,
                 TextureColorSpace::Linear,
-                mipmapped,
+                standard_mip_mode,
                 resources,
                 render_texture_overrides,
             )?,
@@ -1443,7 +1458,7 @@ impl SdlSceneRenderer {
                 "emissive",
                 binding.emissive,
                 TextureColorSpace::Srgb,
-                mipmapped,
+                standard_mip_mode,
                 resources,
                 render_texture_overrides,
             )?,
@@ -1453,7 +1468,7 @@ impl SdlSceneRenderer {
                 "occlusion",
                 binding.occlusion,
                 TextureColorSpace::Linear,
-                mipmapped,
+                standard_mip_mode,
                 resources,
                 render_texture_overrides,
             )?,
@@ -1468,7 +1483,7 @@ impl SdlSceneRenderer {
         slot_name: &str,
         binding: Option<PbrTextureBinding>,
         color_space: TextureColorSpace,
-        mipmapped: bool,
+        mip_mode: TextureMipMode,
         resources: &GraphicsResources,
         render_texture_overrides: &HashMap<TextureHandle, CachedTexture>,
     ) -> Result<CachedTexture, String> {
@@ -1493,7 +1508,7 @@ impl SdlSceneRenderer {
             binding.texture,
             binding.revision,
             color_space,
-            mipmapped,
+            mip_mode,
             texture,
         )
     }
@@ -1506,10 +1521,12 @@ impl SdlSceneRenderer {
         draw: &SceneDraw,
         material: &GraphicsMaterial,
         texture_filter: TextureFilter,
+        base_mip_mode: TextureMipMode,
         resources: &GraphicsResources,
         render_texture_overrides: &HashMap<TextureHandle, CachedTexture>,
     ) -> Result<PreparedMaterialTextures, String> {
-        let mipmapped = texture_filter == TextureFilter::Trilinear;
+        let standard_mip_mode =
+            TextureMipMode::for_filter(texture_filter == TextureFilter::Trilinear, None);
         Ok(PreparedMaterialTextures {
             base_color: self.resolve_optional_texture(
                 device,
@@ -1518,7 +1535,7 @@ impl SdlSceneRenderer {
                 material.texture,
                 draw.texture_revision,
                 TextureColorSpace::Srgb,
-                mipmapped,
+                base_mip_mode,
                 resources,
                 render_texture_overrides,
             )?,
@@ -1529,7 +1546,7 @@ impl SdlSceneRenderer {
                 material.normal_texture,
                 draw.normal_texture_revision,
                 TextureColorSpace::Linear,
-                mipmapped,
+                standard_mip_mode,
                 resources,
                 render_texture_overrides,
             )?,
@@ -1540,7 +1557,7 @@ impl SdlSceneRenderer {
                 material.orm_texture,
                 draw.orm_texture_revision,
                 TextureColorSpace::Linear,
-                mipmapped,
+                standard_mip_mode,
                 resources,
                 render_texture_overrides,
             )?,
@@ -1551,7 +1568,7 @@ impl SdlSceneRenderer {
                 material.emissive_texture,
                 draw.emissive_texture_revision,
                 TextureColorSpace::Srgb,
-                mipmapped,
+                standard_mip_mode,
                 resources,
                 render_texture_overrides,
             )?,
@@ -1572,7 +1589,7 @@ impl SdlSceneRenderer {
         handle: Option<TextureHandle>,
         revision: Option<ResourceRevision>,
         color_space: TextureColorSpace,
-        mipmapped: bool,
+        mip_mode: TextureMipMode,
         resources: &GraphicsResources,
         render_texture_overrides: &HashMap<TextureHandle, CachedTexture>,
     ) -> Result<CachedTexture, String> {
@@ -1594,7 +1611,7 @@ impl SdlSceneRenderer {
         let texture = resources.texture(handle).ok_or_else(|| {
             format!("draw {draw_index} lost {slot_name} {handle} after scene validation")
         })?;
-        self.ensure_texture(device, handle, revision, color_space, mipmapped, texture)
+        self.ensure_texture(device, handle, revision, color_space, mip_mode, texture)
     }
 
     fn ensure_mesh(
@@ -1653,14 +1670,14 @@ impl SdlSceneRenderer {
         handle: TextureHandle,
         revision: ResourceRevision,
         color_space: TextureColorSpace,
-        mipmapped: bool,
+        mip_mode: TextureMipMode,
         texture: &TextureAsset,
     ) -> Result<CachedTexture, String> {
         let key = TextureCacheKey {
             handle,
             revision,
             color_space,
-            mipmapped,
+            mip_mode,
         };
         if let Some(cached) = self.textures.get(&key).copied() {
             return Ok(cached);
@@ -1672,8 +1689,7 @@ impl SdlSceneRenderer {
         let height = u32::try_from(texture.height)
             .map_err(|_| format!("{handle} height exceeds SDL GPU limits"))?;
         let rgba = texture_rgba_bytes(texture)?;
-        let gpu_texture =
-            upload_texture_rgba(device, width, height, &rgba, color_space, mipmapped)?;
+        let gpu_texture = upload_texture_rgba(device, width, height, &rgba, color_space, mip_mode)?;
         let cached = CachedTexture {
             texture: gpu_texture,
             has_alpha: texture.has_alpha(),
@@ -3386,9 +3402,9 @@ fn upload_texture_rgba(
     height: u32,
     rgba: &[u8],
     color_space: TextureColorSpace,
-    mipmapped: bool,
+    mip_mode: TextureMipMode,
 ) -> Result<*mut SDL_GPUTexture, String> {
-    let upload = build_texture_mip_upload(width, height, rgba, color_space, mipmapped)?;
+    let upload = build_texture_mip_upload(width, height, rgba, color_space, mip_mode)?;
     let info = SDL_GPUTextureCreateInfo {
         r#type: SDL_GPU_TEXTURETYPE_2D,
         format: color_space.format(),
@@ -3436,8 +3452,11 @@ fn upload_texture_rgba(
         let source = SDL_GPUTextureTransferInfo {
             transfer_buffer: transfer,
             offset: level.offset,
-            pixels_per_row: level.row_pitch / 4,
-            rows_per_layer: level.height,
+            // Zero selects SDL's documented tightly-packed defaults. This is
+            // required for correctness on Metal, whose upload path derives
+            // bytes-per-row from the destination extent.
+            pixels_per_row: 0,
+            rows_per_layer: 0,
         };
         let destination = SDL_GPUTextureRegion {
             texture,
@@ -3595,14 +3614,15 @@ fn model_draw_uv_set(draw_index: usize, draw: &SceneModelDraw) -> Result<u8, Str
     Ok(first.tex_coord)
 }
 
-fn effective_texture_filter(filter: TextureFilter, base_has_alpha: bool) -> TextureFilter {
-    if filter == TextureFilter::Trilinear && base_has_alpha {
-        // Match the software renderer: without explicit alpha-coverage
-        // preservation, cutout silhouettes and their shadows thin in mips.
-        TextureFilter::Linear
-    } else {
-        filter
-    }
+fn base_color_mip_mode(
+    filter: TextureFilter,
+    base_has_alpha: bool,
+    alpha_cutoff: Option<f32>,
+) -> TextureMipMode {
+    TextureMipMode::for_filter(
+        filter == TextureFilter::Trilinear,
+        base_has_alpha.then_some(alpha_cutoff).flatten(),
+    )
 }
 
 fn as_bytes<T: Copy>(values: &[T]) -> &[u8] {

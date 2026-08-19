@@ -1,5 +1,7 @@
 use std::sync::OnceLock;
 
+use crate::assets::{TextureMipMode, alpha_test_coverage, preserve_alpha_test_coverage};
+
 use super::TextureColorSpace;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +24,7 @@ pub(super) fn build_texture_mip_upload(
     height: u32,
     rgba: &[u8],
     color_space: TextureColorSpace,
-    mipmapped: bool,
+    mip_mode: TextureMipMode,
 ) -> Result<TextureMipUpload, String> {
     let expected = texture_byte_len(width, height)?;
     if width == 0 || height == 0 {
@@ -35,11 +37,14 @@ pub(super) fn build_texture_mip_upload(
         ));
     }
 
-    let level_count = if mipmapped {
+    let level_count = if mip_mode.mipmapped() {
         texture_mip_level_count(width, height)
     } else {
         1
     };
+    let target_coverage = mip_mode
+        .alpha_cutoff()
+        .map(|cutoff| alpha_test_coverage(rgba, 4, 3, cutoff));
     let estimated_len = texture_mip_upload_byte_len(width, height, level_count)?;
     let mut bytes = Vec::with_capacity(estimated_len as usize);
     let mut levels = Vec::with_capacity(level_count as usize);
@@ -47,17 +52,30 @@ pub(super) fn build_texture_mip_upload(
     let mut level_height = height;
     let mut level_rgba = rgba.to_vec();
     loop {
+        // Coverage correction is an upload representation, not input to the
+        // next reduction. Feeding corrected alpha back into the box filter
+        // compounds the adjustment at every level and can collapse a soft
+        // foliage silhouette into bands. Keep the area-filtered chain as the
+        // reduction source and correct only the bytes retained for this mip.
+        let mut upload_rgba = level_rgba.clone();
+        if !levels.is_empty()
+            && let (Some(cutoff), Some(coverage)) = (mip_mode.alpha_cutoff(), target_coverage)
+        {
+            preserve_alpha_test_coverage(&mut upload_rgba, 4, 3, cutoff, coverage);
+        }
         let unaligned_offset = u32::try_from(bytes.len())
             .map_err(|_| "texture mip offsets exceed SDL GPU's 4 GiB limit".to_string())?;
         let offset = align_texture_upload(unaligned_offset, TEXTURE_UPLOAD_OFFSET_ALIGNMENT)?;
         bytes.resize(offset as usize, 0);
         let byte_len = texture_byte_len(level_width, level_height)?;
-        let row_pitch = align_texture_upload(
-            level_width
-                .checked_mul(4)
-                .ok_or_else(|| "texture mip row size exceeds SDL GPU limits".to_string())?,
-            TEXTURE_UPLOAD_ROW_ALIGNMENT,
-        )?;
+        // SDL's transfer contract supports tightly packed rows and can make
+        // an aligned staging copy on D3D12 when required. Keep the source
+        // packed: SDL 3.4's Metal backend derives bytes-per-row from the
+        // destination width and does not consume a larger advertised stride,
+        // so padding here would be uploaded as transparent scanlines.
+        let row_pitch = level_width
+            .checked_mul(4)
+            .ok_or_else(|| "texture mip row size exceeds SDL GPU limits".to_string())?;
         let storage_len = row_pitch
             .checked_mul(level_height)
             .ok_or_else(|| "texture mip storage exceeds SDL GPU limits".to_string())?;
@@ -70,7 +88,7 @@ pub(super) fn build_texture_mip_upload(
             let source_start = row * packed_row_len;
             let destination_start = offset as usize + row * row_pitch as usize;
             bytes[destination_start..destination_start + packed_row_len]
-                .copy_from_slice(&level_rgba[source_start..source_start + packed_row_len]);
+                .copy_from_slice(&upload_rgba[source_start..source_start + packed_row_len]);
         }
         levels.push(TextureMipUploadLevel {
             width: level_width,
@@ -111,7 +129,6 @@ pub(super) fn texture_mip_level_count(width: u32, height: u32) -> u32 {
     u32::BITS - width.max(height).leading_zeros()
 }
 
-const TEXTURE_UPLOAD_ROW_ALIGNMENT: u32 = 256;
 const TEXTURE_UPLOAD_OFFSET_ALIGNMENT: u32 = 512;
 
 #[cfg(test)]
@@ -128,12 +145,9 @@ fn texture_mip_upload_byte_len(width: u32, height: u32, level_count: u32) -> Res
     }
     for level in 0..level_count {
         total = align_texture_upload(total, TEXTURE_UPLOAD_OFFSET_ALIGNMENT)?;
-        let row_pitch = align_texture_upload(
-            width
-                .checked_mul(4)
-                .ok_or_else(|| "texture mip row size exceeds SDL GPU limits".to_string())?,
-            TEXTURE_UPLOAD_ROW_ALIGNMENT,
-        )?;
+        let row_pitch = width
+            .checked_mul(4)
+            .ok_or_else(|| "texture mip row size exceeds SDL GPU limits".to_string())?;
         total = total
             .checked_add(
                 row_pitch
@@ -256,4 +270,73 @@ pub(super) fn texture_byte_len(width: u32, height: u32) -> Result<u32, String> {
         .checked_mul(height)
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or_else(|| "texture dimensions overflow SDL GPU upload limits".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::assets::{TextureMipMode, alpha_test_coverage, preserve_alpha_test_coverage};
+
+    use super::{TextureColorSpace, build_texture_mip_upload, downsample_rgba_level};
+
+    #[test]
+    fn cutoff_correction_does_not_compound_into_deeper_reductions() {
+        let mut source = Vec::with_capacity(8 * 8 * 4);
+        for y in 0..8_u32 {
+            for x in 0..8_u32 {
+                let alpha = ((x * 41 + y * 67 + x * y * 13) % 256) as u8;
+                source.extend_from_slice(&[64, 128, 32, alpha]);
+            }
+        }
+        let cutoff = 0.35_f32;
+        let target_coverage = alpha_test_coverage(&source, 4, 3, cutoff);
+        let first_area = downsample_rgba_level(8, 8, &source, 4, 4, TextureColorSpace::Srgb);
+        let mut expected_second =
+            downsample_rgba_level(4, 4, &first_area, 2, 2, TextureColorSpace::Srgb);
+        preserve_alpha_test_coverage(&mut expected_second, 4, 3, cutoff, target_coverage);
+
+        let upload = build_texture_mip_upload(
+            8,
+            8,
+            &source,
+            TextureColorSpace::Srgb,
+            TextureMipMode::AlphaCoverage(cutoff.to_bits()),
+        )
+        .unwrap();
+        let second = &upload.levels[2];
+        let mut actual_second = Vec::with_capacity(2 * 2 * 4);
+        for row in 0..second.height as usize {
+            let start = second.offset as usize + row * second.row_pitch as usize;
+            actual_second
+                .extend_from_slice(&upload.bytes[start..start + second.width as usize * 4]);
+        }
+        assert_eq!(actual_second, expected_second);
+
+        let mut recursively_corrected_first = first_area;
+        preserve_alpha_test_coverage(
+            &mut recursively_corrected_first,
+            4,
+            3,
+            cutoff,
+            target_coverage,
+        );
+        let mut recursively_corrected_second = downsample_rgba_level(
+            4,
+            4,
+            &recursively_corrected_first,
+            2,
+            2,
+            TextureColorSpace::Srgb,
+        );
+        preserve_alpha_test_coverage(
+            &mut recursively_corrected_second,
+            4,
+            3,
+            cutoff,
+            target_coverage,
+        );
+        assert_ne!(
+            actual_second, recursively_corrected_second,
+            "fixture must detect recursively compounded cutoff correction"
+        );
+    }
 }

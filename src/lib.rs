@@ -24,6 +24,8 @@ pub mod mesh;
 pub mod model;
 pub mod model_animation;
 pub mod model_asset_pack;
+#[cfg(feature = "gltf-import")]
+pub mod model_gltf;
 pub mod model_graphics;
 pub mod pathfinding;
 pub mod prelude;
@@ -48,7 +50,7 @@ pub use animation::{
     pulse,
 };
 pub use assets::TextureAsset;
-pub use audio::Audio;
+pub use audio::{Audio, AudioClip, AudioClipCursor, AudioClipPlayback};
 pub use camera::{Camera2D, Camera3D, RayHit, cast_grid_ray};
 pub use capture::{
     ContactSheetConfig, FrameCapture, read_ppm, write_capture_from_env, write_contact_sheet,
@@ -100,6 +102,11 @@ pub use model_asset_pack::{
     ModelAssetPackLimits, decode_model_asset_pack, decode_model_asset_pack_with_limits,
     encode_model_asset_pack, encode_model_asset_pack_with_limits, load_model_asset_pack,
     load_model_asset_pack_with_limits, write_model_asset_pack, write_model_asset_pack_with_limits,
+};
+#[cfg(feature = "gltf-import")]
+pub use model_gltf::{
+    GltfImageAsset, GltfImportError, GltfImportOptions, GltfImportReport, ImportedGltfModel,
+    import_glb,
 };
 pub use model_graphics::{
     ModelGraphicsBindings, ModelGraphicsError, PbrMaterialBinding, PbrTextureBinding,

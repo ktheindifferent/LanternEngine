@@ -262,11 +262,48 @@ pub(crate) struct TextureMipChain {
     levels: Vec<TextureMipLevel>,
 }
 
+/// Identifies how a texture's retained mip levels interpret alpha.
+///
+/// The mode is part of native and software cache identity because the same
+/// source texture can legitimately be sampled as ordinary straight alpha in
+/// one material and as an alpha-tested silhouette at different cutoffs in
+/// others.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) enum TextureMipMode {
+    Disabled,
+    Standard,
+    AlphaCoverage(u32),
+}
+
+impl TextureMipMode {
+    pub(crate) fn for_filter(mipmapped: bool, alpha_cutoff: Option<f32>) -> Self {
+        if !mipmapped {
+            return Self::Disabled;
+        }
+        match alpha_cutoff.filter(|cutoff| cutoff.is_finite() && *cutoff > 0.0) {
+            Some(cutoff) => Self::AlphaCoverage(cutoff.clamp(0.0, 1.0).to_bits()),
+            None => Self::Standard,
+        }
+    }
+
+    pub(crate) const fn mipmapped(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    pub(crate) fn alpha_cutoff(self) -> Option<f32> {
+        match self {
+            Self::AlphaCoverage(bits) => Some(f32::from_bits(bits)),
+            Self::Disabled | Self::Standard => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct TextureMipLevel {
     width: usize,
     height: usize,
     pixels: Vec<Color>,
+    alpha: Vec<u8>,
 }
 
 impl TextureMipLevel {
@@ -289,29 +326,81 @@ impl TextureMipLevel {
             .mix(self.pixels[i10], tx)
             .mix(self.pixels[i01].mix(self.pixels[i11], tx), ty)
     }
+
+    fn sample_alpha_linear(&self, u: f32, v: f32) -> u8 {
+        if self.alpha.is_empty() {
+            return 255;
+        }
+        let u = u.rem_euclid(1.0) * self.width as f32 - 0.5;
+        let v = v.rem_euclid(1.0) * self.height as f32 - 0.5;
+        let x0 = u.floor() as isize;
+        let y0 = v.floor() as isize;
+        let tx = u - x0 as f32;
+        let ty = v - y0 as f32;
+        let index = |x: isize, y: isize| {
+            y.rem_euclid(self.height as isize) as usize * self.width
+                + x.rem_euclid(self.width as isize) as usize
+        };
+        let sample = |x: isize, y: isize| f32::from(self.alpha[index(x, y)]);
+        let top = sample(x0, y0) * (1.0 - tx) + sample(x0 + 1, y0) * tx;
+        let bottom = sample(x0, y0 + 1) * (1.0 - tx) + sample(x0 + 1, y0 + 1) * tx;
+        (top * (1.0 - ty) + bottom * ty).round().clamp(0.0, 255.0) as u8
+    }
 }
 
 impl TextureMipChain {
-    pub(crate) fn build(texture: &TextureAsset) -> Option<Self> {
+    pub(crate) fn build_with_mode(texture: &TextureAsset, mode: TextureMipMode) -> Option<Self> {
         let expected = texture.width.checked_mul(texture.height)?;
-        if texture.width == 0 || texture.height == 0 || texture.pixels.len() != expected {
+        if texture.width == 0
+            || texture.height == 0
+            || texture.pixels.len() != expected
+            || (!texture.alpha.is_empty() && texture.alpha.len() != expected)
+            || !mode.mipmapped()
+        {
             return None;
         }
+        let target_coverage = mode
+            .alpha_cutoff()
+            .filter(|_| texture.has_alpha())
+            .map(|cutoff| alpha_test_coverage(&texture.alpha, 1, 0, cutoff));
         let mut levels = Vec::new();
-        let mut level = downsample_mip_level(texture.width, texture.height, &texture.pixels);
+        let mut area_level = downsample_mip_level(
+            texture.width,
+            texture.height,
+            &texture.pixels,
+            &texture.alpha,
+        );
         loop {
-            let complete = level.width == 1 && level.height == 1;
-            levels.push(level);
+            let complete = area_level.width == 1 && area_level.height == 1;
+            // Retain cutoff coverage in the sampled representation without
+            // feeding the correction into the next box reduction. Recursive
+            // correction compounds alpha loss and produces contour bands in
+            // soft, low-cutoff foliage.
+            let mut retained_level = area_level.clone();
+            if let (Some(cutoff), Some(coverage)) = (mode.alpha_cutoff(), target_coverage) {
+                preserve_alpha_test_coverage(&mut retained_level.alpha, 1, 0, cutoff, coverage);
+            }
+            levels.push(retained_level);
             if complete {
                 break;
             }
-            let source = levels.last().expect("mip chain is never empty");
-            level = downsample_mip_level(source.width, source.height, &source.pixels);
+            area_level = downsample_mip_level(
+                area_level.width,
+                area_level.height,
+                &area_level.pixels,
+                &area_level.alpha,
+            );
         }
         Some(Self { levels })
     }
 
-    pub(crate) fn sample(&self, texture: &TextureAsset, u: f32, v: f32, lod: f32) -> Color {
+    pub(crate) fn sample_with_alpha(
+        &self,
+        texture: &TextureAsset,
+        u: f32,
+        v: f32,
+        lod: f32,
+    ) -> (Color, u8) {
         let last = self.levels.len();
         let lod = lod.clamp(0.0, last as f32);
         let low = lod.floor() as usize;
@@ -319,16 +408,24 @@ impl TextureMipChain {
         let amount = lod - low as f32;
         let sample = |level: usize| {
             if level == 0 {
-                texture.sample_linear(u, v)
+                (
+                    texture.sample_linear(u, v),
+                    texture.sample_alpha_linear(u, v),
+                )
             } else {
-                self.levels[level - 1].sample_linear(u, v)
+                let level = &self.levels[level - 1];
+                (level.sample_linear(u, v), level.sample_alpha_linear(u, v))
             }
         };
-        let low_color = sample(low);
+        let (low_color, low_alpha) = sample(low);
         if low == high {
-            return low_color;
+            return (low_color, low_alpha);
         }
-        low_color.mix(sample(high), amount)
+        let (high_color, high_alpha) = sample(high);
+        let alpha = (f32::from(low_alpha) * (1.0 - amount) + f32::from(high_alpha) * amount)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        (low_color.mix(high_color, amount), alpha)
     }
 }
 
@@ -336,37 +433,215 @@ fn downsample_mip_level(
     source_width: usize,
     source_height: usize,
     colors: &[Color],
+    alpha: &[u8],
 ) -> TextureMipLevel {
     let width = source_width.div_ceil(2).max(1);
     let height = source_height.div_ceil(2).max(1);
     let mut pixels = Vec::with_capacity(width * height);
+    let mut downsampled_alpha = (!alpha.is_empty()).then(|| Vec::with_capacity(width * height));
     for y in 0..height {
         for x in 0..width {
             let mut linear = [0.0; 3];
+            let mut alpha_sum = 0.0;
+            let mut color_weight = 0.0;
             let mut samples = 0_u32;
             for source_y in y * 2..(y * 2 + 2).min(source_height) {
                 for source_x in x * 2..(x * 2 + 2).min(source_width) {
                     let index = source_y * source_width + source_x;
                     let color = colors[index];
-                    linear[0] += srgb_to_linear(color.r());
-                    linear[1] += srgb_to_linear(color.g());
-                    linear[2] += srgb_to_linear(color.b());
+                    let opacity = alpha
+                        .get(index)
+                        .map_or(1.0, |value| f32::from(*value) / 255.0);
+                    alpha_sum += opacity;
+                    color_weight += opacity;
+                    linear[0] += srgb_to_linear(color.r()) * opacity;
+                    linear[1] += srgb_to_linear(color.g()) * opacity;
+                    linear[2] += srgb_to_linear(color.b()) * opacity;
                     samples += 1;
                 }
             }
-            let inverse_samples = 1.0 / samples as f32;
+            let inverse_color_weight = 1.0 / color_weight.max(f32::EPSILON);
             pixels.push(Color::rgb(
-                linear_to_srgb(linear[0] * inverse_samples),
-                linear_to_srgb(linear[1] * inverse_samples),
-                linear_to_srgb(linear[2] * inverse_samples),
+                linear_to_srgb(linear[0] * inverse_color_weight),
+                linear_to_srgb(linear[1] * inverse_color_weight),
+                linear_to_srgb(linear[2] * inverse_color_weight),
             ));
+            if let Some(alpha) = downsampled_alpha.as_mut() {
+                alpha.push(((alpha_sum / samples as f32) * 255.0).round() as u8);
+            }
         }
     }
     TextureMipLevel {
         width,
         height,
         pixels,
+        alpha: downsampled_alpha.unwrap_or_default(),
     }
+}
+
+pub(crate) fn alpha_test_coverage(
+    samples: &[u8],
+    stride: usize,
+    offset: usize,
+    cutoff: f32,
+) -> f32 {
+    let count = alpha_sample_count(samples, stride, offset);
+    if count == 0 {
+        return 0.0;
+    }
+    let threshold = alpha_test_threshold(cutoff);
+    let passing = samples
+        .iter()
+        .skip(offset)
+        .step_by(stride)
+        .filter(|alpha| **alpha >= threshold)
+        .count();
+    passing as f32 / count as f32
+}
+
+pub(crate) fn preserve_alpha_test_coverage(
+    samples: &mut [u8],
+    stride: usize,
+    offset: usize,
+    cutoff: f32,
+    target_coverage: f32,
+) {
+    let count = alpha_sample_count(samples, stride, offset);
+    if count == 0 {
+        return;
+    }
+    let threshold = alpha_test_threshold(cutoff);
+    let desired = (target_coverage.clamp(0.0, 1.0) * count as f32).round() as usize;
+    let current = samples
+        .iter()
+        .skip(offset)
+        .step_by(stride)
+        .filter(|alpha| **alpha >= threshold)
+        .count();
+    if current == desired {
+        return;
+    }
+
+    if current > desired {
+        // Reducing coverage with a multiplier pushes every surviving texel
+        // down against a low cutoff and turns distant foliage into contour
+        // bands. An additive reduction keeps opaque leaf clusters materially
+        // stronger than their feathered edges while retaining monotonic
+        // cutoff coverage.
+        let passing_at = |shift: i16| {
+            samples
+                .iter()
+                .skip(offset)
+                .step_by(stride)
+                .filter(|alpha| shifted_alpha(**alpha, shift) >= threshold)
+                .count()
+        };
+        let mut low = -255_i16;
+        let mut high = 0_i16;
+        while low + 1 < high {
+            let middle = low + (high - low) / 2;
+            if passing_at(middle) >= desired {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        let low_error = passing_at(low).abs_diff(desired);
+        let high_error = passing_at(high).abs_diff(desired);
+        let mut shift = if high_error <= low_error { high } else { low };
+        if passing_at(shift) == desired {
+            // Coverage counts are plateaus. Prefer the least destructive
+            // point on the matching plateau so retained leaf interiors stay
+            // well above the cutoff instead of every edge hugging it.
+            let mut plateau_low = shift;
+            let mut plateau_high = 0_i16;
+            while plateau_low + 1 < plateau_high {
+                let middle = plateau_low + (plateau_high - plateau_low) / 2;
+                if passing_at(middle) <= desired {
+                    plateau_low = middle;
+                } else {
+                    plateau_high = middle;
+                }
+            }
+            shift = plateau_low;
+        }
+        let original_alpha: u64 = samples
+            .iter()
+            .skip(offset)
+            .step_by(stride)
+            .map(|alpha| u64::from(*alpha))
+            .sum();
+        let shifted_alpha_sum: u64 = samples
+            .iter()
+            .skip(offset)
+            .step_by(stride)
+            .map(|alpha| u64::from(shifted_alpha(*alpha, shift)))
+            .sum();
+        if original_alpha > 0 && shifted_alpha_sum * 100 < original_alpha * 72 {
+            // A fixed low cutoff can make exact discrete coverage require
+            // throwing away most integrated opacity in coarse foliage mips.
+            // Retain the area-filtered alpha in that case: it is the stable
+            // representation of subpixel leaf gaps and avoids converting a
+            // soft canopy into horizontal alpha-test bands.
+            return;
+        }
+        for alpha in samples.iter_mut().skip(offset).step_by(stride) {
+            *alpha = shifted_alpha(*alpha, shift);
+        }
+        return;
+    }
+
+    // Expanding coverage retains exact zeroes by scaling nonzero feather
+    // samples instead of adding opacity into the transparent matte border.
+    let passing_at = |scale: f32| {
+        samples
+            .iter()
+            .skip(offset)
+            .step_by(stride)
+            .filter(|alpha| scaled_alpha(**alpha, scale) >= threshold)
+            .count()
+    };
+    let mut low = 1.0_f32;
+    let mut high = 1.0_f32;
+    while passing_at(high) < desired && high < 256.0 {
+        high *= 2.0;
+    }
+    for _ in 0..24 {
+        let middle = (low + high) * 0.5;
+        if passing_at(middle) >= desired {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    let low_count = passing_at(low);
+    let high_count = passing_at(high);
+    let low_error = low_count.abs_diff(desired);
+    let high_error = high_count.abs_diff(desired);
+    let scale = if high_error <= low_error { high } else { low };
+    for alpha in samples.iter_mut().skip(offset).step_by(stride) {
+        *alpha = scaled_alpha(*alpha, scale);
+    }
+}
+
+fn alpha_sample_count(samples: &[u8], stride: usize, offset: usize) -> usize {
+    if stride == 0 || offset >= samples.len() {
+        0
+    } else {
+        (samples.len() - 1 - offset) / stride + 1
+    }
+}
+
+fn alpha_test_threshold(cutoff: f32) -> u8 {
+    (cutoff.clamp(0.0, 1.0) * 255.0).ceil().clamp(1.0, 255.0) as u8
+}
+
+fn scaled_alpha(alpha: u8, scale: f32) -> u8 {
+    (f32::from(alpha) * scale).round().clamp(0.0, 255.0) as u8
+}
+
+fn shifted_alpha(alpha: u8, shift: i16) -> u8 {
+    (i16::from(alpha) + shift).clamp(0, 255) as u8
 }
 
 fn srgb_to_linear(value: u8) -> f32 {
@@ -457,7 +732,10 @@ fn smoothstep(start: f32, end: f32, value: f32) -> f32 {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{TextureAsset, TextureMipChain};
+    use super::{
+        TextureAsset, TextureMipChain, TextureMipMode, alpha_test_coverage, downsample_mip_level,
+        preserve_alpha_test_coverage,
+    };
     use crate::Color;
 
     fn test_asset_path(name: &str) -> PathBuf {
@@ -511,7 +789,7 @@ mod tests {
             alpha: Vec::new(),
         };
 
-        let chain = TextureMipChain::build(&texture).unwrap();
+        let chain = TextureMipChain::build_with_mode(&texture, TextureMipMode::Standard).unwrap();
         assert_eq!(chain.levels.len(), 2);
         assert_eq!(
             chain
@@ -521,7 +799,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(2, 2), (1, 1)]
         );
-        let color = chain.sample(&texture, 0.37, 0.61, 2.0);
+        let color = chain.sample_with_alpha(&texture, 0.37, 0.61, 2.0).0;
         assert!((186..=189).contains(&color.r()));
     }
 
@@ -534,10 +812,94 @@ mod tests {
             alpha: Vec::new(),
         };
 
-        let chain = TextureMipChain::build(&texture).unwrap();
+        let chain = TextureMipChain::build_with_mode(&texture, TextureMipMode::Standard).unwrap();
         assert_eq!(chain.levels[0].width, 2);
         let color = chain.levels[0].sample_linear(0.75, 0.5);
         assert_eq!(color.r(), 255);
+    }
+
+    #[test]
+    fn software_cutout_mips_preserve_alpha_test_coverage() {
+        let texture = TextureAsset::with_alpha(
+            4,
+            4,
+            vec![Color::rgb(64, 128, 32); 16],
+            vec![
+                255, 0, 255, 0, 127, 127, 100, 100, 255, 0, 255, 0, 50, 50, 0, 0,
+            ],
+        )
+        .unwrap();
+        let standard = TextureMipChain::build_with_mode(&texture, TextureMipMode::Standard)
+            .expect("straight-alpha mip chain");
+        let covered = TextureMipChain::build_with_mode(
+            &texture,
+            TextureMipMode::AlphaCoverage(0.5_f32.to_bits()),
+        )
+        .expect("cutout mip chain");
+
+        assert_eq!(standard.levels[0].alpha, [127, 114, 89, 64]);
+        assert_eq!(
+            standard.levels[0]
+                .alpha
+                .iter()
+                .filter(|alpha| **alpha >= 128)
+                .count(),
+            0
+        );
+        assert_eq!(
+            covered.levels[0]
+                .alpha
+                .iter()
+                .filter(|alpha| **alpha >= 128)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn software_cutoff_correction_does_not_compound_into_deeper_reductions() {
+        let colors = vec![Color::rgb(64, 128, 32); 64];
+        let alpha = (0..8)
+            .flat_map(|y| (0..8).map(move |x| ((x * 41 + y * 67 + x * y * 13) % 256) as u8))
+            .collect::<Vec<_>>();
+        let texture = TextureAsset::with_alpha(8, 8, colors, alpha).unwrap();
+        let cutoff = 0.35_f32;
+        let target_coverage = alpha_test_coverage(&texture.alpha, 1, 0, cutoff);
+        let first_area = downsample_mip_level(8, 8, &texture.pixels, &texture.alpha);
+        let mut expected_second = downsample_mip_level(
+            first_area.width,
+            first_area.height,
+            &first_area.pixels,
+            &first_area.alpha,
+        );
+        preserve_alpha_test_coverage(&mut expected_second.alpha, 1, 0, cutoff, target_coverage);
+
+        let chain = TextureMipChain::build_with_mode(
+            &texture,
+            TextureMipMode::AlphaCoverage(cutoff.to_bits()),
+        )
+        .unwrap();
+        assert_eq!(chain.levels[1].alpha, expected_second.alpha);
+    }
+
+    #[test]
+    fn low_cutoff_coverage_remap_retains_deep_mip_contrast() {
+        let cutoff = 0.08;
+        let mut already_representative = [132];
+        preserve_alpha_test_coverage(&mut already_representative, 1, 0, cutoff, 0.52);
+        assert_eq!(
+            already_representative,
+            [132],
+            "a quantized deep mip that already represents coverage must not be squeezed to cutoff"
+        );
+
+        let mut reduced = [160, 130, 100, 80];
+        preserve_alpha_test_coverage(&mut reduced, 1, 0, cutoff, 0.5);
+        assert_eq!(
+            reduced,
+            [160, 130, 100, 80],
+            "a destructive low-cutoff remap should retain area-filtered alpha instead of banding"
+        );
     }
 
     #[test]

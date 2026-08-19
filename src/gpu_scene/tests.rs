@@ -1,5 +1,6 @@
 use std::ptr::null_mut;
 
+use crate::assets::TextureMipMode;
 use crate::{
     Color, GraphicsLifecycle, GraphicsMaterial, GraphicsResources, NativeMultisampling,
     TextureAsset, TextureFilter,
@@ -282,7 +283,7 @@ fn cache_keys_include_typed_handle_and_revision() {
         handle: texture,
         revision: first_texture_revision,
         color_space: TextureColorSpace::Srgb,
-        mipmapped: false,
+        mip_mode: TextureMipMode::Disabled,
     };
     assert!(texture_cache_key_is_current(first_texture_key, &resources));
     resources
@@ -295,13 +296,13 @@ fn cache_keys_include_typed_handle_and_revision() {
             handle: texture,
             revision: first_texture_revision,
             color_space: TextureColorSpace::Linear,
-            mipmapped: false,
+            mip_mode: TextureMipMode::Disabled,
         },
         TextureCacheKey {
             handle: texture,
             revision: second_texture_revision,
             color_space: TextureColorSpace::Linear,
-            mipmapped: false,
+            mip_mode: TextureMipMode::Disabled,
         }
     );
     assert_ne!(
@@ -309,27 +310,42 @@ fn cache_keys_include_typed_handle_and_revision() {
             handle: texture,
             revision: second_texture_revision,
             color_space: TextureColorSpace::Srgb,
-            mipmapped: false,
+            mip_mode: TextureMipMode::Disabled,
         },
         TextureCacheKey {
             handle: texture,
             revision: second_texture_revision,
             color_space: TextureColorSpace::Srgb,
-            mipmapped: true,
+            mip_mode: TextureMipMode::Standard,
         }
     );
     assert_ne!(
         TextureCacheKey {
             handle: texture,
             revision: second_texture_revision,
-            color_space: TextureColorSpace::Linear,
-            mipmapped: false,
+            color_space: TextureColorSpace::Srgb,
+            mip_mode: TextureMipMode::AlphaCoverage(0.08_f32.to_bits()),
         },
         TextureCacheKey {
             handle: texture,
             revision: second_texture_revision,
             color_space: TextureColorSpace::Srgb,
-            mipmapped: false,
+            mip_mode: TextureMipMode::AlphaCoverage(0.5_f32.to_bits()),
+        },
+        "alpha cutoff is part of native texture cache identity"
+    );
+    assert_ne!(
+        TextureCacheKey {
+            handle: texture,
+            revision: second_texture_revision,
+            color_space: TextureColorSpace::Linear,
+            mip_mode: TextureMipMode::Disabled,
+        },
+        TextureCacheKey {
+            handle: texture,
+            revision: second_texture_revision,
+            color_space: TextureColorSpace::Srgb,
+            mip_mode: TextureMipMode::Disabled,
         }
     );
 
@@ -341,7 +357,7 @@ fn cache_keys_include_typed_handle_and_revision() {
         handle: texture,
         revision: second_texture_revision,
         color_space: TextureColorSpace::Srgb,
-        mipmapped: false,
+        mip_mode: TextureMipMode::Disabled,
     };
     resources.remove_mesh(mesh).unwrap();
     resources.remove_texture(texture).unwrap();
@@ -430,9 +446,16 @@ fn texture_upload_interleaves_optional_alpha() {
 #[test]
 fn gpu_mip_layout_covers_npot_and_single_texel_textures() {
     let rgba = vec![255; 7 * 3 * 4];
-    let upload = build_texture_mip_upload(7, 3, &rgba, TextureColorSpace::Linear, true).unwrap();
+    let upload = build_texture_mip_upload(
+        7,
+        3,
+        &rgba,
+        TextureColorSpace::Linear,
+        TextureMipMode::Standard,
+    )
+    .unwrap();
     assert_eq!(texture_mip_level_count(7, 3), 3);
-    assert_eq!(texture_mip_chain_byte_len(7, 3), Ok(1_792));
+    assert_eq!(texture_mip_chain_byte_len(7, 3), Ok(1_028));
     assert_eq!(
         upload
             .levels
@@ -445,25 +468,33 @@ fn gpu_mip_layout_covers_npot_and_single_texel_textures() {
                 level.byte_len
             ))
             .collect::<Vec<_>>(),
-        [
-            (7, 3, 0, 256, 84),
-            (3, 1, 1_024, 256, 12),
-            (1, 1, 1_536, 256, 4)
-        ]
+        [(7, 3, 0, 28, 84), (3, 1, 512, 12, 12), (1, 1, 1_024, 4, 4)]
     );
-    assert_eq!(upload.bytes.len(), 1_792);
+    assert_eq!(upload.bytes.len(), 1_028);
 
-    let single =
-        build_texture_mip_upload(1, 1, &[1, 2, 3, 4], TextureColorSpace::Srgb, true).unwrap();
+    let single = build_texture_mip_upload(
+        1,
+        1,
+        &[1, 2, 3, 4],
+        TextureColorSpace::Srgb,
+        TextureMipMode::Standard,
+    )
+    .unwrap();
     assert_eq!(texture_mip_level_count(1, 1), 1);
     assert_eq!(single.levels.len(), 1);
     assert_eq!(&single.bytes[..4], &[1, 2, 3, 4]);
     assert!(single.bytes[4..].iter().all(|byte| *byte == 0));
 
-    let base_only =
-        build_texture_mip_upload(7, 3, &rgba, TextureColorSpace::Linear, false).unwrap();
+    let base_only = build_texture_mip_upload(
+        7,
+        3,
+        &rgba,
+        TextureColorSpace::Linear,
+        TextureMipMode::Disabled,
+    )
+    .unwrap();
     assert_eq!(base_only.levels.len(), 1);
-    assert_eq!(base_only.bytes.len(), 768);
+    assert_eq!(base_only.bytes.len(), 84);
 }
 
 #[test]
@@ -473,18 +504,87 @@ fn gpu_mips_include_npot_edges_and_filter_alpha_without_color_fringes() {
         0, 255, 0, 255, // opaque green
         0, 0, 255, 0, // transparent blue must not tint the mip
     ];
-    let linear = build_texture_mip_upload(3, 1, &source, TextureColorSpace::Linear, true).unwrap();
+    let linear = build_texture_mip_upload(
+        3,
+        1,
+        &source,
+        TextureColorSpace::Linear,
+        TextureMipMode::Standard,
+    )
+    .unwrap();
     let linear_last = linear.levels.last().unwrap();
     assert_eq!(
         &linear.bytes[linear_last.offset as usize..linear_last.offset as usize + 4],
         &[85, 85, 85, 170]
     );
 
-    let srgb = build_texture_mip_upload(3, 1, &source, TextureColorSpace::Srgb, true).unwrap();
+    let srgb = build_texture_mip_upload(
+        3,
+        1,
+        &source,
+        TextureColorSpace::Srgb,
+        TextureMipMode::Standard,
+    )
+    .unwrap();
     let srgb_last = srgb.levels.last().unwrap();
     assert_eq!(
         &srgb.bytes[srgb_last.offset as usize..srgb_last.offset as usize + 4],
         &[188, 188, 0, 170]
+    );
+}
+
+#[test]
+fn gpu_cutout_mips_preserve_coverage_without_changing_blend_alpha() {
+    let alpha = [
+        255, 0, 255, 0, 127, 127, 100, 100, 255, 0, 255, 0, 50, 50, 0, 0,
+    ];
+    let mut source = Vec::with_capacity(alpha.len() * 4);
+    for alpha in alpha {
+        source.extend_from_slice(&[64, 128, 32, alpha]);
+    }
+    let cutoff = 0.5_f32;
+    let standard = build_texture_mip_upload(
+        4,
+        4,
+        &source,
+        TextureColorSpace::Srgb,
+        TextureMipMode::Standard,
+    )
+    .unwrap();
+    let covered = build_texture_mip_upload(
+        4,
+        4,
+        &source,
+        TextureColorSpace::Srgb,
+        TextureMipMode::AlphaCoverage(cutoff.to_bits()),
+    )
+    .unwrap();
+    let alphas = |upload: &super::mips::TextureMipUpload| {
+        let level = &upload.levels[1];
+        (0..level.width * level.height)
+            .map(|index| {
+                let row = index / level.width;
+                let column = index % level.width;
+                upload.bytes[level.offset as usize
+                    + row as usize * level.row_pitch as usize
+                    + column as usize * 4
+                    + 3]
+            })
+            .collect::<Vec<_>>()
+    };
+    let standard_alpha = alphas(&standard);
+    let covered_alpha = alphas(&covered);
+
+    assert_eq!(standard_alpha, [127, 114, 89, 64]);
+    assert_eq!(
+        standard_alpha.iter().filter(|alpha| **alpha >= 128).count(),
+        0,
+        "straight-alpha blend mips must remain ordinary area averages"
+    );
+    assert_eq!(
+        covered_alpha.iter().filter(|alpha| **alpha >= 128).count(),
+        1,
+        "masked mip should retain the base level's 25% cutoff coverage"
     );
 }
 
@@ -515,12 +615,16 @@ fn gpu_sampler_modes_keep_bilinear_base_only_and_mipmapped_anisotropic_distinct(
     );
 
     assert_eq!(
-        super::effective_texture_filter(TextureFilter::Trilinear, true),
-        TextureFilter::Linear
+        super::base_color_mip_mode(TextureFilter::Trilinear, true, Some(0.42)),
+        TextureMipMode::AlphaCoverage(0.42_f32.to_bits())
     );
     assert_eq!(
-        super::effective_texture_filter(TextureFilter::Trilinear, false),
-        TextureFilter::Trilinear
+        super::base_color_mip_mode(TextureFilter::Trilinear, true, None),
+        TextureMipMode::Standard
+    );
+    assert_eq!(
+        super::base_color_mip_mode(TextureFilter::Linear, true, Some(0.42)),
+        TextureMipMode::Disabled
     );
 }
 

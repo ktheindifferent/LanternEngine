@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::assets::TextureMipChain;
+use crate::assets::{TextureMipChain, TextureMipMode};
 use crate::{Aabb, Color, Frame, Frustum, Mat4, Mesh, Scene3D, TextureAsset, Vec2, Vec3, Vertex};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -219,7 +219,9 @@ pub enum TextureFilter {
     /// Lantern derives a perspective-correct texture footprint per triangle,
     /// so distant and steeply angled surfaces select coarser levels instead of
     /// shimmering. Mip chains are generated lazily and cached by [`Renderer3D`].
-    /// Alpha textures retain linear sampling so cutout coverage stays exact.
+    /// Straight-alpha mip levels exclude hidden matte color. Alpha-tested
+    /// materials additionally preserve the authored cutoff coverage at every
+    /// retained level.
     Trilinear,
 }
 
@@ -230,10 +232,11 @@ struct TextureCacheKey {
     pixels: usize,
     alpha: usize,
     signature: u64,
+    mip_mode: TextureMipMode,
 }
 
 impl TextureCacheKey {
-    fn new(texture: &TextureAsset) -> Self {
+    fn new(texture: &TextureAsset, mip_mode: TextureMipMode) -> Self {
         let pixel = |index: usize| {
             texture
                 .pixels
@@ -257,6 +260,7 @@ impl TextureCacheKey {
                 ^ pixel(texture.pixels.len().saturating_sub(1)).rotate_left(37)
                 ^ u64::from(alpha(0)).rotate_left(7)
                 ^ u64::from(alpha(texture.alpha.len().saturating_sub(1))).rotate_left(47),
+            mip_mode,
         }
     }
 }
@@ -676,16 +680,17 @@ impl Renderer3D {
     ) {
         let texture_mips = if material.texture_filter == TextureFilter::Trilinear {
             material.texture.and_then(|texture| {
-                if texture.has_alpha() {
-                    return None;
-                }
-                let key = TextureCacheKey::new(texture);
+                let mip_mode = TextureMipMode::for_filter(
+                    true,
+                    texture.has_alpha().then_some(material.alpha_cutoff),
+                );
+                let key = TextureCacheKey::new(texture, mip_mode);
                 match self.texture_mip_cache.entry(key) {
                     std::collections::hash_map::Entry::Occupied(entry) => {
                         Some(Arc::clone(entry.get()))
                     }
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        let chain = Arc::new(TextureMipChain::build(texture)?);
+                        let chain = Arc::new(TextureMipChain::build_with_mode(texture, mip_mode)?);
                         entry.insert(Arc::clone(&chain));
                         Some(chain)
                     }
@@ -920,14 +925,11 @@ impl Renderer3D {
                                         )
                                     },
                                     |mips| {
-                                        (
-                                            mips.sample(
-                                                texture,
-                                                attrs.uv.x,
-                                                attrs.uv.y,
-                                                texture_lod.unwrap_or(0.0),
-                                            ),
-                                            255,
+                                        mips.sample_with_alpha(
+                                            texture,
+                                            attrs.uv.x,
+                                            attrs.uv.y,
+                                            texture_lod.unwrap_or(0.0),
                                         )
                                     },
                                 ),
@@ -1489,7 +1491,25 @@ mod tests {
                 ..Material::default()
             },
         );
-        assert!(renderer.texture_mip_cache.is_empty());
+        assert_eq!(renderer.texture_mip_cache.len(), 1);
+
+        renderer.draw_mesh_material(
+            &mut frame,
+            &Mesh::cube(1.0, Color::WHITE),
+            Mat4::translation(Vec3::new(-2.0, 0.0, 0.0)),
+            view_projection,
+            &Material {
+                texture: Some(&alpha_texture),
+                texture_filter: TextureFilter::Trilinear,
+                alpha_cutoff: 0.5,
+                ..Material::default()
+            },
+        );
+        assert_eq!(
+            renderer.texture_mip_cache.len(),
+            2,
+            "straight-alpha and cutoff-preserving mips must not alias in cache"
+        );
     }
 
     #[test]

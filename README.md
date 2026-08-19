@@ -528,13 +528,19 @@ greatly reducing distant shimmer. Mip chains are generated on first use and
 cached by `Renderer3D`; derived levels use roughly one-third of the base
 texture's memory. Immutable loaded assets require no maintenance, while
 games that edit texture pixels in place should call
-`Renderer3D::clear_texture_mip_cache` afterward. Alpha textures intentionally
-retain linear sampling so foliage and decal cutout coverage stays stable. The
-native backend uploads full gamma-correct mip chains only for opaque trilinear
-materials and uses `EngineConfig::texture_anisotropy` (8x by default, clamped
-to 1x..=16x) for steeply angled surfaces. Nearest, bilinear, and alpha-cutout
-materials remain base-level uploads, avoiding unused mip memory and preserving
-software/native cutout behavior.
+`Renderer3D::clear_texture_mip_cache` afterward. Trilinear straight-alpha
+textures use ordinary area-averaged alpha with alpha-weighted RGB, while
+alpha-tested materials retain cutoff coverage independently at each mip level;
+the corrected output is never fed back into the next box reduction. Mip cache
+identity includes the exact policy and cutoff, so the same texture can safely
+serve blended and differently masked materials. The native backend uses the
+same policy for `GraphicsMaterial::alpha_cutoff` and `PbrAlphaMode::Mask`, keeps
+`PbrAlphaMode::Blend` on ordinary straight-alpha mips, and uses
+`EngineConfig::texture_anisotropy` (8x by default, clamped to 1x..=16x) for
+steeply angled surfaces. Native mip transfers retain aligned level offsets but
+tightly packed rows, matching SDL's cross-backend transfer contract and its
+Metal upload implementation. Nearest and bilinear materials remain base-level
+uploads, avoiding unused mip memory.
 Materials with opacity below one use source-over blending without writing to
 the depth buffer. `Mesh::disc` provides reusable horizontal geometry for
 decals, selection markers, and layered soft planar shadows.

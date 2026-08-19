@@ -847,6 +847,7 @@ fn update_game_for_presentation<G: Game>(
             if control.quit {
                 break;
             }
+            audio.begin_update(fixed_dt);
             game.update(input, audio, control, fixed_dt);
             completed += 1;
             // Edge-triggered input and relative mouse/wheel motion belong
@@ -855,7 +856,9 @@ fn update_game_for_presentation<G: Game>(
         }
         completed
     } else {
-        game.update(input, audio, control, elapsed.min(0.05));
+        let dt = elapsed.min(0.05);
+        audio.begin_update(dt);
+        game.update(input, audio, control, dt);
         1
     }
 }
