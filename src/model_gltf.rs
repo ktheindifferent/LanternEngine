@@ -86,6 +86,10 @@ pub enum GltfImportError {
         path: PathBuf,
         source: std::io::Error,
     },
+    GitLfsPointer {
+        path: PathBuf,
+        size: Option<u64>,
+    },
     Parse(String),
     MissingBinaryBlob,
     UnsupportedDataUri(String),
@@ -133,6 +137,21 @@ impl Display for GltfImportError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io { path, source } => write!(formatter, "'{}': {source}", path.display()),
+            Self::GitLfsPointer { path, size } => {
+                if let Some(size) = size {
+                    write!(
+                        formatter,
+                        "'{}' is a Git LFS pointer, not the downloaded GLB (the asset is {size} bytes); run 'git lfs pull' or provide the hydrated file",
+                        path.display()
+                    )
+                } else {
+                    write!(
+                        formatter,
+                        "'{}' is a Git LFS pointer, not the downloaded GLB; run 'git lfs pull' or provide the hydrated file",
+                        path.display()
+                    )
+                }
+            }
             Self::Parse(message) => write!(formatter, "could not parse glTF: {message}"),
             Self::MissingBinaryBlob => formatter.write_str("GLB has no embedded binary blob"),
             Self::UnsupportedDataUri(uri) => write!(
@@ -223,6 +242,16 @@ pub fn import_glb(
     options: &GltfImportOptions,
 ) -> Result<ImportedGltfModel, GltfImportError> {
     let path = path.as_ref();
+    let source_bytes = fs::read(path).map_err(|source| GltfImportError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if let Some(size) = git_lfs_pointer_size(&source_bytes) {
+        return Err(GltfImportError::GitLfsPointer {
+            path: path.to_path_buf(),
+            size,
+        });
+    }
     let gltf = gltf::Gltf::open(path).map_err(|error| GltfImportError::Parse(error.to_string()))?;
     let source_directory = path.parent().unwrap_or_else(|| Path::new("."));
     let buffers = load_buffers(&gltf, source_directory)?;
@@ -280,6 +309,15 @@ pub fn import_glb(
         images,
         report,
     })
+}
+
+fn git_lfs_pointer_size(bytes: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != "version https://git-lfs.github.com/spec/v1" {
+        return None;
+    }
+    lines.find_map(|line| line.strip_prefix("size ")?.parse::<u64>().ok())
 }
 
 fn load_buffers(
@@ -1043,6 +1081,35 @@ impl From<[f32; 4]> for Quat {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn reports_hydration_instead_of_parsing_a_git_lfs_pointer() {
+        let path = std::env::temp_dir().join(format!(
+            "lantern_model_gltf_lfs_{}_{}.glb",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(
+            &path,
+            b"version https://git-lfs.github.com/spec/v1\noid sha256:abc\nsize 15430576\n",
+        )
+        .unwrap();
+
+        let error = import_glb(&path, &GltfImportOptions::default()).unwrap_err();
+        let _ = fs::remove_file(&path);
+
+        assert!(matches!(
+            error,
+            GltfImportError::GitLfsPointer {
+                size: Some(15430576),
+                ..
+            }
+        ));
+        assert!(error.to_string().contains("git lfs pull"));
+    }
 
     #[test]
     fn generated_normals_and_tangents_are_finite() {
