@@ -1,4 +1,6 @@
 mod native {
+    #[cfg(not(target_os = "emscripten"))]
+    use std::ffi::CStr;
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::ptr::null;
 
@@ -10,6 +12,8 @@ mod native {
     use sdl3_sys::version::{
         SDL_GetVersion, SDL_VERSIONNUM_MAJOR, SDL_VERSIONNUM_MICRO, SDL_VERSIONNUM_MINOR,
     };
+    #[cfg(not(target_os = "emscripten"))]
+    use sdl3_sys::{clipboard::SDL_GetClipboardText, stdinc::SDL_free};
 
     const SDL_INIT_VIDEO: u32 = 0x0000_0020;
     const SDL_INIT_AUDIO: u32 = 0x0000_0010;
@@ -36,6 +40,10 @@ mod native {
     const SDL_EVENT_MOUSE_WHEEL: u32 = 0x403;
     const SDL_EVENT_DROP_FILE: u32 = 0x1000;
     const SDL_MOUSEWHEEL_FLIPPED: c_int = 1;
+    const SDL_SCANCODE_V: SdlScancode = 25;
+    const SDL_KMOD_CTRL_OR_GUI: SdlKeymod = 0x0040 | 0x0080 | 0x0400 | 0x0800;
+    #[cfg(not(target_os = "emscripten"))]
+    const MAX_CLIPBOARD_TEXT_BYTES: usize = 64 * 1024;
 
     #[repr(C)]
     struct SDL_Window {
@@ -561,6 +569,7 @@ mod native {
             let mut presentation_input = PresentationInput::default();
             let mut committed_text = String::new();
             let mut key_text_fallback = String::new();
+            let mut clipboard_echo = None;
             unsafe {
                 let mut event = SDL_Event { padding: [0; 128] };
                 while SDL_PollEvent(&mut event) {
@@ -577,6 +586,14 @@ mod native {
                         SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => {
                             let key = event.key;
                             if kind == SDL_EVENT_KEY_DOWN
+                                && self.text_input_active
+                                && is_paste_shortcut(key)
+                            {
+                                if let Some(text) = clipboard_text() {
+                                    committed_text.push_str(&text);
+                                    clipboard_echo = Some(text);
+                                }
+                            } else if kind == SDL_EVENT_KEY_DOWN
                                 && let Some(character) = printable_key_event(key)
                             {
                                 key_text_fallback.push(character);
@@ -592,7 +609,11 @@ mod native {
                             let text = event.text.text;
                             if !text.is_null() {
                                 let value = std::ffi::CStr::from_ptr(text).to_string_lossy();
-                                committed_text.push_str(&value);
+                                append_committed_text(
+                                    &mut committed_text,
+                                    &mut clipboard_echo,
+                                    &value,
+                                );
                             }
                         }
                         SDL_EVENT_MOUSE_MOTION => {
@@ -850,6 +871,40 @@ mod native {
         })
     }
 
+    fn is_paste_shortcut(event: SDL_KeyboardEvent) -> bool {
+        event.scancode == SDL_SCANCODE_V && event.keymod & SDL_KMOD_CTRL_OR_GUI != 0
+    }
+
+    fn append_committed_text(
+        committed: &mut String,
+        clipboard_echo: &mut Option<String>,
+        text: &str,
+    ) {
+        if clipboard_echo.as_deref() == Some(text) {
+            *clipboard_echo = None;
+        } else {
+            committed.push_str(text);
+        }
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    unsafe fn clipboard_text() -> Option<String> {
+        let clipboard = unsafe { SDL_GetClipboardText() };
+        if clipboard.is_null() {
+            return None;
+        }
+        let bytes = unsafe { CStr::from_ptr(clipboard) }.to_bytes();
+        let bounded = &bytes[..bytes.len().min(MAX_CLIPBOARD_TEXT_BYTES)];
+        let text = String::from_utf8_lossy(bounded).into_owned();
+        unsafe { SDL_free(clipboard.cast()) };
+        (!text.is_empty()).then_some(text)
+    }
+
+    #[cfg(target_os = "emscripten")]
+    unsafe fn clipboard_text() -> Option<String> {
+        None
+    }
+
     fn reconcile_text_input(committed: &str, fallback: &str) -> String {
         if fallback.is_empty() {
             return committed.to_string();
@@ -892,9 +947,10 @@ mod native {
         use super::{
             SDL_DropEvent, SDL_Event, SDL_KeyboardEvent, SDL_MouseButtonEvent,
             SDL_MouseMotionEvent, SDL_MouseWheelEvent, SDL_TextInputEvent, SDL_WINDOW_FULLSCREEN,
-            SDL_WINDOW_HIGH_PIXEL_DENSITY, SDL_WINDOW_RESIZABLE, apply_mouse_motion,
-            logical_presentation_mode, printable_key_event, reconcile_text_input,
-            relative_mouse_system_scale_value, wheel_direction_multiplier, window_flags,
+            SDL_WINDOW_HIGH_PIXEL_DENSITY, SDL_WINDOW_RESIZABLE, append_committed_text,
+            apply_mouse_motion, is_paste_shortcut, logical_presentation_mode, printable_key_event,
+            reconcile_text_input, relative_mouse_system_scale_value, wheel_direction_multiplier,
+            window_flags,
         };
         #[cfg(target_os = "linux")]
         use super::{
@@ -970,6 +1026,38 @@ mod native {
             assert_eq!(printable_key_event(event), Some('B'));
             event.keymod = 0x0040;
             assert_eq!(printable_key_event(event), None);
+        }
+
+        #[test]
+        fn paste_shortcut_accepts_command_or_control_v_without_duplicate_text() {
+            let mut event = SDL_KeyboardEvent {
+                type_: 0,
+                reserved: 0,
+                timestamp: 0,
+                window_id: 0,
+                which: 0,
+                scancode: 25,
+                key: 0,
+                keymod: 0x0400,
+                raw: 0,
+                down: true,
+                repeat: false,
+            };
+            assert!(is_paste_shortcut(event));
+            event.keymod = 0x0040;
+            assert!(is_paste_shortcut(event));
+            event.keymod = 0;
+            assert!(!is_paste_shortcut(event));
+            event.scancode = 6;
+            event.keymod = 0x0400;
+            assert!(!is_paste_shortcut(event));
+
+            let pasted = "rpa_example_token".to_string();
+            let mut committed = pasted.clone();
+            let mut clipboard_echo = Some(pasted.clone());
+            append_committed_text(&mut committed, &mut clipboard_echo, &pasted);
+            assert_eq!(committed, pasted);
+            assert!(clipboard_echo.is_none());
         }
 
         #[test]
