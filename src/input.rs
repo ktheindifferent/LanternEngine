@@ -34,6 +34,7 @@ pub enum Key {
     PageUp = 75,
     End = 77,
     PageDown = 78,
+    Delete = 76,
     Space = 44,
     Return = 40,
     Backspace = 42,
