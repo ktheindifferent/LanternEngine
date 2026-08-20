@@ -7,6 +7,7 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use gltf::animation::util::ReadOutputs;
@@ -59,6 +60,7 @@ pub struct GltfImportReport {
     pub morph_target_count: usize,
     pub generated_normal_primitive_count: usize,
     pub generated_tangent_primitive_count: usize,
+    pub repaired_normal_vertex_count: usize,
     pub repaired_tangent_vertex_count: usize,
     pub warnings: Vec<String>,
 }
@@ -105,6 +107,10 @@ pub enum GltfImportError {
     UnsupportedImageMime {
         index: usize,
         mime_type: String,
+    },
+    ImageDecode {
+        index: usize,
+        message: String,
     },
     UnsupportedPrimitiveMode {
         mesh: usize,
@@ -179,8 +185,11 @@ impl Display for GltfImportError {
             }
             Self::UnsupportedImageMime { index, mime_type } => write!(
                 formatter,
-                "image {index} uses unsupported '{mime_type}'; authoring GLBs must embed PNG textures"
+                "image {index} uses unsupported '{mime_type}'; authoring GLBs must embed PNG or WebP textures"
             ),
+            Self::ImageDecode { index, message } => {
+                write!(formatter, "could not decode image {index}: {message}")
+            }
             Self::UnsupportedPrimitiveMode {
                 mesh,
                 primitive,
@@ -235,8 +244,9 @@ impl Error for GltfImportError {
 /// Imports a binary glTF file without changing its topology, UVs, PBR material
 /// identity, node hierarchy, skin or animation tracks.
 ///
-/// PNG image payloads are returned separately so the caller can write them to
-/// its asset tree and register the stable IDs embedded in the model materials.
+/// Image payloads are returned as PNG so the caller can write them to its asset
+/// tree and register the stable IDs embedded in the model materials. Embedded
+/// WebP textures are decoded and normalized during import.
 pub fn import_glb(
     path: impl AsRef<Path>,
     options: &GltfImportOptions,
@@ -252,7 +262,7 @@ pub fn import_glb(
             size: Some(size),
         });
     }
-    let gltf = gltf::Gltf::open(path).map_err(|error| GltfImportError::Parse(error.to_string()))?;
+    let gltf = parse_gltf(&source_bytes)?;
     let source_directory = path.parent().unwrap_or_else(|| Path::new("."));
     let buffers = load_buffers(&gltf, source_directory)?;
     let images = load_images(&gltf, &buffers, source_directory, options)?;
@@ -309,6 +319,92 @@ pub fn import_glb(
         images,
         report,
     })
+}
+
+fn parse_gltf(source_bytes: &[u8]) -> Result<gltf::Gltf, GltfImportError> {
+    let (json_bytes, blob) = if source_bytes.starts_with(b"glTF") {
+        let mut glb = gltf::binary::Glb::from_slice(source_bytes)
+            .map_err(|error| GltfImportError::Parse(error.to_string()))?;
+        (
+            glb.json.into_owned(),
+            glb.bin.take().map(std::borrow::Cow::into_owned),
+        )
+    } else {
+        (source_bytes.to_vec(), None)
+    };
+
+    let mut json: serde_json::Value = serde_json::from_slice(&json_bytes)
+        .map_err(|error| GltfImportError::Parse(error.to_string()))?;
+    normalize_ext_texture_webp(&mut json)?;
+    let normalized_json =
+        serde_json::to_vec(&json).map_err(|error| GltfImportError::Parse(error.to_string()))?;
+    let root = gltf::json::deserialize::from_slice(&normalized_json)
+        .map_err(|error| GltfImportError::Parse(error.to_string()))?;
+    let document = gltf::Document::from_json(root)
+        .map_err(|error| GltfImportError::Parse(error.to_string()))?;
+    Ok(gltf::Gltf { document, blob })
+}
+
+fn normalize_ext_texture_webp(json: &mut serde_json::Value) -> Result<(), GltfImportError> {
+    let Some(root) = json.as_object_mut() else {
+        return Err(GltfImportError::Parse(
+            "the glTF JSON root must be an object".to_string(),
+        ));
+    };
+
+    if let Some(textures) = root
+        .get_mut("textures")
+        .and_then(|value| value.as_array_mut())
+    {
+        for (index, texture) in textures.iter_mut().enumerate() {
+            let Some(texture) = texture.as_object_mut() else {
+                continue;
+            };
+            let webp_source = texture
+                .get("extensions")
+                .and_then(|value| value.as_object())
+                .and_then(|extensions| extensions.get("EXT_texture_webp"));
+            let Some(webp_extension) = webp_source else {
+                continue;
+            };
+            let source = webp_extension
+                .as_object()
+                .and_then(|extension| extension.get("source"))
+                .cloned()
+                .ok_or_else(|| {
+                    GltfImportError::Parse(format!(
+                        "textures[{index}].extensions.EXT_texture_webp.source is missing"
+                    ))
+                })?;
+            texture.insert("source".to_string(), source);
+
+            let remove_extensions = texture
+                .get_mut("extensions")
+                .and_then(|value| value.as_object_mut())
+                .is_some_and(|extensions| {
+                    extensions.remove("EXT_texture_webp");
+                    extensions.is_empty()
+                });
+            if remove_extensions {
+                texture.remove("extensions");
+            }
+        }
+    }
+
+    for declaration in ["extensionsRequired", "extensionsUsed"] {
+        let remove_declaration = root
+            .get_mut(declaration)
+            .and_then(|value| value.as_array_mut())
+            .is_some_and(|extensions| {
+                extensions.retain(|extension| extension != "EXT_texture_webp");
+                extensions.is_empty()
+            });
+        if remove_declaration {
+            root.remove(declaration);
+        }
+    }
+
+    Ok(())
 }
 
 fn git_lfs_pointer_size(bytes: &[u8]) -> Option<u64> {
@@ -406,15 +502,19 @@ fn load_images(
                 (read_external_resource(source_directory, uri)?, mime_type)
             }
         };
-        if mime_type != "image/png" || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let bytes = if mime_type == "image/png" && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            bytes
+        } else if mime_type == "image/webp" && is_webp(&bytes) {
+            webp_to_png(image.index(), &bytes)?
+        } else {
             return Err(GltfImportError::UnsupportedImageMime {
                 index: image.index(),
                 mime_type,
             });
-        }
+        };
         images.push(GltfImageAsset {
             asset_id: texture_asset_id(&options.texture_id_prefix, image.index()),
-            mime_type,
+            mime_type: "image/png".to_string(),
             suggested_extension: "png".to_string(),
             bytes,
         });
@@ -426,9 +526,80 @@ fn mime_from_uri(uri: &str) -> Option<&'static str> {
     let lowercase = uri.to_ascii_lowercase();
     if lowercase.ends_with(".png") {
         Some("image/png")
+    } else if lowercase.ends_with(".webp") {
+        Some("image/webp")
     } else {
         None
     }
+}
+
+fn is_webp(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
+}
+
+fn webp_to_png(index: usize, bytes: &[u8]) -> Result<Vec<u8>, GltfImportError> {
+    const MAX_DECODED_IMAGE_BYTES: usize = 512 * 1024 * 1024;
+
+    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|error| {
+        GltfImportError::ImageDecode {
+            index,
+            message: error.to_string(),
+        }
+    })?;
+    if decoder.is_animated() {
+        return Err(GltfImportError::ImageDecode {
+            index,
+            message: "animated WebP textures are unsupported".to_string(),
+        });
+    }
+    let (width, height) = decoder.dimensions();
+    let decoded_length =
+        decoder
+            .output_buffer_size()
+            .ok_or_else(|| GltfImportError::ImageDecode {
+                index,
+                message: "decoded texture size overflowed".to_string(),
+            })?;
+    if decoded_length > MAX_DECODED_IMAGE_BYTES {
+        return Err(GltfImportError::ImageDecode {
+            index,
+            message: format!(
+                "decoded texture requires {decoded_length} bytes; the authoring limit is {MAX_DECODED_IMAGE_BYTES} bytes"
+            ),
+        });
+    }
+    let has_alpha = decoder.has_alpha();
+    let mut decoded = vec![0; decoded_length];
+    decoder
+        .read_image(&mut decoded)
+        .map_err(|error| GltfImportError::ImageDecode {
+            index,
+            message: error.to_string(),
+        })?;
+
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
+        encoder.set_color(if has_alpha {
+            png::ColorType::Rgba
+        } else {
+            png::ColorType::Rgb
+        });
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|error| GltfImportError::ImageDecode {
+                index,
+                message: error.to_string(),
+            })?;
+        writer
+            .write_image_data(&decoded)
+            .map_err(|error| GltfImportError::ImageDecode {
+                index,
+                message: error.to_string(),
+            })?;
+    }
+    Ok(png_bytes)
 }
 
 fn texture_asset_id(prefix: &str, image_index: usize) -> String {
@@ -559,6 +730,8 @@ fn import_meshes(
                 vertex_count,
                 normals.len(),
             )?;
+            report.repaired_normal_vertex_count +=
+                repair_invalid_normals(&positions, &indices, &mut normals);
             let uv0 = reader
                 .read_tex_coords(0)
                 .map(|values| values.into_f32().map(Vec2::from).collect::<Vec<_>>())
@@ -796,13 +969,33 @@ fn generated_normals(positions: &[Vec3], indices: &[u32]) -> Vec<Vec3> {
     normals
         .into_iter()
         .map(|normal| {
-            if normal.len() > 0.000_001 {
+            if valid_normal(normal) {
                 normal.normalized()
             } else {
                 Vec3::Y
             }
         })
         .collect()
+}
+
+fn repair_invalid_normals(positions: &[Vec3], indices: &[u32], normals: &mut [Vec3]) -> usize {
+    if normals.iter().all(|normal| valid_normal(*normal)) {
+        return 0;
+    }
+    let generated = generated_normals(positions, indices);
+    let mut repaired = 0;
+    for (authored, fallback) in normals.iter_mut().zip(generated) {
+        if !valid_normal(*authored) {
+            *authored = fallback;
+            repaired += 1;
+        }
+    }
+    repaired
+}
+
+fn valid_normal(normal: Vec3) -> bool {
+    let length = normal.len();
+    normal.is_finite() && length.is_finite() && length > 0.000_001
 }
 
 fn generated_tangents(
@@ -847,7 +1040,7 @@ fn generated_tangents(
         .map(|index| {
             let normal = normals.get(index).copied().unwrap_or(Vec3::Y).normalized();
             let authored = tangent[index] - normal * normal.dot(tangent[index]);
-            let tangent = if authored.len() > 0.000_001 {
+            let tangent = if valid_normal(authored) {
                 authored.normalized()
             } else {
                 fallback_tangent(normal)
@@ -1130,6 +1323,25 @@ mod tests {
     }
 
     #[test]
+    fn repairs_only_invalid_authored_normals() {
+        let positions = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let authored = Vec3::new(0.0, 1.0, 0.0);
+        let mut normals = [authored, Vec3::ZERO, Vec3::new(f32::NAN, 0.0, 0.0)];
+
+        assert_eq!(
+            repair_invalid_normals(&positions, &[0, 1, 2], &mut normals),
+            2
+        );
+        assert_eq!(normals[0], authored);
+        assert_eq!(normals[1], Vec3::Z);
+        assert_eq!(normals[2], Vec3::Z);
+    }
+
+    #[test]
     fn generated_weights_are_normalized_or_static() {
         let mut authored = [0.2, 0.3, 0.0, 0.0];
         normalize_weights(&mut authored);
@@ -1227,6 +1439,50 @@ mod tests {
         assert!(material.double_sided);
     }
 
+    #[test]
+    fn imports_ext_texture_webp_and_normalizes_it_to_png() {
+        let path = std::env::temp_dir().join(format!(
+            "lantern_model_gltf_webp_{}_{}.glb",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut webp_bytes = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp_bytes)
+            .encode(&[24, 96, 192, 255], 1, 1, image_webp::ColorType::Rgba8)
+            .unwrap();
+        fs::write(
+            &path,
+            textured_triangle_glb(&webp_bytes, "image/webp", true),
+        )
+        .unwrap();
+
+        let imported = import_glb(
+            &path,
+            &GltfImportOptions {
+                texture_id_prefix: "pixal3d".to_string(),
+                model_name: None,
+            },
+        )
+        .unwrap();
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(imported.images.len(), 1);
+        assert_eq!(imported.images[0].mime_type, "image/png");
+        assert_eq!(imported.images[0].suggested_extension, "png");
+        assert!(imported.images[0].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(
+            imported.model.materials[0]
+                .base_color_texture
+                .as_ref()
+                .unwrap()
+                .asset_id,
+            "pixal3d_image_0"
+        );
+    }
+
     fn minimal_triangle_glb() -> Vec<u8> {
         let mut binary = Vec::with_capacity(68);
         for value in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
@@ -1270,7 +1526,16 @@ mod tests {
             writer.write_image_data(&[204, 153, 102, 255]).unwrap();
         }
 
-        let mut binary = Vec::with_capacity(68 + png_bytes.len() + 3);
+        let glb = textured_triangle_glb(&png_bytes, "image/png", false);
+        (glb, png_bytes)
+    }
+
+    fn textured_triangle_glb(
+        image_bytes: &[u8],
+        mime_type: &str,
+        use_webp_extension: bool,
+    ) -> Vec<u8> {
+        let mut binary = Vec::with_capacity(68 + image_bytes.len() + 3);
         for value in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
             binary.extend_from_slice(&value.to_le_bytes());
         }
@@ -1283,15 +1548,25 @@ mod tests {
         while binary.len() < 68 {
             binary.push(0);
         }
-        binary.extend_from_slice(&png_bytes);
+        binary.extend_from_slice(image_bytes);
         let declared_binary_length = binary.len();
         while binary.len() % 4 != 0 {
             binary.push(0);
         }
 
+        let (extension_declarations, texture) = if use_webp_extension {
+            (
+                r#""extensionsUsed":["EXT_texture_webp"],"extensionsRequired":["EXT_texture_webp"],"#,
+                r#"{"extensions":{"EXT_texture_webp":{"source":0}}}"#,
+            )
+        } else {
+            ("", r#"{"source":0}"#)
+        };
+
         let mut json = format!(
             concat!(
                 "{{\"asset\":{{\"version\":\"2.0\"}},",
+                "{extension_declarations}",
                 "\"buffers\":[{{\"byteLength\":{declared_binary_length}}}],",
                 "\"bufferViews\":[",
                 "{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"target\":34962}},",
@@ -1302,8 +1577,8 @@ mod tests {
                 "{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]}},",
                 "{{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"}},",
                 "{{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}}],",
-                "\"images\":[{{\"bufferView\":3,\"mimeType\":\"image/png\"}}],",
-                "\"textures\":[{{\"source\":0}}],",
+                "\"images\":[{{\"bufferView\":3,\"mimeType\":\"{mime_type}\"}}],",
+                "\"textures\":[{texture}],",
                 "\"materials\":[{{\"name\":\"paint\",\"doubleSided\":true,",
                 "\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0.8,0.7,0.6,1.0],\"baseColorTexture\":{{\"index\":0}},\"metallicFactor\":0.1,\"roughnessFactor\":0.8,\"metallicRoughnessTexture\":{{\"index\":0}}}},",
                 "\"normalTexture\":{{\"index\":0,\"scale\":0.7}},\"occlusionTexture\":{{\"index\":0,\"strength\":0.6}}}}],",
@@ -1311,7 +1586,10 @@ mod tests {
                 "\"nodes\":[{{\"mesh\":0}}],\"scenes\":[{{\"nodes\":[0]}}],\"scene\":0}}"
             ),
             declared_binary_length = declared_binary_length,
-            image_length = png_bytes.len()
+            image_length = image_bytes.len(),
+            extension_declarations = extension_declarations,
+            mime_type = mime_type,
+            texture = texture,
         )
         .into_bytes();
         while json.len() % 4 != 0 {
@@ -1329,6 +1607,6 @@ mod tests {
         glb.extend_from_slice(&(binary.len() as u32).to_le_bytes());
         glb.extend_from_slice(&0x004e_4942_u32.to_le_bytes());
         glb.extend_from_slice(&binary);
-        (glb, png_bytes)
+        glb
     }
 }
