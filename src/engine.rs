@@ -10,7 +10,7 @@ use std::time::Instant;
 use crate::{
     Audio, EngineConfig, Frame, FrameCapture, GpuAdapterInfo, GraphicsBackendKind,
     GraphicsOverlayResolution, GraphicsResources, Input, Log, PresentationInput, ScenePacket,
-    SceneValidationReport, TextureHandle, gpu, sdl,
+    SceneValidationReport, SoftwarePresentation, TextureHandle, gpu, sdl,
 };
 
 /// Maximum number of native camera views that one graphics submission may
@@ -148,6 +148,12 @@ pub trait Game {
     }
 
     fn update(&mut self, input: &Input, audio: &mut Audio, control: &mut EngineControl, dt: f32);
+
+    /// Draws the complete software scene and interface.
+    ///
+    /// `frame` uses the configured logical extent by default. With
+    /// [`SoftwarePresentation::MatchDrawable`], it instead follows the live
+    /// drawable so responsive applications can render one-to-one pixels.
     fn render(&mut self, frame: &mut Frame);
 
     /// Draws CPU-side UI over a native GPU scene.
@@ -701,12 +707,13 @@ pub struct Engine {
     gpu: Option<gpu::SdlGpuContext>,
     sdl: sdl::SdlApp,
     input: Input,
-    // `frame` always keeps the logical software-renderer extent. Native scene
-    // overlays have independent sizing so a GPU game that declines to submit
-    // a scene on one frame still receives the established logical render frame.
+    // `frame` normally keeps the authored logical extent. MatchDrawable
+    // software apps resize it to the live drawable before update/render.
     frame: Frame,
+    logical_frame_extent: (usize, usize),
     graphics_overlay_frame: Frame,
     graphics_overlay_resolution: GraphicsOverlayResolution,
+    software_presentation: SoftwarePresentation,
     audio: Audio,
     log: Log,
     #[cfg_attr(target_os = "emscripten", allow(dead_code))]
@@ -797,6 +804,25 @@ fn graphics_overlay_extent(
 fn resize_frame_if_needed(frame: &mut Frame, extent: (usize, usize)) {
     if (frame.width(), frame.height()) != extent {
         *frame = Frame::new(extent.0, extent.1);
+    }
+}
+
+fn software_frame_extent(
+    presentation: SoftwarePresentation,
+    backend: GraphicsBackendKind,
+    logical_extent: (usize, usize),
+    drawable_extent: DrawableExtent,
+) -> (usize, usize) {
+    if presentation == SoftwarePresentation::MatchDrawable
+        && backend == GraphicsBackendKind::Software
+        && !drawable_extent.is_empty()
+    {
+        (
+            drawable_extent.width as usize,
+            drawable_extent.height as usize,
+        )
+    } else {
+        logical_extent
     }
 }
 
@@ -995,6 +1021,12 @@ impl Engine {
             .fixed_timestep
             .filter(|dt| dt.is_finite() && *dt > 0.0);
         let (drawable_width, drawable_height) = sdl.drawable_extent()?;
+        #[cfg(target_os = "emscripten")]
+        if config.software_presentation == SoftwarePresentation::MatchDrawable
+            && graphics_backend == GraphicsBackendKind::Software
+        {
+            sdl.sync_browser_drawable_extent(drawable_width, drawable_height)?;
+        }
         log.info(&format!(
             "native drawable extent={}x{}",
             drawable_width, drawable_height
@@ -1007,16 +1039,24 @@ impl Engine {
             logical_frame_extent,
             drawable_extent,
         );
+        let software_frame_extent = software_frame_extent(
+            config.software_presentation,
+            graphics_backend,
+            logical_frame_extent,
+            drawable_extent,
+        );
         let mut engine = Self {
             gpu,
             sdl,
             input: Input::default(),
-            frame: Frame::new(logical_frame_extent.0, logical_frame_extent.1),
+            frame: Frame::new(software_frame_extent.0, software_frame_extent.1),
+            logical_frame_extent,
             graphics_overlay_frame: Frame::new(
                 graphics_overlay_extent.0,
                 graphics_overlay_extent.1,
             ),
             graphics_overlay_resolution: config.graphics_overlay_resolution,
+            software_presentation: config.software_presentation,
             audio: Audio::new(sample_rate, config.audio_volume),
             log,
             target_frame,
@@ -1062,8 +1102,21 @@ impl Engine {
         #[cfg(target_os = "emscripten")]
         let dt = clock.tick();
         if let Ok((width, height)) = self.sdl.drawable_extent() {
+            #[cfg(target_os = "emscripten")]
+            if self.software_presentation == SoftwarePresentation::MatchDrawable
+                && self.graphics_backend == GraphicsBackendKind::Software
+            {
+                self.sdl.sync_browser_drawable_extent(width, height)?;
+            }
             self.drawable_extent = DrawableExtent::new(width, height);
         }
+        let software_frame_extent = software_frame_extent(
+            self.software_presentation,
+            self.graphics_backend,
+            self.logical_frame_extent,
+            self.drawable_extent,
+        );
+        resize_frame_if_needed(&mut self.frame, software_frame_extent);
 
         let mut control = EngineControl::new(Diagnostics {
             frame_seconds: dt,
@@ -1296,14 +1349,15 @@ mod tests {
     use crate::{
         Audio, Color, EngineControl, Frame, Game, GraphicsBackendKind, GraphicsMaterial,
         GraphicsOverlayResolution, GraphicsResources, Input, Mat4, Mesh, PresentationInput,
-        SceneEncoder, SceneShadow, ShadowMapSettings, TextureAsset,
+        SceneEncoder, SceneShadow, ShadowMapSettings, SoftwarePresentation, TextureAsset,
     };
 
     use super::{
         DrawableExtent, GraphicsLifecycle, GraphicsMaintenance, GraphicsRenderTexture,
         GraphicsSubmission, GraphicsSubmissionError, NativePresentationBackend,
         PendingCaptureRequests, RunClock, accumulate_fixed_steps, graphics_overlay_extent,
-        prepare_native_presentation, resize_frame_if_needed, update_game_for_presentation,
+        prepare_native_presentation, resize_frame_if_needed, software_frame_extent,
+        update_game_for_presentation,
     };
 
     struct SoftwareOnlyGame;
@@ -1559,6 +1613,39 @@ mod tests {
 
         assert_eq!(physical, (1280, 720));
         assert_eq!(software, (640, 360));
+        assert_eq!(minimized, (640, 360));
+    }
+
+    #[test]
+    fn match_drawable_tracks_physical_software_extent_only() {
+        let physical = software_frame_extent(
+            SoftwarePresentation::MatchDrawable,
+            GraphicsBackendKind::Software,
+            (640, 360),
+            DrawableExtent::new(1280, 720),
+        );
+        let letterboxed = software_frame_extent(
+            SoftwarePresentation::Letterbox,
+            GraphicsBackendKind::Software,
+            (640, 360),
+            DrawableExtent::new(1280, 720),
+        );
+        let gpu = software_frame_extent(
+            SoftwarePresentation::MatchDrawable,
+            GraphicsBackendKind::SdlGpu,
+            (640, 360),
+            DrawableExtent::new(1280, 720),
+        );
+        let minimized = software_frame_extent(
+            SoftwarePresentation::MatchDrawable,
+            GraphicsBackendKind::Software,
+            (640, 360),
+            DrawableExtent::new(0, 0),
+        );
+
+        assert_eq!(physical, (1280, 720));
+        assert_eq!(letterboxed, (640, 360));
+        assert_eq!(gpu, (640, 360));
         assert_eq!(minimized, (640, 360));
     }
 

@@ -18,6 +18,7 @@ mod native {
     const SDL_WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x0000_0000_0000_2000;
     const SDL_TEXTUREACCESS_STREAMING: c_int = 1;
     const SDL_PIXELFORMAT_ARGB8888: u32 = 0x1636_2004;
+    const SDL_LOGICAL_PRESENTATION_DISABLED: c_int = 0;
     const SDL_LOGICAL_PRESENTATION_STRETCH: c_int = 1;
     const SDL_LOGICAL_PRESENTATION_LETTERBOX: c_int = 2;
     #[cfg(target_endian = "little")]
@@ -214,8 +215,16 @@ mod native {
         fn SDL_DestroyWindow(window: *mut SDL_Window);
         fn SDL_SetWindowFullscreen(window: *mut SDL_Window, fullscreen: bool) -> bool;
         fn SDL_SyncWindow(window: *mut SDL_Window) -> bool;
+        #[cfg(target_os = "emscripten")]
+        fn SDL_SetWindowSize(window: *mut SDL_Window, width: c_int, height: c_int) -> bool;
         fn SDL_GetWindowSizeInPixels(window: *mut SDL_Window, w: *mut c_int, h: *mut c_int)
         -> bool;
+        #[cfg(target_os = "emscripten")]
+        fn emscripten_get_canvas_element_size(
+            target: *const c_char,
+            width: *mut c_int,
+            height: *mut c_int,
+        ) -> c_int;
         fn SDL_PollEvent(event: *mut SDL_Event) -> bool;
         fn SDL_GetPerformanceCounter() -> u64;
         fn SDL_GetPerformanceFrequency() -> u64;
@@ -259,6 +268,8 @@ mod native {
         audio_stream: *mut SDL_AudioStream,
         sample_rate: i32,
         width: i32,
+        #[cfg(target_os = "emscripten")]
+        browser_drawable_extent: (i32, i32),
         fullscreen: bool,
         mouse_captured: bool,
         text_input_active: bool,
@@ -267,6 +278,8 @@ mod native {
     struct SoftwarePresenter {
         renderer: *mut SDL_Renderer,
         texture: *mut SDL_Texture,
+        texture_width: i32,
+        texture_height: i32,
     }
 
     impl SdlApp {
@@ -329,7 +342,12 @@ mod native {
                         SDL_DestroyRenderer(renderer);
                         return Err(last_error());
                     }
-                    Some(SoftwarePresenter { renderer, texture })
+                    Some(SoftwarePresenter {
+                        renderer,
+                        texture,
+                        texture_width: width,
+                        texture_height: height,
+                    })
                 } else {
                     None
                 };
@@ -359,6 +377,8 @@ mod native {
                     audio_stream,
                     sample_rate,
                     width,
+                    #[cfg(target_os = "emscripten")]
+                    browser_drawable_extent: (width, height),
                     fullscreen,
                     mouse_captured: capture_mouse,
                     text_input_active: false,
@@ -384,16 +404,47 @@ mod native {
         /// Returns the native drawable's current physical pixel extent.
         ///
         /// This can differ from the logical window size on high-density
-        /// displays and after entering a desktop fullscreen mode.
+        /// displays, after entering desktop fullscreen, or when a browser
+        /// host resizes its canvas backing store.
         pub fn drawable_extent(&self) -> Result<(u32, u32), String> {
             let mut width = 0;
             let mut height = 0;
+            #[cfg(target_os = "emscripten")]
+            unsafe {
+                if emscripten_get_canvas_element_size(c"#canvas".as_ptr(), &mut width, &mut height)
+                    == 0
+                {
+                    return Ok((width.max(0) as u32, height.max(0) as u32));
+                }
+            }
             unsafe {
                 if !SDL_GetWindowSizeInPixels(self.window, &mut width, &mut height) {
                     return Err(last_error());
                 }
             }
             Ok((width.max(0) as u32, height.max(0) as u32))
+        }
+
+        #[cfg(target_os = "emscripten")]
+        pub fn sync_browser_drawable_extent(
+            &mut self,
+            width: u32,
+            height: u32,
+        ) -> Result<(), String> {
+            let width = i32::try_from(width)
+                .map_err(|_| "browser drawable width exceeds SDL limits".to_string())?;
+            let height = i32::try_from(height)
+                .map_err(|_| "browser drawable height exceeds SDL limits".to_string())?;
+            if self.browser_drawable_extent == (width, height) {
+                return Ok(());
+            }
+            unsafe {
+                if !SDL_SetWindowSize(self.window, width, height) {
+                    return Err(last_error());
+                }
+            }
+            self.browser_drawable_extent = (width, height);
+            Ok(())
         }
 
         pub(crate) fn raw_window(&self) -> *mut c_void {
@@ -435,7 +486,12 @@ mod native {
                     SDL_DestroyRenderer(renderer);
                     return Err(last_error());
                 }
-                self.renderer = Some(SoftwarePresenter { renderer, texture });
+                self.renderer = Some(SoftwarePresenter {
+                    renderer,
+                    texture,
+                    texture_width: self.width,
+                    texture_height: height,
+                });
             }
             Ok(())
         }
@@ -595,15 +651,37 @@ mod native {
         }
 
         pub fn present(&mut self, frame: &Frame) -> Result<(), String> {
-            let Some(presenter) = &self.renderer else {
+            let Some(presenter) = self.renderer.as_mut() else {
                 return Err("software presentation requested for an SDL GPU window".to_string());
             };
+            let frame_width = i32::try_from(frame.width())
+                .map_err(|_| "software frame width exceeds SDL limits".to_string())?;
+            let frame_height = i32::try_from(frame.height())
+                .map_err(|_| "software frame height exceeds SDL limits".to_string())?;
             unsafe {
+                if (presenter.texture_width, presenter.texture_height)
+                    != (frame_width, frame_height)
+                {
+                    let replacement = SDL_CreateTexture(
+                        presenter.renderer,
+                        SDL_PIXELFORMAT_ARGB8888,
+                        SDL_TEXTUREACCESS_STREAMING,
+                        frame_width,
+                        frame_height,
+                    );
+                    if replacement.is_null() {
+                        return Err(last_error());
+                    }
+                    SDL_DestroyTexture(presenter.texture);
+                    presenter.texture = replacement;
+                    presenter.texture_width = frame_width;
+                    presenter.texture_height = frame_height;
+                }
                 if !SDL_UpdateTexture(
                     presenter.texture,
                     null(),
                     frame.pixels().as_ptr().cast(),
-                    self.width * 4,
+                    frame_width * 4,
                 ) {
                     return Err(last_error());
                 }
@@ -805,6 +883,7 @@ mod native {
         match presentation {
             SoftwarePresentation::Letterbox => SDL_LOGICAL_PRESENTATION_LETTERBOX,
             SoftwarePresentation::Stretch => SDL_LOGICAL_PRESENTATION_STRETCH,
+            SoftwarePresentation::MatchDrawable => SDL_LOGICAL_PRESENTATION_DISABLED,
         }
     }
 
@@ -830,6 +909,10 @@ mod native {
                 2
             );
             assert_eq!(logical_presentation_mode(SoftwarePresentation::Stretch), 1);
+            assert_eq!(
+                logical_presentation_mode(SoftwarePresentation::MatchDrawable),
+                0
+            );
         }
 
         #[test]

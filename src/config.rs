@@ -11,11 +11,11 @@ pub enum GraphicsBackendKind {
     Software,
 }
 
-/// Selects how the logical software framebuffer fills the SDL window.
+/// Selects how the software framebuffer fills the SDL window.
 ///
 /// Games normally preserve their authored aspect ratio. Browser-hosted tools
-/// can opt into [`SoftwarePresentation::Stretch`] when using every available
-/// CSS pixel is more important than preserving that ratio.
+/// can either scale that logical frame or make the framebuffer follow the
+/// drawable when using every available CSS pixel is more important.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SoftwarePresentation {
     /// Fits the complete logical framebuffer inside the window and leaves
@@ -25,13 +25,18 @@ pub enum SoftwarePresentation {
     /// Scales the logical framebuffer independently on each axis so it covers
     /// the complete window without gutters.
     Stretch,
+    /// Resizes the software framebuffer to the current drawable and renders
+    /// one application pixel per output pixel. This is the sharpest option
+    /// for resizable browser tools whose layout follows the received frame.
+    MatchDrawable,
 }
 
 /// Selects the pixel extent used by [`crate::Game::render_graphics_overlay`].
 ///
 /// This affects only the CPU overlay composited over a native GPU scene. The
-/// software renderer always uses the logical `width` and `height` configured
-/// on [`EngineConfig`].
+/// software renderer normally uses the logical `width` and `height` configured
+/// on [`EngineConfig`]; [`SoftwarePresentation::MatchDrawable`] is the explicit
+/// exception.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GraphicsOverlayResolution {
     /// Keeps HUD coordinates and pixel cost tied to the configured logical
@@ -93,8 +98,8 @@ pub struct EngineConfig {
     ///
     /// [`GraphicsOverlayResolution::Logical`] is the backward-compatible
     /// default. [`GraphicsOverlayResolution::Drawable`] tracks the current
-    /// physical drawable size in GPU mode. The explicit software backend and
-    /// automatic GPU fallback continue to use the logical framebuffer size.
+    /// physical drawable size in GPU mode. Software presentation follows
+    /// [`SoftwarePresentation`] independently.
     pub graphics_overlay_resolution: GraphicsOverlayResolution,
     /// Maximum anisotropy requested for native trilinear texture sampling.
     /// Values are clamped to the portable 1x..=16x range; non-finite values

@@ -27,18 +27,22 @@ retain the system-SDL link path and require SDL3 development files.
 Lantern to prefer the SDL GPU renderer while retaining the software path for
 unsupported machines and deterministic headless tests.
 
-Software apps preserve their authored aspect ratio by default. Set
-`EngineConfig::software_presentation` to `SoftwarePresentation::Stretch` for a
-browser workspace or other tool that should use every available window pixel.
-SDL maps pointer events back into the configured logical coordinates in either
-mode, so application hit regions do not need a second coordinate system.
+Software apps preserve their authored aspect ratio by default. Choose
+`SoftwarePresentation::Stretch` to scale the configured logical framebuffer
+across the complete window, accepting resampling when its extent differs from
+the drawable. Choose `SoftwarePresentation::MatchDrawable` for a resizable
+browser workspace or tool that needs one framebuffer pixel per output pixel.
+In that mode Lantern resizes the `Frame` to the live drawable before update and
+render; responsive applications should derive layout from the received frame
+dimensions or `Diagnostics::drawable_extent`. Pointer input stays in the same
+coordinate space as the frame in every mode.
 
 Native GPU games can set `EngineConfig::high_pixel_density = true` to request
 the display's full physical pixel density while keeping `width`, `height`, and
 `scale` as logical window dimensions. For example, a logical 640x360 window can
 acquire a 1280x720 drawable on a 2x Retina display. The option defaults to
-`false`, and an explicit `Software` backend ignores it so the established
-software presentation path and framebuffer dimensions do not change.
+`false`, and an explicit `Software` backend ignores the density request;
+software framebuffer sizing is controlled by `software_presentation` instead.
 `Diagnostics::drawable_extent` reports the current physical pixel dimensions to
 each update, while `Engine::drawable_extent()` provides the same backend-neutral
 query outside the game callback. `DrawableExtent::aspect_ratio()` returns the
@@ -50,8 +54,8 @@ Set `EngineConfig::graphics_overlay_resolution` to
 drawable extent instead. This produces crisp CPU-rendered text and line art on
 HiDPI displays; HUD layout code should use the `Frame` dimensions it receives
 rather than assuming the configured logical size. A minimized or zero-sized
-drawable temporarily falls back to the logical extent. Software rendering
-always remains logical regardless of this setting.
+drawable temporarily falls back to the logical extent. Software rendering is
+unaffected by the overlay setting and follows `software_presentation`.
 
 Native scene anti-aliasing is configured with
 `EngineConfig::native_multisampling` and `NativeMultisampling::{Off, X2, X4}`.
