@@ -13,7 +13,10 @@ mod native {
         SDL_GetVersion, SDL_VERSIONNUM_MAJOR, SDL_VERSIONNUM_MICRO, SDL_VERSIONNUM_MINOR,
     };
     #[cfg(not(target_os = "emscripten"))]
-    use sdl3_sys::{clipboard::SDL_GetClipboardText, stdinc::SDL_free};
+    use sdl3_sys::{
+        clipboard::{SDL_GetClipboardText, SDL_SetClipboardText},
+        stdinc::SDL_free,
+    };
 
     const SDL_INIT_VIDEO: u32 = 0x0000_0020;
     const SDL_INIT_AUDIO: u32 = 0x0000_0010;
@@ -561,6 +564,24 @@ mod native {
             Ok(())
         }
 
+        pub fn set_clipboard_text(&mut self, text: &str) -> Result<(), String> {
+            #[cfg(not(target_os = "emscripten"))]
+            {
+                let text = CString::new(text)
+                    .map_err(|_| "clipboard text contains an embedded NUL byte".to_string())?;
+                if unsafe { SDL_SetClipboardText(text.as_ptr()) } {
+                    Ok(())
+                } else {
+                    Err(unsafe { last_error() })
+                }
+            }
+            #[cfg(target_os = "emscripten")]
+            {
+                let _ = text;
+                Ok(())
+            }
+        }
+
         pub fn audio_sample_rate(&self) -> i32 {
             self.sample_rate
         }
@@ -602,6 +623,7 @@ mod native {
                             if scancode < KEY_COUNT {
                                 let down = kind == SDL_EVENT_KEY_DOWN;
                                 input.pressed[scancode] |= down && !input.keys[scancode];
+                                input.repeated[scancode] |= down && key.repeat;
                                 input.keys[scancode] = down;
                             }
                         }

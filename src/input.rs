@@ -42,6 +42,11 @@ pub enum Key {
     LeftCtrl = 224,
     LeftShift = 225,
     LeftAlt = 226,
+    LeftGui = 227,
+    RightCtrl = 228,
+    RightShift = 229,
+    RightAlt = 230,
+    RightGui = 231,
     Right = 79,
     Left = 80,
     Down = 81,
@@ -161,6 +166,7 @@ impl PresentationInput {
 pub struct Input {
     pub(crate) keys: [bool; KEY_COUNT],
     pub(crate) pressed: [bool; KEY_COUNT],
+    pub(crate) repeated: [bool; KEY_COUNT],
     pub(crate) mouse_buttons: [bool; MOUSE_BUTTON_COUNT],
     pub(crate) mouse_pressed: [bool; MOUSE_BUTTON_COUNT],
     pub(crate) mouse_released: [bool; MOUSE_BUTTON_COUNT],
@@ -196,6 +202,7 @@ impl Default for Input {
         Self {
             keys: [false; KEY_COUNT],
             pressed: [false; KEY_COUNT],
+            repeated: [false; KEY_COUNT],
             mouse_buttons: [false; MOUSE_BUTTON_COUNT],
             mouse_pressed: [false; MOUSE_BUTTON_COUNT],
             mouse_released: [false; MOUSE_BUTTON_COUNT],
@@ -225,6 +232,18 @@ impl Input {
 
     pub fn pressed(&self, key: Key) -> bool {
         self.pressed[key as usize]
+    }
+
+    /// Returns whether the platform emitted a key-repeat event this frame.
+    ///
+    /// Editors can combine this with [`Self::pressed`] for native-feeling
+    /// caret navigation and deletion without changing one-shot game input.
+    pub fn repeated(&self, key: Key) -> bool {
+        self.repeated[key as usize]
+    }
+
+    pub fn pressed_or_repeated(&self, key: Key) -> bool {
+        self.pressed(key) || self.repeated(key)
     }
 
     pub fn set_key_down(&mut self, key: Key, down: bool) {
@@ -363,6 +382,7 @@ impl Input {
     /// because rendering stalled for a frame.
     pub(crate) fn consume_transient(&mut self) {
         self.pressed = [false; KEY_COUNT];
+        self.repeated = [false; KEY_COUNT];
         self.mouse_pressed = [false; MOUSE_BUTTON_COUNT];
         self.mouse_released = [false; MOUSE_BUTTON_COUNT];
         self.mouse_dragged = [false; MOUSE_BUTTON_COUNT];
@@ -421,6 +441,11 @@ mod tests {
             Key::LeftCtrl,
             Key::LeftShift,
             Key::LeftAlt,
+            Key::LeftGui,
+            Key::RightCtrl,
+            Key::RightShift,
+            Key::RightAlt,
+            Key::RightGui,
             Key::Right,
             Key::Left,
             Key::Down,
@@ -468,6 +493,7 @@ mod tests {
         let mut input = Input::default();
         input.keys[Key::E as usize] = true;
         input.pressed[Key::E as usize] = true;
+        input.repeated[Key::E as usize] = true;
         input.mouse_buttons[MouseButton::Left as usize] = true;
         input.mouse_pressed[MouseButton::Left as usize] = true;
         input.mouse_dx = 9.0;
@@ -479,10 +505,13 @@ mod tests {
         input.mouse_y = 17;
         input.quit = true;
 
+        assert!(input.pressed_or_repeated(Key::E));
+
         input.consume_transient();
 
         assert!(input.down(Key::E));
         assert!(!input.pressed(Key::E));
+        assert!(!input.repeated(Key::E));
         assert!(input.mouse_down(MouseButton::Left));
         assert!(!input.mouse_pressed(MouseButton::Left));
         assert_eq!(

@@ -603,6 +603,7 @@ pub struct EngineControl {
     mouse_captured: bool,
     pub(crate) requested_mouse_capture: Option<bool>,
     pub(crate) requested_text_input: Option<bool>,
+    pub(crate) requested_clipboard_text: Option<String>,
     pub(crate) requested_capture: Option<String>,
     pub(crate) requested_capture_pixels: bool,
     quit: bool,
@@ -618,6 +619,7 @@ impl EngineControl {
             mouse_captured: diagnostics.mouse_captured,
             requested_mouse_capture: None,
             requested_text_input: None,
+            requested_clipboard_text: None,
             requested_capture: None,
             requested_capture_pixels: false,
             quit: false,
@@ -652,6 +654,11 @@ impl EngineControl {
     /// update. Applications should enable it only while a text field is active.
     pub fn set_text_input(&mut self, active: bool) {
         self.requested_text_input = Some(active);
+    }
+
+    /// Replaces the platform clipboard with UTF-8 text after this update.
+    pub fn set_clipboard_text(&mut self, text: impl Into<String>) {
+        self.requested_clipboard_text = Some(text.into());
     }
 
     pub fn capture_frame(&mut self, path: impl Into<String>) {
@@ -1175,6 +1182,12 @@ impl Engine {
             self.log.warn(&format!("text input change failed: {err}"));
             return Err(err);
         }
+        if let Some(text) = control.requested_clipboard_text.as_deref()
+            && let Err(err) = self.sdl.set_clipboard_text(text)
+        {
+            self.log.warn(&format!("clipboard update failed: {err}"));
+            return Err(err);
+        }
         if control.quit {
             self.input.quit = true;
         }
@@ -1532,6 +1545,19 @@ mod tests {
 
         control.set_text_input(false);
         assert_eq!(control.requested_text_input, Some(false));
+    }
+
+    #[test]
+    fn clipboard_request_retains_owned_utf8_text() {
+        let mut control = EngineControl::new(Default::default());
+        assert!(control.requested_clipboard_text.is_none());
+
+        control.set_clipboard_text("selected moon 🌙");
+
+        assert_eq!(
+            control.requested_clipboard_text.as_deref(),
+            Some("selected moon 🌙")
+        );
     }
 
     #[test]
