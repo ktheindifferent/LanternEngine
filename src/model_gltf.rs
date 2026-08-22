@@ -20,6 +20,9 @@ use crate::{
     TransformTrs, Vec2, Vec3, Vec3AnimationTrack,
 };
 
+const MAX_DATA_URI_DECODED_BYTES: usize = 512 * 1024 * 1024;
+const MAX_DECODED_IMAGE_BYTES: usize = 512 * 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GltfImportOptions {
     /// Stable asset prefix used by every texture reference and extracted image.
@@ -160,10 +163,9 @@ impl Display for GltfImportError {
             }
             Self::Parse(message) => write!(formatter, "could not parse glTF: {message}"),
             Self::MissingBinaryBlob => formatter.write_str("GLB has no embedded binary blob"),
-            Self::UnsupportedDataUri(uri) => write!(
-                formatter,
-                "embedded data URI is unsupported by the bounded GLB importer: {uri}"
-            ),
+            Self::UnsupportedDataUri(message) => {
+                write!(formatter, "could not decode embedded data URI: {message}")
+            }
             Self::ExternalResourceEscapesSource(path) => write!(
                 formatter,
                 "external glTF resource escapes its source directory: '{}'",
@@ -185,7 +187,7 @@ impl Display for GltfImportError {
             }
             Self::UnsupportedImageMime { index, mime_type } => write!(
                 formatter,
-                "image {index} uses unsupported '{mime_type}'; authoring GLBs must embed PNG or WebP textures"
+                "image {index} uses unsupported '{mime_type}'; authoring GLBs must provide PNG, WebP, or JPEG textures"
             ),
             Self::ImageDecode { index, message } => {
                 write!(formatter, "could not decode image {index}: {message}")
@@ -246,7 +248,8 @@ impl Error for GltfImportError {
 ///
 /// Image payloads are returned as PNG so the caller can write them to its asset
 /// tree and register the stable IDs embedded in the model materials. Embedded
-/// WebP textures are decoded and normalized during import.
+/// WebP/JPEG textures and bounded base64 data URIs are decoded and normalized
+/// during import.
 pub fn import_glb(
     path: impl AsRef<Path>,
     options: &GltfImportOptions,
@@ -444,9 +447,7 @@ fn load_buffers(
 
 fn read_external_resource(source_directory: &Path, uri: &str) -> Result<Vec<u8>, GltfImportError> {
     if uri.starts_with("data:") {
-        return Err(GltfImportError::UnsupportedDataUri(
-            uri.chars().take(48).collect(),
-        ));
+        return decode_data_uri(uri);
     }
     let candidate = source_directory.join(uri);
     let source_root = fs::canonicalize(source_directory).map_err(|source| GltfImportError::Io {
@@ -464,6 +465,121 @@ fn read_external_resource(source_directory: &Path, uri: &str) -> Result<Vec<u8>,
         path: canonical,
         source,
     })
+}
+
+fn decode_data_uri(uri: &str) -> Result<Vec<u8>, GltfImportError> {
+    let encoded = uri
+        .strip_prefix("data:")
+        .ok_or_else(|| GltfImportError::UnsupportedDataUri("missing data: prefix".to_string()))?;
+    let (metadata, payload) = encoded.split_once(',').ok_or_else(|| {
+        GltfImportError::UnsupportedDataUri("missing comma separator".to_string())
+    })?;
+    if !metadata
+        .split(';')
+        .skip(1)
+        .any(|parameter| parameter.eq_ignore_ascii_case("base64"))
+    {
+        return Err(GltfImportError::UnsupportedDataUri(
+            "only base64 payloads are supported".to_string(),
+        ));
+    }
+
+    let mut significant = 0_usize;
+    let mut padding = 0_usize;
+    let mut saw_padding = false;
+    for byte in payload.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        significant = significant.checked_add(1).ok_or_else(|| {
+            GltfImportError::UnsupportedDataUri("encoded length overflowed".to_string())
+        })?;
+        if byte == b'=' {
+            saw_padding = true;
+            padding += 1;
+            if padding > 2 {
+                return Err(GltfImportError::UnsupportedDataUri(
+                    "base64 payload has too much padding".to_string(),
+                ));
+            }
+        } else {
+            if saw_padding {
+                return Err(GltfImportError::UnsupportedDataUri(
+                    "base64 padding must end the payload".to_string(),
+                ));
+            }
+            if base64_value(byte).is_none() {
+                return Err(GltfImportError::UnsupportedDataUri(format!(
+                    "invalid base64 byte 0x{byte:02x}"
+                )));
+            }
+        }
+    }
+    if !significant.is_multiple_of(4) {
+        return Err(GltfImportError::UnsupportedDataUri(
+            "base64 payload length is not divisible by four".to_string(),
+        ));
+    }
+    if padding > 0 && significant < 4 {
+        return Err(GltfImportError::UnsupportedDataUri(
+            "base64 payload is only padding".to_string(),
+        ));
+    }
+
+    let decoded_length = significant
+        .checked_div(4)
+        .and_then(|groups| groups.checked_mul(3))
+        .and_then(|length| length.checked_sub(padding))
+        .ok_or_else(|| {
+            GltfImportError::UnsupportedDataUri("decoded length overflowed".to_string())
+        })?;
+    if decoded_length > MAX_DATA_URI_DECODED_BYTES {
+        return Err(GltfImportError::UnsupportedDataUri(format!(
+            "decoded payload requires {decoded_length} bytes; the importer limit is {MAX_DATA_URI_DECODED_BYTES} bytes"
+        )));
+    }
+
+    let mut decoded = Vec::with_capacity(decoded_length);
+    let mut quartet = [0_u8; 4];
+    let mut quartet_length = 0_usize;
+    for byte in payload.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        quartet[quartet_length] = if byte == b'=' {
+            64
+        } else {
+            base64_value(byte).expect("base64 bytes were validated")
+        };
+        quartet_length += 1;
+        if quartet_length == 4 {
+            decoded.push((quartet[0] << 2) | (quartet[1] >> 4));
+            if quartet[2] != 64 {
+                decoded.push((quartet[1] << 4) | (quartet[2] >> 2));
+            }
+            if quartet[3] != 64 {
+                decoded.push((quartet[2] << 6) | quartet[3]);
+            }
+            quartet_length = 0;
+        }
+    }
+    if decoded.len() != decoded_length {
+        return Err(GltfImportError::UnsupportedDataUri(
+            "decoded payload length did not match its padding".to_string(),
+        ));
+    }
+    Ok(decoded)
+}
+
+fn base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
 }
 
 fn load_images(
@@ -497,15 +613,17 @@ fn load_images(
             gltf::image::Source::Uri { uri, mime_type } => {
                 let mime_type = mime_type
                     .map(str::to_string)
-                    .or_else(|| mime_from_uri(uri).map(str::to_string))
+                    .or_else(|| mime_from_uri(uri))
                     .unwrap_or_else(|| "application/octet-stream".to_string());
                 (read_external_resource(source_directory, uri)?, mime_type)
             }
         };
-        let bytes = if mime_type == "image/png" && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let bytes = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             bytes
-        } else if mime_type == "image/webp" && is_webp(&bytes) {
+        } else if is_webp(&bytes) {
             webp_to_png(image.index(), &bytes)?
+        } else if is_jpeg(&bytes) {
+            jpeg_to_png(image.index(), &bytes)?
         } else {
             return Err(GltfImportError::UnsupportedImageMime {
                 index: image.index(),
@@ -522,12 +640,21 @@ fn load_images(
     Ok(images)
 }
 
-fn mime_from_uri(uri: &str) -> Option<&'static str> {
-    let lowercase = uri.to_ascii_lowercase();
+fn mime_from_uri(uri: &str) -> Option<String> {
+    if let Some(data) = uri.strip_prefix("data:") {
+        let metadata = data.split_once(',')?.0;
+        let mime_type = metadata.split(';').next()?.trim();
+        return (!mime_type.is_empty()).then(|| mime_type.to_ascii_lowercase());
+    }
+
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let lowercase = path.to_ascii_lowercase();
     if lowercase.ends_with(".png") {
-        Some("image/png")
+        Some("image/png".to_string())
     } else if lowercase.ends_with(".webp") {
-        Some("image/webp")
+        Some("image/webp".to_string())
+    } else if lowercase.ends_with(".jpg") || lowercase.ends_with(".jpeg") {
+        Some("image/jpeg".to_string())
     } else {
         None
     }
@@ -537,9 +664,11 @@ fn is_webp(bytes: &[u8]) -> bool {
     bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
 }
 
-fn webp_to_png(index: usize, bytes: &[u8]) -> Result<Vec<u8>, GltfImportError> {
-    const MAX_DECODED_IMAGE_BYTES: usize = 512 * 1024 * 1024;
+fn is_jpeg(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xff, 0xd8, 0xff])
+}
 
+fn webp_to_png(index: usize, bytes: &[u8]) -> Result<Vec<u8>, GltfImportError> {
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|error| {
         GltfImportError::ImageDecode {
             index,
@@ -594,6 +723,99 @@ fn webp_to_png(index: usize, bytes: &[u8]) -> Result<Vec<u8>, GltfImportError> {
             })?;
         writer
             .write_image_data(&decoded)
+            .map_err(|error| GltfImportError::ImageDecode {
+                index,
+                message: error.to_string(),
+            })?;
+    }
+    Ok(png_bytes)
+}
+
+fn jpeg_to_png(index: usize, bytes: &[u8]) -> Result<Vec<u8>, GltfImportError> {
+    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+    decoder.set_max_decoding_buffer_size(MAX_DECODED_IMAGE_BYTES);
+    decoder
+        .read_info()
+        .map_err(|error| GltfImportError::ImageDecode {
+            index,
+            message: error.to_string(),
+        })?;
+    let info = decoder.info().ok_or_else(|| GltfImportError::ImageDecode {
+        index,
+        message: "JPEG metadata is missing".to_string(),
+    })?;
+    if info.pixel_format == jpeg_decoder::PixelFormat::L16 {
+        return Err(GltfImportError::ImageDecode {
+            index,
+            message: "16-bit grayscale JPEG textures are unsupported".to_string(),
+        });
+    }
+    let expected_length = usize::from(info.width)
+        .checked_mul(usize::from(info.height))
+        .and_then(|pixels| pixels.checked_mul(info.pixel_format.pixel_bytes()))
+        .ok_or_else(|| GltfImportError::ImageDecode {
+            index,
+            message: "decoded JPEG size overflowed".to_string(),
+        })?;
+    if expected_length > MAX_DECODED_IMAGE_BYTES {
+        return Err(GltfImportError::ImageDecode {
+            index,
+            message: format!(
+                "decoded texture requires {expected_length} bytes; the authoring limit is {MAX_DECODED_IMAGE_BYTES} bytes"
+            ),
+        });
+    }
+    let decoded = decoder
+        .decode()
+        .map_err(|error| GltfImportError::ImageDecode {
+            index,
+            message: error.to_string(),
+        })?;
+    if decoded.len() != expected_length {
+        return Err(GltfImportError::ImageDecode {
+            index,
+            message: format!(
+                "decoded JPEG returned {} bytes, expected {expected_length}",
+                decoded.len()
+            ),
+        });
+    }
+
+    let mut converted = Vec::new();
+    let (color_type, image_data): (png::ColorType, &[u8]) = match info.pixel_format {
+        jpeg_decoder::PixelFormat::L8 => (png::ColorType::Grayscale, &decoded),
+        jpeg_decoder::PixelFormat::RGB24 => (png::ColorType::Rgb, &decoded),
+        jpeg_decoder::PixelFormat::CMYK32 => {
+            converted.reserve(decoded.len() / 4 * 3);
+            for pixel in decoded.chunks_exact(4) {
+                let key = u16::from(pixel[3]);
+                for component in &pixel[..3] {
+                    let value = ((255 - u16::from(*component)) * (255 - key) + 127) / 255;
+                    converted.push(value as u8);
+                }
+            }
+            (png::ColorType::Rgb, &converted)
+        }
+        jpeg_decoder::PixelFormat::L16 => unreachable!("L16 was rejected above"),
+    };
+
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(
+            &mut png_bytes,
+            u32::from(info.width),
+            u32::from(info.height),
+        );
+        encoder.set_color(color_type);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|error| GltfImportError::ImageDecode {
+                index,
+                message: error.to_string(),
+            })?;
+        writer
+            .write_image_data(image_data)
             .map_err(|error| GltfImportError::ImageDecode {
                 index,
                 message: error.to_string(),
@@ -1483,6 +1705,80 @@ mod tests {
         );
     }
 
+    #[test]
+    fn decodes_strict_bounded_base64_data_uris() {
+        assert_eq!(
+            decode_data_uri("data:application/octet-stream;base64,AAEC A/8=\n").unwrap(),
+            [0, 1, 2, 3, 255]
+        );
+        assert!(
+            decode_data_uri("data:application/octet-stream,plain-text")
+                .unwrap_err()
+                .to_string()
+                .contains("only base64 payloads")
+        );
+        assert!(
+            decode_data_uri("data:application/octet-stream;base64,AA=A")
+                .unwrap_err()
+                .to_string()
+                .contains("padding must end")
+        );
+        assert!(
+            decode_data_uri("data:application/octet-stream;base64,AA*A")
+                .unwrap_err()
+                .to_string()
+                .contains("invalid base64 byte")
+        );
+    }
+
+    #[test]
+    fn imports_hunyuan_style_data_uri_jpeg_mislabeled_as_png() {
+        const TINY_JPEG_BASE64: &str = concat!(
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoH",
+            "BwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQME",
+            "BAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU",
+            "FBQUFBQUFBQUFBQUFBT/wAARCAABAAEDAREAAhEBAxEB/8QAFAABAAAAAAAAAAAA",
+            "AAAAAAAAB//EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAA",
+            "AH/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AWxIUH//Z"
+        );
+        let path = std::env::temp_dir().join(format!(
+            "lantern_model_gltf_hunyuan_data_uri_{}_{}.glb",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(
+            &path,
+            data_uri_textured_triangle_glb(TINY_JPEG_BASE64, "image/png"),
+        )
+        .unwrap();
+
+        let imported = import_glb(
+            &path,
+            &GltfImportOptions {
+                texture_id_prefix: "hunyuan".to_string(),
+                model_name: None,
+            },
+        )
+        .unwrap();
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(imported.images.len(), 1);
+        assert_eq!(imported.images[0].mime_type, "image/png");
+        assert_eq!(imported.images[0].suggested_extension, "png");
+        assert!(imported.images[0].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(
+            imported.model.materials[0]
+                .base_color_texture
+                .as_ref()
+                .unwrap()
+                .asset_id,
+            "hunyuan_image_0"
+        );
+    }
+
     fn minimal_triangle_glb() -> Vec<u8> {
         let mut binary = Vec::with_capacity(68);
         for value in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
@@ -1593,6 +1889,61 @@ mod tests {
         )
         .into_bytes();
         while json.len() % 4 != 0 {
+            json.push(b' ');
+        }
+
+        let total_length = 12 + 8 + json.len() + 8 + binary.len();
+        let mut glb = Vec::with_capacity(total_length);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2_u32.to_le_bytes());
+        glb.extend_from_slice(&(total_length as u32).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4e4f_534a_u32.to_le_bytes());
+        glb.extend_from_slice(&json);
+        glb.extend_from_slice(&(binary.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004e_4942_u32.to_le_bytes());
+        glb.extend_from_slice(&binary);
+        glb
+    }
+
+    fn data_uri_textured_triangle_glb(base64_payload: &str, declared_mime: &str) -> Vec<u8> {
+        let mut binary = Vec::with_capacity(68);
+        for value in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            binary.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [0.0_f32, 0.0, 1.0, 0.0, 0.0, 1.0] {
+            binary.extend_from_slice(&value.to_le_bytes());
+        }
+        for index in [0_u16, 1, 2] {
+            binary.extend_from_slice(&index.to_le_bytes());
+        }
+        while binary.len() < 68 {
+            binary.push(0);
+        }
+
+        let mut json = format!(
+            concat!(
+                "{{\"asset\":{{\"version\":\"2.0\"}},",
+                "\"buffers\":[{{\"byteLength\":68}}],",
+                "\"bufferViews\":[",
+                "{{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36,\"target\":34962}},",
+                "{{\"buffer\":0,\"byteOffset\":36,\"byteLength\":24,\"target\":34962}},",
+                "{{\"buffer\":0,\"byteOffset\":60,\"byteLength\":6,\"target\":34963}}],",
+                "\"accessors\":[",
+                "{{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]}},",
+                "{{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"}},",
+                "{{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"}}],",
+                "\"images\":[{{\"uri\":\"data:{declared_mime};base64,{base64_payload}\"}}],",
+                "\"textures\":[{{\"source\":0}}],",
+                "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}}}}],",
+                "\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":0,\"TEXCOORD_0\":1}},\"indices\":2,\"material\":0}}]}}],",
+                "\"nodes\":[{{\"mesh\":0}}],\"scenes\":[{{\"nodes\":[0]}}],\"scene\":0}}"
+            ),
+            declared_mime = declared_mime,
+            base64_payload = base64_payload,
+        )
+        .into_bytes();
+        while !json.len().is_multiple_of(4) {
             json.push(b' ');
         }
 
