@@ -1186,7 +1186,6 @@ impl Engine {
             && let Err(err) = self.sdl.set_clipboard_text(text)
         {
             self.log.warn(&format!("clipboard update failed: {err}"));
-            return Err(err);
         }
         if control.quit {
             self.input.quit = true;
