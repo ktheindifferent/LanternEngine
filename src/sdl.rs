@@ -20,8 +20,11 @@ mod native {
     #[cfg(not(target_os = "emscripten"))]
     use sdl3_sys::{
         pixels::SDL_PIXELFORMAT_RGBA32,
+        rect::SDL_Point,
         surface::{SDL_CreateSurfaceFrom, SDL_DestroySurface},
-        video::{SDL_SetWindowIcon, SDL_Window as SysSdlWindow},
+        video::{
+            SDL_HitTestResult, SDL_SetWindowHitTest, SDL_SetWindowIcon, SDL_Window as SysSdlWindow,
+        },
     };
 
     const SDL_INIT_VIDEO: u32 = 0x0000_0020;
@@ -298,6 +301,18 @@ mod native {
         fullscreen: bool,
         mouse_captured: bool,
         text_input_active: bool,
+        #[cfg(not(target_os = "emscripten"))]
+        window_hit_test: Option<Box<WindowHitTestState>>,
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct WindowHitTestState {
+        drag_x: i32,
+        drag_y: i32,
+        drag_width: i32,
+        drag_height: i32,
+        resize_border: i32,
     }
 
     struct SoftwarePresenter {
@@ -407,6 +422,8 @@ mod native {
                     fullscreen,
                     mouse_captured: capture_mouse,
                     text_input_active: false,
+                    #[cfg(not(target_os = "emscripten"))]
+                    window_hit_test: None,
                 })
             }
         }
@@ -605,6 +622,47 @@ mod native {
             } else {
                 Err(unsafe { last_error() })
             }
+        }
+
+        /// Assigns the draggable title-bar region and resize border used by
+        /// application-owned desktop window chrome.
+        #[cfg(not(target_os = "emscripten"))]
+        pub fn set_window_drag_region(
+            &mut self,
+            x: u32,
+            y: u32,
+            width: u32,
+            height: u32,
+            resize_border: u32,
+        ) -> Result<(), String> {
+            let state = Box::new(WindowHitTestState {
+                drag_x: i32::try_from(x)
+                    .map_err(|_| "window drag-region x exceeds SDL limits".to_string())?,
+                drag_y: i32::try_from(y)
+                    .map_err(|_| "window drag-region y exceeds SDL limits".to_string())?,
+                drag_width: i32::try_from(width)
+                    .map_err(|_| "window drag-region width exceeds SDL limits".to_string())?,
+                drag_height: i32::try_from(height)
+                    .map_err(|_| "window drag-region height exceeds SDL limits".to_string())?,
+                resize_border: i32::try_from(resize_border)
+                    .map_err(|_| "window resize border exceeds SDL limits".to_string())?,
+            });
+            if state.drag_width <= 0 || state.drag_height <= 0 {
+                return Err("window drag region must have a positive extent".to_string());
+            }
+            let callback_data = state.as_ref() as *const WindowHitTestState as *mut c_void;
+            let configured = unsafe {
+                SDL_SetWindowHitTest(
+                    self.window.cast::<SysSdlWindow>(),
+                    Some(window_hit_test),
+                    callback_data,
+                )
+            };
+            if !configured {
+                return Err(unsafe { last_error() });
+            }
+            self.window_hit_test = Some(state);
+            Ok(())
         }
 
         #[cfg(not(target_os = "emscripten"))]
@@ -909,6 +967,72 @@ mod native {
             .into_owned()
     }
 
+    #[cfg(not(target_os = "emscripten"))]
+    unsafe extern "C" fn window_hit_test(
+        window: *mut SysSdlWindow,
+        point: *const SDL_Point,
+        callback_data: *mut c_void,
+    ) -> SDL_HitTestResult {
+        if window.is_null() || point.is_null() || callback_data.is_null() {
+            return SDL_HitTestResult::NORMAL;
+        }
+        let point = unsafe { &*point };
+        let state = unsafe { &*callback_data.cast::<WindowHitTestState>() };
+        let mut width = 0;
+        let mut height = 0;
+        if !unsafe { SDL_GetWindowSize(window.cast::<SDL_Window>(), &mut width, &mut height) } {
+            return SDL_HitTestResult::NORMAL;
+        }
+        classify_window_hit_test(point.x, point.y, width, height, *state)
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    fn classify_window_hit_test(
+        x: i32,
+        y: i32,
+        window_width: i32,
+        window_height: i32,
+        state: WindowHitTestState,
+    ) -> SDL_HitTestResult {
+        if window_width <= 0
+            || window_height <= 0
+            || x < 0
+            || y < 0
+            || x >= window_width
+            || y >= window_height
+        {
+            return SDL_HitTestResult::NORMAL;
+        }
+
+        let border = state
+            .resize_border
+            .max(0)
+            .min(window_width.min(window_height) / 2);
+        let left = x < border;
+        let right = x >= window_width - border;
+        let top = y < border;
+        let bottom = y >= window_height - border;
+        match (left, right, top, bottom) {
+            (true, _, true, _) => return SDL_HitTestResult::RESIZE_TOPLEFT,
+            (_, true, true, _) => return SDL_HitTestResult::RESIZE_TOPRIGHT,
+            (true, _, _, true) => return SDL_HitTestResult::RESIZE_BOTTOMLEFT,
+            (_, true, _, true) => return SDL_HitTestResult::RESIZE_BOTTOMRIGHT,
+            (_, _, true, _) => return SDL_HitTestResult::RESIZE_TOP,
+            (_, true, _, _) => return SDL_HitTestResult::RESIZE_RIGHT,
+            (_, _, _, true) => return SDL_HitTestResult::RESIZE_BOTTOM,
+            (true, _, _, _) => return SDL_HitTestResult::RESIZE_LEFT,
+            _ => {}
+        }
+
+        let drag_right = state.drag_x.saturating_add(state.drag_width);
+        let drag_bottom = state.drag_y.saturating_add(state.drag_height);
+        if x >= state.drag_x && x < drag_right && y >= state.drag_y && y < drag_bottom {
+            SDL_HitTestResult::DRAGGABLE
+        } else {
+            SDL_HitTestResult::NORMAL
+        }
+    }
+
     fn window_flags(
         fullscreen: bool,
         high_pixel_density: bool,
@@ -1100,6 +1224,8 @@ mod native {
         use super::{
             SDL_GetVersion, SDL_VERSIONNUM_MAJOR, SDL_VERSIONNUM_MICRO, SDL_VERSIONNUM_MINOR,
         };
+        #[cfg(not(target_os = "emscripten"))]
+        use super::{SDL_HitTestResult, WindowHitTestState, classify_window_hit_test};
         use crate::{GraphicsBackendKind, Input, PresentationInput, SoftwarePresentation};
 
         #[test]
@@ -1213,6 +1339,80 @@ mod native {
 
             assert_eq!(disabled.to_bytes(), b"0");
             assert_eq!(enabled.to_bytes(), b"1");
+        }
+
+        #[cfg(not(target_os = "emscripten"))]
+        #[test]
+        fn custom_window_hit_test_prioritizes_resize_edges_over_title_dragging() {
+            let state = WindowHitTestState {
+                drag_x: 0,
+                drag_y: 0,
+                drag_width: 176,
+                drag_height: 42,
+                resize_border: 6,
+            };
+
+            assert_eq!(
+                classify_window_hit_test(0, 0, 900, 620, state).value(),
+                SDL_HitTestResult::RESIZE_TOPLEFT.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(899, 0, 900, 620, state).value(),
+                SDL_HitTestResult::RESIZE_TOPRIGHT.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(0, 619, 900, 620, state).value(),
+                SDL_HitTestResult::RESIZE_BOTTOMLEFT.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(899, 619, 900, 620, state).value(),
+                SDL_HitTestResult::RESIZE_BOTTOMRIGHT.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(90, 2, 900, 620, state).value(),
+                SDL_HitTestResult::RESIZE_TOP.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(2, 300, 900, 620, state).value(),
+                SDL_HitTestResult::RESIZE_LEFT.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(897, 300, 900, 620, state).value(),
+                SDL_HitTestResult::RESIZE_RIGHT.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(450, 617, 900, 620, state).value(),
+                SDL_HitTestResult::RESIZE_BOTTOM.value()
+            );
+        }
+
+        #[cfg(not(target_os = "emscripten"))]
+        #[test]
+        fn custom_window_hit_test_drags_only_the_declared_region() {
+            let state = WindowHitTestState {
+                drag_x: 0,
+                drag_y: 0,
+                drag_width: 176,
+                drag_height: 42,
+                resize_border: 6,
+            };
+
+            assert_eq!(
+                classify_window_hit_test(80, 20, 900, 620, state).value(),
+                SDL_HitTestResult::DRAGGABLE.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(180, 20, 900, 620, state).value(),
+                SDL_HitTestResult::NORMAL.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(80, 48, 900, 620, state).value(),
+                SDL_HitTestResult::NORMAL.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(-1, 20, 900, 620, state).value(),
+                SDL_HitTestResult::NORMAL.value()
+            );
         }
 
         #[cfg(target_os = "linux")]

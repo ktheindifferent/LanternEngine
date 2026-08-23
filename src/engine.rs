@@ -1439,6 +1439,21 @@ impl Engine {
         self.sdl.set_minimum_window_extent(width, height)
     }
 
+    /// Assigns a draggable logical-window region and invisible resize border
+    /// for an application that draws its own desktop title bar.
+    #[cfg(not(target_os = "emscripten"))]
+    pub fn set_window_drag_region(
+        &mut self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        resize_border: u32,
+    ) -> Result<(), String> {
+        self.sdl
+            .set_window_drag_region(x, y, width, height, resize_border)
+    }
+
     /// Sets the native desktop application icon from tightly packed RGBA8 pixels.
     #[cfg(not(target_os = "emscripten"))]
     pub fn set_window_icon_rgba(
