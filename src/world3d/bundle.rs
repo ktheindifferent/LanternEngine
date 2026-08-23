@@ -479,7 +479,41 @@ fn bundle_watchers(paths: &WorldAssetBundlePaths) -> Result<Vec<FileWatcher>, St
     for entry in texture_manifest.entries() {
         watchers.push(FileWatcher::new(texture_base.join(&entry.path))?);
     }
+    let visual_manifest = VisualManifest::load(path_str(&paths.visuals)?)?;
+    let visual_base = paths.visuals.parent().unwrap_or_else(|| Path::new(""));
+    for entry in visual_manifest.entries() {
+        if let Some(path) = visual_mesh_dependency(&entry.mesh, visual_base) {
+            watchers.push(FileWatcher::new(path)?);
+        }
+    }
     Ok(watchers)
+}
+
+fn visual_mesh_dependency(mesh: &str, base: &Path) -> Option<PathBuf> {
+    if matches!(
+        mesh,
+        "cube"
+            | "beveled_cube"
+            | "beveled_box"
+            | "plane"
+            | "cone"
+            | "tapered_cylinder"
+            | "trunk"
+            | "post"
+            | "upright_quad"
+            | "billboard"
+            | "crossed_quad"
+            | "crossed_billboard"
+    ) {
+        None
+    } else {
+        let path = Path::new(mesh);
+        Some(if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            base.join(path)
+        })
+    }
 }
 
 fn check_changed_files(watchers: &mut [FileWatcher]) -> Result<Vec<PathBuf>, String> {
@@ -687,6 +721,17 @@ mod tests {
     #[test]
     fn bundle_manifest_round_trips_and_loads_complete_dependency_closure() {
         let (dir, paths) = write_bundle_files("bundle_manifest", "crate_tex=textures/crate.ppm\n");
+        create_dir_all(dir.join("meshes")).unwrap();
+        write(
+            dir.join("meshes/crate.obj"),
+            "v -0.5 0.0 -0.5\nv 0.5 0.0 -0.5\nv 0.0 1.0 0.5\nf 1 2 3\n",
+        )
+        .unwrap();
+        write(
+            &paths.visuals,
+            "crate meshes/crate.obj crate_tex 255 255 255 1 1 1\n",
+        )
+        .unwrap();
         let manifest = dir.join("main.bundle");
         write(&manifest, paths.to_manifest(&dir).unwrap()).unwrap();
 
@@ -696,6 +741,7 @@ mod tests {
         let dependencies = bundle.dependency_paths();
         assert!(dependencies.contains(&paths.world));
         assert!(dependencies.contains(&dir.join("textures/crate.ppm")));
+        assert!(dependencies.contains(&dir.join("meshes/crate.obj")));
         assert_eq!(
             dependencies
                 .iter()
