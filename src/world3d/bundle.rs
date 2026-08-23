@@ -1,8 +1,11 @@
-use std::fs::read_to_string;
-use std::path::{Path, PathBuf};
+use std::fs::{self, read_to_string};
+use std::path::{Component, Path, PathBuf};
 
 use super::*;
 use crate::{AssetManifest, FileWatcher, VisualManifest, validate_visual_catalogs};
+
+const WORLD_BUNDLE_MANIFEST_HEADER: &str = "lantern_world_bundle 1";
+const MAX_WORLD_BUNDLE_MANIFEST_BYTES: u64 = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorldAssetBundlePaths {
@@ -46,6 +49,125 @@ impl WorldAssetBundlePaths {
     pub fn with_level(mut self, level: impl Into<PathBuf>) -> Self {
         self.level = Some(level.into());
         self
+    }
+
+    /// Loads a portable, project-owned world-bundle manifest.
+    ///
+    /// Every declared path is relative to the manifest's directory and may
+    /// not traverse outside it. The returned paths are resolved filesystem
+    /// paths ready for [`WorldAssetBundle::load`].
+    pub fn load_manifest(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let metadata = fs::metadata(path).map_err(|error| {
+            format!(
+                "failed to inspect world bundle manifest '{}': {error}",
+                path.display()
+            )
+        })?;
+        if !metadata.is_file() || metadata.len() > MAX_WORLD_BUNDLE_MANIFEST_BYTES {
+            return Err(format!(
+                "world bundle manifest must be a file no larger than {} KiB: {}",
+                MAX_WORLD_BUNDLE_MANIFEST_BYTES / 1024,
+                path.display()
+            ));
+        }
+        let source = fs::read_to_string(path).map_err(|error| {
+            format!(
+                "failed to read world bundle manifest '{}': {error}",
+                path.display()
+            )
+        })?;
+        let base = path.parent().unwrap_or_else(|| Path::new(""));
+        Self::parse_manifest(&source, base).map_err(|error| {
+            format!(
+                "invalid world bundle manifest '{}': {error}",
+                path.display()
+            )
+        })
+    }
+
+    /// Parses a versioned manifest and resolves its safe relative paths below
+    /// `base`. Blank lines and `#` comments remain forward-compatible trivia.
+    pub fn parse_manifest(source: &str, base: &Path) -> Result<Self, String> {
+        let mut lines = source.lines();
+        if lines.next().map(str::trim) != Some(WORLD_BUNDLE_MANIFEST_HEADER) {
+            return Err(format!("expected header '{WORLD_BUNDLE_MANIFEST_HEADER}'"));
+        }
+        let mut world = None;
+        let mut visuals = None;
+        let mut materials = None;
+        let mut textures = None;
+        let mut prefabs = None;
+        let mut environment = None;
+        let mut level = None;
+        for (index, line) in lines.enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (key, value) = line.split_once(char::is_whitespace).ok_or_else(|| {
+                format!("line {} must contain a field and relative path", index + 2)
+            })?;
+            let path = safe_bundle_relative_path(value.trim(), index + 2)?;
+            let destination = match key {
+                "world" => &mut world,
+                "visuals" => &mut visuals,
+                "materials" => &mut materials,
+                "textures" => &mut textures,
+                "prefabs" => &mut prefabs,
+                "environment" => &mut environment,
+                "level" => &mut level,
+                _ => return Err(format!("line {} has unknown field '{key}'", index + 2)),
+            };
+            if destination.replace(base.join(path)).is_some() {
+                return Err(format!("line {} repeats field '{key}'", index + 2));
+            }
+        }
+        Ok(Self {
+            world: required_bundle_field(world, "world")?,
+            visuals: required_bundle_field(visuals, "visuals")?,
+            materials: required_bundle_field(materials, "materials")?,
+            textures: required_bundle_field(textures, "textures")?,
+            prefabs,
+            environment,
+            level,
+        })
+    }
+
+    /// Serializes this path set relative to `base` for a portable project
+    /// manifest. Paths outside `base` are rejected rather than rewritten.
+    pub fn to_manifest(&self, base: &Path) -> Result<String, String> {
+        let mut output = format!("{WORLD_BUNDLE_MANIFEST_HEADER}\n");
+        push_manifest_path(&mut output, "world", &self.world, base)?;
+        push_manifest_path(&mut output, "visuals", &self.visuals, base)?;
+        push_manifest_path(&mut output, "materials", &self.materials, base)?;
+        push_manifest_path(&mut output, "textures", &self.textures, base)?;
+        if let Some(path) = &self.prefabs {
+            push_manifest_path(&mut output, "prefabs", path, base)?;
+        }
+        if let Some(path) = &self.environment {
+            push_manifest_path(&mut output, "environment", path, base)?;
+        }
+        if let Some(path) = &self.level {
+            push_manifest_path(&mut output, "level", path, base)?;
+        }
+        Ok(output)
+    }
+
+    /// Returns the manifests directly declared by this bundle. Runtime asset
+    /// files and world includes are available from
+    /// [`WorldAssetBundle::dependency_paths`] after validation/loading.
+    pub fn declared_paths(&self) -> Vec<&Path> {
+        let mut paths = vec![
+            self.world.as_path(),
+            self.visuals.as_path(),
+            self.materials.as_path(),
+            self.textures.as_path(),
+        ];
+        paths.extend(self.prefabs.as_deref());
+        paths.extend(self.environment.as_deref());
+        paths.extend(self.level.as_deref());
+        paths
     }
 }
 
@@ -123,6 +245,10 @@ impl WorldAssetDependencyReport {
 }
 
 impl WorldAssetBundle {
+    pub fn load_manifest(path: impl AsRef<Path>) -> Result<Self, String> {
+        Self::load(WorldAssetBundlePaths::load_manifest(path)?)
+    }
+
     pub fn load(paths: WorldAssetBundlePaths) -> Result<Self, String> {
         let loaded = load_bundle_data(&paths)?;
         let watchers = bundle_watchers(&paths)?;
@@ -194,6 +320,68 @@ impl WorldAssetBundle {
     ) -> WorldAssetDependencyReport {
         diagnose_bundle_dependencies(paths, Vec::new())
     }
+
+    /// Complete validated file closure currently watched by this bundle,
+    /// including world includes and texture payloads.
+    pub fn dependency_paths(&self) -> Vec<PathBuf> {
+        let mut paths = self
+            .watchers
+            .iter()
+            .map(|watcher| watcher.path().to_path_buf())
+            .collect::<Vec<_>>();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+}
+
+fn required_bundle_field(path: Option<PathBuf>, field: &str) -> Result<PathBuf, String> {
+    path.ok_or_else(|| format!("manifest is missing required '{field}' field"))
+}
+
+fn safe_bundle_relative_path(value: &str, line: usize) -> Result<PathBuf, String> {
+    let path = PathBuf::from(value);
+    if value.is_empty() || path.is_absolute() {
+        return Err(format!("line {line} path must be non-empty and relative"));
+    }
+    if path.components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return Err(format!(
+            "line {line} path cannot escape the manifest directory"
+        ));
+    }
+    Ok(path)
+}
+
+fn push_manifest_path(
+    output: &mut String,
+    field: &str,
+    path: &Path,
+    base: &Path,
+) -> Result<(), String> {
+    let relative = path.strip_prefix(base).map_err(|_| {
+        format!(
+            "bundle {field} path '{}' is outside manifest directory '{}'",
+            path.display(),
+            base.display()
+        )
+    })?;
+    let relative = relative.to_str().ok_or_else(|| {
+        format!(
+            "bundle {field} path '{}' is not valid UTF-8",
+            relative.display()
+        )
+    })?;
+    safe_bundle_relative_path(relative, 0)?;
+    output.push_str(field);
+    output.push(' ');
+    output.push_str(relative);
+    output.push('\n');
+    Ok(())
 }
 
 struct LoadedWorldBundle {
@@ -477,6 +665,7 @@ fn path_str_or_display(path: &Path) -> &str {
 #[cfg(test)]
 mod tests {
     use std::fs::{create_dir_all, remove_dir_all, write};
+    use std::path::Path;
     use std::thread::sleep;
     use std::time::Duration;
 
@@ -493,6 +682,57 @@ mod tests {
         assert!(bundle.materials.find("crate").is_some());
         assert_eq!(bundle.textures.len(), 1);
         remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_manifest_round_trips_and_loads_complete_dependency_closure() {
+        let (dir, paths) = write_bundle_files("bundle_manifest", "crate_tex=textures/crate.ppm\n");
+        let manifest = dir.join("main.bundle");
+        write(&manifest, paths.to_manifest(&dir).unwrap()).unwrap();
+
+        let loaded_paths = WorldAssetBundlePaths::load_manifest(&manifest).unwrap();
+        assert_eq!(loaded_paths, paths);
+        let bundle = WorldAssetBundle::load_manifest(&manifest).unwrap();
+        let dependencies = bundle.dependency_paths();
+        assert!(dependencies.contains(&paths.world));
+        assert!(dependencies.contains(&dir.join("textures/crate.ppm")));
+        assert_eq!(
+            dependencies
+                .iter()
+                .filter(|path| **path == paths.world)
+                .count(),
+            1
+        );
+        remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bundle_manifest_rejects_escape_duplicate_and_missing_fields() {
+        let base = Path::new("/project");
+        assert!(
+            WorldAssetBundlePaths::parse_manifest(
+                "lantern_world_bundle 1\nworld ../outside.world\nvisuals visuals.txt\nmaterials materials.txt\ntextures textures.txt\n",
+                base,
+            )
+            .unwrap_err()
+            .contains("cannot escape")
+        );
+        assert!(
+            WorldAssetBundlePaths::parse_manifest(
+                "lantern_world_bundle 1\nworld world.txt\nworld other.world\nvisuals visuals.txt\nmaterials materials.txt\ntextures textures.txt\n",
+                base,
+            )
+            .unwrap_err()
+            .contains("repeats field 'world'")
+        );
+        assert!(
+            WorldAssetBundlePaths::parse_manifest(
+                "lantern_world_bundle 1\nworld world.txt\nvisuals visuals.txt\nmaterials materials.txt\n",
+                base,
+            )
+            .unwrap_err()
+            .contains("missing required 'textures'")
+        );
     }
 
     #[test]
