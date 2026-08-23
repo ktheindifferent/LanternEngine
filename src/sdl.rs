@@ -228,6 +228,7 @@ mod native {
         fn SDL_SyncWindow(window: *mut SDL_Window) -> bool;
         #[cfg(target_os = "emscripten")]
         fn SDL_SetWindowSize(window: *mut SDL_Window, width: c_int, height: c_int) -> bool;
+        fn SDL_GetWindowSize(window: *mut SDL_Window, w: *mut c_int, h: *mut c_int) -> bool;
         fn SDL_GetWindowSizeInPixels(window: *mut SDL_Window, w: *mut c_int, h: *mut c_int)
         -> bool;
         #[cfg(target_os = "emscripten")]
@@ -410,6 +411,22 @@ mod native {
                 SDL_VERSIONNUM_MINOR(version),
                 SDL_VERSIONNUM_MICRO(version),
             )
+        }
+
+        /// Returns the window-coordinate extent used by SDL pointer events.
+        ///
+        /// This can differ from [`Self::drawable_extent`] on high-density
+        /// displays, where one window coordinate covers multiple physical
+        /// drawable pixels.
+        pub fn window_extent(&self) -> Result<(u32, u32), String> {
+            let mut width = 0;
+            let mut height = 0;
+            unsafe {
+                if !SDL_GetWindowSize(self.window, &mut width, &mut height) {
+                    return Err(last_error());
+                }
+            }
+            Ok((width.max(0) as u32, height.max(0) as u32))
         }
 
         /// Returns the native drawable's current physical pixel extent.

@@ -70,7 +70,7 @@ pub use devtools::{
 pub use engine::{
     Diagnostics, DrawableExtent, Engine, EngineControl, Game, GraphicsLifecycle,
     GraphicsMaintenance, GraphicsRenderTexture, GraphicsSubmission, GraphicsSubmissionError,
-    MAX_GRAPHICS_RENDER_TEXTURE_EDGE, MAX_GRAPHICS_RENDER_TEXTURES,
+    MAX_GRAPHICS_RENDER_TEXTURE_EDGE, MAX_GRAPHICS_RENDER_TEXTURES, WindowExtent,
 };
 pub use frame::{Bloom, ColorGrade, Frame, Fxaa};
 pub use frustum::{Frustum, Plane, transform_aabb};

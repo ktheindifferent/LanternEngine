@@ -19,6 +19,9 @@ pub enum TextFont {
     /// A slightly larger anti-aliased Noto Sans Mono raster for dense desktop
     /// tools rendered at high logical resolutions.
     UiReadable,
+    /// The full-size anti-aliased Noto Sans Mono raster for comfortable
+    /// desktop-tool text and accessibility layouts.
+    UiComfortable,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -63,6 +66,17 @@ impl TextStyle {
     pub const fn ui_readable(scale: i32) -> Self {
         Self {
             font: TextFont::UiReadable,
+            scale,
+            char_spacing: 0,
+            line_spacing: 1,
+            shadow: None,
+            align: TextAlign::Left,
+        }
+    }
+
+    pub const fn ui_comfortable(scale: i32) -> Self {
+        Self {
+            font: TextFont::UiComfortable,
             scale,
             char_spacing: 0,
             line_spacing: 1,
@@ -351,7 +365,7 @@ fn split_long_word(word: &str, max_width: i32, style: TextStyle) -> Vec<String> 
 fn glyph_width(font: TextFont) -> i32 {
     match font {
         TextFont::Pixel => 5,
-        TextFont::Ui | TextFont::UiReadable => ui_dimension(
+        TextFont::Ui | TextFont::UiReadable | TextFont::UiComfortable => ui_dimension(
             font,
             get_raster_width(FontWeight::Regular, RasterHeight::Size16),
         ) as i32,
@@ -361,7 +375,7 @@ fn glyph_width(font: TextFont) -> i32 {
 fn glyph_height(font: TextFont) -> i32 {
     match font {
         TextFont::Pixel => 7,
-        TextFont::Ui | TextFont::UiReadable => {
+        TextFont::Ui | TextFont::UiReadable | TextFont::UiComfortable => {
             ui_dimension(font, RasterHeight::Size16.val()) as i32
         }
     }
@@ -371,6 +385,7 @@ const fn ui_dimension(font: TextFont, source: usize) -> usize {
     match font {
         TextFont::Ui => (source * 5).div_ceil(8),
         TextFont::UiReadable => (source * 3).div_ceil(4),
+        TextFont::UiComfortable => source,
         TextFont::Pixel => source,
     }
 }
@@ -390,7 +405,9 @@ fn draw_glyph(
 ) {
     match font {
         TextFont::Pixel => draw_pixel_glyph(frame, x, y, ch, color, scale),
-        TextFont::Ui | TextFont::UiReadable => draw_ui_glyph(frame, x, y, ch, color, scale, font),
+        TextFont::Ui | TextFont::UiReadable | TextFont::UiComfortable => {
+            draw_ui_glyph(frame, x, y, ch, color, scale, font)
+        }
     }
 }
 
@@ -576,6 +593,13 @@ mod tests {
         let style = TextStyle::ui_readable(1);
         assert_eq!(style.font, TextFont::UiReadable);
         assert_eq!(measure_text_styled("ABC", style), (18, 13));
+    }
+
+    #[test]
+    fn comfortable_ui_font_uses_the_full_antialiased_raster() {
+        let style = TextStyle::ui_comfortable(1);
+        assert_eq!(style.font, TextFont::UiComfortable);
+        assert_eq!(measure_text_styled("ABC", style), (21, 17));
     }
 
     #[test]

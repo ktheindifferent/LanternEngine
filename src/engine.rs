@@ -36,6 +36,32 @@ pub struct DrawableExtent {
     pub height: u32,
 }
 
+/// Extent of the native window coordinate space used by pointer events.
+///
+/// Unlike [`DrawableExtent`], this is not a physical-pixel measurement. On a
+/// high-density display a 1,000 by 625 window can have a 2,000 by 1,250
+/// drawable while SDL mouse and touch events still use the former extent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowExtent {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl WindowExtent {
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self { width, height }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    /// Returns width divided by height, or `None` for a zero-sized window.
+    pub fn aspect_ratio(self) -> Option<f32> {
+        (!self.is_empty()).then_some(self.width as f32 / self.height as f32)
+    }
+}
+
 impl DrawableExtent {
     pub const fn new(width: u32, height: u32) -> Self {
         Self { width, height }
@@ -609,6 +635,7 @@ pub struct EngineControl {
     quit: bool,
     frame_seconds: f32,
     diagnostics: Diagnostics,
+    window_extent: WindowExtent,
 }
 
 impl EngineControl {
@@ -625,7 +652,13 @@ impl EngineControl {
             quit: false,
             frame_seconds: diagnostics.frame_seconds,
             diagnostics,
+            window_extent: WindowExtent::default(),
         }
+    }
+
+    fn with_window_extent(mut self, window_extent: WindowExtent) -> Self {
+        self.window_extent = window_extent;
+        self
     }
 
     pub fn fullscreen(&self) -> bool {
@@ -682,6 +715,11 @@ impl EngineControl {
     pub fn diagnostics(&self) -> Diagnostics {
         self.diagnostics
     }
+
+    /// Returns the native coordinate extent used by pointer events.
+    pub fn window_extent(&self) -> WindowExtent {
+        self.window_extent
+    }
 }
 
 #[derive(Default)]
@@ -730,6 +768,7 @@ pub struct Engine {
     fixed_accumulator: f64,
     graphics_backend: GraphicsBackendKind,
     drawable_extent: DrawableExtent,
+    window_extent: WindowExtent,
     startup_capture_path: Option<String>,
     pending_capture: PendingCaptureRequests,
 }
@@ -1027,6 +1066,7 @@ impl Engine {
         let fixed_timestep = config
             .fixed_timestep
             .filter(|dt| dt.is_finite() && *dt > 0.0);
+        let (window_width, window_height) = sdl.window_extent()?;
         let (drawable_width, drawable_height) = sdl.drawable_extent()?;
         #[cfg(target_os = "emscripten")]
         if config.software_presentation == SoftwarePresentation::MatchDrawable
@@ -1035,11 +1075,12 @@ impl Engine {
             sdl.sync_browser_drawable_extent(drawable_width, drawable_height)?;
         }
         log.info(&format!(
-            "native drawable extent={}x{}",
-            drawable_width, drawable_height
+            "native window extent={}x{} drawable extent={}x{}",
+            window_width, window_height, drawable_width, drawable_height
         ));
         let logical_frame_extent = (config.width, config.height);
         let drawable_extent = DrawableExtent::new(drawable_width, drawable_height);
+        let window_extent = WindowExtent::new(window_width, window_height);
         let graphics_overlay_extent = graphics_overlay_extent(
             config.graphics_overlay_resolution,
             graphics_backend,
@@ -1072,6 +1113,7 @@ impl Engine {
             fixed_accumulator: 0.0,
             graphics_backend,
             drawable_extent,
+            window_extent,
             startup_capture_path: config.startup_capture_path,
             pending_capture: PendingCaptureRequests::default(),
         };
@@ -1117,6 +1159,9 @@ impl Engine {
             }
             self.drawable_extent = DrawableExtent::new(width, height);
         }
+        if let Ok((width, height)) = self.sdl.window_extent() {
+            self.window_extent = WindowExtent::new(width, height);
+        }
         let software_frame_extent = software_frame_extent(
             self.software_presentation,
             self.graphics_backend,
@@ -1132,7 +1177,8 @@ impl Engine {
             mouse_captured: self.sdl.mouse_captured(),
             graphics_backend: self.graphics_backend,
             drawable_extent: self.drawable_extent,
-        });
+        })
+        .with_window_extent(self.window_extent);
         update_game_for_presentation(
             game,
             &mut self.input,
@@ -1315,6 +1361,12 @@ impl Engine {
         Ok(DrawableExtent::new(width, height))
     }
 
+    /// Queries the window-coordinate extent used by native pointer events.
+    pub fn window_extent(&self) -> Result<WindowExtent, String> {
+        let (width, height) = self.sdl.window_extent()?;
+        Ok(WindowExtent::new(width, height))
+    }
+
     #[cfg(target_os = "emscripten")]
     pub fn run_browser<G: Game + 'static>(mut self, game: G) -> Result<(), String> {
         let startup_capture_path = self.startup_capture_path.take();
@@ -1367,9 +1419,9 @@ mod tests {
     use super::{
         DrawableExtent, GraphicsLifecycle, GraphicsMaintenance, GraphicsRenderTexture,
         GraphicsSubmission, GraphicsSubmissionError, NativePresentationBackend,
-        PendingCaptureRequests, RunClock, accumulate_fixed_steps, graphics_overlay_extent,
-        prepare_native_presentation, resize_frame_if_needed, software_frame_extent,
-        update_game_for_presentation,
+        PendingCaptureRequests, RunClock, WindowExtent, accumulate_fixed_steps,
+        graphics_overlay_extent, prepare_native_presentation, resize_frame_if_needed,
+        software_frame_extent, update_game_for_presentation,
     };
 
     struct SoftwareOnlyGame;
@@ -1601,6 +1653,21 @@ mod tests {
 
         assert!(DrawableExtent::new(1280, 0).is_empty());
         assert_eq!(DrawableExtent::new(1280, 0).aspect_ratio(), None);
+    }
+
+    #[test]
+    fn window_extent_reports_pointer_coordinates_and_safe_aspect_ratio() {
+        let extent = WindowExtent::new(1_000, 625);
+        assert_eq!(extent.width, 1_000);
+        assert_eq!(extent.height, 625);
+        assert!(!extent.is_empty());
+        assert_eq!(extent.aspect_ratio(), Some(1.6));
+
+        assert!(WindowExtent::new(1_000, 0).is_empty());
+        assert_eq!(WindowExtent::new(1_000, 0).aspect_ratio(), None);
+
+        let control = EngineControl::new(Default::default()).with_window_extent(extent);
+        assert_eq!(control.window_extent(), extent);
     }
 
     #[test]
