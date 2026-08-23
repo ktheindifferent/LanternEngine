@@ -80,6 +80,8 @@ impl Default for ColorGrade {
 pub struct Frame {
     width: usize,
     height: usize,
+    logical_width: usize,
+    logical_height: usize,
     pixels: Vec<u32>,
     bloom_extract: Vec<[f32; 3]>,
     bloom_blur: Vec<[f32; 3]>,
@@ -91,6 +93,8 @@ impl Frame {
         Self {
             width,
             height,
+            logical_width: width.max(1),
+            logical_height: height.max(1),
             pixels: vec![0; width * height],
             bloom_extract: Vec::new(),
             bloom_blur: Vec::new(),
@@ -104,6 +108,38 @@ impl Frame {
 
     pub fn height(&self) -> usize {
         self.height
+    }
+
+    /// Sets the coordinate extent used by subsequent 2D drawing operations.
+    ///
+    /// The pixel storage and [`Self::width`] / [`Self::height`] remain at the
+    /// physical framebuffer extent. This lets high-density desktop tools lay
+    /// out controls in window coordinates while rasterizing them directly into
+    /// every drawable pixel. Newly created frames use an identity mapping.
+    pub fn set_logical_extent(&mut self, width: usize, height: usize) {
+        self.logical_width = width.max(1);
+        self.logical_height = height.max(1);
+    }
+
+    /// Returns the active logical 2D drawing extent.
+    pub fn logical_extent(&self) -> (usize, usize) {
+        (self.logical_width, self.logical_height)
+    }
+
+    /// Returns physical pixels per logical drawing unit on each axis.
+    pub fn coordinate_scale(&self) -> (f32, f32) {
+        (
+            self.width as f32 / self.logical_width as f32,
+            self.height as f32 / self.logical_height as f32,
+        )
+    }
+
+    /// Maps one logical point to the physical framebuffer.
+    pub fn logical_to_physical(&self, x: i32, y: i32) -> (i32, i32) {
+        (
+            map_axis(x, self.width, self.logical_width),
+            map_axis(y, self.height, self.logical_height),
+        )
     }
 
     pub fn pixels(&self) -> &[u32] {
@@ -419,17 +455,8 @@ impl Frame {
             return;
         }
         for sy in 0..height as i32 {
-            let dy = y + sy;
-            if dy < 0 || dy >= self.height as i32 {
-                continue;
-            }
             for sx in 0..width as i32 {
-                let dx = x + sx;
-                if dx < 0 || dx >= self.width as i32 {
-                    continue;
-                }
-                self.pixels[dy as usize * self.width + dx as usize] =
-                    pixels[sy as usize * width + sx as usize];
+                self.set_argb(x + sx, y + sy, pixels[sy as usize * width + sx as usize]);
             }
         }
     }
@@ -444,29 +471,22 @@ impl Frame {
             return;
         }
         for sy in 0..height as i32 {
-            let dy = y + sy;
-            if dy < 0 || dy >= self.height as i32 {
-                continue;
-            }
             for sx in 0..width as i32 {
-                let dx = x + sx;
-                if dx < 0 || dx >= self.width as i32 {
-                    continue;
-                }
                 let src = pixels[sy as usize * width + sx as usize];
-                let src_alpha = (src >> 24) & 0xff;
-                if src_alpha == 0 {
-                    continue;
-                }
-                let dst_index = dy as usize * self.width + dx as usize;
-                self.pixels[dst_index] = source_over_argb(src, self.pixels[dst_index]);
+                self.blend_argb(x + sx, y + sy, src);
             }
         }
     }
 
     pub fn set(&mut self, x: i32, y: i32, color: Color) {
-        if x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32 {
-            self.pixels[y as usize * self.width + x as usize] = color.argb();
+        let Some((x0, y0, x1, y1)) = self.logical_pixel_bounds(x, y) else {
+            return;
+        };
+        for physical_y in y0..y1 {
+            let row = physical_y as usize * self.width;
+            for physical_x in x0..x1 {
+                self.pixels[row + physical_x as usize] = color.argb();
+            }
         }
     }
 
@@ -476,17 +496,28 @@ impl Frame {
     /// Lantern. This is useful for antialiased vector edges and rasterized font
     /// glyphs without requiring callers to read or rewrite the framebuffer.
     pub fn blend_pixel(&mut self, x: i32, y: i32, color: Color, coverage: u8) {
-        if coverage == 0 || x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+        if coverage == 0 {
             return;
         }
-        let index = y as usize * self.width + x as usize;
-        let source = (u32::from(coverage) << 24) | (color.argb() & 0x00ff_ffff);
-        self.pixels[index] = source_over_argb(source, self.pixels[index]);
+        let Some((x0, y0, x1, y1)) = self.logical_pixel_bounds(x, y) else {
+            return;
+        };
+        for physical_y in y0..y1 {
+            for physical_x in x0..x1 {
+                self.blend_pixel_physical(physical_x, physical_y, color, coverage);
+            }
+        }
     }
 
     pub fn set_argb(&mut self, x: i32, y: i32, argb: u32) {
-        if x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32 {
-            self.pixels[y as usize * self.width + x as usize] = argb;
+        let Some((x0, y0, x1, y1)) = self.logical_pixel_bounds(x, y) else {
+            return;
+        };
+        for physical_y in y0..y1 {
+            let row = physical_y as usize * self.width;
+            for physical_x in x0..x1 {
+                self.pixels[row + physical_x as usize] = argb;
+            }
         }
     }
 
@@ -495,19 +526,13 @@ impl Frame {
     /// This preserves the destination alpha, which makes it suitable for
     /// anti-aliased UI primitives drawn into transparent overlay frames.
     pub fn blend(&mut self, x: i32, y: i32, color: Color, alpha: u8) {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 || alpha == 0 {
-            return;
-        }
-        let index = y as usize * self.width + x as usize;
-        let source = ((alpha as u32) << 24) | (color.argb() & 0x00ff_ffff);
-        self.pixels[index] = source_over_argb(source, self.pixels[index]);
+        self.blend_pixel(x, y, color, alpha);
     }
 
     pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) {
-        let x0 = x.max(0);
-        let y0 = y.max(0);
-        let x1 = (x + w).min(self.width as i32);
-        let y1 = (y + h).min(self.height as i32);
+        let Some((x0, y0, x1, y1)) = self.logical_rect_bounds(x, y, w, h) else {
+            return;
+        };
         for yy in y0..y1 {
             let row = yy as usize * self.width;
             for xx in x0..x1 {
@@ -545,6 +570,63 @@ impl Frame {
             }
         }
     }
+
+    pub(crate) fn blend_pixel_physical(&mut self, x: i32, y: i32, color: Color, coverage: u8) {
+        if coverage == 0 || x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let index = y as usize * self.width + x as usize;
+        let source = (u32::from(coverage) << 24) | (color.argb() & 0x00ff_ffff);
+        self.pixels[index] = source_over_argb(source, self.pixels[index]);
+    }
+
+    fn blend_argb(&mut self, x: i32, y: i32, source: u32) {
+        if source >> 24 == 0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = self.logical_pixel_bounds(x, y) else {
+            return;
+        };
+        for physical_y in y0..y1 {
+            let row = physical_y as usize * self.width;
+            for physical_x in x0..x1 {
+                let index = row + physical_x as usize;
+                self.pixels[index] = source_over_argb(source, self.pixels[index]);
+            }
+        }
+    }
+
+    fn logical_pixel_bounds(&self, x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
+        self.logical_rect_bounds(x, y, 1, 1)
+    }
+
+    fn logical_rect_bounds(
+        &self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Option<(i32, i32, i32, i32)> {
+        if width <= 0 || height <= 0 || self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let x0 = map_axis(x, self.width, self.logical_width).clamp(0, self.width as i32);
+        let y0 = map_axis(y, self.height, self.logical_height).clamp(0, self.height as i32);
+        let x1 = map_axis(x.saturating_add(width), self.width, self.logical_width)
+            .clamp(0, self.width as i32);
+        let y1 = map_axis(y.saturating_add(height), self.height, self.logical_height)
+            .clamp(0, self.height as i32);
+        (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+    }
+}
+
+fn map_axis(value: i32, physical: usize, logical: usize) -> i32 {
+    let physical = i64::try_from(physical).unwrap_or(i64::MAX);
+    let logical = i64::try_from(logical.max(1)).unwrap_or(i64::MAX);
+    let mapped = i64::from(value)
+        .saturating_mul(physical)
+        .div_euclid(logical);
+    mapped.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 /// Composites two straight-alpha ARGB pixels with the Porter-Duff source-over
@@ -633,6 +715,50 @@ fn gaussian_kernel(radius: usize) -> Vec<f32> {
 mod tests {
     use super::{Bloom, ColorGrade, Frame, Fxaa};
     use crate::Color;
+
+    #[test]
+    fn logical_extent_rasterizes_shapes_at_physical_density() {
+        let mut frame = Frame::new(20, 10);
+        frame.set_logical_extent(10, 5);
+
+        assert_eq!(frame.logical_extent(), (10, 5));
+        assert_eq!(frame.coordinate_scale(), (2.0, 2.0));
+        assert_eq!(frame.logical_to_physical(3, 2), (6, 4));
+
+        frame.set(3, 2, Color::WHITE);
+        for y in 0..10 {
+            for x in 0..20 {
+                let expected = (6..8).contains(&x) && (4..6).contains(&y);
+                assert_eq!(frame.pixels()[y * 20 + x] == Color::WHITE.argb(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn logical_argb_blit_scales_without_gaps() {
+        let mut frame = Frame::new(7, 3);
+        frame.set_logical_extent(4, 2);
+        frame.blit_argb(
+            0,
+            0,
+            4,
+            1,
+            &[0xff11_0000, 0xff22_0000, 0xff33_0000, 0xff44_0000],
+        );
+
+        assert_eq!(
+            &frame.pixels()[..7],
+            &[
+                0xff11_0000,
+                0xff22_0000,
+                0xff22_0000,
+                0xff33_0000,
+                0xff33_0000,
+                0xff44_0000,
+                0xff44_0000
+            ]
+        );
+    }
 
     #[test]
     fn transparent_clear_and_argb_draws_preserve_overlay_alpha() {

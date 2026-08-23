@@ -17,11 +17,19 @@ mod native {
         clipboard::{SDL_GetClipboardText, SDL_SetClipboardText},
         stdinc::SDL_free,
     };
+    #[cfg(not(target_os = "emscripten"))]
+    use sdl3_sys::{
+        pixels::SDL_PIXELFORMAT_RGBA32,
+        surface::{SDL_CreateSurfaceFrom, SDL_DestroySurface},
+        video::{SDL_SetWindowIcon, SDL_Window as SysSdlWindow},
+    };
 
     const SDL_INIT_VIDEO: u32 = 0x0000_0020;
     const SDL_INIT_AUDIO: u32 = 0x0000_0010;
     const SDL_WINDOW_FULLSCREEN: u64 = 0x0000_0000_0000_0001;
     const SDL_WINDOW_RESIZABLE: u64 = 0x0000_0000_0000_0020;
+    const SDL_WINDOW_MINIMIZED: u64 = 0x0000_0000_0000_0040;
+    const SDL_WINDOW_MAXIMIZED: u64 = 0x0000_0000_0000_0080;
     const SDL_WINDOW_HIGH_PIXEL_DENSITY: u64 = 0x0000_0000_0000_2000;
     const SDL_TEXTUREACCESS_STREAMING: c_int = 1;
     const SDL_PIXELFORMAT_ARGB8888: u32 = 0x1636_2004;
@@ -224,6 +232,11 @@ mod native {
         fn SDL_DestroyTexture(texture: *mut SDL_Texture);
         fn SDL_DestroyRenderer(renderer: *mut SDL_Renderer);
         fn SDL_DestroyWindow(window: *mut SDL_Window);
+        fn SDL_GetWindowFlags(window: *mut SDL_Window) -> u64;
+        fn SDL_MaximizeWindow(window: *mut SDL_Window) -> bool;
+        fn SDL_MinimizeWindow(window: *mut SDL_Window) -> bool;
+        fn SDL_RestoreWindow(window: *mut SDL_Window) -> bool;
+        fn SDL_SetWindowMinimumSize(window: *mut SDL_Window, width: c_int, height: c_int) -> bool;
         fn SDL_SetWindowFullscreen(window: *mut SDL_Window, fullscreen: bool) -> bool;
         fn SDL_SyncWindow(window: *mut SDL_Window) -> bool;
         #[cfg(target_os = "emscripten")]
@@ -402,6 +415,14 @@ mod native {
             self.fullscreen
         }
 
+        pub fn maximized(&self) -> bool {
+            unsafe { SDL_GetWindowFlags(self.window) & SDL_WINDOW_MAXIMIZED != 0 }
+        }
+
+        pub fn minimized(&self) -> bool {
+            unsafe { SDL_GetWindowFlags(self.window) & SDL_WINDOW_MINIMIZED != 0 }
+        }
+
         /// Returns the SDL3 runtime actually linked into the native process.
         #[cfg(not(target_os = "emscripten"))]
         pub fn runtime_version(&self) -> (i32, i32, i32) {
@@ -547,6 +568,90 @@ mod native {
             }
             self.fullscreen = fullscreen;
             Ok(())
+        }
+
+        pub fn set_maximized(&mut self, maximized: bool) -> Result<(), String> {
+            let changed = unsafe {
+                if maximized {
+                    SDL_MaximizeWindow(self.window)
+                } else {
+                    SDL_RestoreWindow(self.window)
+                }
+            };
+            if !changed {
+                return Err(unsafe { last_error() });
+            }
+            Ok(())
+        }
+
+        pub fn minimize(&mut self) -> Result<(), String> {
+            if unsafe { SDL_MinimizeWindow(self.window) } {
+                Ok(())
+            } else {
+                Err(unsafe { last_error() })
+            }
+        }
+
+        pub fn set_minimum_window_extent(&mut self, width: u32, height: u32) -> Result<(), String> {
+            let width = i32::try_from(width)
+                .map_err(|_| "minimum window width exceeds SDL limits".to_string())?;
+            let height = i32::try_from(height)
+                .map_err(|_| "minimum window height exceeds SDL limits".to_string())?;
+            if width <= 0 || height <= 0 {
+                return Err("minimum window extent must be positive".to_string());
+            }
+            if unsafe { SDL_SetWindowMinimumSize(self.window, width, height) } {
+                Ok(())
+            } else {
+                Err(unsafe { last_error() })
+            }
+        }
+
+        #[cfg(not(target_os = "emscripten"))]
+        pub fn set_window_icon_rgba(
+            &mut self,
+            width: u32,
+            height: u32,
+            pixels: &[u8],
+        ) -> Result<(), String> {
+            let width = i32::try_from(width)
+                .map_err(|_| "window icon width exceeds SDL limits".to_string())?;
+            let height = i32::try_from(height)
+                .map_err(|_| "window icon height exceeds SDL limits".to_string())?;
+            let pitch = width
+                .checked_mul(4)
+                .ok_or_else(|| "window icon pitch exceeds SDL limits".to_string())?;
+            let required = usize::try_from(pitch)
+                .ok()
+                .and_then(|pitch| pitch.checked_mul(height as usize))
+                .ok_or_else(|| "window icon dimensions exceed memory limits".to_string())?;
+            if width <= 0 || height <= 0 || pixels.len() != required {
+                return Err(format!(
+                    "window icon must contain exactly {required} RGBA bytes"
+                ));
+            }
+            let surface = unsafe {
+                SDL_CreateSurfaceFrom(
+                    width,
+                    height,
+                    SDL_PIXELFORMAT_RGBA32,
+                    pixels.as_ptr().cast_mut().cast(),
+                    pitch,
+                )
+            };
+            if surface.is_null() {
+                return Err(unsafe { last_error() });
+            }
+            let updated = unsafe {
+                let updated = SDL_SetWindowIcon(self.window.cast::<SysSdlWindow>(), surface);
+                SDL_DestroySurface(surface);
+                updated
+            };
+            if updated {
+                Ok(())
+            } else {
+                Err(unsafe { last_error() })
+            }
         }
 
         pub fn mouse_captured(&self) -> bool {

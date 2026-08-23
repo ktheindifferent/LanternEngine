@@ -27,7 +27,8 @@ pub enum SoftwarePresentation {
     Stretch,
     /// Resizes the software framebuffer to the current drawable and renders
     /// one application pixel per output pixel. This is the sharpest option
-    /// for resizable browser tools whose layout follows the received frame.
+    /// for resizable tools whose layout follows the received frame, including
+    /// GPU-backed applications that present a CPU-authored 2D surface.
     MatchDrawable,
 }
 

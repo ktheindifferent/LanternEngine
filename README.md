@@ -12,6 +12,13 @@ counters for route pressure and repeated-area telemetry.
 
 Lantern uses SDL3 for native window, audio, and input plumbing.
 
+Desktop tools can set a minimum resize extent and an RGBA platform icon through
+`Engine::set_minimum_window_extent` and `Engine::set_window_icon_rgba`.
+Application-owned title bars use `EngineControl::minimize_window`,
+`set_maximized`, or `toggle_maximized`; `EngineControl::window_state` reports
+fullscreen, maximized, and minimized state for the next frame. These requests
+are normal SDL window operations and complement the existing fullscreen API.
+
 On x86_64 and aarch64 GNU/Linux, Lantern builds and statically links the SDL
 3.4.14 source release matched to its Rust bindings. Standalone builds require
 CMake, pkg-config, the usual Wayland/X11 development headers, and a
@@ -27,15 +34,16 @@ retain the system-SDL link path and require SDL3 development files.
 Lantern to prefer the SDL GPU renderer while retaining the software path for
 unsupported machines and deterministic headless tests.
 
-Software apps preserve their authored aspect ratio by default. Choose
+Software-authored frames preserve their configured aspect ratio by default. Choose
 `SoftwarePresentation::Stretch` to scale the configured logical framebuffer
 across the complete window, accepting resampling when its extent differs from
 the drawable. Choose `SoftwarePresentation::MatchDrawable` for a resizable
-browser workspace or tool that needs one framebuffer pixel per output pixel.
-In that mode Lantern resizes the `Frame` to the live drawable before update and
-render; responsive applications should derive layout from the received frame
-dimensions or `Diagnostics::drawable_extent`. Pointer input stays in the same
-coordinate space as the frame in every mode.
+workspace or tool that needs one framebuffer pixel per output pixel, including
+a CPU-authored 2D surface presented through the GPU backend. In that mode
+Lantern resizes the `Frame` to the live drawable before update and render.
+High-density applications can call `Frame::set_logical_extent` with
+`EngineControl::window_extent` so layout and pointer input stay in window
+coordinates while every shape and glyph is rasterized at physical density.
 
 Native GPU games can set `EngineConfig::high_pixel_density = true` to request
 the display's full physical pixel density while keeping `width`, `height`, and
@@ -54,8 +62,8 @@ Set `EngineConfig::graphics_overlay_resolution` to
 drawable extent instead. This produces crisp CPU-rendered text and line art on
 HiDPI displays; HUD layout code should use the `Frame` dimensions it receives
 rather than assuming the configured logical size. A minimized or zero-sized
-drawable temporarily falls back to the logical extent. Software rendering is
-unaffected by the overlay setting and follows `software_presentation`.
+drawable temporarily falls back to the logical extent. CPU-authored frame
+sizing follows `software_presentation` independently.
 
 Native scene anti-aliasing is configured with
 `EngineConfig::native_multisampling` and `NativeMultisampling::{Off, X2, X4}`.

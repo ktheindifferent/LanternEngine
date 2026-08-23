@@ -99,7 +99,8 @@ impl TrueTypeFont {
         px: f32,
         color: Color,
     ) -> TrueTypeTextMetrics {
-        let clip = TextClip::new(0, 0, frame.width() as i32, frame.height() as i32);
+        let logical_extent = frame.logical_extent();
+        let clip = TextClip::new(0, 0, logical_extent.0 as i32, logical_extent.1 as i32);
         self.draw_clipped(frame, (x, y), text, px, color, clip)
     }
 
@@ -117,14 +118,42 @@ impl TrueTypeFont {
             return TrueTypeTextMetrics::default();
         }
 
+        let (scale_x, scale_y) = frame.coordinate_scale();
+        let raster_scale = ((scale_x + scale_y) * 0.5).max(f32::EPSILON);
+        let physical_origin = frame.logical_to_physical(origin.0, origin.1);
+        let physical_clip_start = frame.logical_to_physical(clip.x, clip.y);
+        let physical_clip_end = frame.logical_to_physical(
+            clip.x.saturating_add(clip.width),
+            clip.y.saturating_add(clip.height),
+        );
+        let physical_clip = TextClip::new(
+            physical_clip_start.0,
+            physical_clip_start.1,
+            physical_clip_end.0.saturating_sub(physical_clip_start.0),
+            physical_clip_end.1.saturating_sub(physical_clip_start.1),
+        );
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let metrics = layout(&mut state.layout, &self.font, origin.0, origin.1, text, px);
+        let physical_metrics = layout(
+            &mut state.layout,
+            &self.font,
+            physical_origin.0,
+            physical_origin.1,
+            text,
+            px * raster_scale,
+        );
         let glyphs = state.layout.glyphs().clone();
         if state.glyphs.len() >= MAX_CACHED_GLYPHS {
             state.glyphs.clear();
         }
 
         for glyph in glyphs {
+            // fontdue positions line-break and other control characters so it
+            // can advance the layout, but some fonts map those characters to
+            // their visible `.notdef` box. Controls affect layout only; they
+            // must never paint a replacement glyph into editor text.
+            if glyph.parent.is_control() {
+                continue;
+            }
             let bitmap = state.glyphs.entry(glyph.key).or_insert_with(|| {
                 let (metrics, coverage) = self.font.rasterize_config(glyph.key);
                 CachedGlyph {
@@ -139,8 +168,8 @@ impl TrueTypeFont {
                 for column in 0..bitmap.width {
                     let target_x = glyph_x + column as i32;
                     let target_y = glyph_y + row as i32;
-                    if clip.contains(target_x, target_y) {
-                        frame.blend_pixel(
+                    if physical_clip.contains(target_x, target_y) {
+                        frame.blend_pixel_physical(
                             target_x,
                             target_y,
                             color,
@@ -150,7 +179,10 @@ impl TrueTypeFont {
                 }
             }
         }
-        metrics
+        TrueTypeTextMetrics {
+            width: (physical_metrics.width as f32 / scale_x.max(f32::EPSILON)).ceil() as i32,
+            height: (physical_metrics.height as f32 / scale_y.max(f32::EPSILON)).ceil() as i32,
+        }
     }
 }
 

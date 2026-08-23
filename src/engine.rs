@@ -47,6 +47,14 @@ pub struct WindowExtent {
     pub height: u32,
 }
 
+/// Native desktop-window state exposed without leaking SDL handles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowState {
+    pub fullscreen: bool,
+    pub maximized: bool,
+    pub minimized: bool,
+}
+
 impl WindowExtent {
     pub const fn new(width: u32, height: u32) -> Self {
         Self { width, height }
@@ -626,6 +634,9 @@ fn first_packet_target_reference(
 pub struct EngineControl {
     fullscreen: bool,
     pub(crate) requested_fullscreen: Option<bool>,
+    window_state: WindowState,
+    pub(crate) requested_maximized: Option<bool>,
+    pub(crate) requested_minimize: bool,
     mouse_captured: bool,
     pub(crate) requested_mouse_capture: Option<bool>,
     pub(crate) requested_text_input: Option<bool>,
@@ -643,6 +654,12 @@ impl EngineControl {
         Self {
             fullscreen: diagnostics.fullscreen,
             requested_fullscreen: None,
+            window_state: WindowState {
+                fullscreen: diagnostics.fullscreen,
+                ..WindowState::default()
+            },
+            requested_maximized: None,
+            requested_minimize: false,
             mouse_captured: diagnostics.mouse_captured,
             requested_mouse_capture: None,
             requested_text_input: None,
@@ -661,6 +678,12 @@ impl EngineControl {
         self
     }
 
+    fn with_window_state(mut self, window_state: WindowState) -> Self {
+        self.fullscreen = window_state.fullscreen;
+        self.window_state = window_state;
+        self
+    }
+
     pub fn fullscreen(&self) -> bool {
         self.fullscreen
     }
@@ -672,6 +695,29 @@ impl EngineControl {
 
     pub fn toggle_fullscreen(&mut self) {
         self.set_fullscreen(!self.fullscreen);
+    }
+
+    /// Returns the current native desktop-window state.
+    pub fn window_state(&self) -> WindowState {
+        self.window_state
+    }
+
+    /// Requests a normal maximized or restored desktop window.
+    pub fn set_maximized(&mut self, maximized: bool) {
+        self.window_state.maximized = maximized;
+        self.window_state.minimized = false;
+        self.requested_maximized = Some(maximized);
+    }
+
+    /// Toggles between maximized and restored desktop-window states.
+    pub fn toggle_maximized(&mut self) {
+        self.set_maximized(!self.window_state.maximized);
+    }
+
+    /// Requests that the desktop window be minimized after this update.
+    pub fn minimize_window(&mut self) {
+        self.window_state.minimized = true;
+        self.requested_minimize = true;
     }
 
     pub fn mouse_captured(&self) -> bool {
@@ -855,14 +901,11 @@ fn resize_frame_if_needed(frame: &mut Frame, extent: (usize, usize)) {
 
 fn software_frame_extent(
     presentation: SoftwarePresentation,
-    backend: GraphicsBackendKind,
+    _backend: GraphicsBackendKind,
     logical_extent: (usize, usize),
     drawable_extent: DrawableExtent,
 ) -> (usize, usize) {
-    if presentation == SoftwarePresentation::MatchDrawable
-        && backend == GraphicsBackendKind::Software
-        && !drawable_extent.is_empty()
-    {
+    if presentation == SoftwarePresentation::MatchDrawable && !drawable_extent.is_empty() {
         (
             drawable_extent.width as usize,
             drawable_extent.height as usize,
@@ -1178,7 +1221,12 @@ impl Engine {
             graphics_backend: self.graphics_backend,
             drawable_extent: self.drawable_extent,
         })
-        .with_window_extent(self.window_extent);
+        .with_window_extent(self.window_extent)
+        .with_window_state(WindowState {
+            fullscreen: self.sdl.fullscreen(),
+            maximized: self.sdl.maximized(),
+            minimized: self.sdl.minimized(),
+        });
         update_game_for_presentation(
             game,
             &mut self.input,
@@ -1204,6 +1252,25 @@ impl Engine {
             } else {
                 "fullscreen disabled"
             });
+        }
+        if let Some(maximized) = control.requested_maximized {
+            if let Err(err) = self.sdl.set_maximized(maximized) {
+                self.log
+                    .warn(&format!("window maximize change failed: {err}"));
+                return Err(err);
+            }
+            self.log.info(if maximized {
+                "window maximized"
+            } else {
+                "window restored"
+            });
+        }
+        if control.requested_minimize {
+            if let Err(err) = self.sdl.minimize() {
+                self.log.warn(&format!("window minimize failed: {err}"));
+                return Err(err);
+            }
+            self.log.info("window minimized");
         }
         if let Some(captured) = control.requested_mouse_capture {
             if captured != self.sdl.mouse_captured() {
@@ -1367,6 +1434,22 @@ impl Engine {
         Ok(WindowExtent::new(width, height))
     }
 
+    /// Sets the smallest resizable desktop-window extent accepted by SDL.
+    pub fn set_minimum_window_extent(&mut self, width: u32, height: u32) -> Result<(), String> {
+        self.sdl.set_minimum_window_extent(width, height)
+    }
+
+    /// Sets the native desktop application icon from tightly packed RGBA8 pixels.
+    #[cfg(not(target_os = "emscripten"))]
+    pub fn set_window_icon_rgba(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Result<(), String> {
+        self.sdl.set_window_icon_rgba(width, height, pixels)
+    }
+
     #[cfg(target_os = "emscripten")]
     pub fn run_browser<G: Game + 'static>(mut self, game: G) -> Result<(), String> {
         let startup_capture_path = self.startup_capture_path.take();
@@ -1419,7 +1502,7 @@ mod tests {
     use super::{
         DrawableExtent, GraphicsLifecycle, GraphicsMaintenance, GraphicsRenderTexture,
         GraphicsSubmission, GraphicsSubmissionError, NativePresentationBackend,
-        PendingCaptureRequests, RunClock, WindowExtent, accumulate_fixed_steps,
+        PendingCaptureRequests, RunClock, WindowExtent, WindowState, accumulate_fixed_steps,
         graphics_overlay_extent, prepare_native_presentation, resize_frame_if_needed,
         software_frame_extent, update_game_for_presentation,
     };
@@ -1671,6 +1754,23 @@ mod tests {
     }
 
     #[test]
+    fn window_controls_track_maximize_restore_and_minimize_requests() {
+        let mut control = EngineControl::new(Default::default()).with_window_state(WindowState {
+            fullscreen: false,
+            maximized: true,
+            minimized: false,
+        });
+
+        control.toggle_maximized();
+        assert_eq!(control.requested_maximized, Some(false));
+        assert!(!control.window_state().maximized);
+
+        control.minimize_window();
+        assert!(control.requested_minimize);
+        assert!(control.window_state().minimized);
+    }
+
+    #[test]
     fn graphics_overlay_defaults_to_logical_extent() {
         let extent = graphics_overlay_extent(
             GraphicsOverlayResolution::Logical,
@@ -1709,7 +1809,7 @@ mod tests {
     }
 
     #[test]
-    fn match_drawable_tracks_physical_software_extent_only() {
+    fn match_drawable_tracks_physical_extent_for_software_and_gpu_presenters() {
         let physical = software_frame_extent(
             SoftwarePresentation::MatchDrawable,
             GraphicsBackendKind::Software,
@@ -1737,7 +1837,7 @@ mod tests {
 
         assert_eq!(physical, (1280, 720));
         assert_eq!(letterboxed, (640, 360));
-        assert_eq!(gpu, (640, 360));
+        assert_eq!(gpu, (1280, 720));
         assert_eq!(minimized, (640, 360));
     }
 
