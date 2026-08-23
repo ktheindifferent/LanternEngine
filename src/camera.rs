@@ -1,4 +1,4 @@
-use crate::{Mat4, Vec2, Vec3};
+use crate::{Mat4, Ray3, Vec2, Vec3};
 
 #[derive(Clone, Copy)]
 pub struct Camera2D {
@@ -88,6 +88,36 @@ impl Camera3D {
         self.projection_matrix(aspect) * self.view_matrix()
     }
 
+    /// Builds a world-space ray through a logical viewport position.
+    ///
+    /// The position origin is the viewport's top-left corner, matching native
+    /// mouse and file-drop coordinates after the caller subtracts the
+    /// viewport origin. Invalid or zero-sized viewports return None.
+    pub fn screen_ray(self, position: Vec2, viewport_size: Vec2) -> Option<Ray3> {
+        if !position.is_finite()
+            || !viewport_size.is_finite()
+            || viewport_size.x <= 0.0
+            || viewport_size.y <= 0.0
+            || !self.fov_y.is_finite()
+            || self.fov_y <= 0.0
+        {
+            return None;
+        }
+        let normalized_x = position.x / viewport_size.x * 2.0 - 1.0;
+        let normalized_y = 1.0 - position.y / viewport_size.y * 2.0;
+        let half_height = (self.fov_y * 0.5).tan();
+        if !half_height.is_finite() {
+            return None;
+        }
+        let half_width = half_height * viewport_size.x / viewport_size.y;
+        let direction = self.forward()
+            + self.right() * (normalized_x * half_width)
+            + self.up() * (normalized_y * half_height);
+        direction
+            .is_finite()
+            .then(|| Ray3::new(self.pos, direction))
+    }
+
     pub fn add_mouse_look(&mut self, dx: f32, dy: f32, sensitivity: f32) {
         self.yaw += dx * sensitivity;
         self.pitch = (self.pitch - dy * sensitivity).clamp(-1.5, 1.5);
@@ -166,5 +196,48 @@ pub fn cast_grid_ray(
         wall_u: wall.fract(),
         cell,
         side,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Camera3D;
+    use crate::{Vec2, Vec3};
+
+    #[test]
+    fn center_screen_ray_matches_camera_forward() {
+        let camera = Camera3D {
+            pos: Vec3::new(4.0, 2.0, -3.0),
+            yaw: 0.7,
+            pitch: -0.2,
+            ..Camera3D::default()
+        };
+        let ray = camera
+            .screen_ray(Vec2::new(640.0, 360.0), Vec2::new(1280.0, 720.0))
+            .expect("valid viewport ray");
+
+        assert_eq!(ray.origin, camera.pos);
+        assert!((ray.dir - camera.forward()).len() < 0.000_01);
+    }
+
+    #[test]
+    fn screen_ray_tracks_viewport_corners_and_rejects_invalid_sizes() {
+        let camera = Camera3D::default();
+        let top_left = camera
+            .screen_ray(Vec2::new(0.0, 0.0), Vec2::new(800.0, 600.0))
+            .expect("top-left ray");
+        let bottom_right = camera
+            .screen_ray(Vec2::new(800.0, 600.0), Vec2::new(800.0, 600.0))
+            .expect("bottom-right ray");
+
+        assert!(top_left.dir.x < 0.0);
+        assert!(top_left.dir.y > 0.0);
+        assert!(bottom_right.dir.x > 0.0);
+        assert!(bottom_right.dir.y < 0.0);
+        assert!(
+            camera
+                .screen_ray(Vec2::new(0.0, 0.0), Vec2::new(0.0, 600.0))
+                .is_none()
+        );
     }
 }

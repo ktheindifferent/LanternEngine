@@ -857,7 +857,7 @@ mod native {
                             if !drop_event.data.is_null() {
                                 let path =
                                     std::ffi::CStr::from_ptr(drop_event.data).to_string_lossy();
-                                input.push_dropped_file(&path);
+                                input.push_dropped_file(&path, drop_event.x, drop_event.y);
                             }
                         }
                         _ => {}

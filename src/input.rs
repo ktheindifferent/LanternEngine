@@ -152,6 +152,19 @@ pub struct PresentationInput {
     pub mouse_dy: f32,
 }
 
+/// A file dropped onto the application during the current input frame.
+///
+/// The position uses the same logical window coordinates as [`Input::mouse_x`]
+/// and [`Input::mouse_y`]. Editors can use it to route native file drops to a
+/// canvas, asset browser, or other spatial target instead of relying on the
+/// cursor position from a different event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DroppedFile {
+    pub path: String,
+    pub x: f32,
+    pub y: f32,
+}
+
 impl PresentationInput {
     pub(crate) fn add_mouse_motion(&mut self, dx: f32, dy: f32) {
         if dx.is_finite() {
@@ -195,6 +208,7 @@ pub struct Input {
     text_input: String,
     text_input_fallback: String,
     dropped_files: Vec<String>,
+    dropped_file_events: Vec<DroppedFile>,
 }
 
 impl Default for Input {
@@ -221,6 +235,7 @@ impl Default for Input {
             text_input: String::new(),
             text_input_fallback: String::new(),
             dropped_files: Vec::new(),
+            dropped_file_events: Vec::new(),
         }
     }
 }
@@ -275,6 +290,14 @@ impl Input {
     /// the next frame.
     pub fn dropped_files(&self) -> &[String] {
         &self.dropped_files
+    }
+
+    /// Returns paths and logical window positions for files dropped this frame.
+    ///
+    /// [`Self::dropped_files`] remains available for callers that do not need
+    /// spatial routing.
+    pub fn dropped_file_events(&self) -> &[DroppedFile] {
+        &self.dropped_file_events
     }
 
     pub fn mouse_down(&self, button: MouseButton) -> bool {
@@ -366,8 +389,13 @@ impl Input {
         self.text_input_fallback.push_str(text);
     }
 
-    pub(crate) fn push_dropped_file(&mut self, path: &str) {
+    pub(crate) fn push_dropped_file(&mut self, path: &str, x: f32, y: f32) {
         self.dropped_files.push(path.to_string());
+        self.dropped_file_events.push(DroppedFile {
+            path: path.to_string(),
+            x,
+            y,
+        });
     }
 
     pub(crate) fn begin_frame(&mut self) {
@@ -396,6 +424,7 @@ impl Input {
         self.text_input.clear();
         self.text_input_fallback.clear();
         self.dropped_files.clear();
+        self.dropped_file_events.clear();
     }
 
     pub(crate) fn consume_mouse_motion(&mut self) {
@@ -406,7 +435,7 @@ impl Input {
 
 #[cfg(test)]
 mod tests {
-    use super::{Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton};
+    use super::{DroppedFile, Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton};
 
     #[test]
     fn exposed_key_scancodes_fit_input_storage() {
@@ -530,14 +559,23 @@ mod tests {
     fn text_and_file_drop_input_are_frame_scoped() {
         let mut input = Input::default();
         input.push_text_input("cafe\u{301}");
-        input.push_dropped_file("/tmp/data.parquet");
+        input.push_dropped_file("/tmp/data.parquet", 42.5, 17.25);
 
         assert_eq!(input.text_input(), "cafe\u{301}");
         assert_eq!(input.dropped_files(), &["/tmp/data.parquet"]);
+        assert_eq!(
+            input.dropped_file_events(),
+            &[DroppedFile {
+                path: "/tmp/data.parquet".to_string(),
+                x: 42.5,
+                y: 17.25,
+            }]
+        );
 
         input.consume_transient();
 
         assert!(input.text_input().is_empty());
         assert!(input.dropped_files().is_empty());
+        assert!(input.dropped_file_events().is_empty());
     }
 }

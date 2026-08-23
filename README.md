@@ -117,8 +117,10 @@ cannot trigger several gameplay interactions.
 
 `Input::text_input()` exposes frame-scoped UTF-8 text from the active keyboard
 layout and input method, while `Input::dropped_files()` exposes owned copies of
-paths dropped on the native window. Like presses and wheel motion, both are
-cleared after the consuming update; held physical key state remains separate.
+paths dropped on the native window. Editors that need spatial routing can use
+`Input::dropped_file_events()` for each path and its logical window position.
+Like presses and wheel motion, these values are cleared after the consuming
+update; held physical key state remains separate.
 Text fields should call `EngineControl::set_text_input(true)` when focused and
 disable it when focus leaves. `Input::text_input_fallback()` bridges the single
 focus-transition frame with best-effort ASCII while committed UTF-8 remains the
@@ -130,6 +132,10 @@ targeting touchpads can opt into the desktop acceleration curve with
 engine default. The `SDL_MOUSE_RELATIVE_SYSTEM_SCALE` environment variable has
 priority, so users can override the application choice for device-specific
 testing.
+
+`Camera3D::screen_ray` converts a logical position inside a viewport into a
+world-space ray for cursor picking and editor placement. It rejects non-finite
+coordinates and zero-sized viewports instead of manufacturing an invalid ray.
 
 Backend-neutral 3D submission is split into two reusable pieces:
 
