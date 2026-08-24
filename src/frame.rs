@@ -54,6 +54,52 @@ pub struct Fxaa {
     pub blend_strength: f32,
 }
 
+/// Opaque saved framebuffer clip state returned by [`Frame::push_clip_rect`].
+///
+/// Callers restore this token after drawing a nested surface. Keeping the
+/// physical bounds private prevents UI code from accidentally mixing logical
+/// and drawable coordinates on high-density displays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameClip {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+/// Color and opacity used by alpha-blended framebuffer primitives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameBlend {
+    pub color: Color,
+    pub alpha: u8,
+}
+
+impl FrameBlend {
+    pub const fn new(color: Color, alpha: u8) -> Self {
+        Self { color, alpha }
+    }
+}
+
+/// Visual parameters for a compact rounded-rectangle drop shadow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoundedShadow {
+    pub radius: i32,
+    pub spread: i32,
+    pub color: Color,
+    pub peak_alpha: u8,
+}
+
+impl RoundedShadow {
+    pub const fn new(radius: i32, spread: i32, color: Color, peak_alpha: u8) -> Self {
+        Self {
+            radius,
+            spread,
+            color,
+            peak_alpha,
+        }
+    }
+}
+
 impl Default for Fxaa {
     fn default() -> Self {
         Self {
@@ -86,6 +132,7 @@ pub struct Frame {
     bloom_extract: Vec<[f32; 3]>,
     bloom_blur: Vec<[f32; 3]>,
     antialias_scratch: Vec<u32>,
+    clip: Option<FrameClip>,
 }
 
 impl Frame {
@@ -99,6 +146,7 @@ impl Frame {
             bloom_extract: Vec::new(),
             bloom_blur: Vec::new(),
             antialias_scratch: Vec::new(),
+            clip: None,
         }
     }
 
@@ -119,6 +167,7 @@ impl Frame {
     pub fn set_logical_extent(&mut self, width: usize, height: usize) {
         self.logical_width = width.max(1);
         self.logical_height = height.max(1);
+        self.clip = None;
     }
 
     /// Returns the active logical 2D drawing extent.
@@ -140,6 +189,41 @@ impl Frame {
             map_axis(x, self.width, self.logical_width),
             map_axis(y, self.height, self.logical_height),
         )
+    }
+
+    /// Intersects subsequent 2D drawing with a logical rectangle and returns
+    /// the previous clip token for restoration.
+    ///
+    /// Clips nest by intersection, so a child surface can never escape its
+    /// parent's bounds. Full-frame passes such as [`Self::clear`] and bloom are
+    /// intentionally unaffected; shape, text, and blit primitives honor the
+    /// active clip.
+    pub fn push_clip_rect(&mut self, x: i32, y: i32, width: i32, height: i32) -> Option<FrameClip> {
+        let previous = self.clip;
+        let (left, top) = self.logical_to_physical(x, y);
+        let (right, bottom) = self.logical_to_physical(
+            x.saturating_add(width.max(0)),
+            y.saturating_add(height.max(0)),
+        );
+        let mut next = FrameClip {
+            left: left.clamp(0, self.width as i32),
+            top: top.clamp(0, self.height as i32),
+            right: right.clamp(0, self.width as i32),
+            bottom: bottom.clamp(0, self.height as i32),
+        };
+        if let Some(parent) = previous {
+            next.left = next.left.max(parent.left);
+            next.top = next.top.max(parent.top);
+            next.right = next.right.min(parent.right);
+            next.bottom = next.bottom.min(parent.bottom);
+        }
+        self.clip = Some(next);
+        previous
+    }
+
+    /// Restores a clip token previously returned by [`Self::push_clip_rect`].
+    pub fn restore_clip(&mut self, clip: Option<FrameClip>) {
+        self.clip = clip;
     }
 
     pub fn pixels(&self) -> &[u32] {
@@ -541,6 +625,147 @@ impl Frame {
         }
     }
 
+    /// Fills a rectangle with a top-to-bottom color ramp in logical pixels.
+    ///
+    /// This intentionally stays in the backend-neutral framebuffer API so
+    /// desktop tools and game HUDs can share the same visual primitive at any
+    /// drawable density.
+    pub fn vertical_gradient_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        top: Color,
+        bottom: Color,
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let denominator = (h - 1).max(1) as f32;
+        for row in 0..h {
+            self.rect(x, y + row, w, 1, top.mix(bottom, row as f32 / denominator));
+        }
+    }
+
+    /// Fills a small-radius rectangle in logical coordinates.
+    ///
+    /// The radius is clamped to the available extent. A zero radius is
+    /// pixel-identical to [`Self::rect`].
+    pub fn rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: Color) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let radius = radius.max(0).min(w / 2).min(h / 2);
+        if radius == 0 {
+            self.rect(x, y, w, h, color);
+            return;
+        }
+        self.rect(x, y + radius, w, h - radius * 2, color);
+        for row in 0..radius {
+            let inset = rounded_corner_inset(radius, row);
+            let span = (w - inset * 2).max(0);
+            self.rect(x + inset, y + row, span, 1, color);
+            self.rect(x + inset, y + h - row - 1, span, 1, color);
+        }
+    }
+
+    /// Alpha-blends a small-radius rectangle over the current framebuffer.
+    pub fn blend_rounded_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        blend: FrameBlend,
+    ) {
+        if w <= 0 || h <= 0 || blend.alpha == 0 {
+            return;
+        }
+        let radius = radius.max(0).min(w / 2).min(h / 2);
+        for row in 0..h {
+            let inset = if row < radius {
+                rounded_corner_inset(radius, row)
+            } else if row >= h - radius {
+                rounded_corner_inset(radius, h - row - 1)
+            } else {
+                0
+            };
+            for column in inset..(w - inset) {
+                self.blend(x + column, y + row, blend.color, blend.alpha);
+            }
+        }
+    }
+
+    /// Draws a one-logical-pixel outline around a small-radius rectangle.
+    pub fn rounded_rect_outline(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        color: Color,
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let radius = radius.max(0).min(w / 2).min(h / 2);
+        if radius == 0 {
+            self.rect_outline(x, y, w, h, color);
+            return;
+        }
+        let left_center = x + radius;
+        let right_center = x + w - radius - 1;
+        let top_center = y + radius;
+        let bottom_center = y + h - radius - 1;
+        self.line(left_center, y, right_center, y, color);
+        self.line(left_center, y + h - 1, right_center, y + h - 1, color);
+        self.line(x, top_center, x, bottom_center, color);
+        self.line(x + w - 1, top_center, x + w - 1, bottom_center, color);
+        for offset in 0..=radius {
+            let perpendicular = ((radius * radius - offset * offset).max(0) as f32)
+                .sqrt()
+                .round() as i32;
+            for (px, py) in [
+                (left_center - offset, top_center - perpendicular),
+                (left_center - perpendicular, top_center - offset),
+                (right_center + offset, top_center - perpendicular),
+                (right_center + perpendicular, top_center - offset),
+                (left_center - offset, bottom_center + perpendicular),
+                (left_center - perpendicular, bottom_center + offset),
+                (right_center + offset, bottom_center + perpendicular),
+                (right_center + perpendicular, bottom_center + offset),
+            ] {
+                self.set(px, py, color);
+            }
+        }
+    }
+
+    /// Paints a compact layered drop shadow around a rounded rectangle.
+    /// Callers normally draw the opaque panel after this method.
+    pub fn rounded_rect_shadow(&mut self, x: i32, y: i32, w: i32, h: i32, shadow: RoundedShadow) {
+        let spread = shadow.spread.clamp(0, 16);
+        if spread == 0 || shadow.peak_alpha == 0 || w <= 0 || h <= 0 {
+            return;
+        }
+        for layer in (1..=spread).rev() {
+            let strength = (spread - layer + 1) as f32 / spread as f32;
+            let alpha = (f32::from(shadow.peak_alpha) * strength * strength)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            self.blend_rounded_rect(
+                x - layer,
+                y - layer + 1,
+                w + layer * 2,
+                h + layer * 2,
+                shadow.radius + layer,
+                FrameBlend::new(shadow.color, alpha),
+            );
+        }
+    }
+
     pub fn rect_outline(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) {
         self.line(x, y, x + w - 1, y, color);
         self.line(x, y + h - 1, x + w - 1, y + h - 1, color);
@@ -573,6 +798,11 @@ impl Frame {
 
     pub(crate) fn blend_pixel_physical(&mut self, x: i32, y: i32, color: Color, coverage: u8) {
         if coverage == 0 || x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        if self.clip.is_some_and(|clip| {
+            x < clip.left || x >= clip.right || y < clip.top || y >= clip.bottom
+        }) {
             return;
         }
         let index = y as usize * self.width + x as usize;
@@ -610,12 +840,18 @@ impl Frame {
         if width <= 0 || height <= 0 || self.width == 0 || self.height == 0 {
             return None;
         }
-        let x0 = map_axis(x, self.width, self.logical_width).clamp(0, self.width as i32);
-        let y0 = map_axis(y, self.height, self.logical_height).clamp(0, self.height as i32);
-        let x1 = map_axis(x.saturating_add(width), self.width, self.logical_width)
+        let mut x0 = map_axis(x, self.width, self.logical_width).clamp(0, self.width as i32);
+        let mut y0 = map_axis(y, self.height, self.logical_height).clamp(0, self.height as i32);
+        let mut x1 = map_axis(x.saturating_add(width), self.width, self.logical_width)
             .clamp(0, self.width as i32);
-        let y1 = map_axis(y.saturating_add(height), self.height, self.logical_height)
+        let mut y1 = map_axis(y.saturating_add(height), self.height, self.logical_height)
             .clamp(0, self.height as i32);
+        if let Some(clip) = self.clip {
+            x0 = x0.max(clip.left);
+            y0 = y0.max(clip.top);
+            x1 = x1.min(clip.right);
+            y1 = y1.min(clip.bottom);
+        }
         (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
     }
 }
@@ -703,6 +939,17 @@ fn mix_argb(a: u32, b: u32, amount: f32) -> u32 {
     0xff00_0000 | (r << 16) | (g << 8) | b
 }
 
+fn rounded_corner_inset(radius: i32, row: i32) -> i32 {
+    if radius <= 0 {
+        return 0;
+    }
+    let distance = (radius - row - 1).max(0) as f32 + 0.5;
+    let radius = radius as f32;
+    (radius - (radius * radius - distance * distance).max(0.0).sqrt())
+        .ceil()
+        .max(0.0) as i32
+}
+
 fn gaussian_kernel(radius: usize) -> Vec<f32> {
     let sigma = (radius as f32 * 0.5).max(0.5);
     let divisor = 2.0 * sigma * sigma;
@@ -713,7 +960,7 @@ fn gaussian_kernel(radius: usize) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bloom, ColorGrade, Frame, Fxaa};
+    use super::{Bloom, ColorGrade, Frame, Fxaa, RoundedShadow};
     use crate::Color;
 
     #[test]
@@ -782,6 +1029,71 @@ mod tests {
 
         assert_eq!(frame.pixels()[0] & 0x00ff_ffff, 0x0080_8080);
         assert_eq!(frame.pixels()[1], 0xff14_283c);
+    }
+
+    #[test]
+    fn nested_logical_clip_rects_bound_shapes_text_pixels_and_restore() {
+        let mut frame = Frame::new(20, 10);
+        frame.set_logical_extent(10, 5);
+        frame.clear(Color::BLACK);
+
+        let root = frame.push_clip_rect(2, 1, 6, 3);
+        frame.rect(0, 0, 10, 5, Color::WHITE);
+        let nested = frame.push_clip_rect(4, 0, 4, 5);
+        frame.blend_pixel(3, 2, Color::rgb(255, 0, 0), 255);
+        frame.blend_pixel(5, 2, Color::rgb(255, 0, 0), 255);
+        frame.restore_clip(nested);
+        frame.set(3, 2, Color::rgb(0, 255, 0));
+        frame.restore_clip(root);
+        frame.set(0, 0, Color::rgb(0, 0, 255));
+
+        assert_eq!(frame.pixels()[0], Color::rgb(0, 0, 255).argb());
+        assert_eq!(frame.pixels()[4 * 20 + 6], Color::rgb(0, 255, 0).argb());
+        assert_eq!(frame.pixels()[4 * 20 + 10], Color::rgb(255, 0, 0).argb());
+        assert_eq!(frame.pixels()[2 * 20 + 3], Color::BLACK.argb());
+        assert_eq!(frame.pixels()[8 * 20 + 16], Color::BLACK.argb());
+    }
+
+    #[test]
+    fn rounded_rect_preserves_corners_and_fills_center_at_logical_density() {
+        let mut frame = Frame::new(24, 16);
+        frame.set_logical_extent(12, 8);
+        frame.clear(Color::BLACK);
+
+        frame.rounded_rect(1, 1, 10, 6, 3, Color::WHITE);
+
+        assert_eq!(frame.pixels()[0], Color::BLACK.argb());
+        assert_eq!(frame.pixels()[2 * 24 + 2], Color::BLACK.argb());
+        assert_eq!(frame.pixels()[4 * 24 + 12], Color::WHITE.argb());
+        assert_eq!(frame.pixels()[12 * 24 + 10], Color::WHITE.argb());
+    }
+
+    #[test]
+    fn rounded_outline_and_shadow_leave_a_readable_layered_edge() {
+        let mut frame = Frame::new(20, 14);
+        frame.clear(Color::rgb(20, 24, 30));
+        frame.rounded_rect_shadow(4, 3, 12, 8, RoundedShadow::new(3, 2, Color::BLACK, 100));
+        let shadow = frame.pixels()[2 * 20 + 10];
+        assert_ne!(shadow, Color::rgb(20, 24, 30).argb());
+
+        frame.rounded_rect(4, 3, 12, 8, 3, Color::rgb(35, 45, 58));
+        frame.rounded_rect_outline(4, 3, 12, 8, 3, Color::WHITE);
+        assert_eq!(frame.pixels()[3 * 20 + 7], Color::WHITE.argb());
+        assert_eq!(frame.pixels()[6 * 20 + 10], Color::rgb(35, 45, 58).argb());
+    }
+
+    #[test]
+    fn vertical_gradient_reaches_both_end_colors() {
+        let mut frame = Frame::new(3, 5);
+        let top = Color::rgb(10, 20, 30);
+        let bottom = Color::rgb(90, 100, 110);
+
+        frame.vertical_gradient_rect(0, 0, 3, 5, top, bottom);
+
+        assert_eq!(frame.pixels()[1], top.argb());
+        assert_eq!(frame.pixels()[4 * 3 + 1], bottom.argb());
+        assert_ne!(frame.pixels()[2 * 3 + 1], top.argb());
+        assert_ne!(frame.pixels()[2 * 3 + 1], bottom.argb());
     }
 
     #[test]

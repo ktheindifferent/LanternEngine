@@ -84,7 +84,7 @@ pub use engine::{
     GraphicsMaintenance, GraphicsRenderTexture, GraphicsSubmission, GraphicsSubmissionError,
     MAX_GRAPHICS_RENDER_TEXTURE_EDGE, MAX_GRAPHICS_RENDER_TEXTURES, WindowExtent, WindowState,
 };
-pub use frame::{Bloom, ColorGrade, Frame, Fxaa};
+pub use frame::{Bloom, ColorGrade, Frame, FrameBlend, FrameClip, Fxaa, RoundedShadow};
 pub use frustum::{Frustum, Plane, transform_aabb};
 pub use gpu::{GpuAdapterInfo, NativePresentMode, NativeShaderFormat};
 pub use graphics::{

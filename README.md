@@ -47,6 +47,14 @@ Lantern resizes the `Frame` to the live drawable before update and render.
 High-density applications can call `Frame::set_logical_extent` with
 `EngineControl::window_extent` so layout and pointer input stay in window
 coordinates while every shape and glyph is rasterized at physical density.
+Tool and HUD surfaces can nest `Frame::push_clip_rect` / `restore_clip` around
+logical panes; filled shapes, blended pixels, blits, and TrueType glyphs all
+honor the same intersected physical bounds. `vertical_gradient_rect`,
+`rounded_rect`, `blend_rounded_rect`, `rounded_rect_outline`, and
+`rounded_rect_shadow` provide backend-neutral density-aware chrome without
+forcing desktop applications to maintain a parallel rasterizer.
+Blended fills and shadows use the explicit `FrameBlend` and `RoundedShadow`
+style values so opacity, color, radius, and spread stay readable at call sites.
 
 Native GPU games can set `EngineConfig::high_pixel_density = true` to request
 the display's full physical pixel density while keeping `width`, `height`, and
