@@ -562,6 +562,25 @@ impl BehaviorAsset {
     ) -> Result<BehaviorProgram, BehaviorCompileError> {
         BehaviorCompiler::with_references(references.clone()).compile(self)
     }
+
+    /// Returns compile diagnostics without discarding warnings when the graph
+    /// is executable or errors when it is still being authored.
+    pub fn diagnostics(&self) -> Vec<BehaviorDiagnostic> {
+        match self.compile() {
+            Ok(program) => program.diagnostics,
+            Err(error) => error.diagnostics,
+        }
+    }
+
+    pub fn diagnostics_with_references(
+        &self,
+        references: &BehaviorReferenceCatalog,
+    ) -> Vec<BehaviorDiagnostic> {
+        match self.compile_with_references(references) {
+            Ok(program) => program.diagnostics,
+            Err(error) => error.diagnostics,
+        }
+    }
 }
 
 fn compile_behavior(
@@ -2087,16 +2106,6 @@ fn parse_behavior_v2(source: &str) -> Result<BehaviorParseReport, BehaviorParseE
     if asset.id.is_empty() {
         return Err(parse_error(None, "behavior is missing an id record"));
     }
-    asset.compile().map_err(|error| {
-        parse_error(
-            None,
-            error
-                .diagnostics
-                .iter()
-                .find(|value| value.severity == BehaviorDiagnosticSeverity::Error)
-                .map_or_else(|| error.to_string(), |value| value.message.clone()),
-        )
-    })?;
     Ok(BehaviorParseReport {
         asset,
         source_version: BehaviorSourceVersion::V2,
@@ -2290,7 +2299,18 @@ fn parse_host_effect(
 }
 
 pub fn serialize_behavior_v2(asset: &BehaviorAsset) -> Result<String, String> {
-    asset.compile().map_err(|error| error.to_string())?;
+    if asset.version != BEHAVIOR_ASSET_VERSION {
+        return Err(format!(
+            "cannot serialize behavior version {}; expected {}",
+            asset.version, BEHAVIOR_ASSET_VERSION
+        ));
+    }
+    if asset.nodes.len() > MAX_BEHAVIOR_NODES
+        || asset.edges.len() > MAX_BEHAVIOR_EDGES
+        || asset.groups.len() > MAX_BEHAVIOR_GROUPS
+    {
+        return Err("behavior exceeds a v2 collection limit".to_string());
+    }
     let mut source = format!("{BEHAVIOR_V2_HEADER}\nid {}\n", encode_field(&asset.id));
     if !asset.metadata.name.is_empty() {
         source.push_str(&format!("name {}\n", encode_field(&asset.metadata.name)));
@@ -2309,12 +2329,18 @@ pub fn serialize_behavior_v2(asset: &BehaviorAsset) -> Result<String, String> {
         ));
     }
     for node in &asset.nodes {
+        if !node.position[0].is_finite() || !node.position[1].is_finite() {
+            return Err(format!(
+                "node '{}' position must contain finite numbers",
+                node.id
+            ));
+        }
         source.push_str(&format!(
             "node {} {} {} {}\n",
             encode_field(&node.id),
             format_number(node.position[0]),
             format_number(node.position[1]),
-            node_kind_wire(&node.kind)
+            node_kind_wire(&node.kind)?
         ));
         if !node.label.is_empty() {
             source.push_str(&format!(
@@ -2347,11 +2373,17 @@ pub fn serialize_behavior_v2(asset: &BehaviorAsset) -> Result<String, String> {
         }
         source.push('\n');
     }
-    Ok(source)
+    if source.len() > MAX_BEHAVIOR_SOURCE_BYTES {
+        Err(format!(
+            "serialized behavior exceeds the {MAX_BEHAVIOR_SOURCE_BYTES} byte limit"
+        ))
+    } else {
+        Ok(source)
+    }
 }
 
-fn node_kind_wire(kind: &BehaviorNodeKind) -> String {
-    match kind {
+fn node_kind_wire(kind: &BehaviorNodeKind) -> Result<String, String> {
+    let wire = match kind {
         BehaviorNodeKind::GameStart => "game_start".to_string(),
         BehaviorNodeKind::Timer { seconds } => format!("timer {}", format_number(*seconds)),
         BehaviorNodeKind::Signal { signal } => format!("signal {}", encode_field(signal)),
@@ -2393,14 +2425,17 @@ fn node_kind_wire(kind: &BehaviorNodeKind) -> String {
             reference_kind_wire(*kind),
             encode_field(id)
         ),
-        BehaviorNodeKind::WorldAction(command) => format!("world {}", world_command_wire(command)),
+        BehaviorNodeKind::WorldAction(command) => {
+            format!("world {}", world_command_wire(command)?)
+        }
         BehaviorNodeKind::HostEffect(effect) => format!("host {}", host_effect_wire(effect)),
         BehaviorNodeKind::Comment { text } => format!("comment {}", encode_field(text)),
-    }
+    };
+    Ok(wire)
 }
 
-fn world_command_wire(command: &WorldCommand) -> String {
-    match command {
+fn world_command_wire(command: &WorldCommand) -> Result<String, String> {
+    let wire = match command {
         WorldCommand::SetEntityVisible { id, visible } => {
             format!("set_entity_visible {} {visible}", encode_field(id))
         }
@@ -2460,8 +2495,14 @@ fn world_command_wire(command: &WorldCommand) -> String {
         WorldCommand::SetEntityTransform { .. }
         | WorldCommand::SetSpawn { .. }
         | WorldCommand::IfFlag { .. }
-        | WorldCommand::IfCounterAtLeast { .. } => "unsupported_complex_command".to_string(),
-    }
+        | WorldCommand::IfCounterAtLeast { .. } => {
+            return Err(
+                "complex or host-only WorldCommand is not serializable in behavior v2; use typed nodes"
+                    .to_string(),
+            );
+        }
+    };
+    Ok(wire)
 }
 
 fn host_effect_wire(effect: &BehaviorHostEffect) -> String {
@@ -2802,6 +2843,29 @@ mod tests {
         let reparsed = BehaviorAsset::parse(&source).expect("reparse");
         assert_eq!(reparsed.source_version, BehaviorSourceVersion::V2);
         assert_eq!(reparsed.asset, graph);
+    }
+
+    #[test]
+    fn incomplete_v2_graph_round_trips_while_diagnostics_block_execution() {
+        let graph = asset(
+            vec![
+                node("start", BehaviorNodeKind::GameStart),
+                node(
+                    "unfinished",
+                    BehaviorNodeKind::WorldAction(WorldCommand::SetFlag {
+                        key: "ready".to_string(),
+                        value: true,
+                    }),
+                ),
+            ],
+            Vec::new(),
+        );
+        let source = graph.serialize_v2().expect("serialize incomplete graph");
+        let reparsed = BehaviorAsset::parse(&source).expect("parse incomplete graph");
+        assert_eq!(reparsed.asset, graph);
+        let diagnostics = reparsed.asset.diagnostics();
+        assert!(diagnostics.iter().any(|value| value.code == "BHV027"));
+        assert!(reparsed.asset.compile().is_err());
     }
 
     #[test]
