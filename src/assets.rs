@@ -1,8 +1,55 @@
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use crate::Color;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureLoadLimits {
+    pub max_source_bytes: u64,
+    pub max_edge: usize,
+    pub max_pixels: usize,
+}
+
+impl Default for TextureLoadLimits {
+    fn default() -> Self {
+        Self {
+            max_source_bytes: 512 * 1024 * 1024,
+            max_edge: 16_384,
+            max_pixels: 64 * 1024 * 1024,
+        }
+    }
+}
+
+impl TextureLoadLimits {
+    fn validate_dimensions(self, width: usize, height: usize) -> Result<usize, String> {
+        let pixels = width
+            .checked_mul(height)
+            .ok_or_else(|| "texture dimensions overflow".to_string())?;
+        if width == 0 || height == 0 {
+            return Err("texture dimensions must be greater than zero".to_string());
+        }
+        if width > self.max_edge || height > self.max_edge || pixels > self.max_pixels {
+            return Err(format!(
+                "texture {width}x{height} exceeds the configured {}px / {}-pixel limit",
+                self.max_edge, self.max_pixels
+            ));
+        }
+        Ok(pixels)
+    }
+
+    fn inspect_file(self, file: &File) -> Result<(), String> {
+        let bytes = file.metadata().map_err(|error| error.to_string())?.len();
+        if bytes > self.max_source_bytes {
+            Err(format!(
+                "texture source is {bytes} bytes and exceeds the configured {}-byte limit",
+                self.max_source_bytes
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct TextureAsset {
@@ -16,21 +63,40 @@ pub struct TextureAsset {
 
 impl TextureAsset {
     pub fn load(path: &str) -> Result<Self, String> {
+        Self::load_with_limits(path, TextureLoadLimits::default())
+    }
+
+    pub fn load_with_limits(path: &str, limits: TextureLoadLimits) -> Result<Self, String> {
         match Path::new(path)
             .extension()
             .and_then(|extension| extension.to_str())
             .map(str::to_ascii_lowercase)
             .as_deref()
         {
-            Some("png") => Self::load_png(path),
-            Some("ppm") => Self::load_ppm(path),
+            Some("png") => Self::load_png_with_limits(path, limits),
+            Some("ppm") => Self::load_ppm_with_limits(path, limits),
             Some(extension) => Err(format!("unsupported texture format '.{extension}'")),
             None => Err("texture path has no extension".to_string()),
         }
     }
 
     pub fn load_ppm(path: &str) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|err| err.to_string())?;
+        Self::load_ppm_with_limits(path, TextureLoadLimits::default())
+    }
+
+    pub fn load_ppm_with_limits(path: &str, limits: TextureLoadLimits) -> Result<Self, String> {
+        let file = File::open(path).map_err(|error| error.to_string())?;
+        limits.inspect_file(&file)?;
+        let mut bytes = Vec::new();
+        file.take(limits.max_source_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        if bytes.len() as u64 > limits.max_source_bytes {
+            return Err(format!(
+                "texture source exceeds the configured {}-byte limit",
+                limits.max_source_bytes
+            ));
+        }
         let mut cursor = 0;
         let magic = next_ppm_token(&bytes, &mut cursor).ok_or("missing ppm magic")?;
         if magic != "P6" && magic != "P3" {
@@ -51,9 +117,10 @@ impl TextureAsset {
         if max != 255 {
             return Err("only 8-bit ppm files are supported".to_string());
         }
+        let pixel_count = limits.validate_dimensions(width, height)?;
         if magic == "P3" {
-            let mut pixels = Vec::with_capacity(width * height);
-            for _ in 0..width * height {
+            let mut pixels = Vec::with_capacity(pixel_count);
+            for _ in 0..pixel_count {
                 let r = parse_ppm_u8(&bytes, &mut cursor, "red")?;
                 let g = parse_ppm_u8(&bytes, &mut cursor, "green")?;
                 let b = parse_ppm_u8(&bytes, &mut cursor, "blue")?;
@@ -66,14 +133,22 @@ impl TextureAsset {
                 alpha: Vec::new(),
             });
         }
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+        if cursor >= bytes.len() || !bytes[cursor].is_ascii_whitespace() {
+            return Err("ppm binary header has no raster separator".to_string());
+        }
+        if bytes[cursor] == b'\r' && bytes.get(cursor + 1) == Some(&b'\n') {
+            cursor += 2;
+        } else {
             cursor += 1;
         }
-        if bytes.len().saturating_sub(cursor) < width * height * 3 {
+        let color_bytes = pixel_count
+            .checked_mul(3)
+            .ok_or_else(|| "ppm byte dimensions overflow".to_string())?;
+        if bytes.len().saturating_sub(cursor) < color_bytes {
             return Err("ppm data is truncated".to_string());
         }
-        let mut pixels = Vec::with_capacity(width * height);
-        for i in 0..width * height {
+        let mut pixels = Vec::with_capacity(pixel_count);
+        for i in 0..pixel_count {
             let p = cursor + i * 3;
             pixels.push(Color::rgb(bytes[p], bytes[p + 1], bytes[p + 2]));
         }
@@ -86,10 +161,19 @@ impl TextureAsset {
     }
 
     pub fn load_png(path: &str) -> Result<Self, String> {
+        Self::load_png_with_limits(path, TextureLoadLimits::default())
+    }
+
+    pub fn load_png_with_limits(path: &str, limits: TextureLoadLimits) -> Result<Self, String> {
         let file = File::open(path).map_err(|err| err.to_string())?;
-        let mut decoder = png::Decoder::new(BufReader::new(file));
+        limits.inspect_file(&file)?;
+        let mut decoder = png::Decoder::new(BufReader::new(
+            file.take(limits.max_source_bytes.saturating_add(1)),
+        ));
         decoder.set_transformations(png::Transformations::normalize_to_color8());
         let mut reader = decoder.read_info().map_err(|err| err.to_string())?;
+        let header = reader.info();
+        limits.validate_dimensions(header.width as usize, header.height as usize)?;
         let buffer_size = reader
             .output_buffer_size()
             .ok_or_else(|| "png output buffer is too large".to_string())?;
@@ -733,8 +817,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        TextureAsset, TextureMipChain, TextureMipMode, alpha_test_coverage, downsample_mip_level,
-        preserve_alpha_test_coverage,
+        TextureAsset, TextureLoadLimits, TextureMipChain, TextureMipMode, alpha_test_coverage,
+        downsample_mip_level, preserve_alpha_test_coverage,
     };
     use crate::Color;
 
@@ -940,6 +1024,51 @@ mod tests {
         assert_eq!(texture.pixels[1], Color::rgb(0, 255, 0));
         assert!(!texture.has_alpha());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn binary_ppm_keeps_whitespace_valued_first_pixel_bytes() {
+        let path = test_asset_path("lantern-texture-test-binary.ppm");
+        let mut source = b"P6\n1 1\n255\n".to_vec();
+        source.extend_from_slice(&[10, 32, 9]);
+        std::fs::write(&path, source).unwrap();
+
+        let texture = TextureAsset::load(&path.to_string_lossy()).unwrap();
+
+        assert_eq!(texture.pixels, [Color::rgb(10, 32, 9)]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn texture_limits_reject_dimensions_and_source_size_before_pixel_allocation() {
+        let ppm = test_asset_path("lantern-texture-limit.ppm");
+        std::fs::write(&ppm, "P3\n100 100\n255\n0 0 0\n").unwrap();
+        let dimensions = match TextureAsset::load_with_limits(
+            &ppm.to_string_lossy(),
+            TextureLoadLimits {
+                max_source_bytes: 1024,
+                max_edge: 128,
+                max_pixels: 64,
+            },
+        ) {
+            Ok(_) => panic!("oversized dimensions entered allocation"),
+            Err(error) => error,
+        };
+        assert!(dimensions.contains("100x100"));
+
+        let source = match TextureAsset::load_with_limits(
+            &ppm.to_string_lossy(),
+            TextureLoadLimits {
+                max_source_bytes: 8,
+                max_edge: 128,
+                max_pixels: 16_384,
+            },
+        ) {
+            Ok(_) => panic!("oversized source was read"),
+            Err(error) => error,
+        };
+        assert!(source.contains("byte limit"));
+        std::fs::remove_file(ppm).unwrap();
     }
 
     #[test]

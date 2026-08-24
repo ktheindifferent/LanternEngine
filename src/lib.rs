@@ -34,6 +34,7 @@ pub mod registry;
 pub mod render3d;
 pub mod replay;
 pub mod scene;
+pub mod scene2d;
 pub mod scene3d;
 mod sdl;
 pub mod settings;
@@ -50,7 +51,7 @@ pub use animation::{
     RigError, RigJoint, Timer, TransformPose, TransformRig, animation_smoothing, blend_transform,
     pulse,
 };
-pub use assets::TextureAsset;
+pub use assets::{TextureAsset, TextureLoadLimits};
 pub use audio::{Audio, AudioClip, AudioClipCursor, AudioClipPlayback};
 pub use behavior::{
     BEHAVIOR_ASSET_VERSION, BEHAVIOR_V1_HEADER, BEHAVIOR_V2_HEADER, BehaviorAsset,
@@ -133,6 +134,14 @@ pub use render3d::{
 };
 pub use replay::{InputFrame, InputReplay};
 pub use scene::{Scene, SceneSignal, SceneStack};
+pub use scene2d::{
+    Aabb2D, SCENE2D_ASSET_VERSION, SCENE2D_V1_HEADER, Scene2D, Scene2DAssets, Scene2DMoveReport,
+    Scene2DRenderLayers, Scene2DRuntime, Scene2DTriggerEvent, SceneAnimation2D, SceneCamera2D,
+    SceneCollider2D, ScenePrefab2D, ScenePrefabInstance2D, SceneSprite2D, SceneTexture2D,
+    SceneTilemap2D, SceneTrigger2D, Transform2D, draw_scene2d, draw_scene2d_debug,
+    draw_scene2d_debug_layers, draw_scene2d_debug_layers_with_camera,
+    draw_scene2d_with_camera_and_layers, draw_scene2d_with_layers,
+};
 pub use scene3d::{MeshInstance, Scene3D, Transform3D};
 pub use settings::Settings;
 pub use storage::{
