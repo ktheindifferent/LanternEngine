@@ -2,6 +2,7 @@ pub mod action;
 pub mod animation;
 pub mod assets;
 pub mod audio;
+pub mod behavior;
 pub mod camera;
 pub mod capture;
 pub mod collision3d;
@@ -51,6 +52,16 @@ pub use animation::{
 };
 pub use assets::TextureAsset;
 pub use audio::{Audio, AudioClip, AudioClipCursor, AudioClipPlayback};
+pub use behavior::{
+    BEHAVIOR_ASSET_VERSION, BEHAVIOR_V1_HEADER, BEHAVIOR_V2_HEADER, BehaviorAsset,
+    BehaviorCompileError, BehaviorCompiler, BehaviorDiagnostic, BehaviorDiagnosticSeverity,
+    BehaviorEdge, BehaviorEvent, BehaviorGroup, BehaviorHost, BehaviorHostEffect, BehaviorMetadata,
+    BehaviorNode, BehaviorNodeFamily, BehaviorNodeKind, BehaviorParseError, BehaviorParseReport,
+    BehaviorPort, BehaviorPortDirection, BehaviorPortType, BehaviorProgram,
+    BehaviorReferenceCatalog, BehaviorReferenceKind, BehaviorRuntime, BehaviorSourceVersion,
+    BehaviorStepReport, BehaviorTraceEvent, BehaviorTracePhase, NoopBehaviorHost, parse_behavior,
+    serialize_behavior_v2,
+};
 pub use camera::{Camera2D, Camera3D, RayHit, cast_grid_ray};
 pub use capture::{
     ContactSheetConfig, FrameCapture, read_ppm, write_capture_from_env, write_contact_sheet,
