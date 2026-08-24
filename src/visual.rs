@@ -760,6 +760,7 @@ fn load_visual_mesh(mesh: &str, color: Color, base_dir: impl AsRef<Path>) -> Res
                     .ok_or_else(|| format!("mesh path '{}' is not valid utf-8", path.display()))?,
                 color,
             )
+            .map_err(|error| format!("failed to load visual mesh '{}': {error}", path.display()))
         }
     }
 }
