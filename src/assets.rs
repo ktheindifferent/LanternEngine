@@ -327,7 +327,7 @@ impl TextureAsset {
         let mut pixels = Vec::with_capacity(width * height);
         for y in 0..height {
             for x in 0..width {
-                let even = ((x / cell_size) + (y / cell_size)) % 2 == 0;
+                let even = ((x / cell_size) + (y / cell_size)).is_multiple_of(2);
                 pixels.push(if even { a } else { b });
             }
         }
@@ -752,7 +752,7 @@ fn png_pixels_to_colors(
     color_type: png::ColorType,
 ) -> Result<(Vec<Color>, Vec<u8>), String> {
     let channels = color_type.samples();
-    if channels == 0 || bytes.len() % channels != 0 {
+    if channels == 0 || !bytes.len().is_multiple_of(channels) {
         return Err("png data has an invalid channel count".to_string());
     }
     let mut pixels = Vec::with_capacity(bytes.len() / channels);

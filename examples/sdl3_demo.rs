@@ -219,14 +219,12 @@ impl Game for Demo {
             .world
             .raycast(&self.bundle.visuals, ray, 6.0)
             .unwrap_or(None);
-        if self.actions.pressed(input, DemoAction::Interact) {
-            if let Some(hit) = &self.picked {
-                if hit.kind == WorldRayHitKind::Entity {
-                    if let Ok(events) = self.world.interact_with_target(&hit.id, self.camera.pos) {
-                        self.record_events(events);
-                    }
-                }
-            }
+        if self.actions.pressed(input, DemoAction::Interact)
+            && let Some(hit) = &self.picked
+            && hit.kind == WorldRayHitKind::Entity
+            && let Ok(events) = self.world.interact_with_target(&hit.id, self.camera.pos)
+        {
+            self.record_events(events);
         }
         if let Ok(events) = self.world.triggers_at(self.camera.pos) {
             self.record_events(events);
@@ -483,11 +481,11 @@ impl Demo {
                         .unwrap_or_default();
                 }
                 WorldCommand::MovePlayerToSpawn { .. } => {
-                    if let Some(spawn_id) = self.flow.take_player_spawn() {
-                        if let Some(spawn) = self.world.world().spawn(&spawn_id) {
-                            self.camera.pos = spawn.position;
-                            self.camera.yaw = spawn.yaw;
-                        }
+                    if let Some(spawn_id) = self.flow.take_player_spawn()
+                        && let Some(spawn) = self.world.world().spawn(&spawn_id)
+                    {
+                        self.camera.pos = spawn.position;
+                        self.camera.yaw = spawn.yaw;
                     }
                 }
                 WorldCommand::StartTransition { .. } => {}

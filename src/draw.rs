@@ -5,6 +5,7 @@ pub fn panel(frame: &mut Frame, x: i32, y: i32, w: i32, h: i32, fill: Color, bor
     frame.rect_outline(x, y, w, h, border);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn progress_bar(
     frame: &mut Frame,
     x: i32,

@@ -938,6 +938,7 @@ fn accumulate_fixed_steps(
     updates
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_game_for_presentation<G: Game>(
     game: &mut G,
     input: &mut Input,
@@ -1272,22 +1273,22 @@ impl Engine {
             }
             self.log.info("window minimized");
         }
-        if let Some(captured) = control.requested_mouse_capture {
-            if captured != self.sdl.mouse_captured() {
-                if let Err(err) = self.sdl.set_mouse_capture(captured) {
-                    self.log
-                        .warn(&format!("mouse capture change failed: {err}"));
-                    return Err(err);
-                }
-                // Motion sampled in the old cursor mode must never become the
-                // first relative-camera delta after a capture transition.
-                self.input.consume_mouse_motion();
-                self.log.info(if captured {
-                    "mouse captured"
-                } else {
-                    "mouse released"
-                });
+        if let Some(captured) = control.requested_mouse_capture
+            && captured != self.sdl.mouse_captured()
+        {
+            if let Err(err) = self.sdl.set_mouse_capture(captured) {
+                self.log
+                    .warn(&format!("mouse capture change failed: {err}"));
+                return Err(err);
             }
+            // Motion sampled in the old cursor mode must never become the
+            // first relative-camera delta after a capture transition.
+            self.input.consume_mouse_motion();
+            self.log.info(if captured {
+                "mouse captured"
+            } else {
+                "mouse released"
+            });
         }
         if let Some(active) = control.requested_text_input
             && let Err(err) = self.sdl.set_text_input(active)

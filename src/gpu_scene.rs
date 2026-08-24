@@ -1408,6 +1408,7 @@ impl SdlSceneRenderer {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_model_material_textures(
         &mut self,
         device: *mut SDL_GPUDevice,
@@ -3241,6 +3242,7 @@ fn static_vertex_input(
     (vertex_buffers, attributes)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_scene_pipeline(
     device: *mut SDL_GPUDevice,
     vertex_shader: *mut SDL_GPUShader,

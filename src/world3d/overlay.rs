@@ -70,10 +70,10 @@ pub fn draw_world_debug_overlay(
                 draw_projected_aabb(frame, trigger.bounds, view_projection, config.trigger_color);
         }
     }
-    if config.show_picked {
-        if let Some(hit) = picked {
-            stats += draw_projected_aabb(frame, hit.bounds, view_projection, config.picked_color);
-        }
+    if config.show_picked
+        && let Some(hit) = picked
+    {
+        stats += draw_projected_aabb(frame, hit.bounds, view_projection, config.picked_color);
     }
     stats
 }

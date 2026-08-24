@@ -323,6 +323,7 @@ mod native {
     }
 
     impl SdlApp {
+        #[allow(clippy::too_many_arguments)]
         pub fn new(
             title: &str,
             width: i32,

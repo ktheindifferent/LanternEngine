@@ -452,9 +452,9 @@ fn draw_ui_glyph(
             let source_x_end = ((logical_x + 1) * raster.width()).div_ceil(logical_width);
             let mut coverage = 0u32;
             let mut samples = 0u32;
-            for source_y in source_y_start..source_y_end {
-                for source_x in source_x_start..source_x_end {
-                    coverage += source[source_y][source_x] as u32;
+            for row in source.iter().take(source_y_end).skip(source_y_start) {
+                for &sample in row.iter().take(source_x_end).skip(source_x_start) {
+                    coverage += sample as u32;
                     samples += 1;
                 }
             }

@@ -544,7 +544,7 @@ impl Mesh {
         for vertex in &mut self.vertices {
             vertex.normal = Vec3::ZERO;
         }
-        for tri in self.indices.chunks_exact(3) {
+        for tri in self.indices.as_chunks::<3>().0 {
             let a = self.vertices[tri[0]].pos;
             let b = self.vertices[tri[1]].pos;
             let c = self.vertices[tri[2]].pos;
@@ -665,7 +665,13 @@ f 1/1 2/2 3/3 4/4
 
         assert_eq!(mesh.vertices().len(), 24);
         assert_eq!(mesh.indices().len(), 36);
-        for (face, expected_normal) in mesh.vertices().chunks_exact(4).zip(expected_normals) {
+        for (face, expected_normal) in mesh
+            .vertices()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected_normals)
+        {
             assert!(face.iter().all(|vertex| vertex.normal == expected_normal));
             assert!(face.iter().all(|vertex| vertex.color == color));
         }
@@ -681,7 +687,7 @@ f 1/1 2/2 3/3 4/4
             Vec2::new(0.0, 0.0),
         ];
 
-        for face in mesh.vertices().chunks_exact(4) {
+        for face in mesh.vertices().as_chunks::<4>().0 {
             for uv in expected {
                 assert!(
                     face.iter().any(|vertex| vertex.uv == uv),
@@ -695,7 +701,7 @@ f 1/1 2/2 3/3 4/4
     fn cube_indices_are_valid_face_local_and_wound_outward() {
         let mesh = Mesh::cube(2.0, Color::WHITE);
 
-        for triangle in mesh.indices().chunks_exact(3) {
+        for triangle in mesh.indices().as_chunks::<3>().0 {
             assert!(triangle.iter().all(|&index| index < mesh.vertices().len()));
             assert_eq!(triangle[0] / 4, triangle[1] / 4);
             assert_eq!(triangle[0] / 4, triangle[2] / 4);
@@ -787,7 +793,7 @@ f 1/1 2/2 3/3 4/4
                 Mesh::crossed_upright_quads(2.0, 1.5, Color::WHITE),
             ),
         ] {
-            for triangle in mesh.indices().chunks_exact(3) {
+            for triangle in mesh.indices().as_chunks::<3>().0 {
                 let a = mesh.vertices()[triangle[0]];
                 let b = mesh.vertices()[triangle[1]];
                 let c = mesh.vertices()[triangle[2]];
@@ -824,7 +830,7 @@ f 1/1 2/2 3/3 4/4
         ];
 
         for (name, mesh) in meshes {
-            for triangle in mesh.indices().chunks_exact(3) {
+            for triangle in mesh.indices().as_chunks::<3>().0 {
                 let a = mesh.vertices()[triangle[0]];
                 let b = mesh.vertices()[triangle[1]];
                 let c = mesh.vertices()[triangle[2]];

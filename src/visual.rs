@@ -565,13 +565,13 @@ pub fn validate_visual_catalogs(
                 .errors
                 .push(format!("visual '{}' has non-positive scale", visual.id));
         }
-        if let Some(texture) = visual.texture.as_deref() {
-            if !texture_ids.contains(texture) {
-                diagnostics.errors.push(format!(
-                    "visual '{}' references missing texture '{}'",
-                    visual.id, texture
-                ));
-            }
+        if let Some(texture) = visual.texture.as_deref()
+            && !texture_ids.contains(texture)
+        {
+            diagnostics.errors.push(format!(
+                "visual '{}' references missing texture '{}'",
+                visual.id, texture
+            ));
         }
         if materials.find(&visual.id).is_none() {
             diagnostics

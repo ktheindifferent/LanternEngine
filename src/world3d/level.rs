@@ -290,13 +290,13 @@ impl WorldLevel {
             let texture_id = material
                 .and_then(|material| material.texture.as_deref())
                 .or(asset.texture.as_deref());
-            if let Some(texture_id) = texture_id {
-                if textures.texture(texture_id).is_none() {
-                    diagnostics.errors.push(format!(
-                        "level static visual '{}' references missing texture '{}'",
-                        visual.id, texture_id
-                    ));
-                }
+            if let Some(texture_id) = texture_id
+                && textures.texture(texture_id).is_none()
+            {
+                diagnostics.errors.push(format!(
+                    "level static visual '{}' references missing texture '{}'",
+                    visual.id, texture_id
+                ));
             }
             if let Some(material) = material {
                 for (texture_role, texture_id) in [

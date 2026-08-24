@@ -5,21 +5,6 @@ pub struct Settings {
     entries: Vec<(String, String)>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::Settings;
-
-    #[test]
-    fn settings_parse_and_update_values() {
-        let mut settings = Settings::parse("fullscreen=true\nscale=4\n");
-        assert_eq!(settings.get("fullscreen"), Some("true"));
-        assert_eq!(settings.parse_value("scale", 1), 4);
-        settings.set("scale", 5);
-        assert_eq!(settings.parse_value("scale", 1), 5);
-        assert_eq!(settings.to_text(), "fullscreen=true\nscale=5\n");
-    }
-}
-
 impl Settings {
     pub fn load(path: &str) -> Self {
         read_to_string(path)
@@ -73,5 +58,20 @@ impl Settings {
             text.push('\n');
         }
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn settings_parse_and_update_values() {
+        let mut settings = Settings::parse("fullscreen=true\nscale=4\n");
+        assert_eq!(settings.get("fullscreen"), Some("true"));
+        assert_eq!(settings.parse_value("scale", 1), 4);
+        settings.set("scale", 5);
+        assert_eq!(settings.parse_value("scale", 1), 5);
+        assert_eq!(settings.to_text(), "fullscreen=true\nscale=5\n");
     }
 }

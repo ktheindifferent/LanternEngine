@@ -352,7 +352,7 @@ impl WorldRuntimeSnapshot {
         let mut lines = Vec::new();
         lines.push(format!("snapshot_version {}", self.version));
         let mut state: Vec<_> = self.state.values().iter().collect();
-        state.sort_by(|(a, _), (b, _)| a.cmp(b));
+        state.sort_by_key(|(key, _)| *key);
         for (key, value) in state {
             match value {
                 WorldStateValue::Bool(value) => lines.push(format!("flag {key} {value}")),

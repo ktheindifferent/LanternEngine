@@ -624,20 +624,20 @@ fn diagnose_bundle_dependencies(
     };
     match world {
         Ok(mut world) => {
-            if let Some(level) = &level {
-                if let Err(err) = level.add_colliders_to_world_with_visuals(&mut world, &visuals) {
-                    report.level_errors.push(err);
-                }
+            if let Some(level) = &level
+                && let Err(err) = level.add_colliders_to_world_with_visuals(&mut world, &visuals)
+            {
+                report.level_errors.push(err);
             }
             report.world_errors.extend(world.validate(&visuals).errors);
         }
         Err(err) => report.world_errors.push(err),
     }
 
-    if let Some(environment) = paths.environment.as_deref() {
-        if let Err(err) = WorldEnvironment::load(path_str_or_display(environment)) {
-            report.environment_errors.push(err);
-        }
+    if let Some(environment) = paths.environment.as_deref()
+        && let Err(err) = WorldEnvironment::load(path_str_or_display(environment))
+    {
+        report.environment_errors.push(err);
     }
 
     report

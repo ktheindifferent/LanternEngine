@@ -1357,7 +1357,7 @@ animation idle player 0.1 true 2 0,1\n"
         );
         let mut frame = Frame::new(64, 64);
         draw_scene2d(&mut frame, &runtime, &assets, "main").expect("draw");
-        assert!(frame.pixels().iter().any(|pixel| *pixel == 0xffff_0000));
+        assert!(frame.pixels().contains(&0xffff_0000));
 
         let mut hidden = Frame::new(64, 64);
         draw_scene2d_with_layers(

@@ -373,10 +373,11 @@ impl Input {
 
     pub(crate) fn update_drag_state(&mut self, x: i32, y: i32) {
         for i in 0..MOUSE_BUTTON_COUNT {
-            if self.mouse_buttons[i] && !self.mouse_dragged[i] {
-                if let Some((px, py)) = self.mouse_pressed_pos[i] {
-                    self.mouse_dragged[i] = (x - px).abs() > 4 || (y - py).abs() > 4;
-                }
+            if self.mouse_buttons[i]
+                && !self.mouse_dragged[i]
+                && let Some((px, py)) = self.mouse_pressed_pos[i]
+            {
+                self.mouse_dragged[i] = (x - px).abs() > 4 || (y - py).abs() > 4;
             }
         }
     }

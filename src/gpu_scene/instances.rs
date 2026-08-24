@@ -382,9 +382,11 @@ mod tests {
             has_alpha: false,
             has_translucency: false,
         };
-        let mut uniform = GpuDrawUniform::default();
-        uniform.model = transform.into();
-        uniform.normal_matrix = GpuMatrix4::normal_from_mat4(transform);
+        let uniform = GpuDrawUniform {
+            model: transform.into(),
+            normal_matrix: GpuMatrix4::normal_from_mat4(transform),
+            ..Default::default()
+        };
         PreparedDraw {
             geometry: super::super::PreparedGeometry::Static(super::super::CachedMesh {
                 vertex_buffer: null_mut(),

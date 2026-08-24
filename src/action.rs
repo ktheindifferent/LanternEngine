@@ -34,35 +34,6 @@ impl<A> ButtonBinding<A> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{ActionBinding, ActionMap, ButtonBinding};
-    use crate::{Key, MouseButton};
-
-    #[derive(Clone, Copy, PartialEq)]
-    enum TestAction {
-        Use,
-    }
-
-    #[test]
-    fn action_map_can_be_created() {
-        let map = ActionMap::new(vec![ActionBinding {
-            action: TestAction::Use,
-            key: Key::E,
-        }]);
-        assert_eq!(map.down(&Default::default(), TestAction::Use), false);
-    }
-
-    #[test]
-    fn action_map_accepts_mouse_bindings() {
-        let map = ActionMap::new_buttons(vec![ButtonBinding::mouse(
-            TestAction::Use,
-            MouseButton::Left,
-        )]);
-        assert_eq!(map.pressed(&Default::default(), TestAction::Use), false);
-    }
-}
-
 pub struct ActionMap<A> {
     bindings: Vec<ButtonBinding<A>>,
 }
@@ -102,5 +73,34 @@ impl<A: Copy + PartialEq> ActionMap<A> {
                     ActionInput::Mouse(button) => input.mouse_pressed(button),
                 }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ActionBinding, ActionMap, ButtonBinding};
+    use crate::{Key, MouseButton};
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum TestAction {
+        Use,
+    }
+
+    #[test]
+    fn action_map_can_be_created() {
+        let map = ActionMap::new(vec![ActionBinding {
+            action: TestAction::Use,
+            key: Key::E,
+        }]);
+        assert!(!map.down(&Default::default(), TestAction::Use));
+    }
+
+    #[test]
+    fn action_map_accepts_mouse_bindings() {
+        let map = ActionMap::new_buttons(vec![ButtonBinding::mouse(
+            TestAction::Use,
+            MouseButton::Left,
+        )]);
+        assert!(!map.pressed(&Default::default(), TestAction::Use));
     }
 }

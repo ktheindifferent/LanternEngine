@@ -71,17 +71,14 @@ impl PbrTextureRef {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum PbrAlphaMode {
+    #[default]
     Opaque,
-    Mask { cutoff: f32 },
+    Mask {
+        cutoff: f32,
+    },
     Blend,
-}
-
-impl Default for PbrAlphaMode {
-    fn default() -> Self {
-        Self::Opaque
-    }
 }
 
 /// Metallic-roughness material data in linear color space.

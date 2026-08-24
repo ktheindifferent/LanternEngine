@@ -72,7 +72,7 @@ impl FrameCapture {
     pub fn write_ppm(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
         let mut bytes = format!("P6\n{} {}\n255\n", self.width, self.height).into_bytes();
         bytes.reserve(self.width.saturating_mul(self.height).saturating_mul(3));
-        for pixel in self.rgba.chunks_exact(4) {
+        for pixel in self.rgba.as_chunks::<4>().0 {
             bytes.extend_from_slice(&pixel[..3]);
         }
         std::fs::write(path, bytes)
@@ -127,7 +127,7 @@ impl FrameCapture {
         let mut rgba = Vec::with_capacity(capture_byte_len(width, height)?);
         for row in bytes.chunks_exact(row_pitch).take(height) {
             if swap_red_blue {
-                for pixel in row[..packed_pitch].chunks_exact(4) {
+                for pixel in row[..packed_pitch].as_chunks::<4>().0 {
                     rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
                 }
             } else {
@@ -293,7 +293,9 @@ pub fn read_ppm(path: impl AsRef<Path>) -> std::io::Result<Option<(usize, usize,
         return Ok(None);
     }
     let pixels = data
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .take(width * height)
         .map(|rgb| 0xff00_0000 | ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | rgb[2] as u32)
         .collect();

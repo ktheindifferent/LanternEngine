@@ -868,6 +868,7 @@ fn model_vertex_input() -> (SDL_GPUVertexBufferDescription, [SDL_GPUVertexAttrib
     (vertex_buffer, attributes)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_model_pipeline(
     device: *mut SDL_GPUDevice,
     vertex_shader: *mut SDL_GPUShader,

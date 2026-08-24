@@ -638,11 +638,11 @@ impl Renderer3D {
             .then(|| Frustum::from_matrix(view_projection));
         for instance in scene.instances() {
             self.stats.instances_submitted += 1;
-            if let Some(frustum) = frustum {
-                if !frustum.intersects_aabb(instance.world_bounds()) {
-                    self.stats.instances_culled += 1;
-                    continue;
-                }
+            if let Some(frustum) = frustum
+                && !frustum.intersects_aabb(instance.world_bounds())
+            {
+                self.stats.instances_culled += 1;
+                continue;
             }
             self.draw_mesh_material(
                 frame,
@@ -706,7 +706,7 @@ impl Renderer3D {
             .map(|vertex| clip_vertex(*vertex, transform, mvp))
             .collect();
 
-        for triangle in mesh.indices().chunks_exact(3) {
+        for triangle in mesh.indices().as_chunks::<3>().0 {
             self.stats.triangles_submitted += 1;
             let Some(a) = clipped_vertices.get(triangle[0]).copied() else {
                 continue;
@@ -798,6 +798,7 @@ impl Renderer3D {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_mesh_material_with_bounds(
         &mut self,
         frame: &mut Frame,
@@ -1247,6 +1248,7 @@ fn add_color(a: Color, b: Color) -> Color {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_point_light(
     lit: Color,
     color: Color,
@@ -1279,6 +1281,7 @@ fn apply_point_light(
     lit
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_spot_light(
     lit: Color,
     color: Color,
