@@ -773,6 +773,207 @@ impl Frame {
         self.line(x + w - 1, y, x + w - 1, y + h - 1, color);
     }
 
+    /// Draws an antialiased filled circle in logical coordinates.
+    ///
+    /// The edge coverage is evaluated at logical-pixel centers and then
+    /// composited through [`Self::blend`], so circles remain smooth on both
+    /// ordinary and high-density framebuffers and continue to honor clips.
+    pub fn filled_circle(&mut self, center_x: i32, center_y: i32, radius: f32, color: Color) {
+        if !radius.is_finite() || radius <= 0.0 {
+            return;
+        }
+        let extent = radius.ceil() as i32 + 1;
+        for y in center_y - extent..=center_y + extent {
+            for x in center_x - extent..=center_x + extent {
+                let dx = x as f32 + 0.5 - center_x as f32;
+                let dy = y as f32 + 0.5 - center_y as f32;
+                let coverage = (radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    self.blend(x, y, color, (coverage * 255.0).round() as u8);
+                }
+            }
+        }
+    }
+
+    /// Draws an antialiased circular stroke in logical coordinates.
+    pub fn circle_outline(
+        &mut self,
+        center_x: i32,
+        center_y: i32,
+        radius: f32,
+        thickness: f32,
+        color: Color,
+    ) {
+        if !radius.is_finite() || !thickness.is_finite() || radius <= 0.0 || thickness <= 0.0 {
+            return;
+        }
+        let half_width = thickness * 0.5;
+        let extent = (radius + half_width).ceil() as i32 + 1;
+        for y in center_y - extent..=center_y + extent {
+            for x in center_x - extent..=center_x + extent {
+                let dx = x as f32 + 0.5 - center_x as f32;
+                let dy = y as f32 + 0.5 - center_y as f32;
+                let distance = (dx * dx + dy * dy).sqrt();
+                let coverage = (half_width + 0.5 - (distance - radius).abs()).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    self.blend(x, y, color, (coverage * 255.0).round() as u8);
+                }
+            }
+        }
+    }
+
+    /// Draws an antialiased filled triangle in logical coordinates.
+    ///
+    /// Four subpixel samples provide stable edge coverage without allocating a
+    /// temporary mask. Degenerate triangles are ignored.
+    pub fn filled_triangle(&mut self, a: (i32, i32), b: (i32, i32), c: (i32, i32), color: Color) {
+        let signed_area =
+            (b.0 - a.0) as f32 * (c.1 - a.1) as f32 - (b.1 - a.1) as f32 * (c.0 - a.0) as f32;
+        if signed_area.abs() <= f32::EPSILON {
+            return;
+        }
+        let left = a.0.min(b.0).min(c.0) - 1;
+        let right = a.0.max(b.0).max(c.0) + 1;
+        let top = a.1.min(b.1).min(c.1) - 1;
+        let bottom = a.1.max(b.1).max(c.1) + 1;
+        let edge = |from: (i32, i32), to: (i32, i32), x: f32, y: f32| {
+            (x - from.0 as f32) * (to.1 - from.1) as f32
+                - (y - from.1 as f32) * (to.0 - from.0) as f32
+        };
+        let orientation = signed_area.signum();
+        let samples = [
+            (0.25_f32, 0.25_f32),
+            (0.75, 0.25),
+            (0.25, 0.75),
+            (0.75, 0.75),
+        ];
+        for y in top..=bottom {
+            for x in left..=right {
+                let covered = samples
+                    .iter()
+                    .filter(|(sample_x, sample_y)| {
+                        let px = x as f32 + sample_x;
+                        let py = y as f32 + sample_y;
+                        edge(a, b, px, py) * orientation <= 0.0
+                            && edge(b, c, px, py) * orientation <= 0.0
+                            && edge(c, a, px, py) * orientation <= 0.0
+                    })
+                    .count();
+                if covered > 0 {
+                    self.blend(x, y, color, (covered * 255 / samples.len()) as u8);
+                }
+            }
+        }
+    }
+
+    /// Draws an antialiased round-capped line with a logical-pixel thickness.
+    ///
+    /// This is intended for editor chrome such as graph connections,
+    /// transform gizmos, timelines, and scalable icons. Use [`Self::line`] for
+    /// exact one-pixel raster lines where antialiasing is not wanted.
+    pub fn line_thick(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, thickness: f32, color: Color) {
+        if !thickness.is_finite() || thickness <= 0.0 {
+            return;
+        }
+        let start_x = x0 as f32;
+        let start_y = y0 as f32;
+        let delta_x = x1 as f32 - start_x;
+        let delta_y = y1 as f32 - start_y;
+        let length_squared = delta_x * delta_x + delta_y * delta_y;
+        let radius = thickness * 0.5;
+        if length_squared <= f32::EPSILON {
+            self.filled_circle(x0, y0, radius, color);
+            return;
+        }
+        let extent = radius.ceil() as i32 + 1;
+        let left = x0.min(x1) - extent;
+        let right = x0.max(x1) + extent;
+        let top = y0.min(y1) - extent;
+        let bottom = y0.max(y1) + extent;
+        for y in top..=bottom {
+            for x in left..=right {
+                let sample_x = x as f32 + 0.5;
+                let sample_y = y as f32 + 0.5;
+                let projection = (((sample_x - start_x) * delta_x
+                    + (sample_y - start_y) * delta_y)
+                    / length_squared)
+                    .clamp(0.0, 1.0);
+                let nearest_x = start_x + delta_x * projection;
+                let nearest_y = start_y + delta_y * projection;
+                let distance =
+                    ((sample_x - nearest_x).powi(2) + (sample_y - nearest_y).powi(2)).sqrt();
+                let coverage = (radius + 0.5 - distance).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    self.blend(x, y, color, (coverage * 255.0).round() as u8);
+                }
+            }
+        }
+    }
+
+    /// Draws an antialiased cubic Bézier stroke in logical coordinates.
+    ///
+    /// The curve is adaptively divided from its control-polygon length and
+    /// rendered with round-capped logical strokes. This keeps editor graph
+    /// wires and motion paths crisp across drawable densities without exposing
+    /// backend-specific tessellation to applications.
+    pub fn cubic_bezier_thick(
+        &mut self,
+        start: (f32, f32),
+        control_a: (f32, f32),
+        control_b: (f32, f32),
+        end: (f32, f32),
+        thickness: f32,
+        color: Color,
+    ) {
+        if !thickness.is_finite()
+            || thickness <= 0.0
+            || ![
+                start.0,
+                start.1,
+                control_a.0,
+                control_a.1,
+                control_b.0,
+                control_b.1,
+                end.0,
+                end.1,
+            ]
+            .into_iter()
+            .all(f32::is_finite)
+        {
+            return;
+        }
+        let distance = |from: (f32, f32), to: (f32, f32)| {
+            ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt()
+        };
+        let control_length =
+            distance(start, control_a) + distance(control_a, control_b) + distance(control_b, end);
+        let segments = (control_length / 7.0).ceil().clamp(8.0, 96.0) as usize;
+        let evaluate = |t: f32| {
+            let inverse = 1.0 - t;
+            let a = inverse * inverse * inverse;
+            let b = 3.0 * inverse * inverse * t;
+            let c = 3.0 * inverse * t * t;
+            let d = t * t * t;
+            (
+                start.0 * a + control_a.0 * b + control_b.0 * c + end.0 * d,
+                start.1 * a + control_a.1 * b + control_b.1 * c + end.1 * d,
+            )
+        };
+        let mut previous = start;
+        for segment in 1..=segments {
+            let current = evaluate(segment as f32 / segments as f32);
+            self.line_thick(
+                previous.0.round() as i32,
+                previous.1.round() as i32,
+                current.0.round() as i32,
+                current.1.round() as i32,
+                thickness,
+                color,
+            );
+            previous = current;
+        }
+    }
+
     pub fn line(&mut self, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: Color) {
         let dx = (x1 - x0).abs();
         let sx = if x0 < x1 { 1 } else { -1 };
@@ -1094,6 +1295,36 @@ mod tests {
         assert_eq!(frame.pixels()[4 * 3 + 1], bottom.argb());
         assert_ne!(frame.pixels()[2 * 3 + 1], top.argb());
         assert_ne!(frame.pixels()[2 * 3 + 1], bottom.argb());
+    }
+
+    #[test]
+    fn antialiased_vector_strokes_fill_centers_soften_edges_and_honor_clips() {
+        let mut frame = Frame::new(32, 24);
+        frame.clear(Color::BLACK);
+        let clip = frame.push_clip_rect(4, 3, 22, 16);
+
+        frame.filled_circle(10, 10, 5.0, Color::WHITE);
+        frame.circle_outline(20, 10, 5.0, 2.0, Color::rgb(0, 255, 255));
+        frame.line_thick(2, 20, 29, 2, 3.0, Color::rgb(255, 170, 40));
+        frame.filled_triangle((17, 16), (21, 12), (25, 16), Color::rgb(80, 160, 240));
+        frame.cubic_bezier_thick(
+            (5.0, 4.0),
+            (7.0, 4.0),
+            (10.0, 7.0),
+            (12.0, 4.0),
+            2.0,
+            Color::rgb(220, 90, 180),
+        );
+        frame.restore_clip(clip);
+
+        assert_eq!(frame.pixels()[10 * 32 + 10], Color::WHITE.argb());
+        assert_eq!(frame.pixels()[10 * 32 + 20], Color::BLACK.argb());
+        assert_ne!(frame.pixels()[10 * 32 + 25], Color::BLACK.argb());
+        assert_ne!(frame.pixels()[9 * 32 + 11], Color::BLACK.argb());
+        assert_eq!(frame.pixels()[20 * 32 + 2], Color::BLACK.argb());
+        assert_ne!(frame.pixels()[8 * 32 + 22], Color::BLACK.argb());
+        assert_ne!(frame.pixels()[15 * 32 + 21], Color::BLACK.argb());
+        assert_ne!(frame.pixels()[4 * 32 + 5], Color::BLACK.argb());
     }
 
     #[test]
