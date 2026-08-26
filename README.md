@@ -119,9 +119,11 @@ draws into indexed GPU instances without reordering the scene packet. Set
 `LANTERN_GPU_INSTANCE_DIAGNOSTICS=1` to print each packet's source draw count,
 encoded command count, and instanced-run totals while profiling a capture.
 Set `LANTERN_GPU_TEXTURE_DIAGNOSTICS=1` to report texture uploads and
-`LANTERN_FRAME_DIAGNOSTICS=1` to print a periodic average frame rate, frame
-duration, drawable extent, and active backend. These switches are intended for
-profiling and remain silent by default.
+`LANTERN_GPU_PREPARE_CACHE_DIAGNOSTICS=1` to report static prepare runs,
+distinct visual keys, and cache hits. Set `LANTERN_FRAME_DIAGNOSTICS=1` to print
+a periodic average frame rate, frame duration, drawable extent, and active
+backend. These switches are intended for profiling and remain silent by
+default.
 
 When `EngineConfig::fixed_timestep` is set, Lantern accumulates real elapsed
 time and may run several simulation updates before one render. The default

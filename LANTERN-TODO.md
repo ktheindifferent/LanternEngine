@@ -23,6 +23,10 @@ Last audited: 2026-08-26.
   storage, caches world bounds, improves fixed-step audio cadence, and adds
   renderer/frame diagnostics. Unit tests and warning-denied Clippy pass on the
   canonical Linux checkout.
+- A follow-up integration avoids logical-coordinate division for identity-sized
+  UI frames, resolves repeated static visual state once per scene packet,
+  validates homogeneous draw batches without repeated resource checks, and
+  replaces per-channel sRGB threshold searches with an exact prefix lookup.
 - GitHub CI now enforces formatting, locked tests, and warning-denied Clippy on
   pull requests and pushes to `main`.
 
