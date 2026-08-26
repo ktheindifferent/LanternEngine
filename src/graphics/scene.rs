@@ -479,13 +479,24 @@ struct EncodedStaticResources {
     missing_textures: [Option<TextureHandle>; 4],
 }
 
+const STATIC_RESOURCE_CACHE_SIZE: usize = 16;
+
+fn static_resource_cache_index(mesh: MeshHandle, material: MaterialHandle) -> usize {
+    // Arena slots are dense and often advance in similar manifest order. Use
+    // the high bits of a multiplicative mix so correlated low slot bits do not
+    // collapse into one direct-mapped entry.
+    let mesh = mesh.slot().wrapping_mul(0x9e37_79b9);
+    let material = material.slot().rotate_left(16);
+    ((mesh ^ material) >> (u32::BITS - STATIC_RESOURCE_CACHE_SIZE.ilog2())) as usize
+}
+
 pub struct SceneEncoder<'a> {
     resources: &'a GraphicsResources,
     packet: ScenePacket,
     next_submission_index: u64,
     view_frustum: Option<Frustum>,
     shadow_frustum: Option<Frustum>,
-    last_static_resources: Option<EncodedStaticResources>,
+    static_resource_cache: [Option<EncodedStaticResources>; STATIC_RESOURCE_CACHE_SIZE],
     static_validation_errors: Vec<SceneValidationError>,
 }
 
@@ -510,7 +521,7 @@ impl<'a> SceneEncoder<'a> {
             next_submission_index: 0,
             view_frustum: None,
             shadow_frustum: None,
-            last_static_resources: None,
+            static_resource_cache: [None; STATIC_RESOURCE_CACHE_SIZE],
             static_validation_errors: Vec::new(),
         }
     }
@@ -657,11 +668,13 @@ impl<'a> SceneEncoder<'a> {
         mesh: MeshHandle,
         material: MaterialHandle,
     ) -> EncodedStaticResources {
-        // Instance runs repeat the same immutable handles thousands of times.
-        // The encoder's resource borrow prevents mutation for its lifetime, so
-        // reuse the resolved bounds and revision tuple until either handle
-        // changes instead of probing every registry slot for every instance.
-        self.last_static_resources
+        // Static architecture revisits a compact visual catalog even when draw
+        // order prevents adjacent instance runs. The encoder's immutable
+        // resource borrow guarantees these values cannot change during its
+        // lifetime, so a tiny exact direct-mapped cache avoids repeated arena
+        // and material-texture probes without weakening generational identity.
+        let cache_index = static_resource_cache_index(mesh, material);
+        self.static_resource_cache[cache_index]
             .filter(|resolved| resolved.mesh == mesh && resolved.material == material)
             .unwrap_or_else(|| {
                 let material_resource = self.resources.material(material);
@@ -703,7 +716,7 @@ impl<'a> SceneEncoder<'a> {
                         })
                     }),
                 };
-                self.last_static_resources = Some(resolved);
+                self.static_resource_cache[cache_index] = Some(resolved);
                 resolved
             })
     }
@@ -1793,6 +1806,71 @@ mod tests {
         assert_eq!(first.draws()[0].transform, transforms[0]);
         assert_eq!(first.draws()[1].transform, transforms[1]);
         assert_eq!(first.draws()[2].transform, transforms[2]);
+    }
+
+    #[test]
+    fn static_resource_cache_preserves_exact_identity_across_hits_and_collisions() {
+        let mut resources = GraphicsResources::new();
+        let meshes = (0..20)
+            .map(|size| {
+                resources
+                    .insert_mesh(Mesh::cube(1.0 + size as f32 * 0.01, Color::WHITE))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let materials = (0..20)
+            .map(|_| {
+                resources
+                    .insert_material(GraphicsMaterial::default())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let first = (meshes[0], materials[0]);
+        let first_index = static_resource_cache_index(first.0, first.1);
+        let collision = meshes
+            .iter()
+            .copied()
+            .flat_map(|mesh| {
+                materials
+                    .iter()
+                    .copied()
+                    .map(move |material| (mesh, material))
+            })
+            .find(|pair| {
+                *pair != first && static_resource_cache_index(pair.0, pair.1) == first_index
+            })
+            .expect("dense handles must exercise a direct-map collision");
+        let hit_gap = meshes
+            .iter()
+            .copied()
+            .flat_map(|mesh| {
+                materials
+                    .iter()
+                    .copied()
+                    .map(move |material| (mesh, material))
+            })
+            .find(|pair| static_resource_cache_index(pair.0, pair.1) != first_index)
+            .expect("dense handles must exercise another cache entry");
+
+        let expected = [first, hit_gap, first, collision, first];
+        let mut encoder = SceneEncoder::new(&resources);
+        for (index, (mesh, material)) in expected.into_iter().enumerate() {
+            encoder.draw(
+                mesh,
+                material,
+                Mat4::translation(Vec3::new(index as f32, 0.0, 0.0)),
+            );
+        }
+        let packet = encoder.finish().unwrap();
+        assert_eq!(packet.draws().len(), expected.len());
+        for (draw, (mesh, material)) in packet.draws().iter().zip(expected) {
+            assert_eq!((draw.mesh, draw.material), (mesh, material));
+            assert_eq!(draw.mesh_revision, resources.mesh_revision(mesh).unwrap());
+            assert_eq!(
+                draw.material_revision,
+                resources.material_revision(material).unwrap()
+            );
+        }
     }
 
     #[test]
