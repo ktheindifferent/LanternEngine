@@ -7,6 +7,7 @@ mod native {
     use crate::{
         Frame, GraphicsBackendKind, Input, KEY_COUNT, PresentationInput, SoftwarePresentation,
     };
+    use sdl3_sys::audio::{SDL_AUDIO_F32, SDL_AudioSpec};
     use sdl3_sys::hints::{SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, SDL_SetHint};
     #[cfg(not(target_os = "emscripten"))]
     use sdl3_sys::version::{
@@ -30,6 +31,7 @@ mod native {
     const SDL_INIT_VIDEO: u32 = 0x0000_0020;
     const SDL_INIT_AUDIO: u32 = 0x0000_0010;
     const SDL_WINDOW_FULLSCREEN: u64 = 0x0000_0000_0000_0001;
+    const SDL_WINDOW_BORDERLESS: u64 = 0x0000_0000_0000_0010;
     const SDL_WINDOW_RESIZABLE: u64 = 0x0000_0000_0000_0020;
     const SDL_WINDOW_MINIMIZED: u64 = 0x0000_0000_0000_0040;
     const SDL_WINDOW_MAXIMIZED: u64 = 0x0000_0000_0000_0080;
@@ -39,10 +41,6 @@ mod native {
     const SDL_LOGICAL_PRESENTATION_DISABLED: c_int = 0;
     const SDL_LOGICAL_PRESENTATION_STRETCH: c_int = 1;
     const SDL_LOGICAL_PRESENTATION_LETTERBOX: c_int = 2;
-    #[cfg(target_endian = "little")]
-    const SDL_AUDIO_F32: u16 = 0x8120;
-    #[cfg(target_endian = "big")]
-    const SDL_AUDIO_F32: u16 = 0x9120;
     const SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK: u32 = 0xffff_ffff;
     const SDL_EVENT_QUIT: u32 = 0x100;
     const SDL_EVENT_KEY_DOWN: u32 = 0x300;
@@ -53,6 +51,8 @@ mod native {
     const SDL_EVENT_MOUSE_BUTTON_UP: u32 = 0x402;
     const SDL_EVENT_MOUSE_WHEEL: u32 = 0x403;
     const SDL_EVENT_DROP_FILE: u32 = 0x1000;
+    const SDL_EVENT_DROP_BEGIN: u32 = 0x1002;
+    const SDL_EVENT_DROP_COMPLETE: u32 = 0x1003;
     const SDL_MOUSEWHEEL_FLIPPED: c_int = 1;
     const SDL_SCANCODE_V: SdlScancode = 25;
     const SDL_KMOD_CTRL_OR_GUI: SdlKeymod = 0x0040 | 0x0080 | 0x0400 | 0x0800;
@@ -185,13 +185,6 @@ mod native {
         y: f32,
         source: *const c_char,
         data: *const c_char,
-    }
-
-    #[repr(C)]
-    struct SDL_AudioSpec {
-        format: u16,
-        channels: c_int,
-        freq: c_int,
     }
 
     type SdlAudioStreamCallback = Option<
@@ -330,10 +323,12 @@ mod native {
             height: i32,
             scale: i32,
             fullscreen: bool,
+            window_decorations: bool,
             software_presentation: SoftwarePresentation,
             high_pixel_density: bool,
             capture_mouse: bool,
             relative_mouse_system_scale: bool,
+            audio_enabled: bool,
             graphics_backend: GraphicsBackendKind,
         ) -> Result<Self, String> {
             unsafe {
@@ -345,12 +340,18 @@ mod native {
                     SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE,
                     relative_mouse_system_scale_value(relative_mouse_system_scale),
                 );
-                if !SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) {
+                let init_flags = SDL_INIT_VIDEO | if audio_enabled { SDL_INIT_AUDIO } else { 0 };
+                if !SDL_Init(init_flags) {
                     return Err(last_error());
                 }
                 let title =
                     CString::new(title).map_err(|_| "window title contains null".to_string())?;
-                let flags = window_flags(fullscreen, high_pixel_density, graphics_backend);
+                let flags = window_flags(
+                    fullscreen,
+                    window_decorations,
+                    high_pixel_density,
+                    graphics_backend,
+                );
                 let window = SDL_CreateWindow(title.as_ptr(), width * scale, height * scale, flags);
                 if window.is_null() {
                     return Err(last_error());
@@ -397,20 +398,36 @@ mod native {
                     return Err(last_error());
                 }
                 let sample_rate = 44_100;
-                let desired = SDL_AudioSpec {
-                    format: SDL_AUDIO_F32,
-                    channels: 2,
-                    freq: sample_rate,
+                let audio_stream = if audio_enabled {
+                    let desired = SDL_AudioSpec {
+                        format: SDL_AUDIO_F32,
+                        channels: 2,
+                        freq: sample_rate,
+                    };
+                    let stream = SDL_OpenAudioDeviceStream(
+                        SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
+                        &desired,
+                        None,
+                        std::ptr::null_mut(),
+                    );
+                    if stream.is_null() {
+                        return Err(format!(
+                            "failed to open the default SDL audio device: {}",
+                            last_error()
+                        ));
+                    }
+                    if !SDL_ResumeAudioStreamDevice(stream) {
+                        let error = last_error();
+                        SDL_DestroyAudioStream(stream);
+                        return Err(format!(
+                            "failed to resume the default SDL audio device: {}",
+                            error
+                        ));
+                    }
+                    stream
+                } else {
+                    std::ptr::null_mut()
                 };
-                let audio_stream = SDL_OpenAudioDeviceStream(
-                    SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
-                    &desired,
-                    None,
-                    std::ptr::null_mut(),
-                );
-                if !audio_stream.is_null() {
-                    let _ = SDL_ResumeAudioStreamDevice(audio_stream);
-                }
 
                 Ok(Self {
                     window,
@@ -853,6 +870,7 @@ mod native {
                             input.mouse_x = wheel.mouse_x as i32;
                             input.mouse_y = wheel.mouse_y as i32;
                         }
+                        SDL_EVENT_DROP_BEGIN => input.begin_drop_batch(),
                         SDL_EVENT_DROP_FILE => {
                             let drop_event = event.drop_event;
                             if !drop_event.data.is_null() {
@@ -861,6 +879,7 @@ mod native {
                                 input.push_dropped_file(&path, drop_event.x, drop_event.y);
                             }
                         }
+                        SDL_EVENT_DROP_COMPLETE => input.complete_drop_batch(),
                         _ => {}
                     }
                 }
@@ -1036,12 +1055,16 @@ mod native {
 
     fn window_flags(
         fullscreen: bool,
+        window_decorations: bool,
         high_pixel_density: bool,
         graphics_backend: GraphicsBackendKind,
     ) -> u64 {
         let mut flags = SDL_WINDOW_RESIZABLE;
         if fullscreen {
             flags |= SDL_WINDOW_FULLSCREEN;
+        }
+        if !window_decorations {
+            flags |= SDL_WINDOW_BORDERLESS;
         }
         if high_pixel_density && graphics_backend != GraphicsBackendKind::Software {
             flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
@@ -1214,12 +1237,12 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::{
-            SDL_DropEvent, SDL_Event, SDL_KeyboardEvent, SDL_MouseButtonEvent,
-            SDL_MouseMotionEvent, SDL_MouseWheelEvent, SDL_TextInputEvent, SDL_WINDOW_FULLSCREEN,
-            SDL_WINDOW_HIGH_PIXEL_DENSITY, SDL_WINDOW_RESIZABLE, append_committed_text,
-            apply_mouse_motion, is_paste_shortcut, logical_presentation_mode, printable_key_event,
-            reconcile_text_input, relative_mouse_system_scale_value, wheel_direction_multiplier,
-            window_flags,
+            SDL_AUDIO_F32, SDL_AudioSpec, SDL_DropEvent, SDL_Event, SDL_KeyboardEvent,
+            SDL_MouseButtonEvent, SDL_MouseMotionEvent, SDL_MouseWheelEvent, SDL_TextInputEvent,
+            SDL_WINDOW_BORDERLESS, SDL_WINDOW_FULLSCREEN, SDL_WINDOW_HIGH_PIXEL_DENSITY,
+            SDL_WINDOW_RESIZABLE, append_committed_text, apply_mouse_motion, is_paste_shortcut,
+            logical_presentation_mode, printable_key_event, reconcile_text_input,
+            relative_mouse_system_scale_value, wheel_direction_multiplier, window_flags,
         };
         #[cfg(target_os = "linux")]
         use super::{
@@ -1434,15 +1457,15 @@ mod native {
         #[test]
         fn window_flags_apply_high_density_only_to_native_graphics() {
             assert_eq!(
-                window_flags(false, true, GraphicsBackendKind::SdlGpu),
+                window_flags(false, true, true, GraphicsBackendKind::SdlGpu),
                 SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
             );
             assert_eq!(
-                window_flags(false, true, GraphicsBackendKind::Auto),
+                window_flags(false, true, true, GraphicsBackendKind::Auto),
                 SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
             );
             assert_eq!(
-                window_flags(false, true, GraphicsBackendKind::Software),
+                window_flags(false, true, true, GraphicsBackendKind::Software),
                 SDL_WINDOW_RESIZABLE
             );
         }
@@ -1450,12 +1473,24 @@ mod native {
         #[test]
         fn window_flags_compose_fullscreen_without_changing_default_density() {
             assert_eq!(
-                window_flags(true, false, GraphicsBackendKind::SdlGpu),
+                window_flags(true, true, false, GraphicsBackendKind::SdlGpu),
                 SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN
             );
             assert_eq!(
-                window_flags(true, true, GraphicsBackendKind::SdlGpu),
+                window_flags(true, true, true, GraphicsBackendKind::SdlGpu),
                 SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY
+            );
+        }
+
+        #[test]
+        fn borderless_window_flag_is_opt_in() {
+            assert_eq!(
+                window_flags(false, false, false, GraphicsBackendKind::SdlGpu),
+                SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS
+            );
+            assert_eq!(
+                window_flags(false, true, false, GraphicsBackendKind::SdlGpu),
+                SDL_WINDOW_RESIZABLE
             );
         }
 
@@ -1467,6 +1502,16 @@ mod native {
 
         #[test]
         fn sdl3_event_layout_matches_headers() {
+            let audio_spec = SDL_AudioSpec {
+                format: SDL_AUDIO_F32,
+                channels: 2,
+                freq: 44_100,
+            };
+            assert!(audio_spec.format == SDL_AUDIO_F32);
+            assert_eq!(std::mem::size_of::<SDL_AudioSpec>(), 12);
+            assert_eq!(std::mem::offset_of!(SDL_AudioSpec, channels), 4);
+            assert_eq!(std::mem::offset_of!(SDL_AudioSpec, freq), 8);
+
             assert_eq!(std::mem::size_of::<SDL_Event>(), 128);
             assert_eq!(std::mem::size_of::<SDL_KeyboardEvent>(), 40);
             assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, scancode), 24);

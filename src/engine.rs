@@ -1014,18 +1014,20 @@ impl Engine {
     pub fn from_config(config: EngineConfig) -> Result<Self, String> {
         let mut log = Log::new(config.log_path.as_deref());
         log.info(&format!(
-            "starting SDL title='{}' size={}x{} scale={} fullscreen={} software_presentation={:?} high_pixel_density={} overlay_resolution={:?} native_multisampling={:?} capture_mouse={} relative_mouse_system_scale={}",
+            "starting SDL title='{}' size={}x{} scale={} fullscreen={} window_decorations={} software_presentation={:?} high_pixel_density={} overlay_resolution={:?} native_multisampling={:?} capture_mouse={} relative_mouse_system_scale={} audio_enabled={}",
             config.title,
             config.width,
             config.height,
             config.scale,
             config.fullscreen,
+            config.window_decorations,
             config.software_presentation,
             config.high_pixel_density,
             config.graphics_overlay_resolution,
             config.native_multisampling,
             config.capture_mouse,
             config.relative_mouse_system_scale,
+            config.audio_enabled,
         ));
         let mut sdl = match sdl::SdlApp::new(
             &config.title,
@@ -1033,10 +1035,12 @@ impl Engine {
             config.height as i32,
             config.scale,
             config.fullscreen,
+            config.window_decorations,
             config.software_presentation,
             config.high_pixel_density,
             config.capture_mouse,
             config.relative_mouse_system_scale,
+            config.audio_enabled,
             if config.graphics_backend == GraphicsBackendKind::Software {
                 GraphicsBackendKind::Software
             } else {
@@ -1162,7 +1166,11 @@ impl Engine {
             pending_capture: PendingCaptureRequests::default(),
         };
         engine.log.info("engine initialized");
-        engine.log.info("audio initialized");
+        engine.log.info(if config.audio_enabled {
+            "audio initialized"
+        } else {
+            "built-in audio disabled"
+        });
         Ok(engine)
     }
 

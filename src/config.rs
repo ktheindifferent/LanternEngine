@@ -85,6 +85,12 @@ pub struct EngineConfig {
     pub height: usize,
     pub scale: i32,
     pub fullscreen: bool,
+    /// Lets the platform window manager draw native title-bar decorations.
+    ///
+    /// Disable this for applications that draw their own close, minimize, and
+    /// maximize controls and register a hit-test region through
+    /// [`crate::Engine::set_window_drag_region`].
+    pub window_decorations: bool,
     /// Controls how the software framebuffer fills a differently shaped
     /// window or browser canvas.
     pub software_presentation: SoftwarePresentation,
@@ -121,6 +127,12 @@ pub struct EngineConfig {
     /// disabled by default so applications retain raw-mouse behavior unless
     /// they opt in.
     pub relative_mouse_system_scale: bool,
+    /// Opens Lantern's built-in SDL audio stream.
+    ///
+    /// Specialized media applications can disable it when they own a
+    /// dedicated streaming backend. Procedural tones and [`crate::Audio`]
+    /// mixing are discarded while disabled.
+    pub audio_enabled: bool,
     pub audio_volume: f32,
     pub log_path: Option<String>,
     pub target_fps: Option<u32>,
@@ -151,6 +163,7 @@ impl EngineConfig {
             height,
             scale: 4,
             fullscreen: false,
+            window_decorations: true,
             software_presentation: SoftwarePresentation::Letterbox,
             high_pixel_density: false,
             graphics_overlay_resolution: GraphicsOverlayResolution::Logical,
@@ -158,6 +171,7 @@ impl EngineConfig {
             native_multisampling: NativeMultisampling::default(),
             capture_mouse: true,
             relative_mouse_system_scale: false,
+            audio_enabled: true,
             audio_volume: 0.7,
             log_path: None,
             target_fps: Some(500),
@@ -186,6 +200,8 @@ mod tests {
             SoftwarePresentation::Letterbox
         );
         assert!(!config.high_pixel_density);
+        assert!(config.window_decorations);
+        assert!(config.audio_enabled);
         assert_eq!(
             config.graphics_overlay_resolution,
             GraphicsOverlayResolution::Logical

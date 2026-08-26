@@ -545,6 +545,80 @@ impl Frame {
         }
     }
 
+    /// Scales an opaque ARGB source into a logical destination rectangle.
+    ///
+    /// Sampling and clipping happen directly in physical framebuffer space,
+    /// avoiding a logical-coordinate conversion for every source pixel. This
+    /// is intended for frequently updated surfaces such as decoded video and
+    /// remains gap-free on fractional high-density window scales.
+    pub fn blit_argb_scaled(
+        &mut self,
+        x: i32,
+        y: i32,
+        destination_extent: (usize, usize),
+        source_extent: (usize, usize),
+        pixels: &[u32],
+    ) {
+        let (destination_width, destination_height) = destination_extent;
+        let (source_width, source_height) = source_extent;
+        if destination_width == 0
+            || destination_height == 0
+            || source_width == 0
+            || source_height == 0
+            || pixels.len() < source_width.saturating_mul(source_height)
+        {
+            return;
+        }
+        let Ok(destination_width_i32) = i32::try_from(destination_width) else {
+            return;
+        };
+        let Ok(destination_height_i32) = i32::try_from(destination_height) else {
+            return;
+        };
+        let raw_x0 = map_axis(x, self.width, self.logical_width);
+        let raw_y0 = map_axis(y, self.height, self.logical_height);
+        let raw_x1 = map_axis(
+            x.saturating_add(destination_width_i32),
+            self.width,
+            self.logical_width,
+        );
+        let raw_y1 = map_axis(
+            y.saturating_add(destination_height_i32),
+            self.height,
+            self.logical_height,
+        );
+        let physical_width = i64::from(raw_x1).saturating_sub(i64::from(raw_x0));
+        let physical_height = i64::from(raw_y1).saturating_sub(i64::from(raw_y0));
+        if physical_width <= 0 || physical_height <= 0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) =
+            self.logical_rect_bounds(x, y, destination_width_i32, destination_height_i32)
+        else {
+            return;
+        };
+        let source_width_i64 = i64::try_from(source_width).unwrap_or(i64::MAX);
+        let source_height_i64 = i64::try_from(source_height).unwrap_or(i64::MAX);
+
+        for physical_y in y0..y1 {
+            let source_y = i64::from(physical_y)
+                .saturating_sub(i64::from(raw_y0))
+                .saturating_mul(source_height_i64)
+                .div_euclid(physical_height)
+                .clamp(0, source_height_i64 - 1) as usize;
+            let source_row = source_y * source_width;
+            let destination_row = physical_y as usize * self.width;
+            for physical_x in x0..x1 {
+                let source_x = i64::from(physical_x)
+                    .saturating_sub(i64::from(raw_x0))
+                    .saturating_mul(source_width_i64)
+                    .div_euclid(physical_width)
+                    .clamp(0, source_width_i64 - 1) as usize;
+                self.pixels[destination_row + physical_x as usize] = pixels[source_row + source_x];
+            }
+        }
+    }
+
     /// Blits straight-alpha `0xAARRGGBB` pixels using source-over blending.
     ///
     /// The destination alpha is preserved correctly, including when this
@@ -1206,6 +1280,18 @@ mod tests {
                 0xff44_0000
             ]
         );
+    }
+
+    #[test]
+    fn scaled_argb_blit_writes_directly_at_physical_density() {
+        let mut frame = Frame::new(8, 4);
+        frame.set_logical_extent(4, 2);
+        frame.blit_argb_scaled(0, 0, (4, 2), (2, 1), &[0xffff_0000, 0xff00_00ff]);
+
+        for row in frame.pixels().as_chunks::<8>().0 {
+            assert_eq!(&row[..4], &[0xffff_0000; 4]);
+            assert_eq!(&row[4..], &[0xff00_00ff; 4]);
+        }
     }
 
     #[test]

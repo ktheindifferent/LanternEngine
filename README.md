@@ -14,6 +14,9 @@ Lantern uses SDL3 for native window, audio, and input plumbing.
 
 Desktop tools can set a minimum resize extent and an RGBA platform icon through
 `Engine::set_minimum_window_extent` and `Engine::set_window_icon_rgba`.
+Set `EngineConfig::window_decorations` to `false` when the application draws
+its own title bar and window controls; native window-manager decorations remain
+enabled by default.
 `Engine::set_window_drag_region` registers a logical title-bar region and
 invisible edge/corner resize border for custom, undecorated desktop windows;
 unsupported compositors return a normal recoverable SDL error.
