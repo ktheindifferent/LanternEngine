@@ -29,7 +29,9 @@ Last audited: 2026-08-26.
   checks, and replaces per-channel sRGB threshold searches with an exact prefix
   lookup.
   Mesh bounds now use generation-checked arena-slot indexing instead of a hash
-  lookup on the scene preparation path.
+  lookup on the scene preparation path. Immutable native meshes now share
+  vertex/index pages, and instance draws select their source record with
+  `first_instance` so adjacent commands do not rebind an identical stream.
 - GitHub CI now enforces formatting, locked tests, and warning-denied Clippy on
   pull requests and pushes to `main`.
 
@@ -124,6 +126,10 @@ widget in the same change, and keyboard-only use is covered by tests.
   counters from environment-only logs to a bounded typed diagnostics snapshot.
 - Add explicit resource budgets and eviction telemetry for meshes, textures,
   render targets, animation buffers, and decoded source assets.
+- Report static-mesh page used/resident bytes and fragmentation, then tune page
+  sizes from measured scenes before adding partial compaction; the current
+  generation-safe policy deliberately retires all shared mesh pages when one
+  registered mesh revision becomes stale.
 - Move file/decode/upload work off the presentation loop with cancellation and
   generation-safe handoff; measure first-frame and hot-reload latency.
 - Add render-graph dependency scheduling before allowing nested render textures

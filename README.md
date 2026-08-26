@@ -115,15 +115,23 @@ synchronized with the Rust ABI declarations. Packaged Linux builds load SPIR-V
 directly and do not require a shader compiler.
 
 The native static-mesh path combines compatible consecutive opaque/cutout
-draws into indexed GPU instances without reordering the scene packet. Set
+draws into indexed GPU instances without reordering the scene packet.
+Immutable mesh uploads share paired 16 MiB vertex and 4 MiB index pages instead
+of allocating one GPU-buffer pair per mesh. Cached draws retain exact first-
+index and vertex offsets, while the renderer reuses page and instance-buffer
+bindings across adjacent commands. Replacing any mesh revision retires the
+shared pages atomically so a stale suballocation can never survive a resource
+generation change.
+
+Set
 `LANTERN_GPU_INSTANCE_DIAGNOSTICS=1` to print each packet's source draw count,
 encoded command count, and instanced-run totals while profiling a capture.
 Set `LANTERN_GPU_TEXTURE_DIAGNOSTICS=1` to report texture uploads and
 `LANTERN_GPU_PREPARE_CACHE_DIAGNOSTICS=1` to report static prepare runs,
-distinct visual keys, and cache hits. Set `LANTERN_FRAME_DIAGNOSTICS=1` to print
-a periodic average frame rate, frame duration, drawable extent, and active
-backend. These switches are intended for profiling and remain silent by
-default.
+distinct visual keys, cache hits, cached mesh count, and static mesh page count.
+Set `LANTERN_FRAME_DIAGNOSTICS=1` to print a periodic average frame rate, frame
+duration, drawable extent, and active backend. These switches are intended for
+profiling and remain silent by default.
 
 When `EngineConfig::fixed_timestep` is set, Lantern accumulates real elapsed
 time and may run several simulation updates before one render. The default
