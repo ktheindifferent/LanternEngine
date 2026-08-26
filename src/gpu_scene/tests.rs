@@ -128,6 +128,20 @@ fn static_instance_runs_stop_at_model_submission_gaps_and_blended_draws() {
     let draws = [draw(0), draw(1), draw(3), draw(4)];
     let key = static_instance_key(&draws[0]);
 
+    let mut moved = draw(99);
+    moved.transform = Mat4::translation(crate::Vec3::new(12.0, -3.0, 8.0));
+    assert_eq!(
+        static_instance_key(&moved),
+        key,
+        "cross-frame state reuse must ignore transform and submission index"
+    );
+    moved.uv_scale = Vec2::new(2.0, 1.0);
+    assert_ne!(
+        static_instance_key(&moved),
+        key,
+        "prepared material state must retain exact UV identity"
+    );
+
     assert_eq!(static_scene_run_end(&draws, 0, key, false), 2);
     assert_eq!(static_scene_run_end(&draws, 2, key, false), 4);
     assert_eq!(static_scene_run_end(&draws, 0, key, true), 1);

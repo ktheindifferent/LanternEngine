@@ -123,12 +123,25 @@ bindings across adjacent commands. Replacing any mesh revision retires the
 shared pages atomically so a stale suballocation can never survive a resource
 generation change.
 
+`SceneEncoder::draw_batch_with_world_bounds` and its tiled counterpart let a
+game resolve one homogeneous mesh/material identity while retaining each
+instance's exact precomputed world AABB and submission order. For packets
+without render-texture substitutions, the native renderer also retains exact
+prepared static GPU state across frames; transforms and submission indices are
+refreshed per draw, resource-stamp changes invalidate the cache before GPU
+objects are pruned, and a 4,096-key ceiling bounds retained memory. Auxiliary
+or main packets that apply render-texture substitutions keep preparation local
+because the same material handle can resolve to a different target texture.
+An auxiliary exterior packet with no such substitution can safely reuse the
+same exact static state.
+
 Set
 `LANTERN_GPU_INSTANCE_DIAGNOSTICS=1` to print each packet's source draw count,
 encoded command count, and instanced-run totals while profiling a capture.
 Set `LANTERN_GPU_TEXTURE_DIAGNOSTICS=1` to report texture uploads and
 `LANTERN_GPU_PREPARE_CACHE_DIAGNOSTICS=1` to report static prepare runs,
-distinct visual keys, cache hits, cached mesh count, and static mesh page count.
+distinct visual keys, cache hits, whether the cache was retained across
+frames, cached mesh count, and static mesh page count.
 Set `LANTERN_FRAME_DIAGNOSTICS=1` to print a periodic average frame rate, frame
 duration, drawable extent, and active backend. These switches are intended for
 profiling and remain silent by default.

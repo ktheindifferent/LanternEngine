@@ -893,6 +893,47 @@ impl<'a> SceneEncoder<'a> {
         self
     }
 
+    /// Records a homogeneous batch whose exact world-space bounds were
+    /// retained alongside each immutable transform.
+    ///
+    /// This is the batched counterpart to [`Self::draw_with_world_bounds`].
+    /// Input order and submission indices are preserved exactly, while the
+    /// shared mesh and material are resolved only once for the complete batch.
+    pub fn draw_batch_with_world_bounds(
+        &mut self,
+        mesh: MeshHandle,
+        material: MaterialHandle,
+        draws: impl IntoIterator<Item = (Mat4, crate::Aabb)>,
+    ) -> &mut Self {
+        let resolved = self.resolve_static_resources(mesh, material);
+        for (transform, world_bounds) in draws {
+            self.draw_resolved_internal(
+                transform,
+                Some(world_bounds),
+                crate::Vec2::new(1.0, 1.0),
+                resolved,
+            );
+        }
+        self
+    }
+
+    /// Tiled counterpart to [`Self::draw_batch_with_world_bounds`].
+    ///
+    /// Each tuple contains the immutable transform, its per-instance UV
+    /// multiplier, and its exact retained world-space bounds.
+    pub fn draw_tiled_batch_with_world_bounds(
+        &mut self,
+        mesh: MeshHandle,
+        material: MaterialHandle,
+        draws: impl IntoIterator<Item = (Mat4, crate::Vec2, crate::Aabb)>,
+    ) -> &mut Self {
+        let resolved = self.resolve_static_resources(mesh, material);
+        for (transform, uv_scale, world_bounds) in draws {
+            self.draw_resolved_internal(transform, Some(world_bounds), uv_scale, resolved);
+        }
+        self
+    }
+
     pub fn finish(self) -> Result<ScenePacket, SceneValidationReport> {
         let SceneEncoder {
             resources,
@@ -1947,6 +1988,88 @@ mod tests {
                 encoder.draw_with_world_bounds(mesh, material, transform, world_bounds);
             } else {
                 encoder.draw(mesh, material, transform);
+            }
+            encoder.finish().unwrap()
+        };
+
+        assert_eq!(build(false), build(true));
+    }
+
+    #[test]
+    fn retained_world_bounds_batch_matches_individual_draws_exactly() {
+        let (resources, mesh, material) = resources();
+        let camera = crate::Camera3D::default();
+        let transforms = [
+            Mat4::translation(Vec3::new(-1.0, 0.0, -5.0)),
+            Mat4::translation(Vec3::new(1.0, 0.0, -7.0)),
+            Mat4::translation(Vec3::new(500.0, 0.0, 5.0)),
+        ];
+        let draws = transforms.map(|transform| {
+            (
+                transform,
+                crate::transform_aabb(resources.mesh_bounds(mesh).unwrap(), transform),
+            )
+        });
+        let build = |batched| {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder
+                .set_view(camera.view_projection(16.0 / 9.0), Some(camera.pos))
+                .set_frustum_culling(true);
+            if batched {
+                encoder.draw_batch_with_world_bounds(mesh, material, draws);
+            } else {
+                for (transform, world_bounds) in draws {
+                    encoder.draw_with_world_bounds(mesh, material, transform, world_bounds);
+                }
+            }
+            encoder.finish().unwrap()
+        };
+
+        assert_eq!(build(false), build(true));
+    }
+
+    #[test]
+    fn tiled_retained_world_bounds_batch_matches_individual_draws_exactly() {
+        let (resources, mesh, material) = resources();
+        let camera = crate::Camera3D::default();
+        let draws = [
+            (
+                Mat4::translation(Vec3::new(-1.0, 0.0, -5.0)),
+                crate::Vec2::new(2.0, 3.0),
+            ),
+            (
+                Mat4::translation(Vec3::new(1.0, 0.0, -7.0)),
+                crate::Vec2::new(4.0, 5.0),
+            ),
+            (
+                Mat4::translation(Vec3::new(500.0, 0.0, 5.0)),
+                crate::Vec2::new(6.0, 7.0),
+            ),
+        ]
+        .map(|(transform, uv_scale)| {
+            (
+                transform,
+                uv_scale,
+                crate::transform_aabb(resources.mesh_bounds(mesh).unwrap(), transform),
+            )
+        });
+        let build = |batched| {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder
+                .set_view(camera.view_projection(16.0 / 9.0), Some(camera.pos))
+                .set_frustum_culling(true);
+            if batched {
+                encoder.draw_tiled_batch_with_world_bounds(mesh, material, draws);
+            } else {
+                for (transform, uv_scale, world_bounds) in draws {
+                    encoder.draw_tiled_with_world_bounds(
+                        mesh,
+                        material,
+                        transform,
+                        uv_scale,
+                        world_bounds,
+                    );
+                }
             }
             encoder.finish().unwrap()
         };

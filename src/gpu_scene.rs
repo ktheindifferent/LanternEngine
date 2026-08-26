@@ -121,6 +121,11 @@ impl Hasher for ResourceCacheHasher {
 
 type ResourceCacheMap<K, V> = HashMap<K, V, BuildHasherDefault<ResourceCacheHasher>>;
 
+// Prevent a game that authors continuously varying per-instance UV scales
+// from turning the cross-frame prepared-state cache into an unbounded history.
+// Dense surveyed scenes normally use hundreds of exact identities.
+const PERSISTENT_STATIC_PREPARED_CACHE_MAX_ENTRIES: usize = 4_096;
+
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct MeshCacheKey {
     handle: MeshHandle,
@@ -552,6 +557,11 @@ pub(super) struct SdlSceneRenderer {
     meshes: ResourceCacheMap<MeshCacheKey, CachedMesh>,
     static_mesh_pages: Vec<StaticMeshPage>,
     textures: ResourceCacheMap<TextureCacheKey, CachedTexture>,
+    /// Exact immutable static GPU state retained across ordinary exterior
+    /// frames. Transform and submission fields are refreshed per draw; a
+    /// graphics-resource stamp change clears every cached pointer before
+    /// stale resources are pruned.
+    static_prepared_cache: ResourceCacheMap<StaticInstanceKey, PreparedDraw>,
     render_textures: HashMap<TextureHandle, CachedRenderTexture>,
     instance_streams: Vec<InstanceStream>,
     resource_stamp: Option<GraphicsResourceStamp>,
@@ -604,6 +614,7 @@ impl Default for SdlSceneRenderer {
             meshes: ResourceCacheMap::default(),
             static_mesh_pages: Vec::new(),
             textures: ResourceCacheMap::default(),
+            static_prepared_cache: ResourceCacheMap::default(),
             render_textures: HashMap::new(),
             instance_streams: Vec::new(),
             resource_stamp: None,
@@ -1547,11 +1558,27 @@ impl SdlSceneRenderer {
         // resolve each distinct key once per packet while retaining the packet's
         // original draw order. The old one-entry cache only helped adjacent
         // runs and repeated thousands of mesh/material/texture cache probes.
+        // Ordinary exterior packets have no render-texture substitutions, so
+        // their exact immutable GPU state can survive into the next frame.
+        // Packets that apply live-window/render-texture substitutions retain a
+        // local cache because the same fallback material handle may resolve to
+        // a different target texture. An auxiliary exterior packet with no
+        // substitutions can safely reuse the exact retained state.
+        let retain_static_cache = render_texture_overrides.is_empty();
         let mut static_prepared_cache: ResourceCacheMap<StaticInstanceKey, PreparedDraw> =
-            ResourceCacheMap::with_capacity_and_hasher(
-                static_prepared.capacity().min(1_024),
-                BuildHasherDefault::default(),
-            );
+            if retain_static_cache {
+                std::mem::take(&mut self.static_prepared_cache)
+            } else {
+                ResourceCacheMap::default()
+            };
+        let desired_cache_capacity = static_prepared.capacity().min(1_024);
+        if static_prepared_cache.capacity() < desired_cache_capacity {
+            // `HashMap::reserve` takes additional *length*, not additional
+            // capacity. Reserve through the target entry count so a warm but
+            // under-capacity map cannot rehash during this packet.
+            static_prepared_cache
+                .reserve(desired_cache_capacity.saturating_sub(static_prepared_cache.len()));
+        }
         let scene_draws = packet.draws();
         let mut static_prepared_cache_hits = 0_usize;
         let mut draw_index = 0;
@@ -1651,12 +1678,23 @@ impl SdlSceneRenderer {
             static_prepared.push(prepared);
             draw_index = run_end;
         }
+        let static_prepared_cache_entries = static_prepared_cache.len();
+        let static_cache_retained = retain_static_cache
+            && static_prepared_cache_entries <= PERSISTENT_STATIC_PREPARED_CACHE_MAX_ENTRIES;
+        if static_cache_retained {
+            self.static_prepared_cache = static_prepared_cache;
+        } else if retain_static_cache {
+            // Replace rather than clear so an exceptional packet also returns
+            // its oversized allocation to the system.
+            self.static_prepared_cache = ResourceCacheMap::default();
+        }
         if prepare_cache_diagnostics_enabled() {
             eprintln!(
-                "Lantern GPU prepare cache: runs={} unique_keys={} cache_hits={} static_meshes={} static_mesh_pages={}",
+                "Lantern GPU prepare cache: runs={} unique_keys={} cache_hits={} retained={} static_meshes={} static_mesh_pages={}",
                 static_prepared.len(),
-                static_prepared_cache.len(),
+                static_prepared_cache_entries,
                 static_prepared_cache_hits,
+                static_cache_retained,
                 self.meshes.len(),
                 self.static_mesh_pages.len(),
             );
@@ -2245,6 +2283,9 @@ impl SdlSceneRenderer {
         if self.resource_stamp == Some(resource_stamp) {
             return;
         }
+        // Prepared records retain raw GPU buffer, texture, and sampler
+        // pointers. Drop them before any stale cache entry is released.
+        self.static_prepared_cache.clear();
         self.model
             .prune(device, |handle| resources.model_revision(handle));
         self.prune_stale_resources(device, resources);
@@ -2705,6 +2746,7 @@ impl SdlSceneRenderer {
     pub(super) fn release(&mut self, device: *mut SDL_GPUDevice) {
         self.model.release(device);
         self.resource_stamp = None;
+        self.static_prepared_cache.clear();
         for (_, render_texture) in self.render_textures.drain() {
             release_render_texture(device, render_texture);
         }
