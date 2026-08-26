@@ -16,9 +16,19 @@ use super::{
     TextureCacheKey, TextureColorSpace, choose_supported_multisampling, material_needs_blending,
     merge_monotonic_by_key, mesh_cache_key_is_current, render_texture_color_target,
     scene_clear_color, scene_color_target, scene_sampler_descriptors, sdl_sample_count,
-    static_instance_key, static_scene_run_end, static_vertex_input, texture_cache_key_is_current,
-    texture_rgba_bytes,
+    static_instance_key, static_mesh_page_capacity, static_scene_run_end, static_vertex_input,
+    texture_cache_key_is_current, texture_rgba_bytes,
 };
+
+#[test]
+fn static_mesh_pages_keep_default_capacity_and_round_oversized_meshes() {
+    assert_eq!(static_mesh_page_capacity(1, 1_024, "test").unwrap(), 1_024);
+    assert_eq!(
+        static_mesh_page_capacity(1_025, 1_024, "test").unwrap(),
+        2_048
+    );
+    assert!(static_mesh_page_capacity(u32::MAX, 1_024, "test").is_err());
+}
 
 #[test]
 fn prepared_draw_merge_returns_empty_and_single_streams_directly() {

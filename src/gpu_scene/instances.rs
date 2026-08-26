@@ -479,6 +479,8 @@ mod tests {
                 vertex_buffer: null_mut(),
                 index_buffer: null_mut(),
                 index_count: 36,
+                first_index: 0,
+                vertex_offset: 0,
             }),
             textures: super::super::PreparedMaterialTextures {
                 base_color: texture,

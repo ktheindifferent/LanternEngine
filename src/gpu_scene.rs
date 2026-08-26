@@ -212,6 +212,37 @@ struct CachedMesh {
     vertex_buffer: *mut SDL_GPUBuffer,
     index_buffer: *mut SDL_GPUBuffer,
     index_count: u32,
+    first_index: u32,
+    vertex_offset: i32,
+}
+
+// Static scenes revisit hundreds of small catalog meshes in strict authored
+// order. Giving every mesh a separate pair of buffers forced SDL and Vulkan to
+// rebind vertex/index state at nearly every command. Append immutable meshes
+// into moderately sized pages instead: draw order and bytes remain exact, while
+// all meshes sharing a page can keep the same two GPU bindings.
+const STATIC_VERTEX_PAGE_BYTES: u32 = 16 * 1_024 * 1_024;
+const STATIC_INDEX_PAGE_BYTES: u32 = 4 * 1_024 * 1_024;
+
+struct StaticMeshPage {
+    vertex_buffer: *mut SDL_GPUBuffer,
+    index_buffer: *mut SDL_GPUBuffer,
+    vertex_capacity: u32,
+    index_capacity: u32,
+    vertex_used: u32,
+    index_used: u32,
+}
+
+impl StaticMeshPage {
+    fn can_fit(&self, vertex_bytes: u32, index_bytes: u32) -> bool {
+        self.vertex_used
+            .checked_add(vertex_bytes)
+            .is_some_and(|end| end <= self.vertex_capacity)
+            && self
+                .index_used
+                .checked_add(index_bytes)
+                .is_some_and(|end| end <= self.index_capacity)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -298,6 +329,20 @@ impl PreparedGeometry {
         match self {
             Self::Static(mesh) => mesh.index_count,
             Self::Model(model) => model.primitive.index_count,
+        }
+    }
+
+    fn first_index(&self) -> u32 {
+        match self {
+            Self::Static(mesh) => mesh.first_index,
+            Self::Model(_) => 0,
+        }
+    }
+
+    fn vertex_offset(&self) -> i32 {
+        match self {
+            Self::Static(mesh) => mesh.vertex_offset,
+            Self::Model(_) => 0,
         }
     }
 
@@ -505,6 +550,7 @@ pub(super) struct SdlSceneRenderer {
     capture_height: u32,
     capture_format: SDL_GPUTextureFormat,
     meshes: ResourceCacheMap<MeshCacheKey, CachedMesh>,
+    static_mesh_pages: Vec<StaticMeshPage>,
     textures: ResourceCacheMap<TextureCacheKey, CachedTexture>,
     render_textures: HashMap<TextureHandle, CachedRenderTexture>,
     instance_streams: Vec<InstanceStream>,
@@ -556,6 +602,7 @@ impl Default for SdlSceneRenderer {
             capture_height: 0,
             capture_format: SDL_GPUTextureFormat::INVALID,
             meshes: ResourceCacheMap::default(),
+            static_mesh_pages: Vec::new(),
             textures: ResourceCacheMap::default(),
             render_textures: HashMap::new(),
             instance_streams: Vec::new(),
@@ -1606,10 +1653,12 @@ impl SdlSceneRenderer {
         }
         if prepare_cache_diagnostics_enabled() {
             eprintln!(
-                "Lantern GPU prepare cache: runs={} unique_keys={} cache_hits={}",
+                "Lantern GPU prepare cache: runs={} unique_keys={} cache_hits={} static_meshes={} static_mesh_pages={}",
                 static_prepared.len(),
                 static_prepared_cache.len(),
                 static_prepared_cache_hits,
+                self.meshes.len(),
+                self.static_mesh_pages.len(),
             );
         }
         let mut model_prepared = Vec::with_capacity(packet.model_draws().len());
@@ -1922,28 +1971,55 @@ impl SdlSceneRenderer {
                     .map_err(|_| format!("{handle} contains an index larger than u32"))
             })
             .collect::<Result<_, _>>()?;
-        let vertex_buffer = upload_gpu_buffer(
-            device,
-            as_bytes(&vertices),
-            SDL_GPU_BUFFERUSAGE_VERTEX,
-            "scene vertex",
-        )?;
-        let index_buffer = match upload_gpu_buffer(
-            device,
-            as_bytes(&indices),
-            SDL_GPU_BUFFERUSAGE_INDEX,
-            "scene index",
-        ) {
-            Ok(buffer) => buffer,
-            Err(err) => {
-                unsafe { SDL_ReleaseGPUBuffer(device, vertex_buffer) };
-                return Err(err);
-            }
+        let vertex_bytes = as_bytes(&vertices);
+        let index_bytes = as_bytes(&indices);
+        let vertex_byte_len = u32::try_from(vertex_bytes.len())
+            .map_err(|_| format!("{handle} vertex data exceeds SDL GPU's 4 GiB limit"))?;
+        let index_byte_len = u32::try_from(index_bytes.len())
+            .map_err(|_| format!("{handle} index data exceeds SDL GPU's 4 GiB limit"))?;
+        let page_index = if let Some(index) = self
+            .static_mesh_pages
+            .iter()
+            .rposition(|page| page.can_fit(vertex_byte_len, index_byte_len))
+        {
+            index
+        } else {
+            let page = create_static_mesh_page(device, vertex_byte_len, index_byte_len)?;
+            self.static_mesh_pages.push(page);
+            self.static_mesh_pages.len() - 1
         };
+        let page = &self.static_mesh_pages[page_index];
+        let vertex_stride =
+            u32::try_from(size_of::<GpuVertex>()).expect("native static vertex stride fits u32");
+        let index_stride = u32::try_from(size_of::<u32>()).expect("u32 index stride fits u32");
+        debug_assert_eq!(page.vertex_used % vertex_stride, 0);
+        debug_assert_eq!(page.index_used % index_stride, 0);
+        let vertex_offset = i32::try_from(page.vertex_used / vertex_stride)
+            .map_err(|_| "static mesh page vertex offset exceeds SDL's i32 limit".to_string())?;
+        let first_index = page.index_used / index_stride;
+        upload_gpu_buffer_region(
+            device,
+            page.vertex_buffer,
+            page.vertex_used,
+            vertex_bytes,
+            "scene vertex page",
+        )?;
+        upload_gpu_buffer_region(
+            device,
+            page.index_buffer,
+            page.index_used,
+            index_bytes,
+            "scene index page",
+        )?;
+        let page = &mut self.static_mesh_pages[page_index];
+        page.vertex_used += vertex_byte_len;
+        page.index_used += index_byte_len;
         let cached = CachedMesh {
-            vertex_buffer,
-            index_buffer,
+            vertex_buffer: page.vertex_buffer,
+            index_buffer: page.index_buffer,
             index_count: indices.len() as u32,
+            first_index,
+            vertex_offset,
         };
         self.meshes.insert(key, cached);
         Ok(cached)
@@ -2176,18 +2252,21 @@ impl SdlSceneRenderer {
     }
 
     fn evict_mesh_handle(&mut self, device: *mut SDL_GPUDevice, handle: MeshHandle) {
-        let stale: Vec<_> = self
-            .meshes
-            .keys()
-            .copied()
-            .filter(|key| key.handle == handle)
-            .collect();
-        for key in stale {
-            if let Some(mesh) = self.meshes.remove(&key) {
-                unsafe {
-                    SDL_ReleaseGPUBuffer(device, mesh.index_buffer);
-                    SDL_ReleaseGPUBuffer(device, mesh.vertex_buffer);
-                }
+        if self.meshes.keys().any(|key| key.handle == handle) {
+            // Mesh entries share page ownership, so a replaced generational
+            // handle invalidates the compact layout as one unit. Revisions are
+            // rare authoring operations; normal immutable frames never enter
+            // this path.
+            self.release_static_mesh_pages(device);
+        }
+    }
+
+    fn release_static_mesh_pages(&mut self, device: *mut SDL_GPUDevice) {
+        self.meshes.clear();
+        for page in self.static_mesh_pages.drain(..) {
+            unsafe {
+                SDL_ReleaseGPUBuffer(device, page.index_buffer);
+                SDL_ReleaseGPUBuffer(device, page.vertex_buffer);
             }
         }
     }
@@ -2218,13 +2297,8 @@ impl SdlSceneRenderer {
             .copied()
             .filter(|key| !mesh_cache_key_is_current(*key, resources))
             .collect();
-        for key in stale_meshes {
-            if let Some(mesh) = self.meshes.remove(&key) {
-                unsafe {
-                    SDL_ReleaseGPUBuffer(device, mesh.index_buffer);
-                    SDL_ReleaseGPUBuffer(device, mesh.vertex_buffer);
-                }
-            }
+        if !stale_meshes.is_empty() {
+            self.release_static_mesh_pages(device);
         }
 
         let stale_textures: Vec<_> = self
@@ -2635,11 +2709,8 @@ impl SdlSceneRenderer {
             release_render_texture(device, render_texture);
         }
         release_instance_streams(&mut self.instance_streams, device);
+        self.release_static_mesh_pages(device);
         unsafe {
-            for (_, mesh) in self.meshes.drain() {
-                SDL_ReleaseGPUBuffer(device, mesh.index_buffer);
-                SDL_ReleaseGPUBuffer(device, mesh.vertex_buffer);
-            }
             for (_, texture) in self.textures.drain() {
                 SDL_ReleaseGPUTexture(device, texture.texture);
             }
@@ -3621,16 +3692,14 @@ fn create_scene_pipeline(
     }
 }
 
-fn upload_gpu_buffer(
+fn create_gpu_buffer(
     device: *mut SDL_GPUDevice,
-    bytes: &[u8],
+    size: u32,
     usage: SDL_GPUBufferUsageFlags,
     label: &str,
 ) -> Result<*mut SDL_GPUBuffer, String> {
-    let size = u32::try_from(bytes.len())
-        .map_err(|_| format!("{label} upload exceeds SDL GPU's 4 GiB buffer limit"))?;
     if size == 0 {
-        return Err(format!("{label} upload cannot be empty"));
+        return Err(format!("{label} buffer cannot be empty"));
     }
     let buffer_info = SDL_GPUBufferCreateInfo {
         usage,
@@ -3639,23 +3708,93 @@ fn upload_gpu_buffer(
     };
     let buffer = unsafe { SDL_CreateGPUBuffer(device, &buffer_info) };
     if buffer.is_null() {
-        return Err(last_error(&format!(
-            "SDL GPU {label}-buffer creation failed"
-        )));
+        Err(last_error(&format!(
+            "SDL GPU {label} buffer creation failed"
+        )))
+    } else {
+        Ok(buffer)
     }
-    let transfer = match create_mapped_upload(device, bytes, label) {
-        Ok(transfer) => transfer,
+}
+
+fn upload_gpu_buffer(
+    device: *mut SDL_GPUDevice,
+    bytes: &[u8],
+    usage: SDL_GPUBufferUsageFlags,
+    label: &str,
+) -> Result<*mut SDL_GPUBuffer, String> {
+    let size = u32::try_from(bytes.len())
+        .map_err(|_| format!("{label} upload exceeds SDL GPU's 4 GiB buffer limit"))?;
+    let buffer = create_gpu_buffer(device, size, usage, label)?;
+    if let Err(err) = upload_gpu_buffer_region(device, buffer, 0, bytes, label) {
+        unsafe { SDL_ReleaseGPUBuffer(device, buffer) };
+        return Err(err);
+    }
+    Ok(buffer)
+}
+
+fn static_mesh_page_capacity(required: u32, default: u32, label: &str) -> Result<u32, String> {
+    required
+        .max(default)
+        .checked_next_power_of_two()
+        .ok_or_else(|| format!("{label} page exceeds SDL GPU's 4 GiB buffer limit"))
+}
+
+fn create_static_mesh_page(
+    device: *mut SDL_GPUDevice,
+    vertex_required: u32,
+    index_required: u32,
+) -> Result<StaticMeshPage, String> {
+    let vertex_capacity =
+        static_mesh_page_capacity(vertex_required, STATIC_VERTEX_PAGE_BYTES, "static vertex")?;
+    let index_capacity =
+        static_mesh_page_capacity(index_required, STATIC_INDEX_PAGE_BYTES, "static index")?;
+    let vertex_buffer = create_gpu_buffer(
+        device,
+        vertex_capacity,
+        SDL_GPU_BUFFERUSAGE_VERTEX,
+        "static vertex page",
+    )?;
+    let index_buffer = match create_gpu_buffer(
+        device,
+        index_capacity,
+        SDL_GPU_BUFFERUSAGE_INDEX,
+        "static index page",
+    ) {
+        Ok(buffer) => buffer,
         Err(err) => {
-            unsafe { SDL_ReleaseGPUBuffer(device, buffer) };
+            unsafe { SDL_ReleaseGPUBuffer(device, vertex_buffer) };
             return Err(err);
         }
     };
+    Ok(StaticMeshPage {
+        vertex_buffer,
+        index_buffer,
+        vertex_capacity,
+        index_capacity,
+        vertex_used: 0,
+        index_used: 0,
+    })
+}
+
+fn upload_gpu_buffer_region(
+    device: *mut SDL_GPUDevice,
+    buffer: *mut SDL_GPUBuffer,
+    offset: u32,
+    bytes: &[u8],
+    label: &str,
+) -> Result<(), String> {
+    let size = u32::try_from(bytes.len())
+        .map_err(|_| format!("{label} upload exceeds SDL GPU's 4 GiB transfer limit"))?;
+    if size == 0 {
+        return Err(format!("{label} upload cannot be empty"));
+    }
+    offset
+        .checked_add(size)
+        .ok_or_else(|| format!("{label} upload region exceeds SDL GPU's 4 GiB limit"))?;
+    let transfer = create_mapped_upload(device, bytes, label)?;
     let command_buffer = unsafe { SDL_AcquireGPUCommandBuffer(device) };
     if command_buffer.is_null() {
-        unsafe {
-            SDL_ReleaseGPUTransferBuffer(device, transfer);
-            SDL_ReleaseGPUBuffer(device, buffer);
-        }
+        unsafe { SDL_ReleaseGPUTransferBuffer(device, transfer) };
         return Err(last_error(&format!(
             "SDL GPU {label} upload command-buffer acquisition failed"
         )));
@@ -3665,7 +3804,6 @@ fn upload_gpu_buffer(
         unsafe {
             SDL_CancelGPUCommandBuffer(command_buffer);
             SDL_ReleaseGPUTransferBuffer(device, transfer);
-            SDL_ReleaseGPUBuffer(device, buffer);
         }
         return Err(last_error(&format!(
             "SDL GPU {label} upload copy-pass creation failed"
@@ -3677,7 +3815,7 @@ fn upload_gpu_buffer(
     };
     let destination = SDL_GPUBufferRegion {
         buffer,
-        offset: 0,
+        offset,
         size,
     };
     unsafe {
@@ -3687,10 +3825,9 @@ fn upload_gpu_buffer(
     let submitted = unsafe { SDL_SubmitGPUCommandBuffer(command_buffer) };
     unsafe { SDL_ReleaseGPUTransferBuffer(device, transfer) };
     if !submitted {
-        unsafe { SDL_ReleaseGPUBuffer(device, buffer) };
         return Err(last_error(&format!("SDL GPU {label} upload failed")));
     }
-    Ok(buffer)
+    Ok(())
 }
 
 fn upload_texture_rgba(
@@ -3851,6 +3988,7 @@ fn material_needs_blending(material: &GraphicsMaterial, texture_translucent: boo
 #[derive(Default)]
 struct DrawBufferBindingState {
     vertex: *mut SDL_GPUBuffer,
+    instance: *mut SDL_GPUBuffer,
     index: *mut SDL_GPUBuffer,
 }
 
@@ -3863,17 +4001,16 @@ fn draw_prepared_command(
 ) {
     let vertex = draw.geometry.vertex_buffer();
     let vertex_changed = bound.vertex != vertex;
-    if let Some(instance_offset) = command.instance_offset() {
+    let first_instance = if let Some(instance_offset) = command.instance_offset() {
         debug_assert!(!instance_buffer.is_null());
-        let byte_offset = instance_offset
-            .checked_mul(SCENE_INSTANCE_STRIDE)
-            .and_then(|offset| u32::try_from(offset).ok())
+        let first_instance = u32::try_from(instance_offset)
             .expect("validated instance-stream offsets fit SDL GPU's u32 range");
+        let instance_changed = bound.instance != instance_buffer;
         let instance_binding = SDL_GPUBufferBinding {
             buffer: instance_buffer,
-            offset: byte_offset,
+            offset: 0,
         };
-        if vertex_changed {
+        if vertex_changed && instance_changed {
             let vertex_bindings = [
                 SDL_GPUBufferBinding {
                     buffer: vertex,
@@ -3889,11 +4026,21 @@ fn draw_prepared_command(
                     2,
                 );
             }
-        } else {
+        } else if vertex_changed {
+            let vertex_binding = SDL_GPUBufferBinding {
+                buffer: vertex,
+                offset: 0,
+            };
+            unsafe {
+                SDL_BindGPUVertexBuffers(pass, SCENE_VERTEX_BUFFER_SLOT, &vertex_binding, 1);
+            }
+        } else if instance_changed {
             unsafe {
                 SDL_BindGPUVertexBuffers(pass, SCENE_INSTANCE_BUFFER_SLOT, &instance_binding, 1);
             }
         }
+        bound.instance = instance_buffer;
+        first_instance
     } else if vertex_changed {
         let vertex_binding = SDL_GPUBufferBinding {
             buffer: vertex,
@@ -3902,7 +4049,10 @@ fn draw_prepared_command(
         unsafe {
             SDL_BindGPUVertexBuffers(pass, SCENE_VERTEX_BUFFER_SLOT, &vertex_binding, 1);
         }
-    }
+        0
+    } else {
+        0
+    };
     bound.vertex = vertex;
 
     let index = draw.geometry.index_buffer();
@@ -3921,9 +4071,9 @@ fn draw_prepared_command(
             pass,
             draw.geometry.index_count(),
             command.instance_count(),
-            0,
-            0,
-            0,
+            draw.geometry.first_index(),
+            draw.geometry.vertex_offset(),
+            first_instance,
         );
     }
 }
