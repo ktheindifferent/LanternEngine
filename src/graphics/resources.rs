@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -471,10 +470,16 @@ pub struct GraphicsResources {
     domain: u64,
     mutation_epoch: u64,
     meshes: Arena<Mesh>,
-    mesh_bounds: HashMap<MeshHandle, Aabb>,
+    mesh_bounds: Vec<Option<MeshBoundsEntry>>,
     models: Arena<ModelAsset>,
     textures: Arena<TextureAsset>,
     materials: Arena<GraphicsMaterial>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MeshBoundsEntry {
+    generation: u32,
+    bounds: Aabb,
 }
 
 impl Default for GraphicsResources {
@@ -486,7 +491,7 @@ impl Default for GraphicsResources {
             domain,
             mutation_epoch: 0,
             meshes: Arena::default(),
-            mesh_bounds: HashMap::new(),
+            mesh_bounds: Vec::new(),
             models: Arena::default(),
             textures: Arena::default(),
             materials: Arena::default(),
@@ -517,8 +522,15 @@ impl GraphicsResources {
         let bounds = mesh.bounds();
         let raw = self.meshes.insert(mesh)?;
         let handle = MeshHandle::from_raw(self.domain, raw);
-        let previous = self.mesh_bounds.insert(handle, bounds);
-        debug_assert!(previous.is_none());
+        let slot = handle.slot() as usize;
+        if self.mesh_bounds.len() <= slot {
+            self.mesh_bounds.resize(slot + 1, None);
+        }
+        debug_assert!(self.mesh_bounds[slot].is_none());
+        self.mesh_bounds[slot] = Some(MeshBoundsEntry {
+            generation: handle.generation(),
+            bounds,
+        });
         self.advance_mutation_epoch();
         Ok(handle)
     }
@@ -542,7 +554,14 @@ impl GraphicsResources {
     /// positions. The generational handle prevents a removed mesh's bounds
     /// from being observed after its arena slot is reused.
     pub(super) fn mesh_bounds(&self, handle: MeshHandle) -> Option<Aabb> {
-        self.mesh_bounds.get(&handle).copied()
+        if !self.owns_mesh(handle) {
+            return None;
+        }
+        self.mesh_bounds
+            .get(handle.slot() as usize)
+            .and_then(Option::as_ref)
+            .filter(|entry| entry.generation == handle.generation())
+            .map(|entry| entry.bounds)
     }
 
     pub fn replace_mesh(
@@ -560,7 +579,13 @@ impl GraphicsResources {
                 GraphicsResourceError::InvalidMeshHandle(handle)
             })
         })?;
-        self.mesh_bounds.insert(handle, bounds);
+        let cached = self
+            .mesh_bounds
+            .get_mut(handle.slot() as usize)
+            .and_then(Option::as_mut)
+            .expect("a resident mesh must retain its cached bounds slot");
+        debug_assert_eq!(cached.generation, handle.generation());
+        cached.bounds = bounds;
         self.advance_mutation_epoch();
         Ok(previous)
     }
@@ -573,8 +598,14 @@ impl GraphicsResources {
             .meshes
             .remove(handle.raw())
             .ok_or(GraphicsResourceError::InvalidMeshHandle(handle))?;
-        let bounds = self.mesh_bounds.remove(&handle);
-        debug_assert!(bounds.is_some());
+        let bounds = self
+            .mesh_bounds
+            .get_mut(handle.slot() as usize)
+            .and_then(Option::take);
+        debug_assert_eq!(
+            bounds.map(|entry| entry.generation),
+            Some(handle.generation())
+        );
         self.advance_mutation_epoch();
         Ok(removed)
     }
