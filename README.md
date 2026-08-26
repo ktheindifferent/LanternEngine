@@ -118,6 +118,10 @@ The native static-mesh path combines compatible consecutive opaque/cutout
 draws into indexed GPU instances without reordering the scene packet. Set
 `LANTERN_GPU_INSTANCE_DIAGNOSTICS=1` to print each packet's source draw count,
 encoded command count, and instanced-run totals while profiling a capture.
+Set `LANTERN_GPU_TEXTURE_DIAGNOSTICS=1` to report texture uploads and
+`LANTERN_FRAME_DIAGNOSTICS=1` to print a periodic average frame rate, frame
+duration, drawable extent, and active backend. These switches are intended for
+profiling and remain silent by default.
 
 When `EngineConfig::fixed_timestep` is set, Lantern accumulates real elapsed
 time and may run several simulation updates before one render. The default
@@ -136,6 +140,11 @@ Text fields should call `EngineControl::set_text_input(true)` when focused and
 disable it when focus leaves. `Input::text_input_fallback()` bridges the single
 focus-transition frame with best-effort ASCII while committed UTF-8 remains the
 authority for composition, paste, and non-US layouts.
+
+Desktop or headless tools that do not need sound can set
+`EngineConfig::audio_enabled` to `false`, avoiding audio-device initialization.
+Games can update master gain through `EngineControl::set_audio_volume`; the
+gain is clamped and applied before that frame's samples are queued.
 
 Relative mouse input preserves SDL's floating-point motion units. Applications
 targeting touchpads can opt into the desktop acceleration curve with
@@ -606,17 +615,7 @@ gusting acceleration. Games can render the resulting `Particle3D` slice with
 their own mesh batching or effect renderer.
 
 
-TODO:
-- Rebrand to OpenLanternEngine
-- Expand SDL features used
-- Use Decode crate for image/video/audio decoding
-- Move SDL into lantern engine
-- Build concrete hosted lantern-api service
-- Build lantern-api to facilitate multi player games on openlantern.games
-- Develop a handful of pure rust games and apps on lantern (2048, MrWane, Lurkrift, FlappyKitty, Stash, Calculator)
-- Develop lantern-studio.....lantern studio will be a visual game designer for building lantern games. Studio itself should also be built in lantern..
-- Lantern studio will have tiers:
-    - 1. Free - Get a taste of lantern. Able to use all features except for AI and anything that incours storage/compute costs for us....eg web devlopment is limited to users localstorage unless they use the offline desktop native lantern studio
-    - 2. Starter: $10....Light AI, Light Storage, Light usage limits for lantern-api games
-    - 2. Indie: $50....Medium AI, Medium Storage, Medium usage limits for lantern-api games.
-    - 3. Pro: $100...High Medium AI, High Medium Storage, High Medium usage limits for lantern-api games.
+## Roadmap
+
+The prioritized engine, Studio, hosted API, marketplace, and consumer migration
+backlog lives in [`LANTERN-TODO.md`](LANTERN-TODO.md).
