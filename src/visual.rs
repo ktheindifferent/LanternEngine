@@ -184,6 +184,22 @@ impl VisualAssetCatalog {
         &self.assets
     }
 
+    /// Moves every mesh payload out while retaining catalog identity,
+    /// calibration, and precomputed bounds.
+    ///
+    /// Native render registries commonly transfer geometry into their own
+    /// revisioned resource store but still need the lightweight catalog for
+    /// transform and window-surface metadata. Taking rather than cloning the
+    /// meshes prevents those large CPU vertex/index arrays from remaining
+    /// resident twice. The returned vector has the same order as
+    /// [`Self::assets`]; each retained asset's `mesh` becomes empty.
+    pub fn take_meshes(&mut self) -> Vec<Mesh> {
+        self.assets
+            .iter_mut()
+            .map(|asset| std::mem::take(&mut asset.mesh))
+            .collect()
+    }
+
     pub fn find(&self, id: &str) -> Option<&VisualAsset> {
         self.index_by_id
             .get(id)

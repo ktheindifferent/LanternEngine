@@ -1133,6 +1133,19 @@ collider platform -1 0 -1 1 2 1
 }
 
 #[test]
+fn controller_ground_query_does_not_climb_door_jambs() {
+    let world =
+        World3D::parse("collider floor -5 -0.2 -5 5 0 5\ncollider jamb -0.4 0 -0.4 0.4 3 0.4\n")
+            .unwrap();
+
+    assert_eq!(world.ground_height_at(0.0, 0.0, -10.0), 3.0);
+    assert_eq!(
+        world.reachable_ground_height_at(0.0, 0.0, 0.0, 0.36, -10.0),
+        0.0
+    );
+}
+
+#[test]
 fn world_controller_uses_floor_and_wall_colliders() {
     let mut world = World3D::default();
     world.add_collider(WorldCollider {

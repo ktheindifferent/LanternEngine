@@ -5,11 +5,12 @@
 //! UV tiling become one indexed instanced command. Animated and blended draws
 //! remain explicit ordered commands.
 
-use std::ptr::{copy_nonoverlapping, null_mut};
+use std::ptr::null_mut;
 use std::sync::OnceLock;
 
 use sdl3_sys::everything::*;
 
+use crate::SceneDraw;
 use crate::gpu_shader::{GpuSceneInstance, SCENE_INSTANCE_STRIDE};
 
 #[cfg(test)]
@@ -25,7 +26,17 @@ pub(super) enum DrawCommand {
         draw_index: usize,
         instance_count: u32,
         instance_offset: usize,
+        source: InstanceSource,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InstanceSource {
+    /// Compatibility/test path: matrices live in consecutive prepared draws.
+    PreparedDraws,
+    /// Compressed production path: matrices remain in the backend-neutral
+    /// scene packet while one prepared record owns the shared GPU state.
+    SceneDraws { start: usize },
 }
 
 impl DrawCommand {
@@ -50,6 +61,14 @@ impl DrawCommand {
             } => Some(instance_offset),
         }
     }
+
+    #[cfg(test)]
+    const fn instance_source(self) -> Option<InstanceSource> {
+        match self {
+            Self::Single { .. } => None,
+            Self::Instanced { source, .. } => Some(source),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,15 +81,38 @@ pub(super) struct InstancePlanStats {
 
 pub(super) struct PreparedDrawPlan {
     commands: Vec<DrawCommand>,
+    instance_count: usize,
+    #[cfg(test)]
     instances: Vec<GpuSceneInstance>,
 }
 
 impl PreparedDrawPlan {
-    pub(super) fn new(draws: &[PreparedDraw]) -> Self {
+    pub(super) fn new(draws: &[PreparedDraw], _scene_draws: &[SceneDraw]) -> Self {
         let mut commands = Vec::with_capacity(draws.len());
-        let mut instances = Vec::new();
+        let mut instance_count = 0;
+        #[cfg(test)]
+        let mut instances = Vec::with_capacity(draws.len());
         let mut start = 0;
         while start < draws.len() {
+            if let Some(range) = draws[start].static_scene_draw_range {
+                debug_assert!(range.count >= 2);
+                let instance_offset = instance_count;
+                instance_count += range.count as usize;
+                #[cfg(test)]
+                instances.extend(
+                    _scene_draws[range.start..range.start + range.count as usize]
+                        .iter()
+                        .map(|draw| GpuSceneInstance::new(draw.transform)),
+                );
+                commands.push(DrawCommand::Instanced {
+                    draw_index: start,
+                    instance_count: range.count,
+                    instance_offset,
+                    source: InstanceSource::SceneDraws { start: range.start },
+                });
+                start += 1;
+                continue;
+            }
             let Some(key) = draws[start].instance_key() else {
                 commands.push(DrawCommand::Single { draw_index: start });
                 start += 1;
@@ -82,7 +124,12 @@ impl PreparedDrawPlan {
             }
             let run_len = end - start;
             if run_len >= 2 {
-                let instance_offset = instances.len();
+                let instance_offset = instance_count;
+                instance_count += run_len;
+                // Production writes these records straight into the mapped
+                // SDL transfer buffer. Retain a test-only copy so planning
+                // tests can still inspect the exact packed matrices.
+                #[cfg(test)]
                 instances.extend(draws[start..end].iter().map(|draw| GpuSceneInstance {
                     model: draw.uniform.model,
                     normal_matrix: draw.uniform.normal_matrix,
@@ -92,6 +139,7 @@ impl PreparedDrawPlan {
                     instance_count: u32::try_from(run_len)
                         .expect("a prepared draw vector cannot exceed u32::MAX elements"),
                     instance_offset,
+                    source: InstanceSource::PreparedDraws,
                 });
             } else {
                 commands.push(DrawCommand::Single { draw_index: start });
@@ -100,6 +148,8 @@ impl PreparedDrawPlan {
         }
         let plan = Self {
             commands,
+            instance_count,
+            #[cfg(test)]
             instances,
         };
         if instance_diagnostics_enabled() {
@@ -119,6 +169,11 @@ impl PreparedDrawPlan {
         &self.commands
     }
 
+    pub(super) const fn instance_count(&self) -> usize {
+        self.instance_count
+    }
+
+    #[cfg(test)]
     pub(super) fn instances(&self) -> &[GpuSceneInstance] {
         &self.instances
     }
@@ -238,13 +293,15 @@ impl InstanceStream {
         &mut self,
         device: *mut SDL_GPUDevice,
         command_buffer: *mut SDL_GPUCommandBuffer,
-        instances: &[GpuSceneInstance],
+        plan: &PreparedDrawPlan,
+        draws: &[PreparedDraw],
+        scene_draws: &[SceneDraw],
     ) -> Result<*mut SDL_GPUBuffer, String> {
-        if instances.is_empty() {
+        if plan.instance_count() == 0 {
             return Ok(null_mut());
         }
-        let byte_len = instances
-            .len()
+        let byte_len = plan
+            .instance_count()
             .checked_mul(SCENE_INSTANCE_STRIDE)
             .and_then(|len| u32::try_from(len).ok())
             .ok_or_else(|| "scene instance stream exceeds SDL GPU's 4 GiB limit".to_string())?;
@@ -254,14 +311,44 @@ impl InstanceStream {
         if mapped.is_null() {
             return Err(last_error("SDL GPU scene-instance stream mapping failed"));
         }
+        let mut written = 0;
         unsafe {
-            copy_nonoverlapping(
-                instances.as_ptr().cast::<u8>(),
-                mapped.cast::<u8>(),
-                byte_len as usize,
-            );
+            let output = mapped.cast::<GpuSceneInstance>();
+            for command in plan.commands() {
+                let DrawCommand::Instanced {
+                    draw_index,
+                    instance_count,
+                    instance_offset,
+                    source,
+                } = *command
+                else {
+                    continue;
+                };
+                debug_assert_eq!(instance_offset, written);
+                let count = instance_count as usize;
+                match source {
+                    InstanceSource::PreparedDraws => {
+                        for draw in &draws[draw_index..draw_index + count] {
+                            output.add(written).write(GpuSceneInstance {
+                                model: draw.uniform.model,
+                                normal_matrix: draw.uniform.normal_matrix,
+                            });
+                            written += 1;
+                        }
+                    }
+                    InstanceSource::SceneDraws { start } => {
+                        for draw in &scene_draws[start..start + count] {
+                            output
+                                .add(written)
+                                .write(GpuSceneInstance::new(draw.transform));
+                            written += 1;
+                        }
+                    }
+                }
+            }
             SDL_UnmapGPUTransferBuffer(device, self.transfer);
         }
+        debug_assert_eq!(written, plan.instance_count());
 
         let copy_pass = unsafe { SDL_BeginGPUCopyPass(command_buffer) };
         if copy_pass.is_null() {
@@ -412,6 +499,29 @@ mod tests {
             model_face_mode: None,
             submission_index: 0,
             static_instance_key: Some(key),
+            static_scene_draw_range: None,
+        }
+    }
+
+    fn scene_draw(
+        resources: &GraphicsResources,
+        mesh: MeshHandle,
+        material: MaterialHandle,
+        transform: Mat4,
+        submission_index: u64,
+    ) -> SceneDraw {
+        SceneDraw {
+            mesh,
+            material,
+            transform,
+            uv_scale: crate::Vec2::new(1.0, 1.0),
+            submission_index,
+            mesh_revision: resources.mesh_revision(mesh).unwrap(),
+            material_revision: resources.material_revision(material).unwrap(),
+            texture_revision: None,
+            normal_texture_revision: None,
+            orm_texture_revision: None,
+            emissive_texture_revision: None,
         }
     }
 
@@ -447,10 +557,13 @@ mod tests {
         let second_transform = Mat4::translation(crate::Vec3::new(4.0, 5.0, 6.0))
             * Mat4::rotation_y(0.7)
             * Mat4::scale(crate::Vec3::new(3.0, 0.5, 2.0));
-        let opaque = PreparedDrawPlan::new(&[
-            prepared_draw(repeated, first_transform, false),
-            prepared_draw(repeated, second_transform, false),
-        ]);
+        let opaque = PreparedDrawPlan::new(
+            &[
+                prepared_draw(repeated, first_transform, false),
+                prepared_draw(repeated, second_transform, false),
+            ],
+            &[],
+        );
         assert_eq!(opaque.commands().len(), 1);
         assert_eq!(opaque.commands()[0].instance_count(), 2);
         assert_eq!(opaque.instances().len(), 2);
@@ -461,10 +574,13 @@ mod tests {
             GpuMatrix4::normal_from_mat4(second_transform)
         );
 
-        let blended = PreparedDrawPlan::new(&[
-            prepared_draw(repeated, first_transform, true),
-            prepared_draw(repeated, second_transform, true),
-        ]);
+        let blended = PreparedDrawPlan::new(
+            &[
+                prepared_draw(repeated, first_transform, true),
+                prepared_draw(repeated, second_transform, true),
+            ],
+            &[],
+        );
         assert_eq!(blended.commands().len(), 2);
         assert!(
             blended
@@ -473,6 +589,49 @@ mod tests {
                 .all(|command| command.instance_offset().is_none())
         );
         assert!(blended.instances().is_empty());
+    }
+
+    #[test]
+    fn compressed_scene_run_keeps_one_prepared_record_and_every_exact_instance() {
+        let (resources, mesh, _, material) = resources();
+        let repeated = key(
+            &resources,
+            mesh,
+            material,
+            [1.0_f32.to_bits(), 1.0_f32.to_bits()],
+        );
+        let transforms = [
+            Mat4::translation(crate::Vec3::new(1.0, 2.0, 3.0)),
+            Mat4::translation(crate::Vec3::new(4.0, 5.0, 6.0))
+                * Mat4::rotation_y(0.7)
+                * Mat4::scale(crate::Vec3::new(3.0, 0.5, 2.0)),
+            Mat4::translation(crate::Vec3::new(7.0, 8.0, 9.0)),
+        ];
+        let scene_draws = transforms
+            .into_iter()
+            .enumerate()
+            .map(|(index, transform)| {
+                scene_draw(&resources, mesh, material, transform, index as u64)
+            })
+            .collect::<Vec<_>>();
+        let mut prepared = prepared_draw(repeated, transforms[0], false);
+        prepared.static_scene_draw_range = Some(super::super::StaticSceneDrawRange {
+            start: 0,
+            count: transforms.len() as u32,
+        });
+
+        let plan = PreparedDrawPlan::new(&[prepared], &scene_draws);
+        assert_eq!(plan.commands().len(), 1);
+        assert_eq!(plan.commands()[0].draw_index(), 0);
+        assert_eq!(plan.commands()[0].instance_count(), 3);
+        assert_eq!(
+            plan.commands()[0].instance_source(),
+            Some(InstanceSource::SceneDraws { start: 0 })
+        );
+        assert_eq!(plan.instances().len(), transforms.len());
+        for (instance, transform) in plan.instances().iter().zip(transforms) {
+            assert_eq!(*instance, GpuSceneInstance::new(transform));
+        }
     }
 
     #[test]
@@ -553,9 +712,11 @@ mod tests {
                     draw_index: 0,
                     instance_count: 2,
                     instance_offset: 0,
+                    source: InstanceSource::PreparedDraws,
                 },
                 DrawCommand::Single { draw_index: 2 },
             ],
+            instance_count: 2,
             instances: vec![GpuSceneInstance::new(Mat4::IDENTITY); 2],
         };
         let color_instances = plan

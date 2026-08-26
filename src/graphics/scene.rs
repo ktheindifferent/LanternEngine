@@ -200,6 +200,33 @@ pub struct SceneDraw {
     pub emissive_texture_revision: Option<ResourceRevision>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SceneDrawResourceIdentity {
+    mesh: MeshHandle,
+    material: MaterialHandle,
+    mesh_revision: ResourceRevision,
+    material_revision: ResourceRevision,
+    texture_revision: Option<ResourceRevision>,
+    normal_texture_revision: Option<ResourceRevision>,
+    orm_texture_revision: Option<ResourceRevision>,
+    emissive_texture_revision: Option<ResourceRevision>,
+}
+
+impl From<&SceneDraw> for SceneDrawResourceIdentity {
+    fn from(draw: &SceneDraw) -> Self {
+        Self {
+            mesh: draw.mesh,
+            material: draw.material,
+            mesh_revision: draw.mesh_revision,
+            material_revision: draw.material_revision,
+            texture_revision: draw.texture_revision,
+            normal_texture_revision: draw.normal_texture_revision,
+            orm_texture_revision: draw.orm_texture_revision,
+            emissive_texture_revision: draw.emissive_texture_revision,
+        }
+    }
+}
+
 /// One animated model primitive captured in a scene packet.
 ///
 /// Immutable geometry and material factors remain in the revisioned
@@ -308,6 +335,7 @@ impl ScenePacket {
         validate_post_process(self.post_process, &mut errors);
         validate_shadow(self.shadow, &self.environment, &mut errors);
 
+        let mut last_valid_static_resources = None;
         for (draw_index, draw) in self.draws.iter().enumerate() {
             if !mat4_finite(draw.transform) {
                 errors.push(SceneValidationError::NonFiniteTransform { draw_index });
@@ -319,12 +347,30 @@ impl ScenePacket {
             if !draw_uv_scale_valid {
                 errors.push(SceneValidationError::InvalidUvScale { draw_index });
             }
-            match resources.mesh_revision(draw.mesh) {
-                None => errors.push(SceneValidationError::MissingMesh {
+            let resource_identity = SceneDrawResourceIdentity::from(draw);
+            if let Some((previous_identity, material)) = last_valid_static_resources
+                && previous_identity == resource_identity
+            {
+                validate_composed_uv_scale(
                     draw_index,
-                    handle: draw.mesh,
-                }),
+                    draw.uv_scale,
+                    material,
+                    draw_uv_scale_valid,
+                    &mut errors,
+                );
+                continue;
+            }
+            let mut static_resources_valid = true;
+            match resources.mesh_revision(draw.mesh) {
+                None => {
+                    static_resources_valid = false;
+                    errors.push(SceneValidationError::MissingMesh {
+                        draw_index,
+                        handle: draw.mesh,
+                    });
+                }
                 Some(current) if current != draw.mesh_revision => {
+                    static_resources_valid = false;
                     errors.push(SceneValidationError::StaleMesh {
                         draw_index,
                         handle: draw.mesh,
@@ -335,6 +381,7 @@ impl ScenePacket {
                 Some(_) => {}
             }
             let Some(current_material_revision) = resources.material_revision(draw.material) else {
+                last_valid_static_resources = None;
                 errors.push(SceneValidationError::MissingMaterial {
                     draw_index,
                     handle: draw.material,
@@ -342,6 +389,7 @@ impl ScenePacket {
                 continue;
             };
             if current_material_revision != draw.material_revision {
+                last_valid_static_resources = None;
                 errors.push(SceneValidationError::StaleMaterial {
                     draw_index,
                     handle: draw.material,
@@ -351,25 +399,20 @@ impl ScenePacket {
                 continue;
             }
             let Some(material) = resources.material(draw.material) else {
+                last_valid_static_resources = None;
                 errors.push(SceneValidationError::MissingMaterial {
                     draw_index,
                     handle: draw.material,
                 });
                 continue;
             };
-            if draw_uv_scale_valid {
-                let composed_uv_scale = crate::Vec2::new(
-                    material.uv_scale.x * draw.uv_scale.x,
-                    material.uv_scale.y * draw.uv_scale.y,
-                );
-                if !composed_uv_scale.x.is_finite()
-                    || !composed_uv_scale.y.is_finite()
-                    || composed_uv_scale.x <= 0.0
-                    || composed_uv_scale.y <= 0.0
-                {
-                    errors.push(SceneValidationError::InvalidComposedUvScale { draw_index });
-                }
-            }
+            validate_composed_uv_scale(
+                draw_index,
+                draw.uv_scale,
+                material,
+                draw_uv_scale_valid,
+                &mut errors,
+            );
             for (texture, encoded_revision) in [
                 (material.texture, draw.texture_revision),
                 (material.normal_texture, draw.normal_texture_revision),
@@ -380,12 +423,16 @@ impl ScenePacket {
                     continue;
                 };
                 match resources.texture_revision(texture) {
-                    None => errors.push(SceneValidationError::MissingTexture {
-                        draw_index,
-                        material: draw.material,
-                        texture,
-                    }),
+                    None => {
+                        static_resources_valid = false;
+                        errors.push(SceneValidationError::MissingTexture {
+                            draw_index,
+                            material: draw.material,
+                            texture,
+                        });
+                    }
                     Some(current) if Some(current) != encoded_revision => {
+                        static_resources_valid = false;
                         errors.push(SceneValidationError::StaleTexture {
                             draw_index,
                             handle: texture,
@@ -396,6 +443,8 @@ impl ScenePacket {
                     Some(_) => {}
                 }
             }
+            last_valid_static_resources =
+                static_resources_valid.then_some((resource_identity, material));
         }
 
         for (model_draw_index, draw) in self.model_draws.iter().enumerate() {
@@ -415,12 +464,29 @@ impl ScenePacket {
 /// Draw methods intentionally do not fail immediately. [`Self::finish`]
 /// validates the complete packet and returns every error in deterministic
 /// field/draw order, which makes asset diagnostics useful in tools and tests.
+#[derive(Clone, Copy)]
+struct EncodedStaticResources {
+    mesh: MeshHandle,
+    material: MaterialHandle,
+    bounds: Option<crate::Aabb>,
+    mesh_revision: ResourceRevision,
+    material_revision: ResourceRevision,
+    texture_revision: Option<ResourceRevision>,
+    normal_texture_revision: Option<ResourceRevision>,
+    orm_texture_revision: Option<ResourceRevision>,
+    emissive_texture_revision: Option<ResourceRevision>,
+    material_uv_scale: Option<crate::Vec2>,
+    missing_textures: [Option<TextureHandle>; 4],
+}
+
 pub struct SceneEncoder<'a> {
     resources: &'a GraphicsResources,
     packet: ScenePacket,
     next_submission_index: u64,
     view_frustum: Option<Frustum>,
     shadow_frustum: Option<Frustum>,
+    last_static_resources: Option<EncodedStaticResources>,
+    static_validation_errors: Vec<SceneValidationError>,
 }
 
 impl<'a> SceneEncoder<'a> {
@@ -444,6 +510,8 @@ impl<'a> SceneEncoder<'a> {
             next_submission_index: 0,
             view_frustum: None,
             shadow_frustum: None,
+            last_static_resources: None,
+            static_validation_errors: Vec::new(),
         }
     }
 
@@ -545,45 +613,145 @@ impl<'a> SceneEncoder<'a> {
         material: MaterialHandle,
         transform: Mat4,
     ) -> &mut Self {
+        self.draw_internal(mesh, material, transform, None, crate::Vec2::new(1.0, 1.0))
+    }
+
+    /// Records a static draw whose exact world-space bounds were retained by
+    /// the caller alongside immutable geometry.
+    ///
+    /// Frustum behavior is identical to [`Self::draw`], including the union of
+    /// camera and shadow visibility. Supplying the already-transformed bounds
+    /// avoids rebuilding the same eight-corner enclosure for every camera and
+    /// frame. Callers must rotate their cache identity whenever geometry or
+    /// transform changes.
+    pub fn draw_with_world_bounds(
+        &mut self,
+        mesh: MeshHandle,
+        material: MaterialHandle,
+        transform: Mat4,
+        world_bounds: crate::Aabb,
+    ) -> &mut Self {
+        self.draw_internal(
+            mesh,
+            material,
+            transform,
+            Some(world_bounds),
+            crate::Vec2::new(1.0, 1.0),
+        )
+    }
+
+    fn draw_internal(
+        &mut self,
+        mesh: MeshHandle,
+        material: MaterialHandle,
+        transform: Mat4,
+        supplied_world_bounds: Option<crate::Aabb>,
+        uv_scale: crate::Vec2,
+    ) -> &mut Self {
+        let resolved = self.resolve_static_resources(mesh, material);
+        self.draw_resolved_internal(transform, supplied_world_bounds, uv_scale, resolved)
+    }
+
+    fn resolve_static_resources(
+        &mut self,
+        mesh: MeshHandle,
+        material: MaterialHandle,
+    ) -> EncodedStaticResources {
+        // Instance runs repeat the same immutable handles thousands of times.
+        // The encoder's resource borrow prevents mutation for its lifetime, so
+        // reuse the resolved bounds and revision tuple until either handle
+        // changes instead of probing every registry slot for every instance.
+        self.last_static_resources
+            .filter(|resolved| resolved.mesh == mesh && resolved.material == material)
+            .unwrap_or_else(|| {
+                let material_resource = self.resources.material(material);
+                let resolved = EncodedStaticResources {
+                    mesh,
+                    material,
+                    bounds: self.resources.mesh_bounds(mesh),
+                    mesh_revision: self
+                        .resources
+                        .mesh_revision(mesh)
+                        .unwrap_or(ResourceRevision::INVALID),
+                    material_revision: self
+                        .resources
+                        .material_revision(material)
+                        .unwrap_or(ResourceRevision::INVALID),
+                    texture_revision: material_resource
+                        .and_then(|material| material.texture)
+                        .and_then(|texture| self.resources.texture_revision(texture)),
+                    normal_texture_revision: material_resource
+                        .and_then(|material| material.normal_texture)
+                        .and_then(|texture| self.resources.texture_revision(texture)),
+                    orm_texture_revision: material_resource
+                        .and_then(|material| material.orm_texture)
+                        .and_then(|texture| self.resources.texture_revision(texture)),
+                    emissive_texture_revision: material_resource
+                        .and_then(|material| material.emissive_texture)
+                        .and_then(|texture| self.resources.texture_revision(texture)),
+                    material_uv_scale: material_resource.map(|material| material.uv_scale),
+                    missing_textures: material_resource.map_or([None; 4], |material| {
+                        [
+                            material.texture,
+                            material.normal_texture,
+                            material.orm_texture,
+                            material.emissive_texture,
+                        ]
+                        .map(|texture| {
+                            texture
+                                .filter(|handle| self.resources.texture_revision(*handle).is_none())
+                        })
+                    }),
+                };
+                self.last_static_resources = Some(resolved);
+                resolved
+            })
+    }
+
+    fn draw_resolved_internal(
+        &mut self,
+        transform: Mat4,
+        supplied_world_bounds: Option<crate::Aabb>,
+        uv_scale: crate::Vec2,
+        resolved: EncodedStaticResources,
+    ) -> &mut Self {
         if let Some(view_frustum) = self.view_frustum
-            && let Some(bounds) = self.resources.mesh_bounds(mesh)
+            && let Some(bounds) = resolved.bounds
         {
-            let visible_to_view = view_frustum.intersects_transformed_aabb(bounds, transform);
+            // Resolve world bounds once. The main and shadow frusta inspect
+            // the same model transform, so recomputing its enclosure for each
+            // plane set only duplicates per-instance submission work.
+            let world_bounds =
+                supplied_world_bounds.unwrap_or_else(|| crate::transform_aabb(bounds, transform));
+            let visible_to_view = view_frustum.intersects_aabb(world_bounds);
             let visible_to_shadow = self
                 .shadow_frustum
-                .is_some_and(|frustum| frustum.intersects_transformed_aabb(bounds, transform));
+                .is_some_and(|frustum| frustum.intersects_aabb(world_bounds));
             if !visible_to_view && !visible_to_shadow {
                 return self;
             }
         }
-        let material_resource = self.resources.material(material);
-        self.packet.draws.push(SceneDraw {
-            mesh,
-            material,
+        let draw_index = self.packet.draws.len();
+        let draw = SceneDraw {
+            mesh: resolved.mesh,
+            material: resolved.material,
             transform,
-            uv_scale: crate::Vec2::new(1.0, 1.0),
+            uv_scale,
             submission_index: self.next_submission_index,
-            mesh_revision: self
-                .resources
-                .mesh_revision(mesh)
-                .unwrap_or(ResourceRevision::INVALID),
-            material_revision: self
-                .resources
-                .material_revision(material)
-                .unwrap_or(ResourceRevision::INVALID),
-            texture_revision: material_resource
-                .and_then(|material| material.texture)
-                .and_then(|texture| self.resources.texture_revision(texture)),
-            normal_texture_revision: material_resource
-                .and_then(|material| material.normal_texture)
-                .and_then(|texture| self.resources.texture_revision(texture)),
-            orm_texture_revision: material_resource
-                .and_then(|material| material.orm_texture)
-                .and_then(|texture| self.resources.texture_revision(texture)),
-            emissive_texture_revision: material_resource
-                .and_then(|material| material.emissive_texture)
-                .and_then(|texture| self.resources.texture_revision(texture)),
-        });
+            mesh_revision: resolved.mesh_revision,
+            material_revision: resolved.material_revision,
+            texture_revision: resolved.texture_revision,
+            normal_texture_revision: resolved.normal_texture_revision,
+            orm_texture_revision: resolved.orm_texture_revision,
+            emissive_texture_revision: resolved.emissive_texture_revision,
+        };
+        validate_encoded_static_draw(
+            draw_index,
+            &draw,
+            resolved,
+            &mut self.static_validation_errors,
+        );
+        self.packet.draws.push(draw);
         self.next_submission_index = self.next_submission_index.saturating_add(1);
         self
     }
@@ -642,14 +810,19 @@ impl<'a> SceneEncoder<'a> {
         transform: Mat4,
         uv_scale: crate::Vec2,
     ) -> &mut Self {
-        let previous_len = self.packet.draws.len();
-        self.draw(mesh, material, transform);
-        if self.packet.draws.len() > previous_len
-            && let Some(draw) = self.packet.draws.last_mut()
-        {
-            draw.uv_scale = uv_scale;
-        }
-        self
+        self.draw_internal(mesh, material, transform, None, uv_scale)
+    }
+
+    /// Tiled counterpart to [`Self::draw_with_world_bounds`].
+    pub fn draw_tiled_with_world_bounds(
+        &mut self,
+        mesh: MeshHandle,
+        material: MaterialHandle,
+        transform: Mat4,
+        uv_scale: crate::Vec2,
+        world_bounds: crate::Aabb,
+    ) -> &mut Self {
+        self.draw_internal(mesh, material, transform, Some(world_bounds), uv_scale)
     }
 
     pub fn draw_batch(
@@ -658,16 +831,43 @@ impl<'a> SceneEncoder<'a> {
         material: MaterialHandle,
         transforms: impl IntoIterator<Item = Mat4>,
     ) -> &mut Self {
+        let resolved = self.resolve_static_resources(mesh, material);
         for transform in transforms {
-            self.draw(mesh, material, transform);
+            self.draw_resolved_internal(transform, None, crate::Vec2::new(1.0, 1.0), resolved);
         }
         self
     }
 
     pub fn finish(self) -> Result<ScenePacket, SceneValidationReport> {
-        let mut packet = self.packet;
-        packet.validate_uncached(self.resources)?;
-        packet.validated_resources = Some(self.resources.validation_stamp());
+        let SceneEncoder {
+            resources,
+            mut packet,
+            static_validation_errors,
+            ..
+        } = self;
+        let mut errors = Vec::new();
+        validate_view(&packet, &mut errors);
+        validate_environment(&packet.environment, &mut errors);
+        validate_post_process(packet.post_process, &mut errors);
+        validate_shadow(packet.shadow, &packet.environment, &mut errors);
+        errors.extend(static_validation_errors);
+        for (model_draw_index, draw) in packet.model_draws.iter().enumerate() {
+            validate_model_draw(model_draw_index, draw, resources, &mut errors);
+        }
+        #[cfg(test)]
+        assert_eq!(
+            errors,
+            packet
+                .validate_uncached(resources)
+                .err()
+                .map(SceneValidationReport::into_errors)
+                .unwrap_or_default(),
+            "incremental encoder validation diverged from a full packet validation"
+        );
+        if !errors.is_empty() {
+            return Err(SceneValidationReport { errors });
+        }
+        packet.validated_resources = Some(resources.validation_stamp());
         Ok(packet)
     }
 }
@@ -1139,6 +1339,96 @@ fn validate_model_texture_binding(
     }
 }
 
+/// Validates one draw while the encoder still holds an immutable borrow of the
+/// exact resource registry whose revisions it records. This preserves the
+/// complete strict error contract while avoiding a second full packet and
+/// registry walk in `finish`.
+fn validate_encoded_static_draw(
+    draw_index: usize,
+    draw: &SceneDraw,
+    resources: EncodedStaticResources,
+    errors: &mut Vec<SceneValidationError>,
+) {
+    if !mat4_finite(draw.transform) {
+        errors.push(SceneValidationError::NonFiniteTransform { draw_index });
+    }
+    let draw_uv_scale_valid = draw.uv_scale.x.is_finite()
+        && draw.uv_scale.y.is_finite()
+        && draw.uv_scale.x > 0.0
+        && draw.uv_scale.y > 0.0;
+    if !draw_uv_scale_valid {
+        errors.push(SceneValidationError::InvalidUvScale { draw_index });
+    }
+    if resources.mesh_revision == ResourceRevision::INVALID {
+        errors.push(SceneValidationError::MissingMesh {
+            draw_index,
+            handle: draw.mesh,
+        });
+    }
+    if resources.material_revision == ResourceRevision::INVALID {
+        errors.push(SceneValidationError::MissingMaterial {
+            draw_index,
+            handle: draw.material,
+        });
+        return;
+    }
+    if let Some(material_uv_scale) = resources.material_uv_scale {
+        validate_composed_uv_values(
+            draw_index,
+            draw.uv_scale,
+            material_uv_scale,
+            draw_uv_scale_valid,
+            errors,
+        );
+    }
+    for texture in resources.missing_textures.into_iter().flatten() {
+        errors.push(SceneValidationError::MissingTexture {
+            draw_index,
+            material: draw.material,
+            texture,
+        });
+    }
+}
+
+fn validate_composed_uv_scale(
+    draw_index: usize,
+    draw_uv_scale: crate::Vec2,
+    material: &crate::GraphicsMaterial,
+    draw_uv_scale_valid: bool,
+    errors: &mut Vec<SceneValidationError>,
+) {
+    validate_composed_uv_values(
+        draw_index,
+        draw_uv_scale,
+        material.uv_scale,
+        draw_uv_scale_valid,
+        errors,
+    );
+}
+
+fn validate_composed_uv_values(
+    draw_index: usize,
+    draw_uv_scale: crate::Vec2,
+    material_uv_scale: crate::Vec2,
+    draw_uv_scale_valid: bool,
+    errors: &mut Vec<SceneValidationError>,
+) {
+    if !draw_uv_scale_valid {
+        return;
+    }
+    let composed_uv_scale = crate::Vec2::new(
+        material_uv_scale.x * draw_uv_scale.x,
+        material_uv_scale.y * draw_uv_scale.y,
+    );
+    if !composed_uv_scale.x.is_finite()
+        || !composed_uv_scale.y.is_finite()
+        || composed_uv_scale.x <= 0.0
+        || composed_uv_scale.y <= 0.0
+    {
+        errors.push(SceneValidationError::InvalidComposedUvScale { draw_index });
+    }
+}
+
 fn validate_view(packet: &ScenePacket, errors: &mut Vec<SceneValidationError>) {
     if !mat4_finite(packet.view_projection) {
         errors.push(SceneValidationError::NonFiniteViewProjection);
@@ -1504,6 +1794,29 @@ mod tests {
             packet.draws()[0].transform,
             Mat4::translation(Vec3::new(0.0, 0.0, -5.0))
         );
+    }
+
+    #[test]
+    fn retained_world_bounds_match_ordinary_camera_culling_and_packet_output() {
+        let (resources, mesh, material) = resources();
+        let camera = crate::Camera3D::default();
+        let transform = Mat4::translation(Vec3::new(0.0, 0.0, -5.0));
+        let world_bounds = crate::transform_aabb(resources.mesh_bounds(mesh).unwrap(), transform);
+
+        let build = |cached_bounds| {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder
+                .set_view(camera.view_projection(16.0 / 9.0), Some(camera.pos))
+                .set_frustum_culling(true);
+            if cached_bounds {
+                encoder.draw_with_world_bounds(mesh, material, transform, world_bounds);
+            } else {
+                encoder.draw(mesh, material, transform);
+            }
+            encoder.finish().unwrap()
+        };
+
+        assert_eq!(build(false), build(true));
     }
 
     #[test]

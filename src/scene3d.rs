@@ -26,11 +26,7 @@ impl Transform3D {
     }
 
     pub fn matrix(self) -> Mat4 {
-        Mat4::translation(self.position)
-            * Mat4::rotation_y(self.rotation.y)
-            * Mat4::rotation_x(self.rotation.x)
-            * Mat4::rotation_z(self.rotation.z)
-            * Mat4::scale(self.scale)
+        Mat4::from_euler_trs(self.position, self.rotation, self.scale)
     }
 
     pub fn transform_bounds(self, bounds: Aabb) -> Aabb {

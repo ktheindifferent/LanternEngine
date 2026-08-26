@@ -42,6 +42,7 @@ mod native {
     const SDL_LOGICAL_PRESENTATION_STRETCH: c_int = 1;
     const SDL_LOGICAL_PRESENTATION_LETTERBOX: c_int = 2;
     const SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK: u32 = 0xffff_ffff;
+    const SDL_AUDIO_PREROLL_MILLISECONDS: usize = 120;
     const SDL_EVENT_QUIT: u32 = 0x100;
     const SDL_EVENT_KEY_DOWN: u32 = 0x300;
     const SDL_EVENT_KEY_UP: u32 = 0x301;
@@ -414,6 +415,18 @@ mod native {
                         return Err(format!(
                             "failed to open the default SDL audio device: {}",
                             last_error()
+                        ));
+                    }
+                    let preroll = vec![0.0_f32; audio_preroll_sample_count(sample_rate)];
+                    if !SDL_PutAudioStreamData(
+                        stream,
+                        preroll.as_ptr().cast(),
+                        std::mem::size_of_val(preroll.as_slice()) as c_int,
+                    ) {
+                        let error = last_error();
+                        SDL_DestroyAudioStream(stream);
+                        return Err(format!(
+                            "failed to prime the default SDL audio device: {error}"
                         ));
                     }
                     if !SDL_ResumeAudioStreamDevice(stream) {
@@ -1080,6 +1093,10 @@ mod native {
         }
     }
 
+    fn audio_preroll_sample_count(sample_rate: i32) -> usize {
+        sample_rate.max(0) as usize * 2 * SDL_AUDIO_PREROLL_MILLISECONDS / 1_000
+    }
+
     fn apply_mouse_motion(
         input: &mut Input,
         presentation_input: &mut PresentationInput,
@@ -1240,9 +1257,10 @@ mod native {
             SDL_AUDIO_F32, SDL_AudioSpec, SDL_DropEvent, SDL_Event, SDL_KeyboardEvent,
             SDL_MouseButtonEvent, SDL_MouseMotionEvent, SDL_MouseWheelEvent, SDL_TextInputEvent,
             SDL_WINDOW_BORDERLESS, SDL_WINDOW_FULLSCREEN, SDL_WINDOW_HIGH_PIXEL_DENSITY,
-            SDL_WINDOW_RESIZABLE, append_committed_text, apply_mouse_motion, is_paste_shortcut,
-            logical_presentation_mode, printable_key_event, reconcile_text_input,
-            relative_mouse_system_scale_value, wheel_direction_multiplier, window_flags,
+            SDL_WINDOW_RESIZABLE, append_committed_text, apply_mouse_motion,
+            audio_preroll_sample_count, is_paste_shortcut, logical_presentation_mode,
+            printable_key_event, reconcile_text_input, relative_mouse_system_scale_value,
+            wheel_direction_multiplier, window_flags,
         };
         #[cfg(target_os = "linux")]
         use super::{
@@ -1545,6 +1563,22 @@ mod native {
             assert_eq!(std::mem::size_of::<SDL_DropEvent>(), 48);
             assert_eq!(std::mem::offset_of!(SDL_DropEvent, source), 32);
             assert_eq!(std::mem::offset_of!(SDL_DropEvent, data), 40);
+        }
+
+        #[test]
+        fn sdl3_audio_spec_layout_matches_headers() {
+            assert_eq!(std::mem::size_of_val(&SDL_AUDIO_F32), 4);
+            assert_eq!(std::mem::size_of::<SDL_AudioSpec>(), 12);
+            assert_eq!(std::mem::offset_of!(SDL_AudioSpec, format), 0);
+            assert_eq!(std::mem::offset_of!(SDL_AudioSpec, channels), 4);
+            assert_eq!(std::mem::offset_of!(SDL_AudioSpec, freq), 8);
+        }
+
+        #[test]
+        fn audio_preroll_covers_a_ten_fps_frame_with_stereo_headroom() {
+            assert_eq!(audio_preroll_sample_count(44_100), 10_584);
+            assert_eq!(audio_preroll_sample_count(0), 0);
+            assert_eq!(audio_preroll_sample_count(-1), 0);
         }
     }
 }

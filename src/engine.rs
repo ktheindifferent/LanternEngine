@@ -3,9 +3,7 @@ use std::error::Error;
 #[cfg(target_os = "emscripten")]
 use std::ffi::c_void;
 use std::fmt;
-use std::time::Duration;
-#[cfg(target_os = "emscripten")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::{
     Audio, EngineConfig, Frame, FrameCapture, GpuAdapterInfo, GraphicsBackendKind,
@@ -641,6 +639,7 @@ pub struct EngineControl {
     pub(crate) requested_mouse_capture: Option<bool>,
     pub(crate) requested_text_input: Option<bool>,
     pub(crate) requested_clipboard_text: Option<String>,
+    pub(crate) requested_audio_volume: Option<f32>,
     pub(crate) requested_capture: Option<String>,
     pub(crate) requested_capture_pixels: bool,
     quit: bool,
@@ -664,6 +663,7 @@ impl EngineControl {
             requested_mouse_capture: None,
             requested_text_input: None,
             requested_clipboard_text: None,
+            requested_audio_volume: None,
             requested_capture: None,
             requested_capture_pixels: false,
             quit: false,
@@ -738,6 +738,11 @@ impl EngineControl {
     /// Replaces the platform clipboard with UTF-8 text after this update.
     pub fn set_clipboard_text(&mut self, text: impl Into<String>) {
         self.requested_clipboard_text = Some(text.into());
+    }
+
+    /// Applies master gain before this frame's samples are queued.
+    pub fn set_audio_volume(&mut self, volume: f32) {
+        self.requested_audio_volume = Some(volume.clamp(0.0, 1.0));
     }
 
     pub fn capture_frame(&mut self, path: impl Into<String>) {
@@ -938,6 +943,20 @@ fn accumulate_fixed_steps(
     updates
 }
 
+fn fixed_audio_step_seconds(
+    accumulator_before: f64,
+    accumulator_after: f64,
+    elapsed: f32,
+    updates: u32,
+) -> f32 {
+    if updates == 0 || !elapsed.is_finite() || elapsed < 0.0 {
+        return 0.0;
+    }
+    let wall_seconds = (accumulator_before.max(0.0) + elapsed as f64 - accumulator_after.max(0.0))
+        .clamp(0.0, 0.25);
+    (wall_seconds / updates as f64) as f32
+}
+
 #[allow(clippy::too_many_arguments)]
 fn update_game_for_presentation<G: Game>(
     game: &mut G,
@@ -957,13 +976,16 @@ fn update_game_for_presentation<G: Game>(
 
     if let Some(fixed_dt) = fixed_timestep {
         let max_updates = max_fixed_updates_per_frame.max(1);
+        let accumulator_before = *fixed_accumulator;
         let updates = accumulate_fixed_steps(fixed_accumulator, elapsed, fixed_dt, max_updates);
+        let audio_step_seconds =
+            fixed_audio_step_seconds(accumulator_before, *fixed_accumulator, elapsed, updates);
         let mut completed = 0;
         for _ in 0..updates {
             if control.quit {
                 break;
             }
-            audio.begin_update(fixed_dt);
+            audio.begin_update(audio_step_seconds);
             game.update(input, audio, control, fixed_dt);
             completed += 1;
             // Edge-triggered input and relative mouse/wheel motion belong
@@ -1180,8 +1202,29 @@ impl Engine {
 
     pub fn run<G: Game>(&mut self, game: &mut G) -> Result<(), String> {
         let mut clock = RunClock::new(self.startup_capture_path.take());
+        let frame_diagnostics = std::env::var_os("LANTERN_FRAME_DIAGNOSTICS").is_some();
+        let mut diagnostic_start = Instant::now();
+        let mut diagnostic_frames = 0_u64;
         while !self.input.quit {
             self.run_frame(game, &mut clock)?;
+            if frame_diagnostics {
+                diagnostic_frames += 1;
+                let elapsed = diagnostic_start.elapsed();
+                if elapsed >= Duration::from_secs(5) {
+                    self.log.info(&format!(
+                        "frame diagnostics elapsed_s={:.3} frames={} average_fps={:.2} average_frame_ms={:.3} drawable={}x{} backend={:?}",
+                        elapsed.as_secs_f64(),
+                        diagnostic_frames,
+                        diagnostic_frames as f64 / elapsed.as_secs_f64(),
+                        elapsed.as_secs_f64() * 1_000.0 / diagnostic_frames as f64,
+                        self.drawable_extent.width,
+                        self.drawable_extent.height,
+                        self.graphics_backend,
+                    ));
+                    diagnostic_start = Instant::now();
+                    diagnostic_frames = 0;
+                }
+            }
         }
         Ok(())
     }
@@ -1311,6 +1354,9 @@ impl Engine {
         }
         if control.quit {
             self.input.quit = true;
+        }
+        if let Some(volume) = control.requested_audio_volume {
+            self.audio.set_volume(volume);
         }
         if let Err(err) = self.sdl.queue_audio(self.audio.drain()) {
             self.log.warn(&format!("audio queue failed: {err}"));
@@ -1527,8 +1573,8 @@ mod tests {
         DrawableExtent, GraphicsLifecycle, GraphicsMaintenance, GraphicsRenderTexture,
         GraphicsSubmission, GraphicsSubmissionError, NativePresentationBackend,
         PendingCaptureRequests, RunClock, WindowExtent, WindowState, accumulate_fixed_steps,
-        graphics_overlay_extent, prepare_native_presentation, resize_frame_if_needed,
-        software_frame_extent, update_game_for_presentation,
+        fixed_audio_step_seconds, graphics_overlay_extent, prepare_native_presentation,
+        resize_frame_if_needed, software_frame_extent, update_game_for_presentation,
     };
 
     struct SoftwareOnlyGame;
@@ -1943,6 +1989,39 @@ mod tests {
             4
         );
         assert!(accumulator < 1.0 / 60.0);
+    }
+
+    #[test]
+    fn fixed_audio_cadence_covers_wall_time_when_simulation_catchup_is_capped() {
+        let step = 1.0 / 60.0;
+        let mut accumulator = 0.0;
+        let before = accumulator;
+        let updates = accumulate_fixed_steps(&mut accumulator, 0.1, step, 3);
+
+        assert_eq!(updates, 3);
+        let audio_step = fixed_audio_step_seconds(before, accumulator, 0.1, updates);
+        assert!((audio_step * updates as f32 - 0.1).abs() < 1.0e-6);
+        assert_eq!(audio_step, 0.1 / 3.0);
+    }
+
+    #[test]
+    fn fixed_audio_cadence_retains_fractional_frames_until_an_update_runs() {
+        let step = 1.0 / 60.0;
+        let mut accumulator = 0.0;
+
+        let before = accumulator;
+        let updates = accumulate_fixed_steps(&mut accumulator, step * 0.5, step, 3);
+        assert_eq!(updates, 0);
+        assert_eq!(
+            fixed_audio_step_seconds(before, accumulator, step * 0.5, updates),
+            0.0
+        );
+
+        let before = accumulator;
+        let updates = accumulate_fixed_steps(&mut accumulator, step * 0.5, step, 3);
+        assert_eq!(updates, 1);
+        let audio_step = fixed_audio_step_seconds(before, accumulator, step * 0.5, updates);
+        assert!((audio_step - step).abs() < 1.0e-6);
     }
 
     #[test]

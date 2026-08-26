@@ -2,8 +2,8 @@ use std::ptr::null_mut;
 
 use crate::assets::TextureMipMode;
 use crate::{
-    Color, GraphicsLifecycle, GraphicsMaterial, GraphicsResources, NativeMultisampling,
-    TextureAsset, TextureFilter,
+    Color, GraphicsLifecycle, GraphicsMaterial, GraphicsResources, Mat4, Mesh, NativeMultisampling,
+    SceneDraw, TextureAsset, TextureFilter, Vec2,
 };
 
 use super::instances::InstanceStream;
@@ -16,7 +16,8 @@ use super::{
     TextureCacheKey, TextureColorSpace, choose_supported_multisampling, material_needs_blending,
     merge_monotonic_by_key, mesh_cache_key_is_current, render_texture_color_target,
     scene_clear_color, scene_color_target, scene_sampler_descriptors, sdl_sample_count,
-    static_vertex_input, texture_cache_key_is_current, texture_rgba_bytes,
+    static_instance_key, static_scene_run_end, static_vertex_input, texture_cache_key_is_current,
+    texture_rgba_bytes,
 };
 
 #[test]
@@ -90,6 +91,36 @@ fn prepared_draw_merge_matches_the_previous_stable_sort_order() {
         merge_monotonic_by_key(static_draws, model_draws, |item| item.0),
         stable_sorted
     );
+}
+
+#[test]
+fn static_instance_runs_stop_at_model_submission_gaps_and_blended_draws() {
+    let mut resources = GraphicsResources::new();
+    let mesh = resources
+        .insert_mesh(Mesh::cube(1.0, Color::WHITE))
+        .unwrap();
+    let material = resources
+        .insert_material(GraphicsMaterial::default())
+        .unwrap();
+    let draw = |submission_index| SceneDraw {
+        mesh,
+        material,
+        transform: Mat4::IDENTITY,
+        uv_scale: Vec2::new(1.0, 1.0),
+        submission_index,
+        mesh_revision: resources.mesh_revision(mesh).unwrap(),
+        material_revision: resources.material_revision(material).unwrap(),
+        texture_revision: None,
+        normal_texture_revision: None,
+        orm_texture_revision: None,
+        emissive_texture_revision: None,
+    };
+    let draws = [draw(0), draw(1), draw(3), draw(4)];
+    let key = static_instance_key(&draws[0]);
+
+    assert_eq!(static_scene_run_end(&draws, 0, key, false), 2);
+    assert_eq!(static_scene_run_end(&draws, 2, key, false), 4);
+    assert_eq!(static_scene_run_end(&draws, 0, key, true), 1);
 }
 
 #[test]

@@ -57,12 +57,20 @@ pub(super) fn build_texture_mip_upload(
         // compounds the adjustment at every level and can collapse a soft
         // foliage silhouette into bands. Keep the area-filtered chain as the
         // reduction source and correct only the bytes retained for this mip.
-        let mut upload_rgba = level_rgba.clone();
-        if !levels.is_empty()
-            && let (Some(cutoff), Some(coverage)) = (mip_mode.alpha_cutoff(), target_coverage)
-        {
-            preserve_alpha_test_coverage(&mut upload_rgba, 4, 3, cutoff, coverage);
-        }
+        let correction = (!levels.is_empty())
+            .then(|| mip_mode.alpha_cutoff().zip(target_coverage))
+            .flatten();
+        let mut corrected_rgba = Vec::new();
+        let upload_rgba = if let Some((cutoff, coverage)) = correction {
+            corrected_rgba.clone_from(&level_rgba);
+            preserve_alpha_test_coverage(&mut corrected_rgba, 4, 3, cutoff, coverage);
+            corrected_rgba.as_slice()
+        } else {
+            // Opaque, data-map, and base-level uploads are already in their
+            // final representation. Avoid cloning every complete mip merely
+            // to copy that clone into the aligned transfer chain below.
+            level_rgba.as_slice()
+        };
         let unaligned_offset = u32::try_from(bytes.len())
             .map_err(|_| "texture mip offsets exceed SDL GPU's 4 GiB limit".to_string())?;
         let offset = align_texture_upload(unaligned_offset, TEXTURE_UPLOAD_OFFSET_ALIGNMENT)?;
@@ -83,13 +91,9 @@ pub(super) fn build_texture_mip_upload(
             .checked_add(storage_len)
             .ok_or_else(|| "texture mip chain exceeds SDL GPU upload limits".to_string())?;
         bytes.resize(storage_end as usize, 0);
-        let packed_row_len = level_width as usize * 4;
-        for row in 0..level_height as usize {
-            let source_start = row * packed_row_len;
-            let destination_start = offset as usize + row * row_pitch as usize;
-            bytes[destination_start..destination_start + packed_row_len]
-                .copy_from_slice(&upload_rgba[source_start..source_start + packed_row_len]);
-        }
+        debug_assert_eq!(row_pitch, level_width * 4);
+        debug_assert_eq!(upload_rgba.len(), storage_len as usize);
+        bytes[offset as usize..storage_end as usize].copy_from_slice(upload_rgba);
         levels.push(TextureMipUploadLevel {
             width: level_width,
             height: level_height,
@@ -244,6 +248,10 @@ pub(super) fn srgb_channel_to_linear(value: u8) -> f32 {
 
 fn decode_srgb_channel(value: u8) -> f32 {
     let value = f32::from(value) / 255.0;
+    decode_srgb_unit(value)
+}
+
+fn decode_srgb_unit(value: f32) -> f32 {
     if value <= 0.04045 {
         value / 12.92
     } else {
@@ -253,16 +261,53 @@ fn decode_srgb_channel(value: u8) -> f32 {
 
 fn linear_channel_to_srgb(value: f32) -> u8 {
     let value = value.clamp(0.0, 1.0);
+    // Mip reduction produces arbitrary linear-light values, but its retained
+    // representation has only 256 possible bytes. Find the exact f32 value at
+    // which the former transfer-curve-plus-rounding implementation advances
+    // to each byte, then use those monotonic thresholds for every texel. The
+    // table is derived once with the reference curve, preserving byte output
+    // while removing millions of repeated `powf` and `roundf` calls from a
+    // large texture's first native upload.
+    static LINEAR_TO_SRGB_THRESHOLDS: OnceLock<[f32; 255]> = OnceLock::new();
+    let thresholds = LINEAR_TO_SRGB_THRESHOLDS
+        .get_or_init(|| std::array::from_fn(|encoded| linear_to_srgb_transition(encoded as u8)));
+    thresholds.partition_point(|threshold| value >= *threshold) as u8
+}
+
+fn linear_channel_to_u8(value: f32) -> u8 {
+    // Inputs are clamped non-negative, so adding one half before Rust's
+    // saturating/truncating float-to-u8 conversion is exactly `round()` for
+    // every representable input while avoiding an out-of-line libm call.
+    (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+fn linear_to_srgb_reference(value: f32) -> u8 {
+    let value = value.clamp(0.0, 1.0);
     let encoded = if value <= 0.003_130_8 {
         value * 12.92
     } else {
         1.055 * value.powf(1.0 / 2.4) - 0.055
     };
-    linear_channel_to_u8(encoded)
+    (encoded * 255.0).round() as u8
 }
 
-fn linear_channel_to_u8(value: f32) -> u8 {
-    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+/// Returns the lowest non-negative finite `f32` encoded above `lower_byte` by
+/// the exact reference transfer curve. Positive finite f32 bit patterns are
+/// monotonically ordered, so this one-time binary search also captures any
+/// platform rounding at a byte boundary instead of approximating it.
+fn linear_to_srgb_transition(lower_byte: u8) -> f32 {
+    debug_assert!(lower_byte < u8::MAX);
+    let mut below = 0.0_f32.to_bits();
+    let mut at_or_above = 1.0_f32.to_bits();
+    while below + 1 < at_or_above {
+        let middle = below + (at_or_above - below) / 2;
+        if linear_to_srgb_reference(f32::from_bits(middle)) <= lower_byte {
+            below = middle;
+        } else {
+            at_or_above = middle;
+        }
+    }
+    f32::from_bits(at_or_above)
 }
 
 pub(super) fn texture_byte_len(width: u32, height: u32) -> Result<u32, String> {
@@ -276,7 +321,39 @@ pub(super) fn texture_byte_len(width: u32, height: u32) -> Result<u32, String> {
 mod tests {
     use crate::assets::{TextureMipMode, alpha_test_coverage, preserve_alpha_test_coverage};
 
-    use super::{TextureColorSpace, build_texture_mip_upload, downsample_rgba_level};
+    use super::{
+        TextureColorSpace, build_texture_mip_upload, downsample_rgba_level, linear_channel_to_srgb,
+        linear_channel_to_u8, linear_to_srgb_reference, linear_to_srgb_transition,
+    };
+
+    #[test]
+    fn table_srgb_encoding_is_reference_exact_at_every_byte_transition() {
+        for lower in 0..u8::MAX {
+            let transition = linear_to_srgb_transition(lower);
+            let previous = f32::from_bits(transition.to_bits() - 1);
+            assert_eq!(
+                linear_channel_to_srgb(previous),
+                linear_to_srgb_reference(previous)
+            );
+            assert_eq!(
+                linear_channel_to_srgb(transition),
+                linear_to_srgb_reference(transition)
+            );
+            assert_eq!(linear_channel_to_srgb(previous), lower);
+            assert_eq!(linear_channel_to_srgb(transition), lower + 1);
+        }
+    }
+
+    #[test]
+    fn direct_linear_byte_rounding_matches_round_for_all_u16_fractions() {
+        for value in 0..=u16::MAX {
+            let value = f32::from(value) / f32::from(u16::MAX);
+            assert_eq!(
+                linear_channel_to_u8(value),
+                (value.clamp(0.0, 1.0) * 255.0).round() as u8
+            );
+        }
+    }
 
     #[test]
     fn cutoff_correction_does_not_compound_into_deeper_reductions() {

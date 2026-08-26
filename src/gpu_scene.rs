@@ -5,8 +5,11 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::mem::size_of;
 use std::ptr::{copy_nonoverlapping, null_mut};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use sdl3_sys::everything::*;
 
@@ -16,8 +19,8 @@ use crate::gpu_post::{
     POST_FRAGMENT_UNIFORM_BUFFER_COUNT, POST_METAL_SOURCE, POST_UNIFORM_SLOT, POST_VERTEX_SPIRV,
 };
 use crate::gpu_shader::{
-    GpuDrawUniform, GpuFrameUniform, GpuShadowDrawUniform, GpuShadowFrameUniform, GpuVertex,
-    SCENE_BASE_COLOR_TEXTURE_SLOT, SCENE_COLOR_ATTRIBUTE, SCENE_COLOR_OFFSET,
+    GpuDrawUniform, GpuFrameUniform, GpuMatrix4, GpuShadowDrawUniform, GpuShadowFrameUniform,
+    GpuVertex, SCENE_BASE_COLOR_TEXTURE_SLOT, SCENE_COLOR_ATTRIBUTE, SCENE_COLOR_OFFSET,
     SCENE_DRAW_UNIFORM_SLOT, SCENE_FRAGMENT_SAMPLER_COUNT, SCENE_FRAGMENT_SPIRV,
     SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT, SCENE_INSTANCE_BUFFER_SLOT,
     SCENE_INSTANCE_MODEL_ATTRIBUTE, SCENE_INSTANCE_MODEL_OFFSET, SCENE_INSTANCE_NORMAL_ATTRIBUTE,
@@ -60,6 +63,35 @@ use targets::take_inactive_targets;
 
 const HDR_SCENE_FORMAT: SDL_GPUTextureFormat = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
 
+/// Fast deterministic hashing for renderer-private numeric resource keys.
+/// These handles and revisions are trusted engine values, not attacker-owned
+/// strings, so SipHash's collision-hardening cost only taxes every draw in the
+/// warm resource-cache lookup path.
+struct ResourceCacheHasher(u64);
+
+impl Default for ResourceCacheHasher {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for ResourceCacheHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = self.0;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 = hash;
+    }
+}
+
+type ResourceCacheMap<K, V> = HashMap<K, V, BuildHasherDefault<ResourceCacheHasher>>;
+
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct MeshCacheKey {
     handle: MeshHandle,
@@ -72,6 +104,37 @@ struct StaticInstanceKey {
     material: MaterialHandle,
     material_revision: ResourceRevision,
     uv_scale_bits: [u32; 2],
+}
+
+fn static_instance_key(draw: &SceneDraw) -> StaticInstanceKey {
+    StaticInstanceKey {
+        mesh: MeshCacheKey {
+            handle: draw.mesh,
+            revision: draw.mesh_revision,
+        },
+        material: draw.material,
+        material_revision: draw.material_revision,
+        uv_scale_bits: [draw.uv_scale.x.to_bits(), draw.uv_scale.y.to_bits()],
+    }
+}
+
+fn static_scene_run_end(
+    draws: &[SceneDraw],
+    start: usize,
+    key: StaticInstanceKey,
+    blended: bool,
+) -> usize {
+    let mut end = start + 1;
+    if blended {
+        return end;
+    }
+    while end < draws.len()
+        && draws[end].submission_index == draws[end - 1].submission_index.saturating_add(1)
+        && static_instance_key(&draws[end]) == key
+    {
+        end += 1;
+    }
+    end
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -88,6 +151,11 @@ fn mesh_cache_key_is_current(key: MeshCacheKey, resources: &GraphicsResources) -
 
 fn texture_cache_key_is_current(key: TextureCacheKey, resources: &GraphicsResources) -> bool {
     resources.texture_revision(key.handle) == Some(key.revision)
+}
+
+fn texture_upload_diagnostics_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LANTERN_GPU_TEXTURE_DIAGNOSTICS").is_some())
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -158,6 +226,20 @@ struct PreparedMaterialTextures {
     occlusion: CachedTexture,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShadowSamplerBindingKey {
+    texture: *mut SDL_GPUTexture,
+    sampler: *mut SDL_GPUSampler,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MaterialSamplerBindingKey {
+    textures: [*mut SDL_GPUTexture; 5],
+    sampler: *mut SDL_GPUSampler,
+    count: u8,
+}
+
+#[derive(Clone, Copy)]
 enum PreparedGeometry {
     Static(CachedMesh),
     Model(NativeModelGeometry),
@@ -200,6 +282,7 @@ impl PreparedGeometry {
     }
 }
 
+#[derive(Clone, Copy)]
 struct PreparedDraw {
     geometry: PreparedGeometry,
     textures: PreparedMaterialTextures,
@@ -210,6 +293,17 @@ struct PreparedDraw {
     model_face_mode: Option<ModelFaceMode>,
     submission_index: u64,
     static_instance_key: Option<StaticInstanceKey>,
+    /// Exact source range in `ScenePacket::draws` when this prepared record
+    /// represents a complete adjacent opaque instance run. Keeping only one
+    /// heavyweight `PreparedDraw` per run avoids repacking identical material,
+    /// texture, and GPU-resource state for every transform.
+    static_scene_draw_range: Option<StaticSceneDrawRange>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StaticSceneDrawRange {
+    start: usize,
+    count: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,12 +344,33 @@ impl PreparedDraw {
             None => ShadowPipelineKey::Static { instanced },
         }
     }
+
+    fn shadow_sampler_binding_key(&self) -> ShadowSamplerBindingKey {
+        ShadowSamplerBindingKey {
+            texture: self.textures.base_color.texture,
+            sampler: self.sampler,
+        }
+    }
+
+    fn material_sampler_binding_key(&self) -> MaterialSamplerBindingKey {
+        MaterialSamplerBindingKey {
+            textures: [
+                self.textures.base_color.texture,
+                self.textures.normal.texture,
+                self.textures.orm.texture,
+                self.textures.emissive.texture,
+                self.textures.occlusion.texture,
+            ],
+            sampler: self.sampler,
+            count: if self.geometry.is_model() { 5 } else { 4 },
+        }
+    }
 }
 
 /// Merges two already-monotonic submission streams in linear time. Equal keys
 /// prefer the left stream, matching the former stable sort after static draws
 /// were appended before model draws.
-fn merge_monotonic_by_key<T>(left: Vec<T>, right: Vec<T>, key: impl Fn(&T) -> u64) -> Vec<T> {
+fn merge_monotonic_by_key<T>(mut left: Vec<T>, right: Vec<T>, key: impl Fn(&T) -> u64) -> Vec<T> {
     if left.is_empty() {
         return right;
     }
@@ -265,6 +380,34 @@ fn merge_monotonic_by_key<T>(left: Vec<T>, right: Vec<T>, key: impl Fn(&T) -> u6
 
     debug_assert!(left.windows(2).all(|pair| key(&pair[0]) <= key(&pair[1])));
     debug_assert!(right.windows(2).all(|pair| key(&pair[0]) <= key(&pair[1])));
+
+    // Static scenes commonly contain thousands of draws and only one or two
+    // animated-model primitives near the end of the submission stream. A
+    // conventional merge copies every large `PreparedDraw` into a second
+    // allocation merely to insert those few records. Estimate the number of
+    // tail elements an in-place insertion would move and use the cheaper path
+    // whenever it is no greater than a full merge. `prepare_draws` reserves
+    // the combined capacity, so the production path does not reallocate.
+    let mut left_cursor = 0;
+    let mut insertion_moves = 0_usize;
+    for right_item in &right {
+        while left_cursor < left.len() && key(&left[left_cursor]) <= key(right_item) {
+            left_cursor += 1;
+        }
+        insertion_moves = insertion_moves.saturating_add(left.len() - left_cursor);
+    }
+    if insertion_moves <= left.len() + right.len() {
+        left.reserve(right.len());
+        let mut search_start = 0;
+        for right_item in right {
+            let right_key = key(&right_item);
+            let relative = left[search_start..].partition_point(|item| key(item) <= right_key);
+            let insert_at = search_start + relative;
+            left.insert(insert_at, right_item);
+            search_start = insert_at + 1;
+        }
+        return left;
+    }
 
     let mut merged = Vec::with_capacity(left.len() + right.len());
     let mut left = left.into_iter().peekable();
@@ -327,8 +470,8 @@ pub(super) struct SdlSceneRenderer {
     capture_width: u32,
     capture_height: u32,
     capture_format: SDL_GPUTextureFormat,
-    meshes: HashMap<MeshCacheKey, CachedMesh>,
-    textures: HashMap<TextureCacheKey, CachedTexture>,
+    meshes: ResourceCacheMap<MeshCacheKey, CachedMesh>,
+    textures: ResourceCacheMap<TextureCacheKey, CachedTexture>,
     render_textures: HashMap<TextureHandle, CachedRenderTexture>,
     instance_streams: Vec<InstanceStream>,
     resource_stamp: Option<GraphicsResourceStamp>,
@@ -378,8 +521,8 @@ impl Default for SdlSceneRenderer {
             capture_width: 0,
             capture_height: 0,
             capture_format: SDL_GPUTextureFormat::INVALID,
-            meshes: HashMap::new(),
-            textures: HashMap::new(),
+            meshes: ResourceCacheMap::default(),
+            textures: ResourceCacheMap::default(),
             render_textures: HashMap::new(),
             instance_streams: Vec::new(),
             resource_stamp: None,
@@ -659,7 +802,7 @@ impl SdlSceneRenderer {
             Ok(prepared) => prepared,
             Err(err) => return Err(pending_frame.submit_after_error(err)),
         };
-        let prepared_plan = PreparedDrawPlan::new(&prepared);
+        let prepared_plan = PreparedDrawPlan::new(&prepared, packet.draws());
         let main_stream_index = render_textures.len();
         if self.instance_streams.len() <= main_stream_index {
             self.instance_streams
@@ -668,7 +811,9 @@ impl SdlSceneRenderer {
         let instance_buffer = match self.instance_streams[main_stream_index].upload(
             device,
             command_buffer,
-            prepared_plan.instances(),
+            &prepared_plan,
+            &prepared,
+            packet.draws(),
         ) {
             Ok(buffer) => buffer,
             Err(err) => return Err(pending_frame.submit_after_error(err)),
@@ -704,6 +849,8 @@ impl SdlSceneRenderer {
                     return Err(pending_frame.submit_after_error(err));
                 }
                 let mut bound_pipeline = None;
+                let mut bound_draw_buffers = DrawBufferBindingState::default();
+                let mut bound_base_sampler = None;
                 for &command in prepared_plan.commands() {
                     let draw = &prepared[command.draw_index()];
                     let instanced = command.instance_offset().is_some();
@@ -738,15 +885,25 @@ impl SdlSceneRenderer {
                         &draw.shadow_uniform,
                     );
                     draw.geometry.bind_deformation(command_buffer, shadow_pass);
-                    unsafe {
-                        SDL_BindGPUFragmentSamplers(
-                            shadow_pass,
-                            SCENE_BASE_COLOR_TEXTURE_SLOT,
-                            &texture_binding,
-                            1,
-                        );
+                    let sampler_key = draw.shadow_sampler_binding_key();
+                    if bound_base_sampler != Some(sampler_key) {
+                        unsafe {
+                            SDL_BindGPUFragmentSamplers(
+                                shadow_pass,
+                                SCENE_BASE_COLOR_TEXTURE_SLOT,
+                                &texture_binding,
+                                1,
+                            );
+                        }
+                        bound_base_sampler = Some(sampler_key);
                     }
-                    draw_prepared_command(shadow_pass, draw, command, instance_buffer);
+                    draw_prepared_command(
+                        shadow_pass,
+                        draw,
+                        command,
+                        instance_buffer,
+                        &mut bound_draw_buffers,
+                    );
                 }
                 unsafe { SDL_EndGPURenderPass(shadow_pass) };
             }
@@ -781,6 +938,9 @@ impl SdlSceneRenderer {
         }
 
         let mut bound_pipeline = None;
+        let mut bound_draw_buffers = DrawBufferBindingState::default();
+        let mut bound_material_samplers = None;
+        let mut bound_shadow_sampler_slot = None;
         for &command in prepared_plan.commands() {
             let draw = &prepared[command.draw_index()];
             let instanced = command.instance_offset().is_some();
@@ -855,31 +1015,42 @@ impl SdlSceneRenderer {
             push_vertex_uniform(command_buffer, SCENE_DRAW_UNIFORM_SLOT, &draw.uniform);
             push_fragment_uniform(command_buffer, SCENE_DRAW_UNIFORM_SLOT, &draw.uniform);
             draw.geometry.bind_deformation(command_buffer, pass);
-            unsafe {
-                SDL_BindGPUFragmentSamplers(
-                    pass,
-                    SCENE_BASE_COLOR_TEXTURE_SLOT,
-                    material_bindings.as_ptr(),
-                    if draw.geometry.is_model() { 5 } else { 4 },
-                );
-                if shadow_frame.is_some() {
+            let material_sampler_key = draw.material_sampler_binding_key();
+            if bound_material_samplers != Some(material_sampler_key) {
+                unsafe {
+                    SDL_BindGPUFragmentSamplers(
+                        pass,
+                        SCENE_BASE_COLOR_TEXTURE_SLOT,
+                        material_bindings.as_ptr(),
+                        u32::from(material_sampler_key.count),
+                    );
+                }
+                bound_material_samplers = Some(material_sampler_key);
+            }
+            if shadow_frame.is_some() {
+                let shadow_slot = if draw.geometry.is_model() {
+                    5
+                } else {
+                    SCENE_SHADOW_SAMPLER_SLOT
+                };
+                if bound_shadow_sampler_slot != Some(shadow_slot) {
                     let shadow_binding = SDL_GPUTextureSamplerBinding {
                         texture: self.shadow_texture,
                         sampler: self.shadow_sampler,
                     };
-                    SDL_BindGPUFragmentSamplers(
-                        pass,
-                        if draw.geometry.is_model() {
-                            5
-                        } else {
-                            SCENE_SHADOW_SAMPLER_SLOT
-                        },
-                        &shadow_binding,
-                        1,
-                    );
+                    unsafe {
+                        SDL_BindGPUFragmentSamplers(pass, shadow_slot, &shadow_binding, 1);
+                    }
+                    bound_shadow_sampler_slot = Some(shadow_slot);
                 }
             }
-            draw_prepared_command(pass, draw, command, instance_buffer);
+            draw_prepared_command(
+                pass,
+                draw,
+                command,
+                instance_buffer,
+                &mut bound_draw_buffers,
+            );
         }
 
         unsafe { SDL_EndGPURenderPass(pass) };
@@ -1023,7 +1194,7 @@ impl SdlSceneRenderer {
         target: CachedRenderTexture,
         stream_index: usize,
     ) -> Result<(), String> {
-        let prepared_plan = PreparedDrawPlan::new(prepared);
+        let prepared_plan = PreparedDrawPlan::new(prepared, packet.draws());
         if self.instance_streams.len() <= stream_index {
             self.instance_streams
                 .resize_with(stream_index + 1, InstanceStream::default);
@@ -1031,7 +1202,9 @@ impl SdlSceneRenderer {
         let instance_buffer = self.instance_streams[stream_index].upload(
             device,
             command_buffer,
-            prepared_plan.instances(),
+            &prepared_plan,
+            prepared,
+            packet.draws(),
         )?;
         let mut frame_uniform = GpuFrameUniform::from_scene_packet(packet)
             .map_err(|err| format!("native scene uniform packing failed: {err}"))?;
@@ -1068,6 +1241,8 @@ impl SdlSceneRenderer {
                     ));
                 }
                 let mut bound_pipeline = None;
+                let mut bound_draw_buffers = DrawBufferBindingState::default();
+                let mut bound_base_sampler = None;
                 for &command in prepared_plan.commands() {
                     let draw = &prepared[command.draw_index()];
                     let instanced = command.instance_offset().is_some();
@@ -1102,15 +1277,25 @@ impl SdlSceneRenderer {
                         &draw.shadow_uniform,
                     );
                     draw.geometry.bind_deformation(command_buffer, shadow_pass);
-                    unsafe {
-                        SDL_BindGPUFragmentSamplers(
-                            shadow_pass,
-                            SCENE_BASE_COLOR_TEXTURE_SLOT,
-                            &texture_binding,
-                            1,
-                        );
+                    let sampler_key = draw.shadow_sampler_binding_key();
+                    if bound_base_sampler != Some(sampler_key) {
+                        unsafe {
+                            SDL_BindGPUFragmentSamplers(
+                                shadow_pass,
+                                SCENE_BASE_COLOR_TEXTURE_SLOT,
+                                &texture_binding,
+                                1,
+                            );
+                        }
+                        bound_base_sampler = Some(sampler_key);
                     }
-                    draw_prepared_command(shadow_pass, draw, command, instance_buffer);
+                    draw_prepared_command(
+                        shadow_pass,
+                        draw,
+                        command,
+                        instance_buffer,
+                        &mut bound_draw_buffers,
+                    );
                 }
                 unsafe { SDL_EndGPURenderPass(shadow_pass) };
             }
@@ -1144,6 +1329,9 @@ impl SdlSceneRenderer {
         }
 
         let mut bound_pipeline = None;
+        let mut bound_draw_buffers = DrawBufferBindingState::default();
+        let mut bound_material_samplers = None;
+        let mut bound_shadow_sampler_slot = None;
         for &command in prepared_plan.commands() {
             let draw = &prepared[command.draw_index()];
             let instanced = command.instance_offset().is_some();
@@ -1217,31 +1405,42 @@ impl SdlSceneRenderer {
             push_vertex_uniform(command_buffer, SCENE_DRAW_UNIFORM_SLOT, &draw.uniform);
             push_fragment_uniform(command_buffer, SCENE_DRAW_UNIFORM_SLOT, &draw.uniform);
             draw.geometry.bind_deformation(command_buffer, pass);
-            unsafe {
-                SDL_BindGPUFragmentSamplers(
-                    pass,
-                    SCENE_BASE_COLOR_TEXTURE_SLOT,
-                    material_bindings.as_ptr(),
-                    if draw.geometry.is_model() { 5 } else { 4 },
-                );
-                if shadow_frame.is_some() {
+            let material_sampler_key = draw.material_sampler_binding_key();
+            if bound_material_samplers != Some(material_sampler_key) {
+                unsafe {
+                    SDL_BindGPUFragmentSamplers(
+                        pass,
+                        SCENE_BASE_COLOR_TEXTURE_SLOT,
+                        material_bindings.as_ptr(),
+                        u32::from(material_sampler_key.count),
+                    );
+                }
+                bound_material_samplers = Some(material_sampler_key);
+            }
+            if shadow_frame.is_some() {
+                let shadow_slot = if draw.geometry.is_model() {
+                    5
+                } else {
+                    SCENE_SHADOW_SAMPLER_SLOT
+                };
+                if bound_shadow_sampler_slot != Some(shadow_slot) {
                     let shadow_binding = SDL_GPUTextureSamplerBinding {
                         texture: self.shadow_texture,
                         sampler: self.shadow_sampler,
                     };
-                    SDL_BindGPUFragmentSamplers(
-                        pass,
-                        if draw.geometry.is_model() {
-                            5
-                        } else {
-                            SCENE_SHADOW_SAMPLER_SLOT
-                        },
-                        &shadow_binding,
-                        1,
-                    );
+                    unsafe {
+                        SDL_BindGPUFragmentSamplers(pass, shadow_slot, &shadow_binding, 1);
+                    }
+                    bound_shadow_sampler_slot = Some(shadow_slot);
                 }
             }
-            draw_prepared_command(pass, draw, command, instance_buffer);
+            draw_prepared_command(
+                pass,
+                draw,
+                command,
+                instance_buffer,
+                &mut bound_draw_buffers,
+            );
         }
         unsafe { SDL_EndGPURenderPass(pass) };
         Ok(())
@@ -1257,77 +1456,110 @@ impl SdlSceneRenderer {
         render_texture_overrides: &HashMap<TextureHandle, CachedTexture>,
         frame_deformations: &mut HashMap<DeformationIdentity, *mut SDL_GPUBuffer>,
     ) -> Result<Vec<PreparedDraw>, String> {
-        let mut static_prepared = Vec::with_capacity(packet.draws().len());
-        for (draw_index, draw) in packet.draws().iter().enumerate() {
-            let mesh = resources.mesh(draw.mesh).ok_or_else(|| {
-                format!(
-                    "draw {draw_index} lost {} after scene validation",
-                    draw.mesh
-                )
-            })?;
-            if mesh.indices().is_empty() {
-                continue;
+        // Leave room for the normally tiny model stream so the adaptive
+        // monotonic merge can insert it without moving the complete static
+        // packet into a second allocation.
+        let mut static_prepared = Vec::with_capacity(packet.draws().len().min(4_096));
+        let mut last_static_prepared: Option<(StaticInstanceKey, PreparedDraw)> = None;
+        let scene_draws = packet.draws();
+        let mut draw_index = 0;
+        while draw_index < scene_draws.len() {
+            let draw = &scene_draws[draw_index];
+            let instance_key = static_instance_key(draw);
+            let mut prepared = if let Some((previous_key, mut prepared)) = last_static_prepared
+                && previous_key == instance_key
+            {
+                // Exact static identities vary only in transform and
+                // submission index. Reuse the already-resolved GPU buffers,
+                // textures, sampler, blend classification, and material
+                // factors even if an intervening model draw splits the run.
+                prepared.uniform.model = draw.transform.into();
+                prepared.uniform.normal_matrix = GpuMatrix4::normal_from_mat4(draw.transform);
+                prepared.shadow_uniform.model = draw.transform.into();
+                prepared.submission_index = draw.submission_index;
+                prepared.static_scene_draw_range = None;
+                prepared
+            } else {
+                let mesh = resources.mesh(draw.mesh).ok_or_else(|| {
+                    format!(
+                        "draw {draw_index} lost {} after scene validation",
+                        draw.mesh
+                    )
+                })?;
+                if mesh.indices().is_empty() {
+                    last_static_prepared = None;
+                    draw_index += 1;
+                    continue;
+                }
+                let mesh = self.ensure_mesh(device, draw.mesh, draw.mesh_revision, mesh)?;
+                let material = resources.material(draw.material).ok_or_else(|| {
+                    format!(
+                        "draw {draw_index} lost {} after scene validation",
+                        draw.material
+                    )
+                })?;
+                let base_has_alpha = material
+                    .texture
+                    .and_then(|handle| resources.texture(handle))
+                    .is_some_and(TextureAsset::has_alpha);
+                let texture_filter = material.texture_filter;
+                let base_mip_mode = base_color_mip_mode(
+                    texture_filter,
+                    base_has_alpha,
+                    (material.alpha_cutoff > 0.0).then_some(material.alpha_cutoff),
+                );
+                let textures = self.resolve_material_textures(
+                    device,
+                    draw_index,
+                    draw,
+                    material,
+                    texture_filter,
+                    base_mip_mode,
+                    resources,
+                    render_texture_overrides,
+                )?;
+                let sampler = match texture_filter {
+                    TextureFilter::Nearest => self.nearest_sampler,
+                    TextureFilter::Linear => self.linear_sampler,
+                    TextureFilter::Trilinear => self.trilinear_sampler,
+                };
+                PreparedDraw {
+                    geometry: PreparedGeometry::Static(mesh),
+                    textures,
+                    sampler,
+                    uniform: GpuDrawUniform::from_scene_draw(
+                        draw,
+                        material,
+                        textures.base_color.has_alpha,
+                    ),
+                    shadow_uniform: GpuShadowDrawUniform::from_scene_draw(
+                        draw,
+                        material,
+                        textures.base_color.has_alpha,
+                    ),
+                    blend: material_needs_blending(material, textures.base_color.has_translucency),
+                    model_face_mode: None,
+                    submission_index: draw.submission_index,
+                    static_instance_key: Some(instance_key),
+                    static_scene_draw_range: None,
+                }
+            };
+
+            let run_end =
+                static_scene_run_end(scene_draws, draw_index, instance_key, prepared.blend);
+            let run_count = run_end - draw_index;
+            if run_count >= 2 {
+                prepared.static_scene_draw_range = Some(StaticSceneDrawRange {
+                    start: draw_index,
+                    count: u32::try_from(run_count)
+                        .expect("a scene packet cannot contain more than u32::MAX draws"),
+                });
             }
-            let mesh_key = MeshCacheKey {
-                handle: draw.mesh,
-                revision: draw.mesh_revision,
-            };
-            let mesh = self.ensure_mesh(device, draw.mesh, draw.mesh_revision, mesh)?;
-            let material = resources.material(draw.material).ok_or_else(|| {
-                format!(
-                    "draw {draw_index} lost {} after scene validation",
-                    draw.material
-                )
-            })?;
-            let base_has_alpha = material
-                .texture
-                .and_then(|handle| resources.texture(handle))
-                .is_some_and(TextureAsset::has_alpha);
-            let texture_filter = material.texture_filter;
-            let base_mip_mode = base_color_mip_mode(
-                texture_filter,
-                base_has_alpha,
-                (material.alpha_cutoff > 0.0).then_some(material.alpha_cutoff),
-            );
-            let textures = self.resolve_material_textures(
-                device,
-                draw_index,
-                draw,
-                material,
-                texture_filter,
-                base_mip_mode,
-                resources,
-                render_texture_overrides,
-            )?;
-            let sampler = match texture_filter {
-                TextureFilter::Nearest => self.nearest_sampler,
-                TextureFilter::Linear => self.linear_sampler,
-                TextureFilter::Trilinear => self.trilinear_sampler,
-            };
-            static_prepared.push(PreparedDraw {
-                geometry: PreparedGeometry::Static(mesh),
-                textures,
-                sampler,
-                uniform: GpuDrawUniform::from_scene_draw(
-                    draw,
-                    material,
-                    textures.base_color.has_alpha,
-                ),
-                shadow_uniform: GpuShadowDrawUniform::from_scene_draw(
-                    draw,
-                    material,
-                    textures.base_color.has_alpha,
-                ),
-                blend: material_needs_blending(material, textures.base_color.has_translucency),
-                model_face_mode: None,
-                submission_index: draw.submission_index,
-                static_instance_key: Some(StaticInstanceKey {
-                    mesh: mesh_key,
-                    material: draw.material,
-                    material_revision: draw.material_revision,
-                    uv_scale_bits: [draw.uv_scale.x.to_bits(), draw.uv_scale.y.to_bits()],
-                }),
-            });
+            let mut reusable = prepared;
+            reusable.static_scene_draw_range = None;
+            last_static_prepared = Some((instance_key, reusable));
+            static_prepared.push(prepared);
+            draw_index = run_end;
         }
         let mut model_prepared = Vec::with_capacity(packet.model_draws().len());
         for (draw_index, draw) in packet.model_draws().iter().enumerate() {
@@ -1399,6 +1631,7 @@ impl SdlSceneRenderer {
                 )),
                 submission_index: draw.submission_index,
                 static_instance_key: None,
+                static_scene_draw_range: None,
             });
         }
         Ok(merge_monotonic_by_key(
@@ -1689,8 +1922,19 @@ impl SdlSceneRenderer {
             .map_err(|_| format!("{handle} width exceeds SDL GPU limits"))?;
         let height = u32::try_from(texture.height)
             .map_err(|_| format!("{handle} height exceeds SDL GPU limits"))?;
+        let diagnostics = texture_upload_diagnostics_enabled();
+        let upload_started = diagnostics.then(Instant::now);
         let rgba = texture_rgba_bytes(texture)?;
         let gpu_texture = upload_texture_rgba(device, width, height, &rgba, color_space, mip_mode)?;
+        if let Some(started) = upload_started {
+            eprintln!(
+                "Lantern GPU texture upload: handle={handle} revision={} dimensions={}x{} color_space={color_space:?} mip_mode={mip_mode:?} elapsed_ms={:.3}",
+                revision.get(),
+                width,
+                height,
+                started.elapsed().as_secs_f64() * 1_000.0,
+            );
+        }
         let cached = CachedTexture {
             texture: gpu_texture,
             has_alpha: texture.has_alpha(),
@@ -3553,45 +3797,75 @@ fn material_needs_blending(material: &GraphicsMaterial, texture_translucent: boo
     material.opacity < 1.0 || (texture_translucent && material.alpha_cutoff <= 0.0)
 }
 
+#[derive(Default)]
+struct DrawBufferBindingState {
+    vertex: *mut SDL_GPUBuffer,
+    index: *mut SDL_GPUBuffer,
+}
+
 fn draw_prepared_command(
     pass: *mut SDL_GPURenderPass,
     draw: &PreparedDraw,
     command: DrawCommand,
     instance_buffer: *mut SDL_GPUBuffer,
+    bound: &mut DrawBufferBindingState,
 ) {
-    let mut vertex_bindings = [
-        SDL_GPUBufferBinding {
-            buffer: draw.geometry.vertex_buffer(),
-            offset: 0,
-        },
-        SDL_GPUBufferBinding::default(),
-    ];
-    let vertex_binding_count = if let Some(instance_offset) = command.instance_offset() {
+    let vertex = draw.geometry.vertex_buffer();
+    let vertex_changed = bound.vertex != vertex;
+    if let Some(instance_offset) = command.instance_offset() {
         debug_assert!(!instance_buffer.is_null());
         let byte_offset = instance_offset
             .checked_mul(SCENE_INSTANCE_STRIDE)
             .and_then(|offset| u32::try_from(offset).ok())
             .expect("validated instance-stream offsets fit SDL GPU's u32 range");
-        vertex_bindings[1] = SDL_GPUBufferBinding {
+        let instance_binding = SDL_GPUBufferBinding {
             buffer: instance_buffer,
             offset: byte_offset,
         };
-        2
-    } else {
-        1
-    };
-    let index_binding = SDL_GPUBufferBinding {
-        buffer: draw.geometry.index_buffer(),
-        offset: 0,
-    };
+        if vertex_changed {
+            let vertex_bindings = [
+                SDL_GPUBufferBinding {
+                    buffer: vertex,
+                    offset: 0,
+                },
+                instance_binding,
+            ];
+            unsafe {
+                SDL_BindGPUVertexBuffers(
+                    pass,
+                    SCENE_VERTEX_BUFFER_SLOT,
+                    vertex_bindings.as_ptr(),
+                    2,
+                );
+            }
+        } else {
+            unsafe {
+                SDL_BindGPUVertexBuffers(pass, SCENE_INSTANCE_BUFFER_SLOT, &instance_binding, 1);
+            }
+        }
+    } else if vertex_changed {
+        let vertex_binding = SDL_GPUBufferBinding {
+            buffer: vertex,
+            offset: 0,
+        };
+        unsafe {
+            SDL_BindGPUVertexBuffers(pass, SCENE_VERTEX_BUFFER_SLOT, &vertex_binding, 1);
+        }
+    }
+    bound.vertex = vertex;
+
+    let index = draw.geometry.index_buffer();
+    if bound.index != index {
+        let index_binding = SDL_GPUBufferBinding {
+            buffer: index,
+            offset: 0,
+        };
+        unsafe {
+            SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        }
+        bound.index = index;
+    }
     unsafe {
-        SDL_BindGPUVertexBuffers(
-            pass,
-            SCENE_VERTEX_BUFFER_SLOT,
-            vertex_bindings.as_ptr(),
-            vertex_binding_count,
-        );
-        SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
         SDL_DrawGPUIndexedPrimitives(
             pass,
             draw.geometry.index_count(),

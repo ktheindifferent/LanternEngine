@@ -117,6 +117,32 @@ impl Frustum {
 /// Perspective matrices are supported by dividing transformed corners by w,
 /// though the common use is an affine model transform.
 pub fn transform_aabb(bounds: Aabb, transform: Mat4) -> Aabb {
+    // Model transforms are affine. Transforming their center once and the
+    // half-extents by the absolute linear matrix produces the exact same
+    // enclosure as visiting all eight corners, with substantially less work
+    // in scene submission's per-instance culling path. Retain the corner path
+    // for the documented perspective-matrix case.
+    if transform.m[3][0] == 0.0
+        && transform.m[3][1] == 0.0
+        && transform.m[3][2] == 0.0
+        && transform.m[3][3] == 1.0
+    {
+        let center = transformed_point(transform, bounds.center());
+        let half = (bounds.max - bounds.min) * 0.5;
+        let extent = Vec3::new(
+            transform.m[0][0].abs() * half.x
+                + transform.m[0][1].abs() * half.y
+                + transform.m[0][2].abs() * half.z,
+            transform.m[1][0].abs() * half.x
+                + transform.m[1][1].abs() * half.y
+                + transform.m[1][2].abs() * half.z,
+            transform.m[2][0].abs() * half.x
+                + transform.m[2][1].abs() * half.y
+                + transform.m[2][2].abs() * half.z,
+        );
+        return Aabb::new(center - extent, center + extent);
+    }
+
     let mut corners = bounds.corners().into_iter();
     let first = transformed_point(transform, corners.next().unwrap_or(Vec3::ZERO));
     let mut min = first;

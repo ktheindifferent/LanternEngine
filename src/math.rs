@@ -388,6 +388,65 @@ impl Mat4 {
         Self::translation(translation) * Self::rotation_quat(rotation) * Self::scale(scale)
     }
 
+    /// Builds `translation * yaw(Y) * pitch(X) * roll(Z) * scale` directly.
+    ///
+    /// Scene transforms use this exact Euler order. Expanding the affine
+    /// matrix avoids four general 4x4 multiplications for every submitted
+    /// instance while preserving the established transform convention.
+    pub fn from_euler_trs(translation: Vec3, rotation: Vec3, scale: Vec3) -> Self {
+        if rotation.x == 0.0 && rotation.z == 0.0 {
+            if rotation.y == 0.0 {
+                return Self {
+                    m: [
+                        [scale.x, 0.0, 0.0, translation.x],
+                        [0.0, scale.y, 0.0, translation.y],
+                        [0.0, 0.0, scale.z, translation.z],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                };
+            }
+            // Survey-static architecture, props, and road dressing almost
+            // exclusively rotate around Y. Avoid two redundant libm calls
+            // for every such transform while producing the exact same affine
+            // matrix as the general yaw/pitch/roll expansion below.
+            let (yaw_sin, yaw_cos) = rotation.y.sin_cos();
+            return Self {
+                m: [
+                    [yaw_cos * scale.x, 0.0, yaw_sin * scale.z, translation.x],
+                    [0.0, scale.y, 0.0, translation.y],
+                    [-yaw_sin * scale.x, 0.0, yaw_cos * scale.z, translation.z],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+            };
+        }
+        let (pitch_sin, pitch_cos) = rotation.x.sin_cos();
+        let (yaw_sin, yaw_cos) = rotation.y.sin_cos();
+        let (roll_sin, roll_cos) = rotation.z.sin_cos();
+        Self {
+            m: [
+                [
+                    (yaw_cos * roll_cos + yaw_sin * pitch_sin * roll_sin) * scale.x,
+                    (-yaw_cos * roll_sin + yaw_sin * pitch_sin * roll_cos) * scale.y,
+                    yaw_sin * pitch_cos * scale.z,
+                    translation.x,
+                ],
+                [
+                    pitch_cos * roll_sin * scale.x,
+                    pitch_cos * roll_cos * scale.y,
+                    -pitch_sin * scale.z,
+                    translation.y,
+                ],
+                [
+                    (-yaw_sin * roll_cos + yaw_cos * pitch_sin * roll_sin) * scale.x,
+                    (yaw_sin * roll_sin + yaw_cos * pitch_sin * roll_cos) * scale.y,
+                    yaw_cos * pitch_cos * scale.z,
+                    translation.z,
+                ],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+        }
+    }
+
     pub fn perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> Self {
         let f = 1.0 / (fov_y * 0.5).tan();
         Self {
@@ -576,6 +635,34 @@ mod tests {
 
         assert!((quaternion_result - Vec3::new(0.0, 0.0, -1.0)).len() < 0.0001);
         assert!((matrix_result - euler_result).len() < 0.0001);
+    }
+
+    #[test]
+    fn direct_euler_trs_matches_the_established_matrix_order() {
+        for (translation, rotation, scale) in [
+            (Vec3::ZERO, Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)),
+            (
+                Vec3::new(-4.0, 7.5, 18.0),
+                Vec3::new(0.0, 1.73, 0.0),
+                Vec3::new(0.52, -2.0, 4.25),
+            ),
+            (
+                Vec3::new(8.0, -3.0, 2.0),
+                Vec3::new(0.37, -1.12, 0.24),
+                Vec3::new(-2.0, 0.75, 3.4),
+            ),
+        ] {
+            let expanded = Mat4::from_euler_trs(translation, rotation, scale);
+            let composed = Mat4::translation(translation)
+                * Mat4::rotation_y(rotation.y)
+                * Mat4::rotation_x(rotation.x)
+                * Mat4::rotation_z(rotation.z)
+                * Mat4::scale(scale);
+            for (expanded, composed) in expanded.m.iter().flatten().zip(composed.m.iter().flatten())
+            {
+                assert!((expanded - composed).abs() < 0.000_01);
+            }
+        }
     }
 
     #[test]

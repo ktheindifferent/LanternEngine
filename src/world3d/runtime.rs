@@ -521,6 +521,40 @@ impl WorldRuntime {
             .fold(fallback, f32::max)
     }
 
+    pub fn reachable_ground_height_at(
+        &self,
+        x: f32,
+        z: f32,
+        current_feet_y: f32,
+        max_step_height: f32,
+        fallback: f32,
+    ) -> f32 {
+        reachable_ground_height(
+            self.collider_bounds_iter(),
+            x,
+            z,
+            current_feet_y,
+            max_step_height,
+            fallback,
+        )
+    }
+
+    /// True when a thin, floor-like authored collider supports this point.
+    /// This deliberately excludes walls, furniture, and door frames and lets
+    /// games reject movement through an open visual portal into unbuilt void.
+    pub fn has_floor_support_at(&self, x: f32, z: f32, feet_y: f32) -> bool {
+        self.collider_bounds_iter().any(|bounds| {
+            let height = bounds.max.y - bounds.min.y;
+            x >= bounds.min.x
+                && x <= bounds.max.x
+                && z >= bounds.min.z
+                && z <= bounds.max.z
+                && height <= 0.5
+                && bounds.max.y <= feet_y + 0.36
+                && bounds.max.y >= feet_y - 0.65
+        })
+    }
+
     pub fn update_first_person(
         &self,
         controller: &mut FirstPersonController,
@@ -529,11 +563,21 @@ impl WorldRuntime {
         dt: f32,
         config: WorldControllerConfig,
     ) {
+        let eye_height = controller.eye_height;
         controller.update(
             input,
             camera,
             dt,
-            |position| self.ground_height_at(position.x, position.z, config.ground_fallback),
+            |position| {
+                let feet_y = position.y - eye_height;
+                self.reachable_ground_height_at(
+                    position.x,
+                    position.z,
+                    feet_y,
+                    0.36,
+                    config.ground_fallback,
+                )
+            },
             |position| self.collides(player_world_bounds(position, config)),
         );
     }
@@ -642,11 +686,42 @@ pub fn update_first_person_in_world(
     dt: f32,
     config: WorldControllerConfig,
 ) {
+    let eye_height = controller.eye_height;
     controller.update(
         input,
         camera,
         dt,
-        |position| world.ground_height_at(position.x, position.z, config.ground_fallback),
+        |position| {
+            let feet_y = position.y - eye_height;
+            world.reachable_ground_height_at(
+                position.x,
+                position.z,
+                feet_y,
+                0.36,
+                config.ground_fallback,
+            )
+        },
         |position| world_position_blocked(world, position, config),
     );
+}
+
+pub(super) fn reachable_ground_height(
+    colliders: impl Iterator<Item = Aabb>,
+    x: f32,
+    z: f32,
+    current_feet_y: f32,
+    max_step_height: f32,
+    fallback: f32,
+) -> f32 {
+    let ceiling = current_feet_y + max_step_height.max(0.0);
+    colliders
+        .filter(|bounds| {
+            x >= bounds.min.x
+                && x <= bounds.max.x
+                && z >= bounds.min.z
+                && z <= bounds.max.z
+                && bounds.max.y <= ceiling
+        })
+        .map(|bounds| bounds.max.y)
+        .fold(fallback, f32::max)
 }

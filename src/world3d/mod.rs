@@ -803,6 +803,29 @@ impl World3D {
             .fold(fallback, f32::max)
     }
 
+    /// Returns the highest support that the player can actually step onto.
+    ///
+    /// The unrestricted ground query is useful for authoring and ray tests,
+    /// but a first-person controller must not reinterpret a wall or door jamb
+    /// as a floor merely because its X/Z footprint contains the next sample.
+    pub fn reachable_ground_height_at(
+        &self,
+        x: f32,
+        z: f32,
+        current_feet_y: f32,
+        max_step_height: f32,
+        fallback: f32,
+    ) -> f32 {
+        runtime::reachable_ground_height(
+            self.collider_bounds(),
+            x,
+            z,
+            current_feet_y,
+            max_step_height,
+            fallback,
+        )
+    }
+
     pub fn build_scene<'a>(
         &'a self,
         visuals: &'a VisualAssetCatalog,

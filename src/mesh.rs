@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::{Aabb, Color, Vec2, Vec3};
 
 #[derive(Clone, Copy, Debug)]
@@ -30,24 +32,27 @@ impl Vertex {
 
 #[derive(Clone, Debug, Default)]
 pub struct Mesh {
-    vertices: Vec<Vertex>,
-    indices: Vec<usize>,
+    // Imported mesh payloads are immutable during normal rendering. Sharing
+    // them makes catalog/resource clones cheap while `Arc::make_mut` below
+    // preserves value semantics for the authoring helpers that do mutate.
+    vertices: Arc<Vec<Vertex>>,
+    indices: Arc<Vec<usize>>,
 }
 
 impl Mesh {
     pub fn new(vertices: impl Into<Vec<Vertex>>, indices: impl Into<Vec<usize>>) -> Self {
         Self {
-            vertices: vertices.into(),
-            indices: indices.into(),
+            vertices: Arc::new(vertices.into()),
+            indices: Arc::new(indices.into()),
         }
     }
 
     pub fn vertices(&self) -> &[Vertex] {
-        &self.vertices
+        self.vertices.as_slice()
     }
 
     pub fn indices(&self) -> &[usize] {
-        &self.indices
+        self.indices.as_slice()
     }
 
     pub fn bounds(&self) -> Aabb {
@@ -88,28 +93,56 @@ impl Mesh {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let parts: Vec<_> = line.split_whitespace().collect();
-            match parts.as_slice() {
-                ["v", x, y, z, ..] => positions.push(Vec3::new(
-                    parse_f32(x, line_number)?,
-                    parse_f32(y, line_number)?,
-                    parse_f32(z, line_number)?,
-                )),
-                ["vt", u, v, ..] => texcoords.push(Vec2::new(
-                    parse_f32(u, line_number)?,
-                    1.0 - parse_f32(v, line_number)?,
-                )),
-                ["vn", x, y, z, ..] => normals.push(
-                    Vec3::new(
+            // The production catalog contains hundreds of megabytes of OBJ
+            // text. Iterate fields in place instead of allocating a Vec for
+            // every source line during startup.
+            let mut parts = line.split_whitespace();
+            match parts.next() {
+                Some("v") => {
+                    let (Some(x), Some(y), Some(z)) = (parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
+                    };
+                    positions.push(Vec3::new(
                         parse_f32(x, line_number)?,
                         parse_f32(y, line_number)?,
                         parse_f32(z, line_number)?,
-                    )
-                    .normalized(),
-                ),
-                ["f", face @ ..] if face.len() >= 3 => {
+                    ));
+                }
+                Some("vt") => {
+                    let (Some(u), Some(v)) = (parts.next(), parts.next()) else {
+                        continue;
+                    };
+                    texcoords.push(Vec2::new(
+                        parse_f32(u, line_number)?,
+                        1.0 - parse_f32(v, line_number)?,
+                    ));
+                }
+                Some("vn") => {
+                    let (Some(x), Some(y), Some(z)) = (parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
+                    };
+                    normals.push(
+                        Vec3::new(
+                            parse_f32(x, line_number)?,
+                            parse_f32(y, line_number)?,
+                            parse_f32(z, line_number)?,
+                        )
+                        .normalized(),
+                    );
+                }
+                Some("f") => {
+                    let (Some(first), Some(second), Some(third)) =
+                        (parts.next(), parts.next(), parts.next())
+                    else {
+                        return Err(format!(
+                            "obj line {} has too few face vertices",
+                            line_number + 1
+                        ));
+                    };
                     let start = vertices.len();
-                    for token in face {
+                    for token in [first, second, third] {
                         vertices.push(parse_obj_vertex(
                             token,
                             &positions,
@@ -119,21 +152,27 @@ impl Mesh {
                             line_number,
                         )?);
                     }
-                    for i in 1..face.len() - 1 {
-                        indices.extend_from_slice(&[start, start + i, start + i + 1]);
+                    indices.extend_from_slice(&[start, start + 1, start + 2]);
+                    let mut previous = start + 2;
+                    for token in parts {
+                        let current = vertices.len();
+                        vertices.push(parse_obj_vertex(
+                            token,
+                            &positions,
+                            &texcoords,
+                            &normals,
+                            color,
+                            line_number,
+                        )?);
+                        indices.extend_from_slice(&[start, previous, current]);
+                        previous = current;
                     }
                 }
-                ["f", ..] => {
-                    return Err(format!(
-                        "obj line {} has too few face vertices",
-                        line_number + 1
-                    ));
-                }
-                _ => {}
+                Some(_) | None => {}
             }
         }
 
-        let mut mesh = Self { vertices, indices };
+        let mut mesh = Self::new(vertices, indices);
         if mesh
             .vertices
             .iter()
@@ -187,7 +226,7 @@ impl Mesh {
         push_face(Vec3::Z, Vec3::X, Vec3::Y);
         push_face(Vec3::Z * -1.0, Vec3::X * -1.0, Vec3::Y);
 
-        Self { vertices, indices }
+        Self::new(vertices, indices)
     }
 
     /// Builds a box with rounded bevels that catch light along edges and
@@ -246,7 +285,7 @@ impl Mesh {
                 }
             }
         }
-        Self { vertices, indices }
+        Self::new(vertices, indices)
     }
 
     pub fn plane(size: f32, color: Color) -> Self {
@@ -489,7 +528,7 @@ impl Mesh {
             indices.extend_from_slice(&[top_center, top_ring + i + 1, top_ring + i]);
         }
 
-        Self { vertices, indices }
+        Self::new(vertices, indices)
     }
 
     pub fn cone(sides: usize, radius: f32, height: f32, color: Color) -> Self {
@@ -535,25 +574,26 @@ impl Mesh {
                 indices.extend_from_slice(&[a, c, b, b, c, d]);
             }
         }
-        let mut mesh = Self { vertices, indices };
+        let mut mesh = Self::new(vertices, indices);
         mesh.recalculate_normals();
         mesh
     }
 
     pub fn recalculate_normals(&mut self) {
-        for vertex in &mut self.vertices {
+        let vertices = Arc::make_mut(&mut self.vertices);
+        for vertex in vertices.iter_mut() {
             vertex.normal = Vec3::ZERO;
         }
         for tri in self.indices.as_chunks::<3>().0 {
-            let a = self.vertices[tri[0]].pos;
-            let b = self.vertices[tri[1]].pos;
-            let c = self.vertices[tri[2]].pos;
+            let a = vertices[tri[0]].pos;
+            let b = vertices[tri[1]].pos;
+            let c = vertices[tri[2]].pos;
             let normal = (b - a).cross(c - a).normalized();
-            self.vertices[tri[0]].normal += normal;
-            self.vertices[tri[1]].normal += normal;
-            self.vertices[tri[2]].normal += normal;
+            vertices[tri[0]].normal += normal;
+            vertices[tri[1]].normal += normal;
+            vertices[tri[2]].normal += normal;
         }
-        for vertex in &mut self.vertices {
+        for vertex in vertices.iter_mut() {
             vertex.normal = vertex.normal.normalized();
         }
     }

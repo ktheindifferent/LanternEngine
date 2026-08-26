@@ -203,6 +203,7 @@ pub struct Audio {
     volume: f32,
     queue: Vec<f32>,
     segment_start_frame: usize,
+    segment_frames: usize,
     timeline_frames: usize,
     segment_active: bool,
 }
@@ -214,6 +215,7 @@ impl Audio {
             volume: volume.clamp(0.0, 1.0),
             queue: Vec::with_capacity(sample_rate as usize),
             segment_start_frame: 0,
+            segment_frames: 0,
             timeline_frames: 0,
             segment_active: false,
         }
@@ -236,6 +238,7 @@ impl Audio {
         self.segment_active = true;
         self.segment_start_frame = self.timeline_frames;
         let frames = self.seconds_to_frames(seconds);
+        self.segment_frames = frames;
         self.timeline_frames = self.timeline_frames.saturating_add(frames);
         self.ensure_frames(self.timeline_frames);
     }
@@ -281,7 +284,16 @@ impl Audio {
         if cursor.finished && !playback.looping {
             return false;
         }
-        let output_frames = self.seconds_to_frames(seconds);
+        // Fixed-step games can deliberately cap simulation catch-up after a
+        // slow presentation. The engine opens a segment spanning wall-clock
+        // playback time in that case, so sampled voices remain continuous
+        // without forcing extra gameplay updates. Direct callers that have
+        // not opened a segment retain the explicit duration contract.
+        let output_frames = if self.segment_active {
+            self.segment_frames
+        } else {
+            self.seconds_to_frames(seconds)
+        };
         if output_frames == 0 || clip.frame_count() == 0 {
             return !cursor.finished;
         }
@@ -357,6 +369,7 @@ impl Audio {
     pub(crate) fn clear_queue(&mut self) {
         self.queue.clear();
         self.segment_start_frame = 0;
+        self.segment_frames = 0;
         self.timeline_frames = 0;
         self.segment_active = false;
     }
@@ -539,5 +552,26 @@ mod tests {
             );
             assert_eq!(audio.queue.capacity(), capacity);
         }
+    }
+
+    #[test]
+    fn sampled_voice_fills_the_open_wall_clock_segment() {
+        let clip = AudioClip::from_stereo_samples(8_000, vec![0.25; 3_200]).unwrap();
+        let mut cursor = AudioClipCursor::default();
+        let mut audio = Audio::new(8_000, 1.0);
+
+        audio.begin_update(0.02);
+        assert!(audio.mix_clip(
+            &clip,
+            &mut cursor,
+            0.01,
+            AudioClipPlayback {
+                looping: true,
+                ..AudioClipPlayback::default()
+            }
+        ));
+
+        assert_eq!(audio.drain().len(), 8_000 * 2 / 50);
+        assert_eq!(cursor.frame, 160.0);
     }
 }
