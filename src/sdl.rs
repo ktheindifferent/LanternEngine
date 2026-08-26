@@ -248,7 +248,9 @@ mod native {
             height: *mut c_int,
         ) -> c_int;
         fn SDL_PollEvent(event: *mut SDL_Event) -> bool;
+        #[cfg(not(target_os = "emscripten"))]
         fn SDL_GetPerformanceCounter() -> u64;
+        #[cfg(not(target_os = "emscripten"))]
         fn SDL_GetPerformanceFrequency() -> u64;
         fn SDL_SetWindowRelativeMouseMode(window: *mut SDL_Window, enabled: bool) -> bool;
         fn SDL_StartTextInput(window: *mut SDL_Window) -> bool;
@@ -593,10 +595,12 @@ mod native {
             Ok(())
         }
 
+        #[cfg(not(target_os = "emscripten"))]
         pub fn now_ticks(&self) -> u64 {
             unsafe { SDL_GetPerformanceCounter() }
         }
 
+        #[cfg(not(target_os = "emscripten"))]
         pub fn performance_frequency(&self) -> f64 {
             let freq = unsafe { SDL_GetPerformanceFrequency() };
             if freq == 0 { 0.0 } else { freq as f64 }

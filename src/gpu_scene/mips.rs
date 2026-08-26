@@ -268,10 +268,47 @@ fn linear_channel_to_srgb(value: f32) -> u8 {
     // table is derived once with the reference curve, preserving byte output
     // while removing millions of repeated `powf` and `roundf` calls from a
     // large texture's first native upload.
-    static LINEAR_TO_SRGB_THRESHOLDS: OnceLock<[f32; 255]> = OnceLock::new();
-    let thresholds = LINEAR_TO_SRGB_THRESHOLDS
-        .get_or_init(|| std::array::from_fn(|encoded| linear_to_srgb_transition(encoded as u8)));
-    thresholds.partition_point(|threshold| value >= *threshold) as u8
+    if !value.is_finite() {
+        return 0;
+    }
+    let lookup = linear_to_srgb_lookup();
+    let bits = if value == 0.0 { 0 } else { value.to_bits() };
+    let prefix = (bits >> LINEAR_F32_PREFIX_SHIFT) as usize;
+    let mut encoded = usize::from(lookup.prefix_codes[prefix]);
+    // Across [0, 1], no high-16-bit f32 prefix spans more than one sRGB byte
+    // transition. The compact prefix table therefore reduces the former
+    // eight-comparison binary search to this single exact threshold check.
+    if encoded < lookup.thresholds.len() && value >= lookup.thresholds[encoded] {
+        encoded += 1;
+    }
+    encoded as u8
+}
+
+const LINEAR_F32_PREFIX_SHIFT: u32 = 16;
+const LINEAR_F32_PREFIX_COUNT: usize = (1.0_f32.to_bits() >> LINEAR_F32_PREFIX_SHIFT) as usize + 1;
+
+struct LinearToSrgbLookup {
+    thresholds: [f32; 255],
+    prefix_codes: [u8; LINEAR_F32_PREFIX_COUNT],
+}
+
+fn linear_to_srgb_lookup() -> &'static LinearToSrgbLookup {
+    static LOOKUP: OnceLock<LinearToSrgbLookup> = OnceLock::new();
+    LOOKUP.get_or_init(|| {
+        let thresholds = std::array::from_fn(|encoded| linear_to_srgb_transition(encoded as u8));
+        let mut encoded = 0_usize;
+        let prefix_codes = std::array::from_fn(|prefix| {
+            let lower = f32::from_bits((prefix as u32) << LINEAR_F32_PREFIX_SHIFT);
+            while encoded < thresholds.len() && lower >= thresholds[encoded] {
+                encoded += 1;
+            }
+            encoded as u8
+        });
+        LinearToSrgbLookup {
+            thresholds,
+            prefix_codes,
+        }
+    })
 }
 
 fn linear_channel_to_u8(value: f32) -> u8 {
@@ -322,7 +359,8 @@ mod tests {
     use crate::assets::{TextureMipMode, alpha_test_coverage, preserve_alpha_test_coverage};
 
     use super::{
-        TextureColorSpace, build_texture_mip_upload, downsample_rgba_level, linear_channel_to_srgb,
+        LINEAR_F32_PREFIX_COUNT, LINEAR_F32_PREFIX_SHIFT, TextureColorSpace,
+        build_texture_mip_upload, downsample_rgba_level, linear_channel_to_srgb,
         linear_channel_to_u8, linear_to_srgb_reference, linear_to_srgb_transition,
     };
 
@@ -341,6 +379,28 @@ mod tests {
             );
             assert_eq!(linear_channel_to_srgb(previous), lower);
             assert_eq!(linear_channel_to_srgb(transition), lower + 1);
+        }
+    }
+
+    #[test]
+    fn prefix_srgb_table_needs_at_most_one_exact_threshold_correction() {
+        for prefix in 0..LINEAR_F32_PREFIX_COUNT {
+            let lower_bits = (prefix as u32) << LINEAR_F32_PREFIX_SHIFT;
+            let upper_bits = if prefix + 1 == LINEAR_F32_PREFIX_COUNT {
+                1.0_f32.to_bits()
+            } else {
+                lower_bits | ((1 << LINEAR_F32_PREFIX_SHIFT) - 1)
+            };
+            let lower = f32::from_bits(lower_bits);
+            let upper = f32::from_bits(upper_bits);
+            let lower_encoded = linear_to_srgb_reference(lower);
+            let upper_encoded = linear_to_srgb_reference(upper);
+            assert!(
+                upper_encoded.saturating_sub(lower_encoded) <= 1,
+                "f32 prefix {prefix:#x} spans {lower_encoded}..={upper_encoded}"
+            );
+            assert_eq!(linear_channel_to_srgb(lower), lower_encoded);
+            assert_eq!(linear_channel_to_srgb(upper), upper_encoded);
         }
     }
 

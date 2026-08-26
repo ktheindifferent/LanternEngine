@@ -832,8 +832,50 @@ impl<'a> SceneEncoder<'a> {
         transforms: impl IntoIterator<Item = Mat4>,
     ) -> &mut Self {
         let resolved = self.resolve_static_resources(mesh, material);
+        let transforms = transforms.into_iter();
+        let uv_scale = crate::Vec2::new(1.0, 1.0);
+        let common_state_valid = resolved.mesh_revision != ResourceRevision::INVALID
+            && resolved.material_revision != ResourceRevision::INVALID
+            && resolved.material_uv_scale.is_some_and(|material_uv_scale| {
+                material_uv_scale.x.is_finite()
+                    && material_uv_scale.y.is_finite()
+                    && material_uv_scale.x > 0.0
+                    && material_uv_scale.y > 0.0
+            })
+            && resolved.missing_textures.iter().all(Option::is_none);
+        if self.view_frustum.is_none() && common_state_valid {
+            // A caller that has already classified a homogeneous batch can
+            // disable generic frustum work around this call. Resolve and
+            // validate its immutable resource/UV state once, then retain only
+            // the transform-finiteness check that genuinely varies per draw.
+            // This keeps the strict packet error contract while avoiding the
+            // same resource checks for thousands of vegetation instances.
+            self.packet.draws.reserve(transforms.size_hint().0);
+            for transform in transforms {
+                let draw_index = self.packet.draws.len();
+                if !mat4_finite(transform) {
+                    self.static_validation_errors
+                        .push(SceneValidationError::NonFiniteTransform { draw_index });
+                }
+                self.packet.draws.push(SceneDraw {
+                    mesh: resolved.mesh,
+                    material: resolved.material,
+                    transform,
+                    uv_scale,
+                    submission_index: self.next_submission_index,
+                    mesh_revision: resolved.mesh_revision,
+                    material_revision: resolved.material_revision,
+                    texture_revision: resolved.texture_revision,
+                    normal_texture_revision: resolved.normal_texture_revision,
+                    orm_texture_revision: resolved.orm_texture_revision,
+                    emissive_texture_revision: resolved.emissive_texture_revision,
+                });
+                self.next_submission_index = self.next_submission_index.saturating_add(1);
+            }
+            return self;
+        }
         for transform in transforms {
-            self.draw_resolved_internal(transform, None, crate::Vec2::new(1.0, 1.0), resolved);
+            self.draw_resolved_internal(transform, None, uv_scale, resolved);
         }
         self
     }
@@ -1751,6 +1793,21 @@ mod tests {
         assert_eq!(first.draws()[0].transform, transforms[0]);
         assert_eq!(first.draws()[1].transform, transforms[1]);
         assert_eq!(first.draws()[2].transform, transforms[2]);
+    }
+
+    #[test]
+    fn unculled_batch_fast_path_retains_per_draw_transform_validation() {
+        let (resources, mesh, material) = resources();
+        let mut invalid = Mat4::IDENTITY;
+        invalid.m[1][3] = f32::NAN;
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder.draw_batch(mesh, material, [Mat4::IDENTITY, invalid]);
+
+        let report = encoder.finish().unwrap_err();
+        assert_eq!(
+            report.errors(),
+            &[SceneValidationError::NonFiniteTransform { draw_index: 1 }]
+        );
     }
 
     #[test]

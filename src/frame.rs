@@ -1101,7 +1101,22 @@ impl Frame {
         }
     }
 
+    #[inline]
     fn logical_pixel_bounds(&self, x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
+        // Native overlays and most software frames already match their logical
+        // extent. Text calls this path once per covered glyph pixel, so avoid
+        // four signed divisions for the overwhelmingly common identity map.
+        if self.width == self.logical_width && self.height == self.logical_height {
+            if x < 0 || y < 0 || x as usize >= self.width || y as usize >= self.height {
+                return None;
+            }
+            if self.clip.is_some_and(|clip| {
+                x < clip.left || x >= clip.right || y < clip.top || y >= clip.bottom
+            }) {
+                return None;
+            }
+            return Some((x, y, x + 1, y + 1));
+        }
         self.logical_rect_bounds(x, y, 1, 1)
     }
 
@@ -1115,12 +1130,24 @@ impl Frame {
         if width <= 0 || height <= 0 || self.width == 0 || self.height == 0 {
             return None;
         }
-        let mut x0 = map_axis(x, self.width, self.logical_width).clamp(0, self.width as i32);
-        let mut y0 = map_axis(y, self.height, self.logical_height).clamp(0, self.height as i32);
-        let mut x1 = map_axis(x.saturating_add(width), self.width, self.logical_width)
-            .clamp(0, self.width as i32);
-        let mut y1 = map_axis(y.saturating_add(height), self.height, self.logical_height)
-            .clamp(0, self.height as i32);
+        let (mut x0, mut y0, mut x1, mut y1) =
+            if self.width == self.logical_width && self.height == self.logical_height {
+                (
+                    x.clamp(0, self.width as i32),
+                    y.clamp(0, self.height as i32),
+                    x.saturating_add(width).clamp(0, self.width as i32),
+                    y.saturating_add(height).clamp(0, self.height as i32),
+                )
+            } else {
+                (
+                    map_axis(x, self.width, self.logical_width).clamp(0, self.width as i32),
+                    map_axis(y, self.height, self.logical_height).clamp(0, self.height as i32),
+                    map_axis(x.saturating_add(width), self.width, self.logical_width)
+                        .clamp(0, self.width as i32),
+                    map_axis(y.saturating_add(height), self.height, self.logical_height)
+                        .clamp(0, self.height as i32),
+                )
+            };
         if let Some(clip) = self.clip {
             x0 = x0.max(clip.left);
             y0 = y0.max(clip.top);

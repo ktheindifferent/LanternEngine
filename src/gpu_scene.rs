@@ -75,6 +75,20 @@ impl Default for ResourceCacheHasher {
     }
 }
 
+impl ResourceCacheHasher {
+    #[inline]
+    fn write_numeric(&mut self, value: u64) {
+        // Derived hashes for typed handles, revisions, and bitwise float keys
+        // arrive as a short sequence of integer words. Mix each word directly
+        // instead of feeding it through the byte-oriented fallback below.
+        let mut word = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        word = (word ^ (word >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        word = (word ^ (word >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        word ^= word >> 31;
+        self.0 = self.0.rotate_left(27).wrapping_mul(0x3c79_ac49_2ba7_b653) ^ word;
+    }
+}
+
 impl Hasher for ResourceCacheHasher {
     fn finish(&self) -> u64 {
         self.0
@@ -88,6 +102,21 @@ impl Hasher for ResourceCacheHasher {
         }
         self.0 = hash;
     }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.write_numeric(u64::from(value));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.write_numeric(value);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.write_numeric(value as u64);
+    }
 }
 
 type ResourceCacheMap<K, V> = HashMap<K, V, BuildHasherDefault<ResourceCacheHasher>>;
@@ -98,7 +127,7 @@ struct MeshCacheKey {
     revision: ResourceRevision,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct StaticInstanceKey {
     mesh: MeshCacheKey,
     material: MaterialHandle,
@@ -156,6 +185,11 @@ fn texture_cache_key_is_current(key: TextureCacheKey, resources: &GraphicsResour
 fn texture_upload_diagnostics_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("LANTERN_GPU_TEXTURE_DIAGNOSTICS").is_some())
+}
+
+fn prepare_cache_diagnostics_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LANTERN_GPU_PREPARE_CACHE_DIAGNOSTICS").is_some())
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -1460,19 +1494,30 @@ impl SdlSceneRenderer {
         // monotonic merge can insert it without moving the complete static
         // packet into a second allocation.
         let mut static_prepared = Vec::with_capacity(packet.draws().len().min(4_096));
-        let mut last_static_prepared: Option<(StaticInstanceKey, PreparedDraw)> = None;
+        // A surveyed scene commonly revisits the same exact visual identity
+        // after other meshes (walls, trim, windows, then the next building).
+        // GPU resources and material state are immutable for this borrow, so
+        // resolve each distinct key once per packet while retaining the packet's
+        // original draw order. The old one-entry cache only helped adjacent
+        // runs and repeated thousands of mesh/material/texture cache probes.
+        let mut static_prepared_cache: ResourceCacheMap<StaticInstanceKey, PreparedDraw> =
+            ResourceCacheMap::with_capacity_and_hasher(
+                static_prepared.capacity().min(1_024),
+                BuildHasherDefault::default(),
+            );
         let scene_draws = packet.draws();
+        let mut static_prepared_cache_hits = 0_usize;
         let mut draw_index = 0;
         while draw_index < scene_draws.len() {
             let draw = &scene_draws[draw_index];
             let instance_key = static_instance_key(draw);
-            let mut prepared = if let Some((previous_key, mut prepared)) = last_static_prepared
-                && previous_key == instance_key
+            let mut prepared = if let Some(mut prepared) =
+                static_prepared_cache.get(&instance_key).copied()
             {
+                static_prepared_cache_hits += 1;
                 // Exact static identities vary only in transform and
                 // submission index. Reuse the already-resolved GPU buffers,
-                // textures, sampler, blend classification, and material
-                // factors even if an intervening model draw splits the run.
+                // textures, sampler, blend classification, and material factors.
                 prepared.uniform.model = draw.transform.into();
                 prepared.uniform.normal_matrix = GpuMatrix4::normal_from_mat4(draw.transform);
                 prepared.shadow_uniform.model = draw.transform.into();
@@ -1487,7 +1532,6 @@ impl SdlSceneRenderer {
                     )
                 })?;
                 if mesh.indices().is_empty() {
-                    last_static_prepared = None;
                     draw_index += 1;
                     continue;
                 }
@@ -1523,7 +1567,7 @@ impl SdlSceneRenderer {
                     TextureFilter::Linear => self.linear_sampler,
                     TextureFilter::Trilinear => self.trilinear_sampler,
                 };
-                PreparedDraw {
+                let prepared = PreparedDraw {
                     geometry: PreparedGeometry::Static(mesh),
                     textures,
                     sampler,
@@ -1542,7 +1586,9 @@ impl SdlSceneRenderer {
                     submission_index: draw.submission_index,
                     static_instance_key: Some(instance_key),
                     static_scene_draw_range: None,
-                }
+                };
+                static_prepared_cache.insert(instance_key, prepared);
+                prepared
             };
 
             let run_end =
@@ -1555,11 +1601,16 @@ impl SdlSceneRenderer {
                         .expect("a scene packet cannot contain more than u32::MAX draws"),
                 });
             }
-            let mut reusable = prepared;
-            reusable.static_scene_draw_range = None;
-            last_static_prepared = Some((instance_key, reusable));
             static_prepared.push(prepared);
             draw_index = run_end;
+        }
+        if prepare_cache_diagnostics_enabled() {
+            eprintln!(
+                "Lantern GPU prepare cache: runs={} unique_keys={} cache_hits={}",
+                static_prepared.len(),
+                static_prepared_cache.len(),
+                static_prepared_cache_hits,
+            );
         }
         let mut model_prepared = Vec::with_capacity(packet.model_draws().len());
         for (draw_index, draw) in packet.model_draws().iter().enumerate() {
