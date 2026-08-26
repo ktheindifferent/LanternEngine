@@ -27,6 +27,8 @@ Last audited: 2026-08-26.
   UI frames, resolves repeated static visual state once per scene packet,
   validates homogeneous draw batches without repeated resource checks, and
   replaces per-channel sRGB threshold searches with an exact prefix lookup.
+  Mesh bounds now use generation-checked arena-slot indexing instead of a hash
+  lookup on the scene preparation path.
 - GitHub CI now enforces formatting, locked tests, and warning-denied Clippy on
   pull requests and pushes to `main`.
 
