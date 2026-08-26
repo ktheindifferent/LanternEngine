@@ -24,9 +24,10 @@ Last audited: 2026-08-26.
   renderer/frame diagnostics. Unit tests and warning-denied Clippy pass on the
   canonical Linux checkout.
 - A follow-up integration avoids logical-coordinate division for identity-sized
-  UI frames, resolves repeated static visual state once per scene packet,
-  validates homogeneous draw batches without repeated resource checks, and
-  replaces per-channel sRGB threshold searches with an exact prefix lookup.
+  UI frames, caches repeated and interleaved static visual state within each
+  scene packet, validates homogeneous draw batches without repeated resource
+  checks, and replaces per-channel sRGB threshold searches with an exact prefix
+  lookup.
   Mesh bounds now use generation-checked arena-slot indexing instead of a hash
   lookup on the scene preparation path.
 - GitHub CI now enforces formatting, locked tests, and warning-denied Clippy on
