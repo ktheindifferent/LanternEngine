@@ -209,8 +209,6 @@ pub struct Input {
     text_input_fallback: String,
     dropped_files: Vec<String>,
     dropped_file_events: Vec<DroppedFile>,
-    drop_batch_active: bool,
-    pending_dropped_file_events: Vec<DroppedFile>,
 }
 
 impl Default for Input {
@@ -238,8 +236,6 @@ impl Default for Input {
             text_input_fallback: String::new(),
             dropped_files: Vec::new(),
             dropped_file_events: Vec::new(),
-            drop_batch_active: false,
-            pending_dropped_file_events: Vec::new(),
         }
     }
 }
@@ -400,29 +396,18 @@ impl Input {
             x,
             y,
         };
-        if self.drop_batch_active {
-            self.pending_dropped_file_events.push(dropped);
-        } else {
-            self.dropped_files.push(dropped.path.clone());
-            self.dropped_file_events.push(dropped);
-        }
+        // Emit each file immediately. Some SDL3/Wayland combinations send a
+        // DROP_BEGIN event without a matching DROP_COMPLETE, so gating file
+        // delivery on that boundary can swallow both single- and multi-file
+        // drops forever. Applications that want one logical batch can debounce
+        // these frame-scoped events without risking data loss.
+        self.dropped_files.push(dropped.path.clone());
+        self.dropped_file_events.push(dropped);
     }
 
-    pub(crate) fn begin_drop_batch(&mut self) {
-        self.drop_batch_active = true;
-        self.pending_dropped_file_events.clear();
-    }
+    pub(crate) fn begin_drop_batch(&mut self) {}
 
-    pub(crate) fn complete_drop_batch(&mut self) {
-        if !self.drop_batch_active {
-            return;
-        }
-        self.drop_batch_active = false;
-        for dropped in self.pending_dropped_file_events.drain(..) {
-            self.dropped_files.push(dropped.path.clone());
-            self.dropped_file_events.push(dropped);
-        }
-    }
+    pub(crate) fn complete_drop_batch(&mut self) {}
 
     pub(crate) fn begin_frame(&mut self) {
         self.consume_transient();
@@ -439,8 +424,17 @@ impl Input {
         self.repeated = [false; KEY_COUNT];
         self.mouse_pressed = [false; MOUSE_BUTTON_COUNT];
         self.mouse_released = [false; MOUSE_BUTTON_COUNT];
-        self.mouse_dragged = [false; MOUSE_BUTTON_COUNT];
-        self.mouse_pressed_pos = [None; MOUSE_BUTTON_COUNT];
+        // A pointer drag commonly spans many presentation frames, especially
+        // for touch-generated mouse events on Android. Keep the press origin
+        // and dragged state for held buttons so releasing a swipe cannot be
+        // misreported as a click. Released buttons are cleared after callers
+        // have observed this frame's release edge.
+        for index in 0..MOUSE_BUTTON_COUNT {
+            if !self.mouse_buttons[index] {
+                self.mouse_dragged[index] = false;
+                self.mouse_pressed_pos[index] = None;
+            }
+        }
         self.mouse_released_pos = [None; MOUSE_BUTTON_COUNT];
         self.consume_mouse_motion();
         self.mouse_wheel_x = 0;
@@ -582,6 +576,25 @@ mod tests {
     }
 
     #[test]
+    fn drag_state_survives_frames_until_pointer_release_is_consumed() {
+        let mut input = Input::default();
+        input.set_mouse_button(MouseButton::Left as u8, true, 10, 10);
+        input.consume_transient();
+
+        input.update_drag_state(10, 40);
+        assert!(input.mouse_dragged(MouseButton::Left));
+        input.consume_transient();
+        assert!(input.mouse_dragged(MouseButton::Left));
+
+        input.set_mouse_button(MouseButton::Left as u8, false, 10, 40);
+        assert!(input.mouse_released(MouseButton::Left));
+        assert!(!input.mouse_clicked(MouseButton::Left));
+
+        input.consume_transient();
+        assert!(!input.mouse_dragged(MouseButton::Left));
+    }
+
+    #[test]
     fn text_and_file_drop_input_are_frame_scoped() {
         let mut input = Input::default();
         input.push_text_input("cafe\u{301}");
@@ -606,21 +619,20 @@ mod tests {
     }
 
     #[test]
-    fn multi_file_drop_survives_frames_until_the_batch_is_complete() {
+    fn multi_file_drop_is_delivered_immediately_even_without_batch_completion() {
         let mut input = Input::default();
         input.begin_drop_batch();
         input.push_dropped_file("/tmp/one.csv", 10.0, 20.0);
+        assert_eq!(input.dropped_files(), &["/tmp/one.csv"]);
 
         input.consume_transient();
         assert!(input.dropped_files().is_empty());
 
         input.push_dropped_file("/tmp/two.csv", 11.0, 21.0);
-        input.consume_transient();
-        assert!(input.dropped_files().is_empty());
-
+        assert_eq!(input.dropped_files(), &["/tmp/two.csv"]);
         input.complete_drop_batch();
-        assert_eq!(input.dropped_files(), &["/tmp/one.csv", "/tmp/two.csv"]);
-        assert_eq!(input.dropped_file_events().len(), 2);
+        assert_eq!(input.dropped_files(), &["/tmp/two.csv"]);
+        assert_eq!(input.dropped_file_events().len(), 1);
 
         input.consume_transient();
         assert!(input.dropped_files().is_empty());

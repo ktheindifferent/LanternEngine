@@ -249,6 +249,8 @@ mod native {
         ) -> c_int;
         fn SDL_PollEvent(event: *mut SDL_Event) -> bool;
         #[cfg(not(target_os = "emscripten"))]
+        fn SDL_WaitEventTimeout(event: *mut SDL_Event, timeout_ms: c_int) -> bool;
+        #[cfg(not(target_os = "emscripten"))]
         fn SDL_GetPerformanceCounter() -> u64;
         #[cfg(not(target_os = "emscripten"))]
         fn SDL_GetPerformanceFrequency() -> u64;
@@ -910,6 +912,16 @@ mod native {
             presentation_input
         }
 
+        #[cfg(not(target_os = "emscripten"))]
+        pub fn wait_for_event_timeout(&mut self, timeout: std::time::Duration) {
+            let timeout_ms = timeout.as_millis().clamp(1, c_int::MAX as u128) as c_int;
+            unsafe {
+                // A null destination makes SDL leave the waking event queued;
+                // `poll` immediately below can then process it normally.
+                let _ = SDL_WaitEventTimeout(std::ptr::null_mut(), timeout_ms);
+            }
+        }
+
         pub fn present(&mut self, frame: &Frame) -> Result<(), String> {
             let Some(presenter) = self.renderer.as_mut() else {
                 return Err("software presentation requested for an SDL GPU window".to_string());
@@ -1083,7 +1095,9 @@ mod native {
         if !window_decorations {
             flags |= SDL_WINDOW_BORDERLESS;
         }
-        if high_pixel_density && graphics_backend != GraphicsBackendKind::Software {
+        if high_pixel_density
+            && (graphics_backend != GraphicsBackendKind::Software || cfg!(target_os = "android"))
+        {
             flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
         }
         flags

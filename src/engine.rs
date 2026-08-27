@@ -188,6 +188,19 @@ pub trait Game {
     /// drawable so responsive applications can render one-to-one pixels.
     fn render(&mut self, frame: &mut Frame);
 
+    /// Reports whether this update changed anything that needs presenting.
+    ///
+    /// The default keeps the continuous-rendering behavior expected by games.
+    /// Event-driven desktop utilities may return `false` while their image is
+    /// unchanged; Lantern will skip software drawing, framebuffer upload, and
+    /// swapchain presentation. Native event polling then sleeps on SDL's event
+    /// queue with a bounded timeout, waking immediately for input while still
+    /// running periodic updates. A framebuffer resize or frame-capture request
+    /// always forces a render.
+    fn redraw_requested(&self) -> bool {
+        true
+    }
+
     /// Draws CPU-side UI over a native GPU scene.
     ///
     /// Lantern clears `frame` to transparent black before calling this hook,
@@ -904,6 +917,15 @@ fn resize_frame_if_needed(frame: &mut Frame, extent: (usize, usize)) {
     }
 }
 
+fn presentation_required(
+    redraw_requested: bool,
+    software_frame_resized: bool,
+    graphics_overlay_resized: bool,
+    capture_requested: bool,
+) -> bool {
+    redraw_requested || software_frame_resized || graphics_overlay_resized || capture_requested
+}
+
 fn software_frame_extent(
     presentation: SoftwarePresentation,
     _backend: GraphicsBackendKind,
@@ -1075,6 +1097,8 @@ impl Engine {
                 return Err(err);
             }
         };
+        #[cfg(target_os = "android")]
+        crate::platform::initialize_android_context()?;
         #[cfg(not(target_os = "emscripten"))]
         {
             let (sdl_major, sdl_minor, sdl_micro) = sdl.runtime_version();
@@ -1230,6 +1254,13 @@ impl Engine {
     }
 
     fn run_frame<G: Game>(&mut self, game: &mut G, clock: &mut RunClock) -> Result<(), String> {
+        #[cfg(not(target_os = "emscripten"))]
+        if !game.redraw_requested() {
+            self.sdl.wait_for_event_timeout(
+                self.target_frame
+                    .unwrap_or_else(|| Duration::from_millis(16)),
+            );
+        }
         // Variable-step input is frame-scoped. Fixed-step input remains
         // pending across presentation frames until a simulation tick consumes
         // it, preventing clicks and key presses from disappearing when the
@@ -1263,6 +1294,8 @@ impl Engine {
             self.logical_frame_extent,
             self.drawable_extent,
         );
+        let software_frame_resized =
+            (self.frame.width(), self.frame.height()) != software_frame_extent;
         resize_frame_if_needed(&mut self.frame, software_frame_extent);
 
         let mut control = EngineControl::new(Diagnostics {
@@ -1366,6 +1399,26 @@ impl Engine {
         let capture_requested = self
             .pending_capture
             .requested(clock.capture_path.as_deref());
+        let graphics_overlay_extent = graphics_overlay_extent(
+            self.graphics_overlay_resolution,
+            self.graphics_backend,
+            (self.frame.width(), self.frame.height()),
+            self.drawable_extent,
+        );
+        let graphics_overlay_resized = (
+            self.graphics_overlay_frame.width(),
+            self.graphics_overlay_frame.height(),
+        ) != graphics_overlay_extent;
+        resize_frame_if_needed(&mut self.graphics_overlay_frame, graphics_overlay_extent);
+        let should_present = presentation_required(
+            game.redraw_requested(),
+            software_frame_resized,
+            graphics_overlay_resized,
+            capture_requested,
+        );
+        if !should_present {
+            return Ok(());
+        }
 
         if let Some(gpu) = &mut self.gpu {
             // Maintenance intentionally precedes swapchain acquisition. A
@@ -1387,13 +1440,6 @@ impl Engine {
         let mut rendered_software = false;
         let mut rendered_native_scene = false;
         let mut captured_frame = None;
-        let graphics_overlay_extent = graphics_overlay_extent(
-            self.graphics_overlay_resolution,
-            self.graphics_backend,
-            (self.frame.width(), self.frame.height()),
-            self.drawable_extent,
-        );
-        resize_frame_if_needed(&mut self.graphics_overlay_frame, graphics_overlay_extent);
         if let Some(gpu) = &mut self.gpu {
             // Build the owned CPU overlay before borrowing game resources for
             // the native submission. This ordering keeps the API safe for
@@ -1453,18 +1499,24 @@ impl Engine {
         }
 
         #[cfg(not(target_os = "emscripten"))]
-        {
-            if let Some(target_frame) = self.target_frame {
-                let elapsed_ticks = self.sdl.now_ticks().saturating_sub(frame_start);
-                let perf_freq = self.sdl.performance_frequency().max(1.0);
-                let elapsed = Duration::from_secs_f64(elapsed_ticks as f64 / perf_freq);
-                if elapsed < target_frame {
-                    std::thread::sleep(target_frame - elapsed);
-                }
-            }
+        if game.redraw_requested() {
+            self.pace_frame(frame_start);
         }
 
         Ok(())
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    fn pace_frame(&self, frame_start: u64) {
+        let Some(target_frame) = self.target_frame else {
+            return;
+        };
+        let elapsed_ticks = self.sdl.now_ticks().saturating_sub(frame_start);
+        let perf_freq = self.sdl.performance_frequency().max(1.0);
+        let elapsed = Duration::from_secs_f64(elapsed_ticks as f64 / perf_freq);
+        if elapsed < target_frame {
+            std::thread::sleep(target_frame - elapsed);
+        }
     }
 
     /// Returns the graphics implementation chosen during initialization.
@@ -1574,7 +1626,8 @@ mod tests {
         GraphicsSubmission, GraphicsSubmissionError, NativePresentationBackend,
         PendingCaptureRequests, RunClock, WindowExtent, WindowState, accumulate_fixed_steps,
         fixed_audio_step_seconds, graphics_overlay_extent, prepare_native_presentation,
-        resize_frame_if_needed, software_frame_extent, update_game_for_presentation,
+        presentation_required, resize_frame_if_needed, software_frame_extent,
+        update_game_for_presentation,
     };
 
     struct SoftwareOnlyGame;
@@ -1922,6 +1975,15 @@ mod tests {
         resize_frame_if_needed(&mut frame, (1280, 720));
         assert_eq!((frame.width(), frame.height()), (1280, 720));
         assert!(frame.pixels().iter().all(|pixel| *pixel == 0));
+    }
+
+    #[test]
+    fn idle_games_skip_presentation_unless_an_engine_owned_surface_changed() {
+        assert!(!presentation_required(false, false, false, false));
+        assert!(presentation_required(true, false, false, false));
+        assert!(presentation_required(false, true, false, false));
+        assert!(presentation_required(false, false, true, false));
+        assert!(presentation_required(false, false, false, true));
     }
 
     #[test]

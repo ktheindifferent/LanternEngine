@@ -25,7 +25,12 @@ gltf-import = ["dep:gltf", "dep:image-webp", "dep:jpeg-decoder", "dep:serde_json
 [target.'cfg(target_os = "linux")'.dependencies]
 sdl3-sys = { version = "0.6.8", default-features = false, features = ["build-from-source-static", "assert-level-release", "no-sdl-hidapi", "no-sdl-joystick", "no-sdl-haptic", "no-sdl-camera", "no-sdl-power", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
 
-[target.'cfg(all(not(target_os = "linux"), not(target_os = "emscripten")))'.dependencies]
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"
+ndk-context = "0.1.1"
+sdl3-sys = { version = "0.6.8", default-features = false, features = ["build-from-source", "assert-level-release", "no-sdl-hidapi", "no-sdl-joystick", "no-sdl-haptic", "no-sdl-camera", "no-sdl-power", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
+
+[target.'cfg(all(not(target_os = "linux"), not(target_os = "android"), not(target_os = "emscripten")))'.dependencies]
 sdl3-sys = { version = "0.6.8", default-features = false, features = ["no-link"] }
 
 # Emscripten's built-in `-sUSE_SDL=2` port exposes the SDL2 ABI and cannot
