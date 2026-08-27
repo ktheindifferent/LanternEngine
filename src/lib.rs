@@ -48,6 +48,33 @@ pub mod visit;
 pub mod visual;
 pub mod world3d;
 
+/// Exports SDL's Android shared-library entry point for an application's
+/// `fn() -> Result<(), String>` runner. Desktop and browser builds compile no
+/// symbol from this macro.
+///
+/// Android packages load the Rust `cdylib` as `libmain.so` through SDLActivity.
+/// Keep ordinary desktop `main` functions as thin callers of the same runner.
+#[macro_export]
+macro_rules! android_main {
+    ($run:path, $application:expr) => {
+        #[cfg(target_os = "android")]
+        #[allow(non_snake_case)]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn SDL_main(
+            _argument_count: core::ffi::c_int,
+            _arguments: *mut *mut core::ffi::c_char,
+        ) -> core::ffi::c_int {
+            match $run() {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("{} could not start: {error}", $application);
+                    1
+                }
+            }
+        }
+    };
+}
+
 pub use action::{ActionBinding, ActionInput, ActionMap, ButtonBinding};
 pub use animation::{
     RigError, RigJoint, Timer, TransformPose, TransformRig, animation_smoothing, blend_transform,
