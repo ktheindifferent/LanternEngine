@@ -114,7 +114,7 @@ CC_aarch64_linux_android="${ANDROID_CLANG}" \
 AR_aarch64_linux_android="${ANDROID_AR}" \
 RANLIB_aarch64_linux_android="${ANDROID_RANLIB}" \
 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${ANDROID_CLANG}" \
-cargo build --locked --release --lib --target "${TARGET_TRIPLE}"
+cargo rustc --locked --release --lib --target "${TARGET_TRIPLE}" --crate-type cdylib
 
 RUST_LIBRARY="${TARGET_DIR}/${TARGET_TRIPLE}/release/lib${LIBRARY_NAME}.so"
 test -s "${RUST_LIBRARY}" || {

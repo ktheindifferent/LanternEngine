@@ -1,10 +1,12 @@
 # Lantern Android packaging
 
 Lantern's Android runtime is an SDLActivity plus two arm64 shared libraries:
-the pinned SDL3 build and an application `cdylib` exported as `libmain.so`.
-Applications keep one `run() -> Result<(), String>` function for every target
-and invoke `lantern_engine::android_main!(run, "Application name")` from their
-library crate.
+the pinned SDL3 build and an application library exported as `libmain.so`.
+Applications keep an ordinary Rust library with one
+`run() -> Result<(), String>` function for every target and invoke
+`lantern_engine::android_main!(run, "Application name")` there. The packager
+requests `cdylib` output only for Android, so browser and desktop builds do not
+also link an unused shared-library artifact.
 
 The initial internal-prealpha packager targets Android API 21+, compiles against
 SDK 35, emits one `arm64-v8a` APK, and uses Gradle's standard debug signature.
