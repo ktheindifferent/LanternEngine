@@ -6,7 +6,7 @@ the README. Keep engine work game-agnostic, attach acceptance criteria to work
 before implementation, and move reusable behavior out of applications only
 after at least two consumers agree on the abstraction.
 
-Last audited: 2026-08-26.
+Last audited: 2026-08-27.
 
 ## Current baseline
 
@@ -34,18 +34,29 @@ Last audited: 2026-08-26.
   `first_instance` so adjacent commands do not rebind an identical stream.
 - GitHub CI now enforces formatting, locked tests, and warning-denied Clippy on
   pull requests and pushes to `main`.
+- The promoted `f7f12cc` revision adds Android lifecycle/platform hooks,
+  responsive sidebar navigation, touch-safe input, density-aware window
+  behavior, and reusable frame primitives. This is runtime support, not a
+  complete Gradle/NDK APK packaging or signing lane.
+- Lantern 2048, Flappy Kitty, Tic-Tac-Toe, and LanternCalculator now prove the
+  same pinned Engine revision through real Emscripten, Linux, and Windows
+  releases. Their duplicated shells and SDL packaging steps identify the next
+  engine-owned release tooling boundary.
 
 ## P0 — make Lantern consumable and publishable
 
 ### Browser and WASM release target
 
-- Produce a repeatable LanternStudio browser build using
-  `wasm32-unknown-emscripten`, including the pinned SDL3 build, shell HTML,
-  preload assets, and JavaScript lifecycle hooks.
-- Add a browser smoke test that loads the module, presents a frame, accepts
-  pointer/keyboard/text input, and round-trips a local storage document.
-- Publish versioned Studio artifacts for openlantern.games; never make the web
-  service compile the editor during a request.
+- Consolidate the proven downstream Emscripten commands into an Engine-owned
+  `cargo xtask` or equivalent release command, including pinned SDL3, shell HTML,
+  CSP-safe external boot code, preload assets, and lifecycle hooks.
+- Promote the existing manual browser evidence into a smoke test that loads each
+  module, presents a frame, accepts pointer/keyboard/text input, and round-trips
+  a local storage document where the application uses storage.
+- Publish hashed, versioned Studio and example artifacts reproducibly for
+  openlantern.games; never make the web service compile an application during a
+  request. Private `v0.1.x` releases prove the package shape but not clean-runner
+  reproducibility.
 - Document browser limitations explicitly: threads, audio unlock, filesystem,
   clipboard permissions, file dialogs, GPU fallback, and maximum asset size.
 - Definition of done: a clean CI runner produces a hashed artifact which the
@@ -75,6 +86,32 @@ Last audited: 2026-08-26.
   updates and useful diff artifacts.
 - Build signed, checksummed desktop artifacts and generate an SBOM for release
   candidates.
+
+### Marketplace-ready packaging lanes
+
+- Generate one versioned package manifest for browser WebAssembly, Linux
+  x86_64, Windows x86_64, macOS `.app`, and Android `.apk`, recording Engine/app
+  revisions, target triple, bundled SDL revision, byte count, SHA-256, signing
+  identity, and runtime-verification status.
+- Add an Android Gradle/NDK template around the existing native lifecycle hooks:
+  manifest, SDL activity, native library placement, asset packing, development
+  and release signing flavors, ABI matrix, install/launch smoke, and log capture.
+  Definition of done: a clean runner produces an APK, installs it on an emulator
+  or device, delivers touch/lifecycle events, renders a frame, and relaunches
+  after backgrounding.
+- Add a macOS builder that produces a real `.app` bundle with SDL/framework
+  placement, Metal shader assets, entitlements, signing, notarization policy,
+  and an actual launch smoke. Linux cross-compilation is not acceptable evidence
+  for this target.
+- Centralize Windows SDL3 discovery/copy and Linux runtime bundling. The first
+  five marketplace releases repeated these details independently and one host
+  required an unprivileged XTest development sysroot.
+- Keep browser launch templates CSP-compatible without adding `unsafe-inline`
+  script. Emit the app canvas dimensions, accessible label, loading state, and
+  runtime/wasm names from package metadata instead of copying hand-edited shells.
+- Add a package verifier equivalent to openlantern.games' current byte/SHA-256
+  gate and exercise every advertised artifact before promotion. An Engine target
+  may exist without being labeled marketplace-available.
 
 ### Hosted API foundation
 
@@ -192,7 +229,10 @@ widget in the same change, and keyboard-only use is covered by tests.
 | stash | path through a tracked symlink | pin Lantern directly and retire the symlink after verification |
 | Ohm/music | immutable Git revision plus sibling patch | advance the revision; keep the patch as an opt-in developer override |
 | Parquety | old immutable Git revision | advance and add an origin/CI before treating it as released |
-| LanternCalculator | sibling path in an unpushed repository | create its repository, then add immutable CI coverage |
+| LanternCalculator | private repository and `v0.1.0`; sibling path plus pinned Engine submodule | switch release resolution to the immutable submodule and add CI coverage |
+| Lantern2048 | private Lantern port with pinned submodule and `v0.1.0` | add Engine compatibility CI and consume shared package tooling |
+| LanternFlappyKitty | private Lantern port with pinned submodule and `v0.1.0` | add Engine compatibility CI and consume shared package tooling |
+| LanternTicTacToe | private Lantern port with pinned submodule and `v0.1.0` | integrate the versioned Lantern API client after its contract stabilizes |
 
 ## Backlog hygiene
 
