@@ -29,6 +29,7 @@ pub mod model_asset_pack;
 pub mod model_gltf;
 pub mod model_graphics;
 pub mod pathfinding;
+pub mod platform;
 pub mod prelude;
 pub mod registry;
 pub mod render3d;
@@ -38,6 +39,7 @@ pub mod scene2d;
 pub mod scene3d;
 mod sdl;
 pub mod settings;
+pub mod sidebar_nav;
 pub mod storage;
 pub mod terrain;
 pub mod text;
@@ -127,6 +129,9 @@ pub use model_graphics::{
     PbrTextureSlot, PreparedModelDraw, prepare_model_draws, prepare_validated_model_draws,
 };
 pub use pathfinding::{GridPathError, GridPathfinder, GridPoint};
+#[cfg(target_os = "android")]
+pub use platform::android_external_storage_path;
+pub use platform::application_data_path;
 pub use registry::{AssetLoadDiagnostics, AssetRegistry};
 pub use render3d::{
     AmbientOcclusion, DepthBuffer, DirectionalLight, Fog, HemisphereLight, Material, MeshBatch,
@@ -144,6 +149,10 @@ pub use scene2d::{
 };
 pub use scene3d::{MeshInstance, Scene3D, Transform3D};
 pub use settings::Settings;
+pub use sidebar_nav::{
+    SidebarNav, SidebarNavAction, SidebarNavConfig, SidebarNavItem, SidebarNavLayout,
+    SidebarNavPresentation, SidebarNavRect, SidebarNavStyle, draw_sidebar_nav,
+};
 pub use storage::{
     BlockingHttpLanternApiClient, FileStorage, LanternApiClient, LanternApiMethod,
     LanternApiRequest, LanternApiResponse, LanternApiStorage, LocalStorageBackend, MemoryStorage,

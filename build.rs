@@ -12,9 +12,11 @@ fn main() {
         return;
     }
 
-    // sdl3-sys owns the pinned source build and static link on Linux. Emitting
-    // another -lSDL3 here would reintroduce the older system runtime beside it.
-    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux") {
+    // sdl3-sys owns the pinned source build on Linux and Android. Emitting
+    // another -lSDL3 here would reintroduce a host library or duplicate link.
+    if std::env::var("CARGO_CFG_TARGET_OS")
+        .is_ok_and(|os| matches!(os.as_str(), "linux" | "android"))
+    {
         return;
     }
 

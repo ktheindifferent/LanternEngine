@@ -230,6 +230,53 @@ impl Frame {
         &self.pixels
     }
 
+    /// Copies every physical pixel from another frame with the same extent.
+    ///
+    /// Logical coordinates and scratch buffers remain owned by the destination.
+    /// This is useful for restoring a pre-rendered static UI surface without
+    /// rerunning its rasterization work.
+    pub fn copy_pixels_from(&mut self, source: &Self) -> bool {
+        if (self.width, self.height) != (source.width, source.height) {
+            return false;
+        }
+        self.pixels.copy_from_slice(&source.pixels);
+        true
+    }
+
+    /// Restores a logical rectangle from a frame with identical physical and
+    /// logical extents. The destination's active clip is honored.
+    pub fn copy_rect_from(
+        &mut self,
+        source: &Self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> bool {
+        if (
+            self.width,
+            self.height,
+            self.logical_width,
+            self.logical_height,
+        ) != (
+            source.width,
+            source.height,
+            source.logical_width,
+            source.logical_height,
+        ) {
+            return false;
+        }
+        let Some((x0, y0, x1, y1)) = self.logical_rect_bounds(x, y, width, height) else {
+            return true;
+        };
+        for physical_y in y0 as usize..y1 as usize {
+            let start = physical_y * self.width + x0 as usize;
+            let end = physical_y * self.width + x1 as usize;
+            self.pixels[start..end].copy_from_slice(&source.pixels[start..end]);
+        }
+        true
+    }
+
     pub fn write_ppm(&self, path: &str) -> Result<(), String> {
         let mut file = File::create(path).map_err(|err| err.to_string())?;
         writeln!(file, "P6\n{} {}\n255", self.width, self.height).map_err(|err| err.to_string())?;
@@ -1281,6 +1328,38 @@ mod tests {
                 assert_eq!(frame.pixels()[y * 20 + x] == Color::WHITE.argb(), expected);
             }
         }
+    }
+
+    #[test]
+    fn cached_frame_copies_support_full_and_logical_rect_restores() {
+        let mut source = Frame::new(8, 4);
+        source.set_logical_extent(4, 2);
+        source.clear(Color::rgb(12, 24, 36));
+        source.rect(1, 0, 1, 1, Color::WHITE);
+
+        let mut full = Frame::new(8, 4);
+        full.set_logical_extent(8, 4);
+        assert!(full.copy_pixels_from(&source));
+        assert_eq!(full.pixels(), source.pixels());
+        assert_eq!(full.logical_extent(), (8, 4));
+
+        let mut partial = Frame::new(8, 4);
+        partial.set_logical_extent(4, 2);
+        partial.clear(Color::BLACK);
+        assert!(partial.copy_rect_from(&source, 1, 0, 1, 1));
+        for y in 0..4 {
+            for x in 0..8 {
+                let expected = if y < 2 && (2..4).contains(&x) {
+                    Color::WHITE.argb()
+                } else {
+                    Color::BLACK.argb()
+                };
+                assert_eq!(partial.pixels()[y * 8 + x], expected);
+            }
+        }
+
+        assert!(!Frame::new(1, 1).copy_pixels_from(&source));
+        assert!(!Frame::new(8, 4).copy_rect_from(&source, 0, 0, 1, 1));
     }
 
     #[test]
