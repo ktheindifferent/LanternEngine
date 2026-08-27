@@ -34,10 +34,14 @@ Last audited: 2026-08-27.
   `first_instance` so adjacent commands do not rebind an identical stream.
 - GitHub CI now enforces formatting, locked tests, and warning-denied Clippy on
   pull requests and pushes to `main`.
-- The promoted `f7f12cc` revision adds Android lifecycle/platform hooks,
+- The promoted `404a2e7` revision adds Android lifecycle/platform hooks,
   responsive sidebar navigation, touch-safe input, density-aware window
-  behavior, and reusable frame primitives. This is runtime support, not a
-  complete Gradle/NDK APK packaging or signing lane.
+  behavior, reusable frame primitives, and a reusable `SDL_main` entry macro.
+  `tools/android/build-apk.sh` now provides an initial SDK 35/NDK arm64 packaging
+  lane with lockfile-matched SDL sources and static signature/package/library
+  checks. Its debug signature is only for installable internal-prealpha builds;
+  release signing, additional ABIs, asset packing, and device/emulator runtime
+  evidence remain open.
 - Lantern 2048, Flappy Kitty, Tic-Tac-Toe, and LanternCalculator now prove the
   same pinned Engine revision through real Emscripten, Linux, and Windows
   releases. Their duplicated shells and SDL packaging steps identify the next
@@ -93,9 +97,9 @@ Last audited: 2026-08-27.
   x86_64, Windows x86_64, macOS `.app`, and Android `.apk`, recording Engine/app
   revisions, target triple, bundled SDL revision, byte count, SHA-256, signing
   identity, and runtime-verification status.
-- Add an Android Gradle/NDK template around the existing native lifecycle hooks:
-  manifest, SDL activity, native library placement, asset packing, development
-  and release signing flavors, ABI matrix, install/launch smoke, and log capture.
+- Extend the initial Android Gradle/NDK template around the existing native
+  lifecycle hooks with asset packing, release signing flavors, an ABI matrix,
+  install/launch smoke, and log capture.
   Definition of done: a clean runner produces an APK, installs it on an emulator
   or device, delivers touch/lifecycle events, renders a frame, and relaunches
   after backgrounding.

@@ -1,0 +1,55 @@
+plugins {
+    id 'com.android.application'
+}
+
+def lanternApplicationId = providers.gradleProperty('LANTERN_APPLICATION_ID').get()
+def lanternLabel = providers.gradleProperty('LANTERN_LABEL').get()
+def lanternVersion = providers.gradleProperty('LANTERN_VERSION').get()
+def lanternVersionCode = providers.gradleProperty('LANTERN_VERSION_CODE').get().toInteger()
+def lanternOrientation = providers.gradleProperty('LANTERN_ORIENTATION').get()
+
+android {
+    namespace = lanternApplicationId
+    compileSdkVersion 35
+
+    defaultConfig {
+        applicationId lanternApplicationId
+        minSdkVersion 21
+        targetSdkVersion 35
+        versionCode lanternVersionCode
+        versionName lanternVersion
+        manifestPlaceholders = [
+            lanternLabel: lanternLabel,
+            lanternOrientation: lanternOrientation,
+        ]
+    }
+
+    sourceSets.main {
+        jniLibs.srcDir 'libs'
+    }
+
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+    }
+
+    lint {
+        abortOnError = true
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+}
