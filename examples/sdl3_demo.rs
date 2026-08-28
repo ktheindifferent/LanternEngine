@@ -316,6 +316,7 @@ impl Game for Demo {
             perspective_correct: true,
             frustum_culling: true,
             depth_clipping: true,
+            capture_surface: true,
         });
         self.renderer.draw_scene(frame, &scene, vp);
 

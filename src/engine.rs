@@ -1268,7 +1268,7 @@ impl Engine {
         if self.fixed_timestep.is_none() {
             self.input.begin_frame();
         }
-        let presentation_input = self.sdl.poll(&mut self.input);
+        let mut presentation_input = self.sdl.poll(&mut self.input);
 
         #[cfg(not(target_os = "emscripten"))]
         let frame_start = self.sdl.now_ticks();
@@ -1276,6 +1276,7 @@ impl Engine {
         let dt = clock.tick(&self.sdl);
         #[cfg(target_os = "emscripten")]
         let dt = clock.tick();
+        presentation_input.frame_seconds = dt;
         if let Ok((width, height)) = self.sdl.drawable_extent() {
             #[cfg(target_os = "emscripten")]
             if self.software_presentation == SoftwarePresentation::MatchDrawable
@@ -2019,6 +2020,7 @@ mod tests {
             let frame_input = PresentationInput {
                 mouse_dx: 0.5,
                 mouse_dy: 0.0,
+                frame_seconds: 1.0 / 120.0,
             };
             // SDL retains this aggregate for fixed-step compatibility while
             // exposing only the fresh half-count to update_frame.

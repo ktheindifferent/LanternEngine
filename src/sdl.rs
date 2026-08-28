@@ -5,18 +5,21 @@ mod native {
     use std::ptr::null;
 
     use crate::{
-        Frame, GraphicsBackendKind, Input, KEY_COUNT, PresentationInput, SoftwarePresentation,
+        Frame, GamepadAxis, GamepadButton, GraphicsBackendKind, Input, KEY_COUNT,
+        PresentationInput, SoftwarePresentation,
     };
     use sdl3_sys::audio::{SDL_AUDIO_F32, SDL_AudioSpec};
+    #[cfg(not(target_os = "emscripten"))]
+    use sdl3_sys::clipboard::{SDL_GetClipboardText, SDL_SetClipboardText};
+    use sdl3_sys::gamepad::{
+        SDL_CloseGamepad, SDL_Gamepad, SDL_GamepadAxis, SDL_GamepadButton, SDL_GamepadConnected,
+        SDL_GetGamepadAxis, SDL_GetGamepadButton, SDL_GetGamepads, SDL_OpenGamepad,
+    };
     use sdl3_sys::hints::{SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, SDL_SetHint};
+    use sdl3_sys::stdinc::SDL_free;
     #[cfg(not(target_os = "emscripten"))]
     use sdl3_sys::version::{
         SDL_GetVersion, SDL_VERSIONNUM_MAJOR, SDL_VERSIONNUM_MICRO, SDL_VERSIONNUM_MINOR,
-    };
-    #[cfg(not(target_os = "emscripten"))]
-    use sdl3_sys::{
-        clipboard::{SDL_GetClipboardText, SDL_SetClipboardText},
-        stdinc::SDL_free,
     };
     #[cfg(not(target_os = "emscripten"))]
     use sdl3_sys::{
@@ -30,6 +33,7 @@ mod native {
 
     const SDL_INIT_VIDEO: u32 = 0x0000_0020;
     const SDL_INIT_AUDIO: u32 = 0x0000_0010;
+    const SDL_INIT_GAMEPAD: u32 = 0x0000_2000;
     const SDL_WINDOW_FULLSCREEN: u64 = 0x0000_0000_0000_0001;
     const SDL_WINDOW_BORDERLESS: u64 = 0x0000_0000_0000_0010;
     const SDL_WINDOW_RESIZABLE: u64 = 0x0000_0000_0000_0020;
@@ -299,6 +303,8 @@ mod native {
         fullscreen: bool,
         mouse_captured: bool,
         text_input_active: bool,
+        gamepad: *mut SDL_Gamepad,
+        gamepad_probe_countdown: u8,
         #[cfg(not(target_os = "emscripten"))]
         window_hit_test: Option<Box<WindowHitTestState>>,
     }
@@ -345,7 +351,9 @@ mod native {
                     SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE,
                     relative_mouse_system_scale_value(relative_mouse_system_scale),
                 );
-                let init_flags = SDL_INIT_VIDEO | if audio_enabled { SDL_INIT_AUDIO } else { 0 };
+                let init_flags = SDL_INIT_VIDEO
+                    | SDL_INIT_GAMEPAD
+                    | if audio_enabled { SDL_INIT_AUDIO } else { 0 };
                 if !SDL_Init(init_flags) {
                     return Err(last_error());
                 }
@@ -457,6 +465,8 @@ mod native {
                     fullscreen,
                     mouse_captured: capture_mouse,
                     text_input_active: false,
+                    gamepad: std::ptr::null_mut(),
+                    gamepad_probe_countdown: 0,
                     #[cfg(not(target_os = "emscripten"))]
                     window_hit_test: None,
                 })
@@ -909,7 +919,65 @@ mod native {
                 input.push_text_input(&committed_text);
                 input.push_text_input_fallback(&key_text_fallback);
             }
+            self.poll_gamepad(input);
             presentation_input
+        }
+
+        fn poll_gamepad(&mut self, input: &mut Input) {
+            unsafe {
+                if !self.gamepad.is_null() && !SDL_GamepadConnected(self.gamepad) {
+                    SDL_CloseGamepad(self.gamepad);
+                    self.gamepad = std::ptr::null_mut();
+                    self.gamepad_probe_countdown = 0;
+                }
+                if self.gamepad.is_null() {
+                    if self.gamepad_probe_countdown > 0 {
+                        self.gamepad_probe_countdown -= 1;
+                        input.set_gamepad_connected(false);
+                        return;
+                    }
+                    // SDL_GetGamepads allocates an ID array. Probe at roughly
+                    // one-second intervals while disconnected instead of on
+                    // every presentation frame; connected pads remain polled
+                    // every frame for latency-sensitive axes and buttons.
+                    self.gamepad_probe_countdown = 60;
+                    let mut count = 0;
+                    let ids = SDL_GetGamepads(&mut count);
+                    if !ids.is_null() {
+                        for index in 0..count.max(0) as usize {
+                            let candidate = SDL_OpenGamepad(*ids.add(index));
+                            if !candidate.is_null() {
+                                self.gamepad = candidate;
+                                break;
+                            }
+                        }
+                        SDL_free(ids.cast());
+                    }
+                }
+                let connected = !self.gamepad.is_null();
+                input.set_gamepad_connected(connected);
+                if !connected {
+                    return;
+                }
+                for axis in GamepadAxis::ALL {
+                    let raw = SDL_GetGamepadAxis(self.gamepad, SDL_GamepadAxis::new(axis as i32));
+                    let normalized =
+                        if matches!(axis, GamepadAxis::LeftTrigger | GamepadAxis::RightTrigger) {
+                            f32::from(raw).max(0.0) / i16::MAX as f32
+                        } else if raw < 0 {
+                            f32::from(raw) / -(i16::MIN as f32)
+                        } else {
+                            f32::from(raw) / i16::MAX as f32
+                        };
+                    input.set_gamepad_axis(axis, normalized);
+                }
+                for button in GamepadButton::ALL {
+                    input.set_gamepad_button(
+                        button,
+                        SDL_GetGamepadButton(self.gamepad, SDL_GamepadButton::new(button as i32)),
+                    );
+                }
+            }
         }
 
         #[cfg(not(target_os = "emscripten"))]
@@ -990,6 +1058,9 @@ mod native {
     impl Drop for SdlApp {
         fn drop(&mut self) {
             unsafe {
+                if !self.gamepad.is_null() {
+                    SDL_CloseGamepad(self.gamepad);
+                }
                 if !self.audio_stream.is_null() {
                     SDL_DestroyAudioStream(self.audio_stream);
                 }

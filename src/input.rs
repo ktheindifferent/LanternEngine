@@ -1,5 +1,94 @@
 pub const KEY_COUNT: usize = 512;
 pub const MOUSE_BUTTON_COUNT: usize = 8;
+pub const GAMEPAD_AXIS_COUNT: usize = 6;
+pub const GAMEPAD_BUTTON_COUNT: usize = 26;
+
+/// Standard SDL3 gamepad axes exposed with a backend-neutral layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum GamepadAxis {
+    LeftX = 0,
+    LeftY = 1,
+    RightX = 2,
+    RightY = 3,
+    LeftTrigger = 4,
+    RightTrigger = 5,
+}
+
+impl GamepadAxis {
+    pub const ALL: [Self; GAMEPAD_AXIS_COUNT] = [
+        Self::LeftX,
+        Self::LeftY,
+        Self::RightX,
+        Self::RightY,
+        Self::LeftTrigger,
+        Self::RightTrigger,
+    ];
+}
+
+/// Standard SDL3 gamepad buttons. Face-button names describe their physical
+/// position so mappings remain correct across common controller layouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum GamepadButton {
+    South = 0,
+    East = 1,
+    West = 2,
+    North = 3,
+    Back = 4,
+    Guide = 5,
+    Start = 6,
+    LeftStick = 7,
+    RightStick = 8,
+    LeftShoulder = 9,
+    RightShoulder = 10,
+    DpadUp = 11,
+    DpadDown = 12,
+    DpadLeft = 13,
+    DpadRight = 14,
+    Misc1 = 15,
+    RightPaddle1 = 16,
+    LeftPaddle1 = 17,
+    RightPaddle2 = 18,
+    LeftPaddle2 = 19,
+    Touchpad = 20,
+    Misc2 = 21,
+    Misc3 = 22,
+    Misc4 = 23,
+    Misc5 = 24,
+    Misc6 = 25,
+}
+
+impl GamepadButton {
+    pub const ALL: [Self; GAMEPAD_BUTTON_COUNT] = [
+        Self::South,
+        Self::East,
+        Self::West,
+        Self::North,
+        Self::Back,
+        Self::Guide,
+        Self::Start,
+        Self::LeftStick,
+        Self::RightStick,
+        Self::LeftShoulder,
+        Self::RightShoulder,
+        Self::DpadUp,
+        Self::DpadDown,
+        Self::DpadLeft,
+        Self::DpadRight,
+        Self::Misc1,
+        Self::RightPaddle1,
+        Self::LeftPaddle1,
+        Self::RightPaddle2,
+        Self::LeftPaddle2,
+        Self::Touchpad,
+        Self::Misc2,
+        Self::Misc3,
+        Self::Misc4,
+        Self::Misc5,
+        Self::Misc6,
+    ];
+}
 
 #[derive(Clone, Copy)]
 pub enum Key {
@@ -150,6 +239,9 @@ pub enum MouseButton {
 pub struct PresentationInput {
     pub mouse_dx: f32,
     pub mouse_dy: f32,
+    /// Wall-clock seconds since the prior presentation, clamped by Lantern's
+    /// run clock. Held camera controls can therefore remain frame-rate neutral.
+    pub frame_seconds: f32,
 }
 
 /// A file dropped onto the application during the current input frame.
@@ -184,6 +276,11 @@ pub struct Input {
     pub(crate) mouse_pressed: [bool; MOUSE_BUTTON_COUNT],
     pub(crate) mouse_released: [bool; MOUSE_BUTTON_COUNT],
     pub(crate) mouse_dragged: [bool; MOUSE_BUTTON_COUNT],
+    gamepad_connected: bool,
+    gamepad_axes: [f32; GAMEPAD_AXIS_COUNT],
+    gamepad_buttons: [bool; GAMEPAD_BUTTON_COUNT],
+    gamepad_pressed: [bool; GAMEPAD_BUTTON_COUNT],
+    gamepad_released: [bool; GAMEPAD_BUTTON_COUNT],
     mouse_pressed_pos: [Option<(i32, i32)>; MOUSE_BUTTON_COUNT],
     mouse_released_pos: [Option<(i32, i32)>; MOUSE_BUTTON_COUNT],
     /// Relative horizontal mouse motion pending for the next simulation update.
@@ -221,6 +318,11 @@ impl Default for Input {
             mouse_pressed: [false; MOUSE_BUTTON_COUNT],
             mouse_released: [false; MOUSE_BUTTON_COUNT],
             mouse_dragged: [false; MOUSE_BUTTON_COUNT],
+            gamepad_connected: false,
+            gamepad_axes: [0.0; GAMEPAD_AXIS_COUNT],
+            gamepad_buttons: [false; GAMEPAD_BUTTON_COUNT],
+            gamepad_pressed: [false; GAMEPAD_BUTTON_COUNT],
+            gamepad_released: [false; GAMEPAD_BUTTON_COUNT],
             mouse_pressed_pos: [None; MOUSE_BUTTON_COUNT],
             mouse_released_pos: [None; MOUSE_BUTTON_COUNT],
             mouse_dx: 0.0,
@@ -336,6 +438,60 @@ impl Input {
         self.mouse_click_position(MouseButton::Right)
     }
 
+    /// Returns whether a standard gamepad is currently connected.
+    pub fn gamepad_connected(&self) -> bool {
+        self.gamepad_connected
+    }
+
+    /// Returns a normalized gamepad axis. Stick axes use `-1.0..=1.0` and
+    /// triggers use `0.0..=1.0`; games apply their own dead zones and curves.
+    pub fn gamepad_axis(&self, axis: GamepadAxis) -> f32 {
+        self.gamepad_axes[axis as usize]
+    }
+
+    pub fn gamepad_down(&self, button: GamepadButton) -> bool {
+        self.gamepad_buttons[button as usize]
+    }
+
+    pub fn gamepad_pressed(&self, button: GamepadButton) -> bool {
+        self.gamepad_pressed[button as usize]
+    }
+
+    pub fn gamepad_released(&self, button: GamepadButton) -> bool {
+        self.gamepad_released[button as usize]
+    }
+
+    pub(crate) fn set_gamepad_connected(&mut self, connected: bool) {
+        self.gamepad_connected = connected;
+        if !connected {
+            self.gamepad_axes = [0.0; GAMEPAD_AXIS_COUNT];
+            for index in 0..GAMEPAD_BUTTON_COUNT {
+                self.set_gamepad_button_index(index, false);
+            }
+        }
+    }
+
+    pub(crate) fn set_gamepad_axis(&mut self, axis: GamepadAxis, value: f32) {
+        self.gamepad_axes[axis as usize] = if value.is_finite() {
+            value.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    pub(crate) fn set_gamepad_button(&mut self, button: GamepadButton, down: bool) {
+        self.set_gamepad_button_index(button as usize, down);
+    }
+
+    fn set_gamepad_button_index(&mut self, index: usize, down: bool) {
+        if index >= GAMEPAD_BUTTON_COUNT {
+            return;
+        }
+        self.gamepad_pressed[index] |= down && !self.gamepad_buttons[index];
+        self.gamepad_released[index] |= !down && self.gamepad_buttons[index];
+        self.gamepad_buttons[index] = down;
+    }
+
     pub fn mouse_pressed_position(&self, button: MouseButton) -> Option<(i32, i32)> {
         if self.mouse_pressed(button) {
             self.mouse_pressed_pos[button as usize]
@@ -424,6 +580,8 @@ impl Input {
         self.repeated = [false; KEY_COUNT];
         self.mouse_pressed = [false; MOUSE_BUTTON_COUNT];
         self.mouse_released = [false; MOUSE_BUTTON_COUNT];
+        self.gamepad_pressed = [false; GAMEPAD_BUTTON_COUNT];
+        self.gamepad_released = [false; GAMEPAD_BUTTON_COUNT];
         // A pointer drag commonly spans many presentation frames, especially
         // for touch-generated mouse events on Android. Keep the press origin
         // and dragged state for held buttons so releasing a swipe cannot be
@@ -455,7 +613,10 @@ impl Input {
 
 #[cfg(test)]
 mod tests {
-    use super::{DroppedFile, Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton};
+    use super::{
+        DroppedFile, GAMEPAD_AXIS_COUNT, GAMEPAD_BUTTON_COUNT, GamepadAxis, GamepadButton, Input,
+        KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton,
+    };
 
     #[test]
     fn exposed_key_scancodes_fit_input_storage() {
@@ -521,6 +682,40 @@ mod tests {
         for button in buttons {
             assert!((button as usize) < MOUSE_BUTTON_COUNT);
         }
+    }
+
+    #[test]
+    fn exposed_gamepad_controls_fit_input_storage() {
+        assert_eq!(GamepadAxis::ALL.len(), GAMEPAD_AXIS_COUNT);
+        assert_eq!(GamepadButton::ALL.len(), GAMEPAD_BUTTON_COUNT);
+        for axis in GamepadAxis::ALL {
+            assert!((axis as usize) < GAMEPAD_AXIS_COUNT);
+        }
+        for button in GamepadButton::ALL {
+            assert!((button as usize) < GAMEPAD_BUTTON_COUNT);
+        }
+    }
+
+    #[test]
+    fn gamepad_edges_are_transient_while_held_state_survives() {
+        let mut input = Input::default();
+        input.set_gamepad_connected(true);
+        input.set_gamepad_axis(GamepadAxis::LeftX, 0.75);
+        input.set_gamepad_button(GamepadButton::South, true);
+        assert!(input.gamepad_connected());
+        assert_eq!(input.gamepad_axis(GamepadAxis::LeftX), 0.75);
+        assert!(input.gamepad_pressed(GamepadButton::South));
+
+        input.consume_transient();
+        assert!(input.gamepad_down(GamepadButton::South));
+        assert!(!input.gamepad_pressed(GamepadButton::South));
+        assert_eq!(input.gamepad_axis(GamepadAxis::LeftX), 0.75);
+
+        input.set_gamepad_button(GamepadButton::South, false);
+        assert!(input.gamepad_released(GamepadButton::South));
+        input.set_gamepad_connected(false);
+        assert!(!input.gamepad_connected());
+        assert_eq!(input.gamepad_axis(GamepadAxis::LeftX), 0.0);
     }
 
     #[test]

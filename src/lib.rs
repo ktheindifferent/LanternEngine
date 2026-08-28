@@ -124,7 +124,8 @@ pub use graphics::{
     TextureHandle, ToneMapper,
 };
 pub use input::{
-    DroppedFile, Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton, PresentationInput,
+    DroppedFile, GAMEPAD_AXIS_COUNT, GAMEPAD_BUTTON_COUNT, GamepadAxis, GamepadButton, Input,
+    KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton, PresentationInput,
 };
 pub use log::Log;
 pub use manifest::{AssetEntry, AssetManifest};

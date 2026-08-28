@@ -153,6 +153,13 @@ available to every update, while presses, clicks, mouse deltas, and wheel
 motion are consumed after the first catch-up update so one physical action
 cannot trigger several gameplay interactions.
 
+`Input` exposes the first connected SDL standard gamepad through normalized
+stick/trigger axes plus held, pressed, and released button state. Games keep
+ownership of dead zones and response curves. Disconnected-device discovery is
+throttled while connected controls are sampled every presentation frame.
+`PresentationInput::frame_seconds` lets held camera controls remain independent
+of presentation rate alongside relative mouse motion.
+
 `Input::text_input()` exposes frame-scoped UTF-8 text from the active keyboard
 layout and input method, while `Input::dropped_files()` exposes owned copies of
 paths dropped on the native window. Editors that need spatial routing can use
@@ -574,6 +581,9 @@ box-shaped assets that need readable edge highlights without a custom mesh.
 After submitting 3D geometry, `Renderer3D::apply_ambient_occlusion` can add
 depth/normal-aware contact shading before HUD rendering. `AmbientOcclusion`
 controls its screen radius, view-space range, bias, strength, and distance fade.
+Surface capture is enabled by default; CPU-only games that never call a
+screen-space pass can set `RenderOptions::capture_surface` to `false` to skip
+its buffer clears and per-pixel depth/normal writes.
 `Frame::apply_bloom` provides configurable soft-knee Gaussian bloom, while
 `Frame::color_grade` combines exposure, contrast, saturation, lift, and tint in
 a single post-processing traversal. The older `Frame::bloom` helper remains as

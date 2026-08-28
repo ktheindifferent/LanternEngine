@@ -446,6 +446,9 @@ pub struct RenderOptions {
     pub perspective_correct: bool,
     pub frustum_culling: bool,
     pub depth_clipping: bool,
+    /// Records view depth and normals for screen-space passes such as ambient
+    /// occlusion. Disable this when no post-pass consumes that surface data.
+    pub capture_surface: bool,
 }
 
 impl Default for RenderOptions {
@@ -455,6 +458,7 @@ impl Default for RenderOptions {
             perspective_correct: true,
             frustum_culling: true,
             depth_clipping: true,
+            capture_surface: true,
         }
     }
 }
@@ -528,8 +532,12 @@ impl Renderer3D {
     fn begin_internal(&mut self, frame: &Frame, view_position: Option<Vec3>) {
         self.depth.resize(frame.width(), frame.height());
         self.depth.clear();
-        self.surface.resize(frame.width(), frame.height());
-        self.surface.clear();
+        if self.options.capture_surface {
+            self.surface.resize(frame.width(), frame.height());
+            self.surface.clear();
+        } else {
+            self.surface.resize(0, 0);
+        }
         self.stats = RenderStats::default();
         self.view_position = view_position;
     }
@@ -1028,8 +1036,10 @@ impl Renderer3D {
                         if pixel_writes_depth && !immediate_depth {
                             self.depth.write(x, y, depth);
                         }
-                        if pixel_writes_depth {
+                        if pixel_writes_depth && self.options.capture_surface {
                             self.surface.write(x, y, attrs.view_depth, attrs.normal);
+                        }
+                        if pixel_writes_depth {
                             frame.set(x, y, final_color);
                         } else {
                             let destination =
@@ -2088,6 +2098,25 @@ mod tests {
     }
 
     #[test]
+    fn surface_capture_can_be_skipped_when_no_screen_space_pass_uses_it() {
+        let mut frame = Frame::new(4, 4);
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        renderer.set_options(RenderOptions {
+            capture_surface: false,
+            ..RenderOptions::default()
+        });
+
+        renderer.begin(&frame);
+
+        assert!(renderer.surface.view_depth.is_empty());
+        assert!(renderer.surface.normals.is_empty());
+        assert_eq!(
+            renderer.apply_ambient_occlusion(&mut frame, AmbientOcclusion::default()),
+            0
+        );
+    }
+
+    #[test]
     fn ambient_occlusion_ignores_depth_changes_on_continuous_surface() {
         let mut frame = Frame::new(7, 7);
         frame.clear(Color::WHITE);
@@ -2168,6 +2197,7 @@ mod tests {
             perspective_correct: true,
             frustum_culling: true,
             depth_clipping: true,
+            capture_surface: true,
         });
         let mesh = Mesh::new(
             vec![
