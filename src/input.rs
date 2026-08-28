@@ -508,6 +508,32 @@ impl Input {
         }
     }
 
+    /// Returns whether this frame contains input that can change an
+    /// event-driven application's presentation.
+    ///
+    /// Held keys and buttons remain activity so continuous keyboard movement
+    /// and pointer drags keep rendering without each application duplicating
+    /// Lantern's private input-state bookkeeping.
+    pub fn has_frame_activity(&self) -> bool {
+        self.keys.iter().any(|down| *down)
+            || self.pressed.iter().any(|pressed| *pressed)
+            || self.repeated.iter().any(|repeated| *repeated)
+            || self.mouse_buttons.iter().any(|down| *down)
+            || self.mouse_pressed.iter().any(|pressed| *pressed)
+            || self.mouse_released.iter().any(|released| *released)
+            || self.mouse_dragged.iter().any(|dragged| *dragged)
+            || self.mouse_dx != 0.0
+            || self.mouse_dy != 0.0
+            || self.mouse_wheel_x != 0
+            || self.mouse_wheel_y != 0
+            || self.mouse_wheel_precise_x != 0.0
+            || self.mouse_wheel_precise_y != 0.0
+            || self.quit
+            || !self.text_input.is_empty()
+            || !self.text_input_fallback.is_empty()
+            || !self.dropped_file_events.is_empty()
+    }
+
     pub(crate) fn set_mouse_button(&mut self, button: u8, down: bool, x: i32, y: i32) {
         let index = button as usize;
         if index < MOUSE_BUTTON_COUNT {
@@ -768,6 +794,27 @@ mod tests {
         );
         assert_eq!((input.mouse_x, input.mouse_y), (42, 17));
         assert!(input.quit);
+    }
+
+    #[test]
+    fn frame_activity_covers_transient_and_held_editor_input() {
+        let mut input = Input::default();
+        assert!(!input.has_frame_activity());
+
+        input.mouse_dx = 0.5;
+        assert!(input.has_frame_activity());
+        input.consume_transient();
+        assert!(!input.has_frame_activity());
+
+        input.set_key_down(Key::E, true);
+        assert!(input.has_frame_activity());
+        input.set_key_down(Key::E, false);
+        assert!(!input.has_frame_activity());
+
+        input.push_text_input("x");
+        assert!(input.has_frame_activity());
+        input.consume_transient();
+        assert!(!input.has_frame_activity());
     }
 
     #[test]

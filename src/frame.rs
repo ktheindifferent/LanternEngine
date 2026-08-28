@@ -128,6 +128,8 @@ pub struct Frame {
     height: usize,
     logical_width: usize,
     logical_height: usize,
+    logical_x_edges: Vec<i32>,
+    logical_y_edges: Vec<i32>,
     pixels: Vec<u32>,
     bloom_extract: Vec<[f32; 3]>,
     bloom_blur: Vec<[f32; 3]>,
@@ -142,6 +144,8 @@ impl Frame {
             height,
             logical_width: width.max(1),
             logical_height: height.max(1),
+            logical_x_edges: Vec::new(),
+            logical_y_edges: Vec::new(),
             pixels: vec![0; width * height],
             bloom_extract: Vec::new(),
             bloom_blur: Vec::new(),
@@ -165,8 +169,14 @@ impl Frame {
     /// out controls in window coordinates while rasterizing them directly into
     /// every drawable pixel. Newly created frames use an identity mapping.
     pub fn set_logical_extent(&mut self, width: usize, height: usize) {
-        self.logical_width = width.max(1);
-        self.logical_height = height.max(1);
+        let width = width.max(1);
+        let height = height.max(1);
+        if self.logical_width != width || self.logical_height != height {
+            self.logical_width = width;
+            self.logical_height = height;
+            self.logical_x_edges = logical_axis_edges(self.width, width);
+            self.logical_y_edges = logical_axis_edges(self.height, height);
+        }
         self.clip = None;
     }
 
@@ -186,8 +196,8 @@ impl Frame {
     /// Maps one logical point to the physical framebuffer.
     pub fn logical_to_physical(&self, x: i32, y: i32) -> (i32, i32) {
         (
-            map_axis(x, self.width, self.logical_width),
-            map_axis(y, self.height, self.logical_height),
+            cached_axis_edge(x, self.width, self.logical_width, &self.logical_x_edges),
+            cached_axis_edge(y, self.height, self.logical_height, &self.logical_y_edges),
         )
     }
 
@@ -666,6 +676,87 @@ impl Frame {
         }
     }
 
+    /// Scales straight-alpha ARGB pixels into a logical destination rectangle.
+    ///
+    /// Sampling, clipping, and source-over composition happen directly in the
+    /// physical framebuffer. This avoids one logical-coordinate conversion per
+    /// thumbnail pixel while preserving transparent image edges.
+    pub fn blit_argb_alpha_scaled(
+        &mut self,
+        x: i32,
+        y: i32,
+        destination_extent: (usize, usize),
+        source_extent: (usize, usize),
+        pixels: &[u32],
+    ) {
+        let (destination_width, destination_height) = destination_extent;
+        let (source_width, source_height) = source_extent;
+        if destination_width == 0
+            || destination_height == 0
+            || source_width == 0
+            || source_height == 0
+            || pixels.len() < source_width.saturating_mul(source_height)
+        {
+            return;
+        }
+        let Ok(destination_width_i32) = i32::try_from(destination_width) else {
+            return;
+        };
+        let Ok(destination_height_i32) = i32::try_from(destination_height) else {
+            return;
+        };
+        let raw_x0 = cached_axis_edge(x, self.width, self.logical_width, &self.logical_x_edges);
+        let raw_y0 = cached_axis_edge(y, self.height, self.logical_height, &self.logical_y_edges);
+        let raw_x1 = cached_axis_edge(
+            x.saturating_add(destination_width_i32),
+            self.width,
+            self.logical_width,
+            &self.logical_x_edges,
+        );
+        let raw_y1 = cached_axis_edge(
+            y.saturating_add(destination_height_i32),
+            self.height,
+            self.logical_height,
+            &self.logical_y_edges,
+        );
+        let physical_width = i64::from(raw_x1).saturating_sub(i64::from(raw_x0));
+        let physical_height = i64::from(raw_y1).saturating_sub(i64::from(raw_y0));
+        if physical_width <= 0 || physical_height <= 0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) =
+            self.logical_rect_bounds(x, y, destination_width_i32, destination_height_i32)
+        else {
+            return;
+        };
+        let source_width_i64 = i64::try_from(source_width).unwrap_or(i64::MAX);
+        let source_height_i64 = i64::try_from(source_height).unwrap_or(i64::MAX);
+
+        for physical_y in y0..y1 {
+            let source_y = i64::from(physical_y)
+                .saturating_sub(i64::from(raw_y0))
+                .saturating_mul(source_height_i64)
+                .div_euclid(physical_height)
+                .clamp(0, source_height_i64 - 1) as usize;
+            let source_row = source_y * source_width;
+            let destination_row = physical_y as usize * self.width;
+            for physical_x in x0..x1 {
+                let source_x = i64::from(physical_x)
+                    .saturating_sub(i64::from(raw_x0))
+                    .saturating_mul(source_width_i64)
+                    .div_euclid(physical_width)
+                    .clamp(0, source_width_i64 - 1) as usize;
+                let source = pixels[source_row + source_x];
+                let index = destination_row + physical_x as usize;
+                match source >> 24 {
+                    0 => {}
+                    255 => self.pixels[index] = source,
+                    _ => self.pixels[index] = source_over_argb(source, self.pixels[index]),
+                }
+            }
+        }
+    }
+
     /// Blits straight-alpha `0xAARRGGBB` pixels using source-over blending.
     ///
     /// The destination alpha is preserved correctly, including when this
@@ -707,9 +798,20 @@ impl Frame {
         let Some((x0, y0, x1, y1)) = self.logical_pixel_bounds(x, y) else {
             return;
         };
-        for physical_y in y0..y1 {
-            for physical_x in x0..x1 {
-                self.blend_pixel_physical(physical_x, physical_y, color, coverage);
+        let source = (u32::from(coverage) << 24) | (color.argb() & 0x00ff_ffff);
+        if coverage == u8::MAX {
+            for physical_y in y0..y1 {
+                let start = physical_y as usize * self.width + x0 as usize;
+                let end = physical_y as usize * self.width + x1 as usize;
+                self.pixels[start..end].fill(source);
+            }
+        } else {
+            for physical_y in y0..y1 {
+                let row = physical_y as usize * self.width;
+                for physical_x in x0..x1 {
+                    let index = row + physical_x as usize;
+                    self.pixels[index] = source_over_argb(source, self.pixels[index]);
+                }
             }
         }
     }
@@ -732,6 +834,36 @@ impl Frame {
     /// anti-aliased UI primitives drawn into transparent overlay frames.
     pub fn blend(&mut self, x: i32, y: i32, color: Color, alpha: u8) {
         self.blend_pixel(x, y, color, alpha);
+    }
+
+    /// Alpha-blends one uniform logical rectangle in physical row spans.
+    ///
+    /// This is equivalent to calling [`Self::blend`] for every logical pixel,
+    /// but maps and clips the rectangle once. It keeps large translucent UI
+    /// panels inexpensive on fractional high-density framebuffers.
+    pub fn blend_rect(&mut self, x: i32, y: i32, w: i32, h: i32, blend: FrameBlend) {
+        if blend.alpha == 0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = self.logical_rect_bounds(x, y, w, h) else {
+            return;
+        };
+        let source = (u32::from(blend.alpha) << 24) | (blend.color.argb() & 0x00ff_ffff);
+        if blend.alpha == u8::MAX {
+            for physical_y in y0..y1 {
+                let start = physical_y as usize * self.width + x0 as usize;
+                let end = physical_y as usize * self.width + x1 as usize;
+                self.pixels[start..end].fill(source);
+            }
+        } else {
+            for physical_y in y0..y1 {
+                let row = physical_y as usize * self.width;
+                for physical_x in x0..x1 {
+                    let index = row + physical_x as usize;
+                    self.pixels[index] = source_over_argb(source, self.pixels[index]);
+                }
+            }
+        }
     }
 
     pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) {
@@ -805,17 +937,16 @@ impl Frame {
             return;
         }
         let radius = radius.max(0).min(w / 2).min(h / 2);
-        for row in 0..h {
-            let inset = if row < radius {
-                rounded_corner_inset(radius, row)
-            } else if row >= h - radius {
-                rounded_corner_inset(radius, h - row - 1)
-            } else {
-                0
-            };
-            for column in inset..(w - inset) {
-                self.blend(x + column, y + row, blend.color, blend.alpha);
-            }
+        if radius == 0 {
+            self.blend_rect(x, y, w, h, blend);
+            return;
+        }
+        self.blend_rect(x, y + radius, w, h - radius * 2, blend);
+        for row in 0..radius {
+            let inset = rounded_corner_inset(radius, row);
+            let span = (w - inset * 2).max(0);
+            self.blend_rect(x + inset, y + row, span, 1, blend);
+            self.blend_rect(x + inset, y + h - row - 1, span, 1, blend);
         }
     }
 
@@ -876,14 +1007,51 @@ impl Frame {
             let alpha = (f32::from(shadow.peak_alpha) * strength * strength)
                 .round()
                 .clamp(0.0, 255.0) as u8;
-            self.blend_rounded_rect(
-                x - layer,
-                y - layer + 1,
-                w + layer * 2,
-                h + layer * 2,
-                shadow.radius + layer,
-                FrameBlend::new(shadow.color, alpha),
-            );
+            let outer_x = x - layer;
+            let outer_y = y - layer + 1;
+            let outer_w = w + layer * 2;
+            let outer_h = h + layer * 2;
+            let outer_radius = (shadow.radius + layer)
+                .max(0)
+                .min(outer_w / 2)
+                .min(outer_h / 2);
+            let inner_radius = shadow.radius.max(0).min(w / 2).min(h / 2);
+            let blend = FrameBlend::new(shadow.color, alpha);
+            for outer_row in 0..outer_h {
+                let outer_inset = if outer_row < outer_radius {
+                    rounded_corner_inset(outer_radius, outer_row)
+                } else if outer_row >= outer_h - outer_radius {
+                    rounded_corner_inset(outer_radius, outer_h - outer_row - 1)
+                } else {
+                    0
+                };
+                let row_y = outer_y + outer_row;
+                let outer_left = outer_x + outer_inset;
+                let outer_right = outer_x + outer_w - outer_inset;
+                let inner_row = row_y - y;
+                if inner_row < 0 || inner_row >= h {
+                    self.blend_rect(outer_left, row_y, outer_right - outer_left, 1, blend);
+                    continue;
+                }
+                let inner_inset = if inner_row < inner_radius {
+                    rounded_corner_inset(inner_radius, inner_row)
+                } else if inner_row >= h - inner_radius {
+                    rounded_corner_inset(inner_radius, h - inner_row - 1)
+                } else {
+                    0
+                };
+                let inner_left = x + inner_inset;
+                let inner_right = x + w - inner_inset;
+                self.blend_rect(
+                    outer_left,
+                    row_y,
+                    inner_left.min(outer_right) - outer_left,
+                    1,
+                    blend,
+                );
+                let right_start = inner_right.max(outer_left);
+                self.blend_rect(right_start, row_y, outer_right - right_start, 1, blend);
+            }
         }
     }
 
@@ -1187,12 +1355,24 @@ impl Frame {
                 )
             } else {
                 (
-                    map_axis(x, self.width, self.logical_width).clamp(0, self.width as i32),
-                    map_axis(y, self.height, self.logical_height).clamp(0, self.height as i32),
-                    map_axis(x.saturating_add(width), self.width, self.logical_width)
+                    cached_axis_edge(x, self.width, self.logical_width, &self.logical_x_edges)
                         .clamp(0, self.width as i32),
-                    map_axis(y.saturating_add(height), self.height, self.logical_height)
+                    cached_axis_edge(y, self.height, self.logical_height, &self.logical_y_edges)
                         .clamp(0, self.height as i32),
+                    cached_axis_edge(
+                        x.saturating_add(width),
+                        self.width,
+                        self.logical_width,
+                        &self.logical_x_edges,
+                    )
+                    .clamp(0, self.width as i32),
+                    cached_axis_edge(
+                        y.saturating_add(height),
+                        self.height,
+                        self.logical_height,
+                        &self.logical_y_edges,
+                    )
+                    .clamp(0, self.height as i32),
                 )
             };
         if let Some(clip) = self.clip {
@@ -1212,6 +1392,26 @@ fn map_axis(value: i32, physical: usize, logical: usize) -> i32 {
         .saturating_mul(physical)
         .div_euclid(logical);
     mapped.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+const MAX_LOGICAL_EDGE_CACHE: usize = 65_536;
+
+fn logical_axis_edges(physical: usize, logical: usize) -> Vec<i32> {
+    if physical == logical || logical > MAX_LOGICAL_EDGE_CACHE {
+        return Vec::new();
+    }
+    (0..=logical)
+        .map(|value| map_axis(value as i32, physical, logical))
+        .collect()
+}
+
+#[inline]
+fn cached_axis_edge(value: i32, physical: usize, logical: usize, edges: &[i32]) -> i32 {
+    usize::try_from(value)
+        .ok()
+        .and_then(|index| edges.get(index))
+        .copied()
+        .unwrap_or_else(|| map_axis(value, physical, logical))
 }
 
 /// Composites two straight-alpha ARGB pixels with the Porter-Duff source-over
@@ -1331,6 +1531,39 @@ mod tests {
     }
 
     #[test]
+    fn logical_edge_cache_preserves_fractional_scale_mapping_and_blending() {
+        let mut frame = Frame::new(7, 5);
+        frame.set_logical_extent(4, 3);
+
+        assert_eq!(frame.logical_to_physical(0, 0), (0, 0));
+        assert_eq!(frame.logical_to_physical(1, 1), (1, 1));
+        assert_eq!(frame.logical_to_physical(3, 2), (5, 3));
+        assert_eq!(frame.logical_to_physical(4, 3), (7, 5));
+        assert_eq!(frame.logical_to_physical(-1, -1), (-2, -2));
+
+        frame.clear(Color::BLACK);
+        frame.blend_pixel(1, 1, Color::WHITE, 128);
+        for y in 0..5 {
+            for x in 0..7 {
+                let covered = (1..3).contains(&x) && (1..3).contains(&y);
+                let expected = if covered {
+                    0xff80_8080
+                } else {
+                    Color::BLACK.argb()
+                };
+                assert_eq!(frame.pixels()[y * 7 + x], expected);
+            }
+        }
+
+        frame.blend_pixel(3, 2, Color::rgb(20, 40, 60), u8::MAX);
+        for y in 3..5 {
+            for x in 5..7 {
+                assert_eq!(frame.pixels()[y * 7 + x], 0xff14_283c);
+            }
+        }
+    }
+
+    #[test]
     fn cached_frame_copies_support_full_and_logical_rect_restores() {
         let mut source = Frame::new(8, 4);
         source.set_logical_extent(4, 2);
@@ -1397,6 +1630,23 @@ mod tests {
         for row in frame.pixels().as_chunks::<8>().0 {
             assert_eq!(&row[..4], &[0xffff_0000; 4]);
             assert_eq!(&row[4..], &[0xff00_00ff; 4]);
+        }
+    }
+
+    #[test]
+    fn scaled_alpha_blit_composites_and_honors_fractional_logical_clips() {
+        let mut frame = Frame::new(8, 4);
+        frame.set_logical_extent(4, 2);
+        frame.clear(Color::BLACK);
+        let previous = frame.push_clip_rect(1, 0, 2, 2);
+        frame.blit_argb_alpha_scaled(0, 0, (4, 2), (2, 1), &[0x80ff_ffff, 0xffff_0000]);
+        frame.restore_clip(previous);
+
+        for row in frame.pixels().as_chunks::<8>().0 {
+            assert_eq!(&row[..2], &[Color::BLACK.argb(); 2]);
+            assert_eq!(&row[2..4], &[0xff80_8080; 2]);
+            assert_eq!(&row[4..6], &[0xffff_0000; 2]);
+            assert_eq!(&row[6..], &[Color::BLACK.argb(); 2]);
         }
     }
 
