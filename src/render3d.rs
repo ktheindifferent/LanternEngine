@@ -760,10 +760,21 @@ impl Renderer3D {
                 continue;
             };
 
-            // Almost every submitted triangle is wholly within the near/far
-            // clip planes. Keep that hot path allocation-free; only build a
-            // temporary polygon when a triangle actually crosses a plane.
-            if !self.options.depth_clipping || triangle_inside_depth(a, b, c) {
+            if ![a, b, c].into_iter().all(clip_vertex_is_finite) {
+                self.stats.triangles_culled += 1;
+                continue;
+            }
+
+            // Keep the common in-front path allocation-free. Ordinary side-
+            // plane overlap is safely bounded by the raster rectangle, while
+            // depth crossings and very close off-axis vertices must be fully
+            // clipped before perspective division to prevent screen-filling
+            // shards. The close guard preserves the historic terrain hot path.
+            let depth_codes = [depth_clip_code(a), depth_clip_code(b), depth_clip_code(c)];
+            let inside_depth = depth_codes.into_iter().all(|code| code == 0);
+            let unsafe_close_projection =
+                [a, b, c].into_iter().any(needs_side_clip_before_projection);
+            if !self.options.depth_clipping || (inside_depth && !unsafe_close_projection) {
                 let Some(a) = project_vertex(a, frame.width(), frame.height()) else {
                     continue;
                 };
@@ -777,13 +788,22 @@ impl Renderer3D {
                 continue;
             }
 
-            let polygon = clip_depth_polygon([a, b, c].as_slice());
             self.stats.triangles_clipped += 1;
-            if polygon.len() < 3 {
+            let clip_codes = [clip_code(a), clip_code(b), clip_code(c)];
+            if clip_codes
+                .into_iter()
+                .fold(u8::MAX, |mask, code| mask & code)
+                != 0
+            {
                 self.stats.triangles_culled += 1;
                 continue;
             }
-            for i in 1..polygon.len() - 1 {
+            let (polygon, polygon_len) = clip_frustum_triangle(a, b, c);
+            if polygon_len < 3 {
+                self.stats.triangles_culled += 1;
+                continue;
+            }
+            for i in 1..polygon_len - 1 {
                 let Some(a) = project_vertex(polygon[0], frame.width(), frame.height()) else {
                     continue;
                 };
@@ -1236,12 +1256,12 @@ fn material_needs_world_position(
 
 fn project_vertex(vertex: ClipVertex, width: usize, height: usize) -> Option<ScreenVertex> {
     let clip = vertex.clip;
-    if clip[3].abs() < 0.0001 {
+    if !clip.into_iter().all(f32::is_finite) || clip[3] <= 0.0001 {
         return None;
     }
     let inv_w = 1.0 / clip[3];
     let mut ndc = Vec3::new(clip[0] * inv_w, clip[1] * inv_w, clip[2] * inv_w);
-    if ndc.z < -1.0001 || ndc.z > 1.0001 {
+    if ![ndc.x, ndc.y, ndc.z].into_iter().all(f32::is_finite) || ndc.z < -1.0001 || ndc.z > 1.0001 {
         return None;
     }
     ndc.z = ndc.z.clamp(-1.0, 1.0);
@@ -1257,42 +1277,100 @@ fn project_vertex(vertex: ClipVertex, width: usize, height: usize) -> Option<Scr
     })
 }
 
-fn clip_depth_polygon(vertices: &[ClipVertex]) -> Vec<ClipVertex> {
-    let near = clip_against_plane(vertices, |v| v.clip[2] + v.clip[3]);
-    clip_against_plane(&near, |v| v.clip[3] - v.clip[2])
+const CLIPPED_TRIANGLE_CAPACITY: usize = 12;
+
+fn clip_frustum_triangle(
+    a: ClipVertex,
+    b: ClipVertex,
+    c: ClipVertex,
+) -> ([ClipVertex; CLIPPED_TRIANGLE_CAPACITY], usize) {
+    let mut polygon = [a; CLIPPED_TRIANGLE_CAPACITY];
+    polygon[1] = b;
+    polygon[2] = c;
+    let mut polygon_len = 3;
+    let mut scratch = [a; CLIPPED_TRIANGLE_CAPACITY];
+    for plane in 0..6 {
+        polygon_len = clip_against_plane(&polygon[..polygon_len], plane, &mut scratch);
+        std::mem::swap(&mut polygon, &mut scratch);
+        if polygon_len == 0 {
+            break;
+        }
+    }
+    (polygon, polygon_len)
 }
 
-fn triangle_inside_depth(a: ClipVertex, b: ClipVertex, c: ClipVertex) -> bool {
-    [a, b, c].into_iter().all(|vertex| {
-        vertex.clip[2] + vertex.clip[3] >= 0.0 && vertex.clip[3] - vertex.clip[2] >= 0.0
-    })
+#[cfg(test)]
+fn triangle_inside_frustum(a: ClipVertex, b: ClipVertex, c: ClipVertex) -> bool {
+    [a, b, c].into_iter().all(|vertex| clip_code(vertex) == 0)
+}
+
+fn clip_vertex_is_finite(vertex: ClipVertex) -> bool {
+    vertex.clip.into_iter().all(f32::is_finite)
+        && [vertex.uv.x, vertex.uv.y].into_iter().all(f32::is_finite)
+        && vertex.normal.is_finite()
+        && vertex.world_pos.is_finite()
+}
+
+fn clip_plane_distance(vertex: ClipVertex, plane: usize) -> f32 {
+    let [x, y, z, w] = vertex.clip;
+    match plane {
+        0 => z + w,
+        1 => w - z,
+        2 => x + w,
+        3 => w - x,
+        4 => y + w,
+        _ => w - y,
+    }
+}
+
+fn clip_code(vertex: ClipVertex) -> u8 {
+    let [x, y, z, w] = vertex.clip;
+    u8::from(z + w < 0.0)
+        | (u8::from(w - z < 0.0) << 1)
+        | (u8::from(x + w < 0.0) << 2)
+        | (u8::from(w - x < 0.0) << 3)
+        | (u8::from(y + w < 0.0) << 4)
+        | (u8::from(w - y < 0.0) << 5)
+}
+
+fn depth_clip_code(vertex: ClipVertex) -> u8 {
+    let [_, _, z, w] = vertex.clip;
+    u8::from(z + w < 0.0) | (u8::from(w - z < 0.0) << 1)
+}
+
+fn needs_side_clip_before_projection(vertex: ClipVertex) -> bool {
+    let [x, y, _, w] = vertex.clip;
+    w < 1.0 && (x.abs() > w * 2.0 || y.abs() > w * 2.0)
 }
 
 fn clip_against_plane(
     vertices: &[ClipVertex],
-    distance: impl Fn(ClipVertex) -> f32,
-) -> Vec<ClipVertex> {
-    let mut out = Vec::new();
+    plane: usize,
+    out: &mut [ClipVertex; CLIPPED_TRIANGLE_CAPACITY],
+) -> usize {
     let Some(mut prev) = vertices.last().copied() else {
-        return out;
+        return 0;
     };
-    let mut prev_dist = distance(prev);
+    let mut out_len = 0;
+    let mut prev_dist = clip_plane_distance(prev, plane);
     let mut prev_inside = prev_dist >= 0.0;
     for current in vertices.iter().copied() {
-        let current_dist = distance(current);
+        let current_dist = clip_plane_distance(current, plane);
         let current_inside = current_dist >= 0.0;
         if current_inside != prev_inside {
             let t = prev_dist / (prev_dist - current_dist);
-            out.push(lerp_clip_vertex(prev, current, t));
+            out[out_len] = lerp_clip_vertex(prev, current, t);
+            out_len += 1;
         }
         if current_inside {
-            out.push(current);
+            out[out_len] = current;
+            out_len += 1;
         }
         prev = current;
         prev_dist = current_dist;
         prev_inside = current_inside;
     }
-    out
+    out_len
 }
 
 fn lerp_clip_vertex(a: ClipVertex, b: ClipVertex, t: f32) -> ClipVertex {
@@ -2554,6 +2632,11 @@ mod tests {
             ..Camera3D::default()
         };
         let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        renderer.set_lighting_enabled(false);
+        renderer.set_options(RenderOptions {
+            perspective_correct: false,
+            ..RenderOptions::default()
+        });
 
         renderer.begin(&frame);
         let aspect = frame.width() as f32 / frame.height() as f32;
@@ -2567,5 +2650,36 @@ mod tests {
         assert_eq!(renderer.stats().triangles_submitted, 1);
         assert!(renderer.stats().triangles_clipped > 0);
         assert!(renderer.stats().pixels_drawn > 0);
+    }
+
+    #[test]
+    fn frustum_clipping_bounds_every_projected_vertex_to_the_viewport() {
+        let vertex = |clip| super::ClipVertex {
+            clip,
+            uv: Vec2::new(0.0, 0.0),
+            normal: Vec3::Y,
+            world_pos: Vec3::ZERO,
+            color: Color::WHITE,
+        };
+        assert!(super::needs_side_clip_before_projection(vertex([
+            2.0, 0.0, 0.0, 0.5
+        ])));
+        assert!(!super::needs_side_clip_before_projection(vertex([
+            0.5, 0.0, 0.0, 0.5
+        ])));
+        let (polygon, polygon_len) = super::clip_frustum_triangle(
+            vertex([-4.0, 0.0, 0.0, 1.0]),
+            vertex([0.0, 4.0, 0.0, 1.0]),
+            vertex([0.0, 0.0, 0.0, 1.0]),
+        );
+
+        assert!(polygon_len >= 3);
+        assert!(polygon[..polygon_len].iter().copied().all(|point| {
+            super::triangle_inside_frustum(point, point, point)
+                && super::project_vertex(point, 64, 48).is_some_and(|projected| {
+                    (-0.001..=64.001).contains(&projected.x)
+                        && (-0.001..=48.001).contains(&projected.y)
+                })
+        }));
     }
 }
