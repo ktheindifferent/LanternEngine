@@ -765,16 +765,22 @@ impl Renderer3D {
                 continue;
             }
 
-            // Keep the common in-front path allocation-free. Ordinary side-
-            // plane overlap is safely bounded by the raster rectangle, while
-            // depth crossings and very close off-axis vertices must be fully
-            // clipped before perspective division to prevent screen-filling
-            // shards. The close guard preserves the historic terrain hot path.
-            let depth_codes = [depth_clip_code(a), depth_clip_code(b), depth_clip_code(c)];
-            let inside_depth = depth_codes.into_iter().all(|code| code == 0);
-            let unsafe_close_projection =
-                [a, b, c].into_iter().any(needs_side_clip_before_projection);
-            if !self.options.depth_clipping || (inside_depth && !unsafe_close_projection) {
+            // Keep only wholly in-frustum triangles on the direct hot path.
+            // Any partial homogeneous-plane crossing must be clipped before
+            // perspective division; merely bounding the raster rectangle can
+            // still turn a close wall or foliage triangle into screen-sized
+            // fragments when it crosses a side plane.
+            let clip_codes = [clip_code(a), clip_code(b), clip_code(c)];
+            if clip_codes
+                .into_iter()
+                .fold(u8::MAX, |mask, code| mask & code)
+                != 0
+            {
+                self.stats.triangles_culled += 1;
+                continue;
+            }
+            let inside_frustum = clip_codes.into_iter().all(|code| code == 0);
+            if !self.options.depth_clipping || inside_frustum {
                 let Some(a) = project_vertex(a, frame.width(), frame.height()) else {
                     continue;
                 };
@@ -789,15 +795,6 @@ impl Renderer3D {
             }
 
             self.stats.triangles_clipped += 1;
-            let clip_codes = [clip_code(a), clip_code(b), clip_code(c)];
-            if clip_codes
-                .into_iter()
-                .fold(u8::MAX, |mask, code| mask & code)
-                != 0
-            {
-                self.stats.triangles_culled += 1;
-                continue;
-            }
             let (polygon, polygon_len) = clip_frustum_triangle(a, b, c);
             if polygon_len < 3 {
                 self.stats.triangles_culled += 1;
@@ -1331,16 +1328,6 @@ fn clip_code(vertex: ClipVertex) -> u8 {
         | (u8::from(w - x < 0.0) << 3)
         | (u8::from(y + w < 0.0) << 4)
         | (u8::from(w - y < 0.0) << 5)
-}
-
-fn depth_clip_code(vertex: ClipVertex) -> u8 {
-    let [_, _, z, w] = vertex.clip;
-    u8::from(z + w < 0.0) | (u8::from(w - z < 0.0) << 1)
-}
-
-fn needs_side_clip_before_projection(vertex: ClipVertex) -> bool {
-    let [x, y, _, w] = vertex.clip;
-    w < 1.0 && (x.abs() > w * 2.0 || y.abs() > w * 2.0)
 }
 
 fn clip_against_plane(
@@ -2653,6 +2640,37 @@ mod tests {
     }
 
     #[test]
+    fn renderer_clips_ordinary_side_plane_crossings_before_projection() {
+        let mut frame = Frame::new(64, 48);
+        frame.clear(Color::BLACK);
+        let mesh = Mesh::new(
+            vec![
+                Vertex::new(Vec3::new(-0.4, -0.7, -4.0), Color::WHITE),
+                Vertex::new(Vec3::new(12.0, -0.7, -4.0), Color::WHITE),
+                Vertex::new(Vec3::new(-0.4, 0.7, -4.0), Color::WHITE),
+            ],
+            vec![0, 1, 2],
+        );
+        let camera = Camera3D::default();
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        renderer.set_lighting_enabled(false);
+
+        renderer.begin(&frame);
+        let aspect = frame.width() as f32 / frame.height() as f32;
+        renderer.draw_mesh(
+            &mut frame,
+            &mesh,
+            Mat4::IDENTITY,
+            camera.view_projection(aspect),
+        );
+
+        assert_eq!(renderer.stats().triangles_submitted, 1);
+        assert!(renderer.stats().triangles_clipped > 0);
+        assert!(renderer.stats().pixels_drawn > 0);
+        assert!(renderer.stats().pixels_drawn < frame.width() * frame.height());
+    }
+
+    #[test]
     fn frustum_clipping_bounds_every_projected_vertex_to_the_viewport() {
         let vertex = |clip| super::ClipVertex {
             clip,
@@ -2661,12 +2679,8 @@ mod tests {
             world_pos: Vec3::ZERO,
             color: Color::WHITE,
         };
-        assert!(super::needs_side_clip_before_projection(vertex([
-            2.0, 0.0, 0.0, 0.5
-        ])));
-        assert!(!super::needs_side_clip_before_projection(vertex([
-            0.5, 0.0, 0.0, 0.5
-        ])));
+        assert_ne!(super::clip_code(vertex([2.0, 0.0, 0.0, 0.5])), 0);
+        assert_eq!(super::clip_code(vertex([0.5, 0.0, 0.0, 0.5])), 0);
         let (polygon, polygon_len) = super::clip_frustum_triangle(
             vertex([-4.0, 0.0, 0.0, 1.0]),
             vertex([0.0, 4.0, 0.0, 1.0]),
