@@ -191,14 +191,8 @@ impl TextureAsset {
     }
 
     pub fn sample_nearest(&self, u: f32, v: f32) -> Color {
-        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
-            return Color::WHITE;
-        }
-        let u = u.rem_euclid(1.0);
-        let v = v.rem_euclid(1.0);
-        let x = (u * self.width as f32) as usize % self.width;
-        let y = (v * self.height as f32) as usize % self.height;
-        self.pixels[y * self.width + x]
+        self.nearest_index(u, v)
+            .map_or(Color::WHITE, |index| self.pixels[index])
     }
 
     pub fn sample_linear(&self, u: f32, v: f32) -> Color {
@@ -223,14 +217,25 @@ impl TextureAsset {
     }
 
     pub fn sample_alpha_nearest(&self, u: f32, v: f32) -> u8 {
-        if !self.has_alpha() || self.width == 0 || self.height == 0 {
+        if !self.has_alpha() {
             return 255;
         }
-        let u = u.rem_euclid(1.0);
-        let v = v.rem_euclid(1.0);
-        let x = (u * self.width as f32) as usize % self.width;
-        let y = (v * self.height as f32) as usize % self.height;
-        self.alpha[y * self.width + x]
+        self.nearest_index(u, v)
+            .map_or(255, |index| self.alpha[index])
+    }
+
+    /// Samples both retained planes with one wrapped-coordinate calculation.
+    /// The software rasterizer calls this for every nearest-filtered fragment,
+    /// so avoiding duplicate floating-point remainder work is significant.
+    #[inline]
+    pub(crate) fn sample_nearest_with_alpha(&self, u: f32, v: f32) -> (Color, u8) {
+        self.nearest_index(u, v)
+            .map_or((Color::WHITE, 255), |index| {
+                (
+                    self.pixels[index],
+                    self.alpha.get(index).copied().unwrap_or(255),
+                )
+            })
     }
 
     pub fn sample_alpha_linear(&self, u: f32, v: f32) -> u8 {
@@ -262,6 +267,18 @@ impl TextureAsset {
         let x = x.rem_euclid(self.width as isize) as usize;
         let y = y.rem_euclid(self.height as isize) as usize;
         self.alpha[y * self.width + x]
+    }
+
+    #[inline]
+    fn nearest_index(&self, u: f32, v: f32) -> Option<usize> {
+        if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
+            return None;
+        }
+        let u = wrap_unit(u);
+        let v = wrap_unit(v);
+        let x = (u * self.width as f32) as usize;
+        let y = (v * self.height as f32) as usize;
+        Some(y.min(self.height - 1) * self.width + x.min(self.width - 1))
     }
 
     pub fn solid(width: usize, height: usize, color: Color) -> Self {
@@ -337,6 +354,19 @@ impl TextureAsset {
             pixels,
             alpha: Vec::new(),
         }
+    }
+}
+
+#[inline]
+fn wrap_unit(value: f32) -> f32 {
+    if !value.is_finite() || value.abs() >= 16_777_216.0 {
+        return 0.0;
+    }
+    let fraction = value - value as i32 as f32;
+    if fraction < 0.0 {
+        fraction + 1.0
+    } else {
+        fraction
     }
 }
 
@@ -840,6 +870,29 @@ mod tests {
 
         assert_eq!(texture.pixels[0], Color::BLACK);
         assert_eq!(texture.pixels[1], Color::WHITE);
+    }
+
+    #[test]
+    fn nearest_sampling_wraps_once_for_color_and_alpha() {
+        let texture = TextureAsset::with_alpha(
+            2,
+            2,
+            vec![
+                Color::rgb(1, 0, 0),
+                Color::rgb(2, 0, 0),
+                Color::rgb(3, 0, 0),
+                Color::rgb(4, 0, 0),
+            ],
+            vec![10, 20, 30, 40],
+        )
+        .unwrap();
+
+        assert_eq!(
+            texture.sample_nearest_with_alpha(-0.25, 1.25),
+            (Color::rgb(2, 0, 0), 20)
+        );
+        assert_eq!(texture.sample_nearest(-0.25, 1.25), Color::rgb(2, 0, 0));
+        assert_eq!(texture.sample_alpha_nearest(-0.25, 1.25), 20);
     }
 
     #[test]

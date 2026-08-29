@@ -251,6 +251,12 @@ mod native {
             width: *mut c_int,
             height: *mut c_int,
         ) -> c_int;
+        #[cfg(target_os = "emscripten")]
+        fn emscripten_set_canvas_element_size(
+            target: *const c_char,
+            width: c_int,
+            height: c_int,
+        ) -> c_int;
         fn SDL_PollEvent(event: *mut SDL_Event) -> bool;
         #[cfg(not(target_os = "emscripten"))]
         fn SDL_WaitEventTimeout(event: *mut SDL_Event, timeout_ms: c_int) -> bool;
@@ -371,6 +377,8 @@ mod native {
                 }
 
                 let renderer = if graphics_backend == GraphicsBackendKind::Software {
+                    #[cfg(target_os = "emscripten")]
+                    pin_browser_software_extent(window, width, height, software_presentation)?;
                     let renderer = SDL_CreateRenderer(window, null());
                     if renderer.is_null() {
                         return Err(last_error());
@@ -385,7 +393,7 @@ mod native {
                         return Err(last_error());
                     }
                     #[cfg(target_os = "emscripten")]
-                    let _ = SDL_SetRenderVSync(renderer, 1);
+                    let _ = SDL_SetRenderVSync(renderer, 0);
                     let texture = SDL_CreateTexture(
                         renderer,
                         SDL_PIXELFORMAT_ARGB8888,
@@ -558,6 +566,30 @@ mod native {
             Ok(())
         }
 
+        /// Reasserts the authored software framebuffer after responsive CSS
+        /// has laid out an Emscripten canvas. SDL's browser resize observer can
+        /// otherwise promote the backing store to the element's CSS extent,
+        /// making every software present repaint far more pixels than the game
+        /// requested. The CSS box remains responsive and the browser scales
+        /// the smaller backing store into it.
+        #[cfg(target_os = "emscripten")]
+        pub fn enforce_browser_software_extent(
+            &mut self,
+            width: u32,
+            height: u32,
+            software_presentation: SoftwarePresentation,
+        ) -> Result<(), String> {
+            let width = i32::try_from(width)
+                .map_err(|_| "browser software width exceeds SDL limits".to_string())?;
+            let height = i32::try_from(height)
+                .map_err(|_| "browser software height exceeds SDL limits".to_string())?;
+            unsafe {
+                pin_browser_software_extent(self.window, width, height, software_presentation)?;
+            }
+            self.browser_drawable_extent = (width, height);
+            Ok(())
+        }
+
         pub(crate) fn raw_window(&self) -> *mut c_void {
             self.window.cast()
         }
@@ -571,6 +603,13 @@ mod native {
                 return Ok(());
             }
             unsafe {
+                #[cfg(target_os = "emscripten")]
+                pin_browser_software_extent(
+                    self.window,
+                    self.width,
+                    height,
+                    software_presentation,
+                )?;
                 let renderer = SDL_CreateRenderer(self.window, null());
                 if renderer.is_null() {
                     return Err(last_error());
@@ -585,7 +624,7 @@ mod native {
                     return Err(last_error());
                 }
                 #[cfg(target_os = "emscripten")]
-                let _ = SDL_SetRenderVSync(renderer, 1);
+                let _ = SDL_SetRenderVSync(renderer, 0);
                 let texture = SDL_CreateTexture(
                     renderer,
                     SDL_PIXELFORMAT_ARGB8888,
@@ -1338,6 +1377,31 @@ mod native {
             SoftwarePresentation::Stretch => SDL_LOGICAL_PRESENTATION_STRETCH,
             SoftwarePresentation::MatchDrawable => SDL_LOGICAL_PRESENTATION_DISABLED,
         }
+    }
+
+    /// Keeps the expensive browser canvas backing store at the authored
+    /// software resolution. CSS may still scale the element to fill its page
+    /// column; SDL then uploads/presents only the logical pixel budget instead
+    /// of repainting every CSS pixel on the CPU. MatchDrawable deliberately
+    /// opts out because responsive one-to-one framebuffer applications need
+    /// the live canvas extent.
+    #[cfg(target_os = "emscripten")]
+    unsafe fn pin_browser_software_extent(
+        window: *mut SDL_Window,
+        width: c_int,
+        height: c_int,
+        presentation: SoftwarePresentation,
+    ) -> Result<(), String> {
+        if presentation == SoftwarePresentation::MatchDrawable {
+            return Ok(());
+        }
+        if !unsafe { SDL_SetWindowSize(window, width, height) } {
+            return Err(unsafe { last_error() });
+        }
+        if unsafe { emscripten_set_canvas_element_size(c"#canvas".as_ptr(), width, height) } != 0 {
+            return Err("failed to size the browser software canvas".to_string());
+        }
+        Ok(())
     }
 
     #[cfg(test)]

@@ -132,6 +132,7 @@ pub struct Frame {
     bloom_extract: Vec<[f32; 3]>,
     bloom_blur: Vec<[f32; 3]>,
     antialias_scratch: Vec<u32>,
+    scaled_blit_x: Vec<usize>,
     clip: Option<FrameClip>,
 }
 
@@ -146,6 +147,7 @@ impl Frame {
             bloom_extract: Vec::new(),
             bloom_blur: Vec::new(),
             antialias_scratch: Vec::new(),
+            scaled_blit_x: Vec::new(),
             clip: None,
         }
     }
@@ -647,6 +649,16 @@ impl Frame {
         let source_width_i64 = i64::try_from(source_width).unwrap_or(i64::MAX);
         let source_height_i64 = i64::try_from(source_height).unwrap_or(i64::MAX);
 
+        self.scaled_blit_x.clear();
+        self.scaled_blit_x.reserve((x1 - x0) as usize);
+        self.scaled_blit_x.extend((x0..x1).map(|physical_x| {
+            i64::from(physical_x)
+                .saturating_sub(i64::from(raw_x0))
+                .saturating_mul(source_width_i64)
+                .div_euclid(physical_width)
+                .clamp(0, source_width_i64 - 1) as usize
+        }));
+
         for physical_y in y0..y1 {
             let source_y = i64::from(physical_y)
                 .saturating_sub(i64::from(raw_y0))
@@ -655,13 +667,8 @@ impl Frame {
                 .clamp(0, source_height_i64 - 1) as usize;
             let source_row = source_y * source_width;
             let destination_row = physical_y as usize * self.width;
-            for physical_x in x0..x1 {
-                let source_x = i64::from(physical_x)
-                    .saturating_sub(i64::from(raw_x0))
-                    .saturating_mul(source_width_i64)
-                    .div_euclid(physical_width)
-                    .clamp(0, source_width_i64 - 1) as usize;
-                self.pixels[destination_row + physical_x as usize] = pixels[source_row + source_x];
+            for (offset, &source_x) in self.scaled_blit_x.iter().enumerate() {
+                self.pixels[destination_row + x0 as usize + offset] = pixels[source_row + source_x];
             }
         }
     }
@@ -693,6 +700,18 @@ impl Frame {
                 self.pixels[row + physical_x as usize] = color.argb();
             }
         }
+    }
+
+    /// Writes one already-clipped physical framebuffer sample.
+    ///
+    /// 3D rasterizers derive coordinates from the physical frame extent and
+    /// perform their own rectangle clipping. Keeping that hot path separate
+    /// avoids remapping the same known-valid sample through the logical 2D
+    /// coordinate system for every shaded fragment.
+    #[inline]
+    pub(crate) fn set_physical_index(&mut self, index: usize, color: Color) {
+        debug_assert!(index < self.pixels.len());
+        self.pixels[index] = color.argb();
     }
 
     /// Blends one color onto a pixel using an 8-bit coverage value.
@@ -1328,6 +1347,25 @@ mod tests {
                 assert_eq!(frame.pixels()[y * 20 + x] == Color::WHITE.argb(), expected);
             }
         }
+    }
+
+    #[test]
+    fn physical_index_write_bypasses_logical_coordinate_mapping() {
+        let mut frame = Frame::new(8, 4);
+        frame.set_logical_extent(4, 2);
+
+        frame.set_physical_index(7, Color::rgb(12, 34, 56));
+
+        assert_eq!(frame.pixels()[7], Color::rgb(12, 34, 56).argb());
+        assert_eq!(
+            frame
+                .pixels()
+                .iter()
+                .enumerate()
+                .filter(|(index, pixel)| *index != 7 && **pixel != 0)
+                .count(),
+            0
+        );
     }
 
     #[test]

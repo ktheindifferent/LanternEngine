@@ -1277,12 +1277,32 @@ impl Engine {
         #[cfg(target_os = "emscripten")]
         let dt = clock.tick();
         presentation_input.frame_seconds = dt;
-        if let Ok((width, height)) = self.sdl.drawable_extent() {
+        if let Ok((drawable_width, drawable_height)) = self.sdl.drawable_extent() {
+            #[cfg(target_os = "emscripten")]
+            let (mut width, mut height) = (drawable_width, drawable_height);
+            #[cfg(not(target_os = "emscripten"))]
+            let (width, height) = (drawable_width, drawable_height);
             #[cfg(target_os = "emscripten")]
             if self.software_presentation == SoftwarePresentation::MatchDrawable
                 && self.graphics_backend == GraphicsBackendKind::Software
             {
                 self.sdl.sync_browser_drawable_extent(width, height)?;
+            }
+            #[cfg(target_os = "emscripten")]
+            if self.software_presentation != SoftwarePresentation::MatchDrawable
+                && self.graphics_backend == GraphicsBackendKind::Software
+                && (width as usize, height as usize) != self.logical_frame_extent
+            {
+                let logical_width = u32::try_from(self.logical_frame_extent.0)
+                    .map_err(|_| "logical software width exceeds browser limits".to_string())?;
+                let logical_height = u32::try_from(self.logical_frame_extent.1)
+                    .map_err(|_| "logical software height exceeds browser limits".to_string())?;
+                self.sdl.enforce_browser_software_extent(
+                    logical_width,
+                    logical_height,
+                    self.software_presentation,
+                )?;
+                (width, height) = (logical_width, logical_height);
             }
             self.drawable_extent = DrawableExtent::new(width, height);
         }
