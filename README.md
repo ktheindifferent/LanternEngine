@@ -594,6 +594,20 @@ so 3D silhouettes are smoothed without softening interface elements. It cannot
 recover detail discarded by a low native render resolution; realistic projects
 should render near the presentation resolution rather than integer-upscaling a
 small pixel-art framebuffer.
+`Frame::blit_argb_scaled_linear` provides a center-aligned bilinear composite
+for adaptive 3D scene buffers that are already close to the presentation size.
+It writes directly at the destination frame's physical density and reuses its
+horizontal and row scratch storage across frames; draw the HUD afterward at the
+native logical extent. `Frame::blit_argb_scaled` remains the cheaper choice for
+deliberately crisp pixel art.
+`Renderer3D::set_software_lighting` selects `Unlit`, per-triangle `Flat`, or
+complete per-fragment lighting. Flat mode preserves hemisphere and directional
+shape while omitting fragment normal/world interpolation and view-dependent,
+point, and spot-light work. Opaque nearest-filtered flat/unlit faces use a
+bounded incremental-UV path, making this mode suitable for dense CPU-rendered
+browser scenes without changing their depth, texture, emissive, or opacity
+contracts. The older `set_lighting_enabled` call remains a compatibility
+shortcut between unlit and fragment modes.
 Use `TextureFilter::Trilinear` for detailed terrain, roads, walls, and other
 surfaces that recede through depth. The rasterizer computes a perspective-aware
 texture footprint per triangle, bilinearly samples the two surrounding mip levels,

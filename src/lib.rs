@@ -163,7 +163,7 @@ pub use platform::application_data_path;
 pub use registry::{AssetLoadDiagnostics, AssetRegistry};
 pub use render3d::{
     AmbientOcclusion, DepthBuffer, DirectionalLight, Fog, HemisphereLight, Material, MeshBatch,
-    PointLight, RenderOptions, RenderStats, Renderer3D, SpotLight, TextureFilter,
+    PointLight, RenderOptions, RenderStats, Renderer3D, SoftwareLighting, SpotLight, TextureFilter,
 };
 pub use replay::{InputFrame, InputReplay};
 pub use scene::{Scene, SceneSignal, SceneStack};

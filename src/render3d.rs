@@ -225,6 +225,24 @@ pub enum TextureFilter {
     Trilinear,
 }
 
+/// Selects the cost and fidelity of the software renderer's lighting path.
+///
+/// Flat lighting evaluates hemisphere and directional light once per triangle,
+/// retaining readable mesh shape without interpolating normals or evaluating
+/// material light equations for every covered pixel. Point lights, spotlights,
+/// view-dependent specular highlights, and captured surface normals require
+/// [`SoftwareLighting::Fragment`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SoftwareLighting {
+    /// Retains albedo, textures, emissive color, opacity, depth, and fog only.
+    Unlit,
+    /// Evaluates ambient and directional lighting once for each triangle.
+    Flat,
+    /// Evaluates complete material and scene lighting for every covered pixel.
+    #[default]
+    Fragment,
+}
+
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct TextureCacheKey {
     width: usize,
@@ -426,7 +444,7 @@ pub struct Renderer3D {
     surface: SurfaceBuffer,
     stats: RenderStats,
     options: RenderOptions,
-    lighting_enabled: bool,
+    lighting: SoftwareLighting,
     view_position: Option<Vec3>,
     spot_lights: Vec<SpotLight>,
     texture_mip_cache: HashMap<TextureCacheKey, Arc<TextureMipChain>>,
@@ -474,7 +492,7 @@ impl Renderer3D {
             surface: SurfaceBuffer::new(width, height),
             stats: RenderStats::default(),
             options: RenderOptions::default(),
-            lighting_enabled: true,
+            lighting: SoftwareLighting::Fragment,
             view_position: None,
             spot_lights: Vec::new(),
             texture_mip_cache: HashMap::new(),
@@ -503,7 +521,20 @@ impl Renderer3D {
     /// The unlit path retains albedo, textures, depth, opacity, emissive color,
     /// and fog, providing a bounded fallback for constrained software targets.
     pub fn set_lighting_enabled(&mut self, enabled: bool) {
-        self.lighting_enabled = enabled;
+        self.lighting = if enabled {
+            SoftwareLighting::Fragment
+        } else {
+            SoftwareLighting::Unlit
+        };
+    }
+
+    /// Selects unlit, flat per-triangle, or complete per-fragment lighting.
+    pub fn set_software_lighting(&mut self, lighting: SoftwareLighting) {
+        self.lighting = lighting;
+    }
+
+    pub fn software_lighting(&self) -> SoftwareLighting {
+        self.lighting
     }
 
     /// Replaces the renderer-wide spotlights used for subsequent mesh draws.
@@ -723,8 +754,8 @@ impl Renderer3D {
         };
         let mvp = view_projection * transform;
         let normal_matrix = transform.normal_matrix();
-        let needs_normal = self.lighting_enabled || self.options.capture_surface;
-        let needs_world_pos = self.lighting_enabled
+        let needs_normal = self.lighting != SoftwareLighting::Unlit || self.options.capture_surface;
+        let needs_world_pos = self.lighting == SoftwareLighting::Fragment
             && material_needs_world_position(
                 material,
                 self.view_position,
@@ -933,7 +964,7 @@ impl Renderer3D {
         let writes_depth = opacity >= 1.0;
         let texture_has_alpha = material.texture.is_some_and(TextureAsset::has_alpha);
         let immediate_depth = writes_depth && material.alpha_cutoff <= 0.0 && !texture_has_alpha;
-        let light_dir = if self.lighting_enabled {
+        let light_dir = if self.lighting != SoftwareLighting::Unlit {
             material.light.direction.normalized() * -1.0
         } else {
             Vec3::ZERO
@@ -942,7 +973,9 @@ impl Renderer3D {
             .fog
             .map(|fog| (fog, 1.0 / (fog.end - fog.start).max(0.001)));
         let constant_color = (a.color == b.color && a.color == c.color).then_some(a.color);
-        let flat_opaque_color = (!self.lighting_enabled
+        let flat_light = (self.lighting == SoftwareLighting::Flat)
+            .then(|| flat_light_color((a.normal + b.normal + c.normal).normalized(), material));
+        let flat_opaque_color = (self.lighting != SoftwareLighting::Fragment
             && immediate_depth
             && material.texture.is_none()
             && fog.is_none())
@@ -950,6 +983,9 @@ impl Renderer3D {
             let mut color = material
                 .albedo
                 .multiply(constant_color.unwrap_or(Color::WHITE));
+            if let Some(light) = flat_light {
+                color = color.multiply(light);
+            }
             if material.emissive_intensity > 0.0 {
                 color = add_color(color, material.emissive.shade(material.emissive_intensity));
             }
@@ -970,8 +1006,8 @@ impl Renderer3D {
         });
         let interpolation = InterpolationNeeds {
             uv: material.texture.is_some(),
-            normal: self.lighting_enabled || self.options.capture_surface,
-            world_pos: self.lighting_enabled
+            normal: self.lighting == SoftwareLighting::Fragment || self.options.capture_surface,
+            world_pos: self.lighting == SoftwareLighting::Fragment
                 && material_needs_world_position(
                     material,
                     self.view_position,
@@ -1022,6 +1058,126 @@ impl Renderer3D {
                 row_w0 += w0_dy;
                 row_w1 += w1_dy;
                 row_w2 += w2_dy;
+            }
+            return;
+        }
+
+        // Opaque nearest-filtered materials are the workhorse of constrained
+        // software scenes. With flat/unlit shading, every attribute except UV
+        // is constant across a triangle, so advance the perspective numerator
+        // and reciprocal denominator incrementally instead of constructing a
+        // complete interpolation bundle for every covered pixel.
+        let raster_bounds_area = ((max_x - min_x + 1).max(0) as usize)
+            .saturating_mul((max_y - min_y + 1).max(0) as usize);
+        let fast_nearest_texture = (self.lighting != SoftwareLighting::Fragment
+            && immediate_depth
+            && material.texture_filter == TextureFilter::Nearest
+            && fog.is_none()
+            // For very large triangles LLVM's general interpolation loop is
+            // already excellent and its fewer live row accumulators win.
+            // This specialization targets the many modest prop/actor faces
+            // that dominate real software scenes.
+            && raster_bounds_area <= 65_536)
+            .then_some(material.texture)
+            .flatten()
+            .filter(|texture| !texture.has_alpha())
+            .zip(constant_color);
+        if let Some((texture, vertex_color)) = fast_nearest_texture {
+            let base_color = material.albedo.multiply(vertex_color);
+            let emissive = (material.emissive_intensity > 0.0)
+                .then(|| material.emissive.shade(material.emissive_intensity));
+            let shade_texel = |texel: Color| {
+                let color = base_color.multiply(texel);
+                let lit = flat_light.map_or(color, |light| color.multiply(light));
+                emissive.map_or(lit, |emissive| add_color(lit, emissive))
+            };
+
+            if self.options.perspective_correct {
+                let weighted_u = [a.uv.x * a.inv_w, b.uv.x * b.inv_w, c.uv.x * c.inv_w];
+                let weighted_v = [a.uv.y * a.inv_w, b.uv.y * b.inv_w, c.uv.y * c.inv_w];
+                let mut row_inverse_w = a.inv_w * row_w0 + b.inv_w * row_w1 + c.inv_w * row_w2;
+                let mut row_u =
+                    weighted_u[0] * row_w0 + weighted_u[1] * row_w1 + weighted_u[2] * row_w2;
+                let mut row_v =
+                    weighted_v[0] * row_w0 + weighted_v[1] * row_w1 + weighted_v[2] * row_w2;
+                let inverse_w_dx = a.inv_w * w0_dx + b.inv_w * w1_dx + c.inv_w * w2_dx;
+                let inverse_w_dy = a.inv_w * w0_dy + b.inv_w * w1_dy + c.inv_w * w2_dy;
+                let u_dx = weighted_u[0] * w0_dx + weighted_u[1] * w1_dx + weighted_u[2] * w2_dx;
+                let u_dy = weighted_u[0] * w0_dy + weighted_u[1] * w1_dy + weighted_u[2] * w2_dy;
+                let v_dx = weighted_v[0] * w0_dx + weighted_v[1] * w1_dx + weighted_v[2] * w2_dx;
+                let v_dy = weighted_v[0] * w0_dy + weighted_v[1] * w1_dy + weighted_v[2] * w2_dy;
+                for y in min_y..=max_y {
+                    let mut w0 = row_w0;
+                    let mut w1 = row_w1;
+                    let mut w2 = row_w2;
+                    let mut inverse_w = row_inverse_w;
+                    let mut u = row_u;
+                    let mut v = row_v;
+                    for x in min_x..=max_x {
+                        if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0)
+                            || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0)
+                        {
+                            let pixel_index = y as usize * frame_width + x as usize;
+                            let depth = a.z * w0 + b.z * w1 + c.z * w2;
+                            if self.depth.test_and_write_index(pixel_index, depth) {
+                                let reciprocal_w = inverse_w.max(0.000_001).recip();
+                                let texel =
+                                    texture.sample_nearest(u * reciprocal_w, v * reciprocal_w);
+                                frame.set_physical_index(pixel_index, shade_texel(texel));
+                                self.stats.pixels_drawn += 1;
+                            }
+                        }
+                        w0 += w0_dx;
+                        w1 += w1_dx;
+                        w2 += w2_dx;
+                        inverse_w += inverse_w_dx;
+                        u += u_dx;
+                        v += v_dx;
+                    }
+                    row_w0 += w0_dy;
+                    row_w1 += w1_dy;
+                    row_w2 += w2_dy;
+                    row_inverse_w += inverse_w_dy;
+                    row_u += u_dy;
+                    row_v += v_dy;
+                }
+            } else {
+                let mut row_u = a.uv.x * row_w0 + b.uv.x * row_w1 + c.uv.x * row_w2;
+                let mut row_v = a.uv.y * row_w0 + b.uv.y * row_w1 + c.uv.y * row_w2;
+                let u_dx = a.uv.x * w0_dx + b.uv.x * w1_dx + c.uv.x * w2_dx;
+                let u_dy = a.uv.x * w0_dy + b.uv.x * w1_dy + c.uv.x * w2_dy;
+                let v_dx = a.uv.y * w0_dx + b.uv.y * w1_dx + c.uv.y * w2_dx;
+                let v_dy = a.uv.y * w0_dy + b.uv.y * w1_dy + c.uv.y * w2_dy;
+                for y in min_y..=max_y {
+                    let mut w0 = row_w0;
+                    let mut w1 = row_w1;
+                    let mut w2 = row_w2;
+                    let mut u = row_u;
+                    let mut v = row_v;
+                    for x in min_x..=max_x {
+                        if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0)
+                            || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0)
+                        {
+                            let pixel_index = y as usize * frame_width + x as usize;
+                            let depth = a.z * w0 + b.z * w1 + c.z * w2;
+                            if self.depth.test_and_write_index(pixel_index, depth) {
+                                let texel = texture.sample_nearest(u, v);
+                                frame.set_physical_index(pixel_index, shade_texel(texel));
+                                self.stats.pixels_drawn += 1;
+                            }
+                        }
+                        w0 += w0_dx;
+                        w1 += w1_dx;
+                        w2 += w2_dx;
+                        u += u_dx;
+                        v += v_dx;
+                    }
+                    row_w0 += w0_dy;
+                    row_w1 += w1_dy;
+                    row_w2 += w2_dy;
+                    row_u += u_dy;
+                    row_v += v_dy;
+                }
             }
             return;
         }
@@ -1093,7 +1249,7 @@ impl Renderer3D {
                         }
                         let pixel_opacity = opacity * texel_alpha;
                         let mut lit = color;
-                        if self.lighting_enabled {
+                        if self.lighting == SoftwareLighting::Fragment {
                             let diffuse =
                                 attrs.normal.dot(light_dir).max(0.0) * material.light.intensity;
                             let ambient_color =
@@ -1155,6 +1311,8 @@ impl Renderer3D {
                                     material.roughness,
                                 );
                             }
+                        } else if let Some(light) = flat_light {
+                            lit = color.multiply(light);
                         }
                         if material.emissive_intensity > 0.0 {
                             lit = add_color(
@@ -1249,6 +1407,23 @@ fn material_needs_world_position(
         || !material.point_lights.is_empty()
         || has_spot_lights
         || (view_position.is_some() && material.specular > 0.0)
+}
+
+fn flat_light_color(normal: Vec3, material: &Material<'_>) -> Color {
+    let normal = normal.normalized();
+    let light_dir = material.light.direction.normalized() * -1.0;
+    let diffuse = normal.dot(light_dir).max(0.0) * material.light.intensity.max(0.0);
+    let ambient_color = material.ambient_light.map_or(Color::WHITE, |light| {
+        let amount = (normal.y * 0.5 + 0.5).clamp(0.0, 1.0);
+        light.ground_color.mix(light.sky_color, amount)
+    });
+    let ambient_intensity = material
+        .ambient_light
+        .map_or(1.0, |light| light.intensity.max(0.0));
+    let ambient = Color::WHITE
+        .shade(material.ambient.max(0.0) * ambient_intensity)
+        .multiply(ambient_color);
+    add_color(ambient, material.light.color.shade(diffuse))
 }
 
 fn project_vertex(vertex: ClipVertex, width: usize, height: usize) -> Option<ScreenVertex> {
@@ -1634,7 +1809,7 @@ fn mix3_weighted(a: Color, b: Color, c: Color, w0: f32, w1: f32, w2: f32) -> Col
 mod tests {
     use super::{
         AmbientOcclusion, HemisphereLight, Material, PointLight, RenderOptions, Renderer3D,
-        ScreenVertex, SpotLight, TextureFilter,
+        ScreenVertex, SoftwareLighting, SpotLight, TextureFilter, flat_light_color,
     };
     use crate::{
         Camera3D, Color, Frame, Mat4, Mesh, MeshBatch, MeshInstance, Scene3D, TextureAsset,
@@ -1720,6 +1895,32 @@ mod tests {
     }
 
     #[test]
+    fn flat_lighting_keeps_directional_shape_without_fragment_lighting() {
+        let material = Material {
+            ambient: 0.2,
+            ambient_light: Some(HemisphereLight {
+                sky_color: Color::rgb(210, 225, 240),
+                ground_color: Color::rgb(90, 75, 60),
+                intensity: 0.8,
+            }),
+            light: super::DirectionalLight {
+                direction: Vec3::new(0.0, -1.0, 0.0),
+                color: Color::rgb(255, 240, 220),
+                intensity: 0.75,
+            },
+            ..Material::default()
+        };
+
+        let top = flat_light_color(Vec3::Y, &material);
+        let bottom = flat_light_color(Vec3::Y * -1.0, &material);
+        assert!(super::color_luma(top) > super::color_luma(bottom) + 0.4);
+
+        let mut renderer = Renderer3D::new(8, 8);
+        renderer.set_software_lighting(SoftwareLighting::Flat);
+        assert_eq!(renderer.software_lighting(), SoftwareLighting::Flat);
+    }
+
+    #[test]
     fn renderer_draws_textured_material() {
         let mut frame = Frame::new(64, 48);
         frame.clear(Color::BLACK);
@@ -1750,6 +1951,40 @@ mod tests {
                 .iter()
                 .any(|pixel| *pixel != Color::BLACK.argb())
         );
+    }
+
+    #[test]
+    fn unlit_opaque_nearest_texture_fast_path_preserves_tint_and_emissive() {
+        let mut frame = Frame::new(64, 48);
+        frame.clear(Color::BLACK);
+        let texture = TextureAsset::solid(2, 2, Color::rgb(80, 160, 220));
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        renderer.set_software_lighting(SoftwareLighting::Unlit);
+        let material = Material {
+            albedo: Color::rgb(128, 255, 128),
+            texture: Some(&texture),
+            texture_filter: TextureFilter::Nearest,
+            emissive: Color::rgb(4, 3, 2),
+            emissive_intensity: 1.0,
+            ..Material::default()
+        };
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let aspect = frame.width() as f32 / frame.height() as f32;
+        renderer.begin(&frame);
+        renderer.draw_mesh_material(
+            &mut frame,
+            &Mesh::cube(1.0, Color::WHITE),
+            Mat4::IDENTITY,
+            camera.view_projection(aspect),
+            &material,
+        );
+
+        let center = frame.height() / 2 * frame.width() + frame.width() / 2;
+        assert_eq!(frame.pixels()[center], 0xff2c_a370);
+        assert!(renderer.stats().pixels_drawn > 0);
     }
 
     #[test]

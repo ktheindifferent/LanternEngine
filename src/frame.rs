@@ -133,7 +133,16 @@ pub struct Frame {
     bloom_blur: Vec<[f32; 3]>,
     antialias_scratch: Vec<u32>,
     scaled_blit_x: Vec<usize>,
+    scaled_blit_linear_x: Vec<LinearBlitSample>,
+    scaled_blit_linear_rows: Vec<u32>,
     clip: Option<FrameClip>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LinearBlitSample {
+    first: usize,
+    second: usize,
+    blend: u16,
 }
 
 impl Frame {
@@ -148,6 +157,8 @@ impl Frame {
             bloom_blur: Vec::new(),
             antialias_scratch: Vec::new(),
             scaled_blit_x: Vec::new(),
+            scaled_blit_linear_x: Vec::new(),
+            scaled_blit_linear_rows: Vec::new(),
             clip: None,
         }
     }
@@ -669,6 +680,105 @@ impl Frame {
             let destination_row = physical_y as usize * self.width;
             for (offset, &source_x) in self.scaled_blit_x.iter().enumerate() {
                 self.pixels[destination_row + x0 as usize + offset] = pixels[source_row + source_x];
+            }
+        }
+    }
+
+    /// Scales an opaque ARGB source with pixel-center-aligned bilinear filtering.
+    ///
+    /// This is intended for a 3D scene rendered below the final presentation
+    /// resolution and composited before native-resolution HUD drawing. Sampling
+    /// happens directly in physical framebuffer space, and the horizontal
+    /// source coordinates are retained between calls so a recurring game frame
+    /// does not allocate. Use [`Self::blit_argb_scaled`] when crisp nearest-
+    /// neighbor enlargement is the authored look.
+    pub fn blit_argb_scaled_linear(
+        &mut self,
+        x: i32,
+        y: i32,
+        destination_extent: (usize, usize),
+        source_extent: (usize, usize),
+        pixels: &[u32],
+    ) {
+        let (destination_width, destination_height) = destination_extent;
+        let (source_width, source_height) = source_extent;
+        if destination_width == 0
+            || destination_height == 0
+            || source_width == 0
+            || source_height == 0
+            || pixels.len() < source_width.saturating_mul(source_height)
+        {
+            return;
+        }
+        let Ok(destination_width_i32) = i32::try_from(destination_width) else {
+            return;
+        };
+        let Ok(destination_height_i32) = i32::try_from(destination_height) else {
+            return;
+        };
+        let raw_x0 = map_axis(x, self.width, self.logical_width);
+        let raw_y0 = map_axis(y, self.height, self.logical_height);
+        let raw_x1 = map_axis(
+            x.saturating_add(destination_width_i32),
+            self.width,
+            self.logical_width,
+        );
+        let raw_y1 = map_axis(
+            y.saturating_add(destination_height_i32),
+            self.height,
+            self.logical_height,
+        );
+        let physical_width = i64::from(raw_x1).saturating_sub(i64::from(raw_x0));
+        let physical_height = i64::from(raw_y1).saturating_sub(i64::from(raw_y0));
+        if physical_width <= 0 || physical_height <= 0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) =
+            self.logical_rect_bounds(x, y, destination_width_i32, destination_height_i32)
+        else {
+            return;
+        };
+
+        self.scaled_blit_linear_x.clear();
+        self.scaled_blit_linear_x.reserve((x1 - x0) as usize);
+        self.scaled_blit_linear_x.extend((x0..x1).map(|physical_x| {
+            linear_blit_sample(
+                i64::from(physical_x).saturating_sub(i64::from(raw_x0)),
+                physical_width,
+                source_width,
+            )
+        }));
+
+        let horizontal_width = (x1 - x0) as usize;
+        self.scaled_blit_linear_rows
+            .resize(horizontal_width.saturating_mul(source_height), 0);
+        for source_y in 0..source_height {
+            let source_row = source_y * source_width;
+            let filtered_row = source_y * horizontal_width;
+            for (offset, horizontal) in self.scaled_blit_linear_x.iter().enumerate() {
+                self.scaled_blit_linear_rows[filtered_row + offset] = mix_argb_fixed(
+                    pixels[source_row + horizontal.first],
+                    pixels[source_row + horizontal.second],
+                    horizontal.blend,
+                );
+            }
+        }
+
+        for physical_y in y0..y1 {
+            let vertical = linear_blit_sample(
+                i64::from(physical_y).saturating_sub(i64::from(raw_y0)),
+                physical_height,
+                source_height,
+            );
+            let first_row = vertical.first * horizontal_width;
+            let second_row = vertical.second * horizontal_width;
+            let destination_row = physical_y as usize * self.width;
+            for offset in 0..horizontal_width {
+                self.pixels[destination_row + x0 as usize + offset] = mix_argb_fixed(
+                    self.scaled_blit_linear_rows[first_row + offset],
+                    self.scaled_blit_linear_rows[second_row + offset],
+                    vertical.blend,
+                );
             }
         }
     }
@@ -1233,6 +1343,52 @@ fn map_axis(value: i32, physical: usize, logical: usize) -> i32 {
     mapped.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
+fn linear_blit_sample(
+    destination: i64,
+    destination_extent: i64,
+    source_extent: usize,
+) -> LinearBlitSample {
+    if source_extent <= 1 || destination_extent <= 0 {
+        return LinearBlitSample::default();
+    }
+    // Map destination pixel centers to source pixel centers. Eight fractional
+    // bits keep the recurring presentation path integer-only while making the
+    // interpolation error far smaller than one display channel value.
+    let source_extent_i64 = i64::try_from(source_extent).unwrap_or(i64::MAX);
+    let fixed = (destination.saturating_mul(2).saturating_add(1))
+        .saturating_mul(source_extent_i64)
+        .saturating_mul(128)
+        .saturating_add(destination_extent / 2)
+        .div_euclid(destination_extent)
+        .saturating_sub(128)
+        .clamp(0, source_extent_i64.saturating_sub(1).saturating_mul(256));
+    let first = fixed.div_euclid(256) as usize;
+    LinearBlitSample {
+        first,
+        second: (first + 1).min(source_extent - 1),
+        blend: fixed.rem_euclid(256) as u16,
+    }
+}
+
+#[inline]
+fn mix_argb_fixed(first: u32, second: u32, blend: u16) -> u32 {
+    if blend == 0 || first == second {
+        return first;
+    }
+    let blend = u32::from(blend.min(256));
+    let inverse = 256 - blend;
+    // Red and blue occupy independent 16-bit lanes and can be blended in one
+    // operation; green uses the middle byte. This opaque presenter path keeps
+    // alpha fixed and avoids twelve scalar channel blends per destination.
+    let red_blue =
+        (((first & 0x00ff_00ff) * inverse + (second & 0x00ff_00ff) * blend + 0x0080_0080) >> 8)
+            & 0x00ff_00ff;
+    let green = (((first & 0x0000_ff00) * inverse + (second & 0x0000_ff00) * blend + 0x0000_8000)
+        >> 8)
+        & 0x0000_ff00;
+    0xff00_0000 | red_blue | green
+}
+
 /// Composites two straight-alpha ARGB pixels with the Porter-Duff source-over
 /// operation. Integer arithmetic keeps transparent destinations from
 /// darkening the source color and makes the packing deterministic.
@@ -1435,6 +1591,35 @@ mod tests {
         for row in frame.pixels().as_chunks::<8>().0 {
             assert_eq!(&row[..4], &[0xffff_0000; 4]);
             assert_eq!(&row[4..], &[0xff00_00ff; 4]);
+        }
+    }
+
+    #[test]
+    fn linear_scaled_argb_blit_smooths_between_source_pixel_centers() {
+        let mut frame = Frame::new(3, 1);
+        frame.blit_argb_scaled_linear(0, 0, (3, 1), (2, 1), &[0xffff_0000, 0xff00_00ff]);
+
+        assert_eq!(frame.pixels()[0], 0xffff_0000);
+        assert_eq!(frame.pixels()[1], 0xff80_0080);
+        assert_eq!(frame.pixels()[2], 0xff00_00ff);
+    }
+
+    #[test]
+    fn linear_scaled_argb_blit_honors_logical_to_physical_density() {
+        let mut frame = Frame::new(6, 2);
+        frame.set_logical_extent(3, 1);
+        frame.blit_argb_scaled_linear(0, 0, (3, 1), (2, 1), &[0xff00_0000, 0xffff_ffff]);
+
+        let expected = [
+            0xff00_0000,
+            0xff00_0000,
+            0xff55_5555,
+            0xffaa_aaaa,
+            0xffff_ffff,
+            0xffff_ffff,
+        ];
+        for row in frame.pixels().as_chunks::<6>().0 {
+            assert_eq!(row, &expected);
         }
     }
 
