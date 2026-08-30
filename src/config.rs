@@ -127,6 +127,15 @@ pub struct EngineConfig {
     /// disabled by default so applications retain raw-mouse behavior unless
     /// they opt in.
     pub relative_mouse_system_scale: bool,
+    /// Keeps the application's update loop running while its Android activity
+    /// is paused (for example, while the screen is locked).
+    ///
+    /// SDL blocks its event loop on pause by default. Media players and other
+    /// applications with an Android foreground service can opt in so timers,
+    /// network sessions, and playback queues continue to advance. Lantern
+    /// suppresses presentation and throttles the loop while backgrounded.
+    /// This setting has no effect on other platforms.
+    pub android_background_updates: bool,
     /// Opens Lantern's built-in SDL audio stream.
     ///
     /// Specialized media applications can disable it when they own a
@@ -171,6 +180,7 @@ impl EngineConfig {
             native_multisampling: NativeMultisampling::default(),
             capture_mouse: true,
             relative_mouse_system_scale: false,
+            android_background_updates: false,
             audio_enabled: true,
             audio_volume: 0.7,
             log_path: None,
@@ -209,6 +219,7 @@ mod tests {
         assert_eq!(config.texture_anisotropy, 8.0);
         assert_eq!(config.native_multisampling, NativeMultisampling::X2);
         assert!(!config.relative_mouse_system_scale);
+        assert!(!config.android_background_updates);
         assert_eq!(config.startup_capture_path, None);
     }
 

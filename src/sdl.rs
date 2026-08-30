@@ -3,6 +3,8 @@ mod native {
     use std::ffi::CStr;
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::ptr::null;
+    #[cfg(target_os = "android")]
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use crate::{
         Frame, GamepadAxis, GamepadButton, GraphicsBackendKind, Input, KEY_COUNT,
@@ -15,6 +17,8 @@ mod native {
         SDL_CloseGamepad, SDL_Gamepad, SDL_GamepadAxis, SDL_GamepadButton, SDL_GamepadConnected,
         SDL_GetGamepadAxis, SDL_GetGamepadButton, SDL_GetGamepads, SDL_OpenGamepad,
     };
+    #[cfg(target_os = "android")]
+    use sdl3_sys::hints::SDL_HINT_ANDROID_BLOCK_ON_PAUSE;
     use sdl3_sys::hints::{SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, SDL_SetHint};
     use sdl3_sys::stdinc::SDL_free;
     #[cfg(not(target_os = "emscripten"))]
@@ -48,6 +52,14 @@ mod native {
     const SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK: u32 = 0xffff_ffff;
     const SDL_AUDIO_PREROLL_MILLISECONDS: usize = 120;
     const SDL_EVENT_QUIT: u32 = 0x100;
+    #[cfg(target_os = "android")]
+    const SDL_EVENT_WILL_ENTER_BACKGROUND: u32 = 259;
+    #[cfg(target_os = "android")]
+    const SDL_EVENT_DID_ENTER_BACKGROUND: u32 = 260;
+    #[cfg(target_os = "android")]
+    const SDL_EVENT_WILL_ENTER_FOREGROUND: u32 = 261;
+    #[cfg(target_os = "android")]
+    const SDL_EVENT_DID_ENTER_FOREGROUND: u32 = 262;
     const SDL_EVENT_KEY_DOWN: u32 = 0x300;
     const SDL_EVENT_KEY_UP: u32 = 0x301;
     const SDL_EVENT_TEXT_INPUT: u32 = 0x303;
@@ -201,6 +213,9 @@ mod native {
         ),
     >;
 
+    #[cfg(target_os = "android")]
+    type SdlEventFilter = Option<unsafe extern "C" fn(*mut c_void, *mut SDL_Event) -> bool>;
+
     unsafe extern "C" {
         fn SDL_Init(flags: u32) -> bool;
         fn SDL_Quit();
@@ -252,6 +267,10 @@ mod native {
             height: *mut c_int,
         ) -> c_int;
         fn SDL_PollEvent(event: *mut SDL_Event) -> bool;
+        #[cfg(target_os = "android")]
+        fn SDL_AddEventWatch(filter: SdlEventFilter, userdata: *mut c_void) -> bool;
+        #[cfg(target_os = "android")]
+        fn SDL_RemoveEventWatch(filter: SdlEventFilter, userdata: *mut c_void);
         #[cfg(not(target_os = "emscripten"))]
         fn SDL_WaitEventTimeout(event: *mut SDL_Event, timeout_ms: c_int) -> bool;
         #[cfg(not(target_os = "emscripten"))]
@@ -307,6 +326,8 @@ mod native {
         gamepad_probe_countdown: u8,
         #[cfg(not(target_os = "emscripten"))]
         window_hit_test: Option<Box<WindowHitTestState>>,
+        #[cfg(target_os = "android")]
+        backgrounded: Option<Box<AtomicBool>>,
     }
 
     #[cfg(not(target_os = "emscripten"))]
@@ -339,6 +360,7 @@ mod native {
             high_pixel_density: bool,
             capture_mouse: bool,
             relative_mouse_system_scale: bool,
+            android_background_updates: bool,
             audio_enabled: bool,
             graphics_backend: GraphicsBackendKind,
         ) -> Result<Self, String> {
@@ -351,6 +373,13 @@ mod native {
                     SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE,
                     relative_mouse_system_scale_value(relative_mouse_system_scale),
                 );
+                #[cfg(target_os = "android")]
+                let _ = SDL_SetHint(
+                    SDL_HINT_ANDROID_BLOCK_ON_PAUSE,
+                    android_block_on_pause_value(android_background_updates),
+                );
+                #[cfg(not(target_os = "android"))]
+                let _ = android_background_updates;
                 let init_flags = SDL_INIT_VIDEO
                     | SDL_INIT_GAMEPAD
                     | if audio_enabled { SDL_INIT_AUDIO } else { 0 };
@@ -454,6 +483,21 @@ mod native {
                     std::ptr::null_mut()
                 };
 
+                #[cfg(target_os = "android")]
+                let backgrounded = if android_background_updates {
+                    let mut state = Box::new(AtomicBool::new(false));
+                    let userdata = (&mut *state as *mut AtomicBool).cast::<c_void>();
+                    if !SDL_AddEventWatch(Some(android_lifecycle_event_watch), userdata) {
+                        return Err(format!(
+                            "failed to monitor Android lifecycle events: {}",
+                            last_error()
+                        ));
+                    }
+                    Some(state)
+                } else {
+                    None
+                };
+
                 Ok(Self {
                     window,
                     renderer,
@@ -469,6 +513,8 @@ mod native {
                     gamepad_probe_countdown: 0,
                     #[cfg(not(target_os = "emscripten"))]
                     window_hit_test: None,
+                    #[cfg(target_os = "android")]
+                    backgrounded,
                 })
             }
         }
@@ -483,6 +529,15 @@ mod native {
 
         pub fn minimized(&self) -> bool {
             unsafe { SDL_GetWindowFlags(self.window) & SDL_WINDOW_MINIMIZED != 0 }
+        }
+
+        /// Reports whether Android has paused the activity while background
+        /// updates remain enabled.
+        #[cfg(target_os = "android")]
+        pub fn backgrounded(&self) -> bool {
+            self.backgrounded
+                .as_ref()
+                .is_some_and(|state| state.load(Ordering::Acquire))
         }
 
         /// Returns the SDL3 runtime actually linked into the native process.
@@ -1061,6 +1116,11 @@ mod native {
                 if !self.gamepad.is_null() {
                     SDL_CloseGamepad(self.gamepad);
                 }
+                #[cfg(target_os = "android")]
+                if let Some(state) = self.backgrounded.as_mut() {
+                    let userdata = (&mut **state as *mut AtomicBool).cast::<c_void>();
+                    SDL_RemoveEventWatch(Some(android_lifecycle_event_watch), userdata);
+                }
                 if !self.audio_stream.is_null() {
                     SDL_DestroyAudioStream(self.audio_stream);
                 }
@@ -1075,6 +1135,27 @@ mod native {
                 SDL_Quit();
             }
         }
+    }
+
+    #[cfg(target_os = "android")]
+    unsafe extern "C" fn android_lifecycle_event_watch(
+        userdata: *mut c_void,
+        event: *mut SDL_Event,
+    ) -> bool {
+        if userdata.is_null() || event.is_null() {
+            return true;
+        }
+        let backgrounded = unsafe { &*userdata.cast::<AtomicBool>() };
+        match unsafe { (*event).type_ } {
+            SDL_EVENT_WILL_ENTER_BACKGROUND | SDL_EVENT_DID_ENTER_BACKGROUND => {
+                backgrounded.store(true, Ordering::Release);
+            }
+            SDL_EVENT_WILL_ENTER_FOREGROUND | SDL_EVENT_DID_ENTER_FOREGROUND => {
+                backgrounded.store(false, Ordering::Release);
+            }
+            _ => {}
+        }
+        true
     }
 
     unsafe fn last_error() -> String {
@@ -1332,6 +1413,15 @@ mod native {
         }
     }
 
+    #[cfg(any(target_os = "android", test))]
+    const fn android_block_on_pause_value(background_updates: bool) -> *const c_char {
+        if background_updates {
+            c"0".as_ptr()
+        } else {
+            c"1".as_ptr()
+        }
+    }
+
     const fn logical_presentation_mode(presentation: SoftwarePresentation) -> c_int {
         match presentation {
             SoftwarePresentation::Letterbox => SDL_LOGICAL_PRESENTATION_LETTERBOX,
@@ -1346,10 +1436,10 @@ mod native {
             SDL_AUDIO_F32, SDL_AudioSpec, SDL_DropEvent, SDL_Event, SDL_KeyboardEvent,
             SDL_MouseButtonEvent, SDL_MouseMotionEvent, SDL_MouseWheelEvent, SDL_TextInputEvent,
             SDL_WINDOW_BORDERLESS, SDL_WINDOW_FULLSCREEN, SDL_WINDOW_HIGH_PIXEL_DENSITY,
-            SDL_WINDOW_RESIZABLE, append_committed_text, apply_mouse_motion,
-            audio_preroll_sample_count, is_paste_shortcut, logical_presentation_mode,
-            printable_key_event, reconcile_text_input, relative_mouse_system_scale_value,
-            wheel_direction_multiplier, window_flags,
+            SDL_WINDOW_RESIZABLE, android_block_on_pause_value, append_committed_text,
+            apply_mouse_motion, audio_preroll_sample_count, is_paste_shortcut,
+            logical_presentation_mode, printable_key_event, reconcile_text_input,
+            relative_mouse_system_scale_value, wheel_direction_multiplier, window_flags,
         };
         #[cfg(target_os = "linux")]
         use super::{
@@ -1470,6 +1560,16 @@ mod native {
 
             assert_eq!(disabled.to_bytes(), b"0");
             assert_eq!(enabled.to_bytes(), b"1");
+        }
+
+        #[test]
+        fn android_background_updates_disable_sdl_pause_blocking() {
+            let normal = unsafe { std::ffi::CStr::from_ptr(android_block_on_pause_value(false)) };
+            let background =
+                unsafe { std::ffi::CStr::from_ptr(android_block_on_pause_value(true)) };
+
+            assert_eq!(normal.to_bytes(), b"1");
+            assert_eq!(background.to_bytes(), b"0");
         }
 
         #[cfg(not(target_os = "emscripten"))]

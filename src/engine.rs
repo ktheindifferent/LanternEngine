@@ -1058,7 +1058,7 @@ impl Engine {
     pub fn from_config(config: EngineConfig) -> Result<Self, String> {
         let mut log = Log::new(config.log_path.as_deref());
         log.info(&format!(
-            "starting SDL title='{}' size={}x{} scale={} fullscreen={} window_decorations={} software_presentation={:?} high_pixel_density={} overlay_resolution={:?} native_multisampling={:?} capture_mouse={} relative_mouse_system_scale={} audio_enabled={}",
+            "starting SDL title='{}' size={}x{} scale={} fullscreen={} window_decorations={} software_presentation={:?} high_pixel_density={} overlay_resolution={:?} native_multisampling={:?} capture_mouse={} relative_mouse_system_scale={} android_background_updates={} audio_enabled={}",
             config.title,
             config.width,
             config.height,
@@ -1071,6 +1071,7 @@ impl Engine {
             config.native_multisampling,
             config.capture_mouse,
             config.relative_mouse_system_scale,
+            config.android_background_updates,
             config.audio_enabled,
         ));
         let mut sdl = match sdl::SdlApp::new(
@@ -1084,6 +1085,7 @@ impl Engine {
             config.high_pixel_density,
             config.capture_mouse,
             config.relative_mouse_system_scale,
+            config.android_background_updates,
             config.audio_enabled,
             if config.graphics_backend == GraphicsBackendKind::Software {
                 GraphicsBackendKind::Software
@@ -1254,6 +1256,14 @@ impl Engine {
     }
 
     fn run_frame<G: Game>(&mut self, game: &mut G, clock: &mut RunClock) -> Result<(), String> {
+        // SDL's nonblocking Android pause mode lets media/network state keep
+        // advancing with the display off. Ten updates per second are ample
+        // for queue transitions and receiver health while avoiding a hidden
+        // full-rate render loop.
+        #[cfg(target_os = "android")]
+        if self.sdl.backgrounded() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         #[cfg(not(target_os = "emscripten"))]
         if !game.redraw_requested() {
             self.sdl.wait_for_event_timeout(
@@ -1400,6 +1410,10 @@ impl Engine {
         let capture_requested = self
             .pending_capture
             .requested(clock.capture_path.as_deref());
+        #[cfg(target_os = "android")]
+        if self.sdl.backgrounded() && !capture_requested {
+            return Ok(());
+        }
         let graphics_overlay_extent = graphics_overlay_extent(
             self.graphics_overlay_resolution,
             self.graphics_backend,
