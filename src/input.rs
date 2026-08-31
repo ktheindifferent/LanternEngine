@@ -118,6 +118,7 @@ pub enum Key {
     X = 27,
     Y = 28,
     Z = 29,
+    F6 = 63,
     F11 = 68,
     Home = 74,
     PageUp = 75,

@@ -8,7 +8,7 @@ mod native {
 
     use crate::{
         Frame, GamepadAxis, GamepadButton, GraphicsBackendKind, Input, KEY_COUNT,
-        PresentationInput, SoftwarePresentation,
+        PresentationInput, SoftwarePresentation, SystemCursor,
     };
     use sdl3_sys::audio::{SDL_AUDIO_F32, SDL_AudioSpec};
     #[cfg(not(target_os = "emscripten"))]
@@ -20,6 +20,10 @@ mod native {
     #[cfg(target_os = "android")]
     use sdl3_sys::hints::SDL_HINT_ANDROID_BLOCK_ON_PAUSE;
     use sdl3_sys::hints::{SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, SDL_SetHint};
+    use sdl3_sys::mouse::{
+        SDL_CreateSystemCursor, SDL_Cursor, SDL_DestroyCursor, SDL_GetDefaultCursor, SDL_SetCursor,
+        SDL_SystemCursor,
+    };
     use sdl3_sys::stdinc::SDL_free;
     #[cfg(not(target_os = "emscripten"))]
     use sdl3_sys::version::{
@@ -321,6 +325,8 @@ mod native {
         browser_drawable_extent: (i32, i32),
         fullscreen: bool,
         mouse_captured: bool,
+        system_cursor: SystemCursor,
+        owned_system_cursor: *mut SDL_Cursor,
         text_input_active: bool,
         gamepad: *mut SDL_Gamepad,
         gamepad_probe_countdown: u8,
@@ -508,6 +514,8 @@ mod native {
                     browser_drawable_extent: (width, height),
                     fullscreen,
                     mouse_captured: capture_mouse,
+                    system_cursor: SystemCursor::Default,
+                    owned_system_cursor: std::ptr::null_mut(),
                     text_input_active: false,
                     gamepad: std::ptr::null_mut(),
                     gamepad_probe_countdown: 0,
@@ -828,6 +836,41 @@ mod native {
             Ok(())
         }
 
+        pub fn set_system_cursor(&mut self, cursor: SystemCursor) -> Result<(), String> {
+            if cursor == self.system_cursor {
+                return Ok(());
+            }
+            unsafe {
+                let (replacement, replacement_owned) = if cursor == SystemCursor::Default {
+                    (SDL_GetDefaultCursor(), false)
+                } else {
+                    (SDL_CreateSystemCursor(sdl_system_cursor(cursor)), true)
+                };
+                if replacement.is_null() {
+                    return Err(last_error());
+                }
+                if !SDL_SetCursor(replacement) {
+                    if replacement_owned {
+                        SDL_DestroyCursor(replacement);
+                    }
+                    return Err(last_error());
+                }
+                let previous = std::mem::replace(
+                    &mut self.owned_system_cursor,
+                    if replacement_owned {
+                        replacement
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                );
+                if !previous.is_null() {
+                    SDL_DestroyCursor(previous);
+                }
+            }
+            self.system_cursor = cursor;
+            Ok(())
+        }
+
         pub fn set_text_input(&mut self, active: bool) -> Result<(), String> {
             if active == self.text_input_active {
                 return Ok(());
@@ -1127,6 +1170,14 @@ mod native {
                 if self.text_input_active {
                     let _ = SDL_StopTextInput(self.window);
                 }
+                if !self.owned_system_cursor.is_null() {
+                    let default_cursor = SDL_GetDefaultCursor();
+                    if !default_cursor.is_null() {
+                        let _ = SDL_SetCursor(default_cursor);
+                    }
+                    SDL_DestroyCursor(self.owned_system_cursor);
+                    self.owned_system_cursor = std::ptr::null_mut();
+                }
                 if let Some(presenter) = self.renderer.take() {
                     SDL_DestroyTexture(presenter.texture);
                     SDL_DestroyRenderer(presenter.renderer);
@@ -1253,6 +1304,23 @@ mod native {
             flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
         }
         flags
+    }
+
+    fn sdl_system_cursor(cursor: SystemCursor) -> SDL_SystemCursor {
+        match cursor {
+            SystemCursor::Default => SDL_SystemCursor::DEFAULT,
+            SystemCursor::Pointer => SDL_SystemCursor::POINTER,
+            SystemCursor::Text => SDL_SystemCursor::TEXT,
+            SystemCursor::Crosshair => SDL_SystemCursor::CROSSHAIR,
+            SystemCursor::Progress => SDL_SystemCursor::PROGRESS,
+            SystemCursor::Wait => SDL_SystemCursor::WAIT,
+            SystemCursor::Move => SDL_SystemCursor::MOVE,
+            SystemCursor::NotAllowed => SDL_SystemCursor::NOT_ALLOWED,
+            SystemCursor::ResizeHorizontal => SDL_SystemCursor::EW_RESIZE,
+            SystemCursor::ResizeVertical => SDL_SystemCursor::NS_RESIZE,
+            SystemCursor::ResizeNwSe => SDL_SystemCursor::NWSE_RESIZE,
+            SystemCursor::ResizeNeSw => SDL_SystemCursor::NESW_RESIZE,
+        }
     }
 
     fn wheel_direction_multiplier(direction: SdlMouseWheelDirection) -> i32 {

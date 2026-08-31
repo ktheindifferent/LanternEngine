@@ -111,7 +111,8 @@ pub use devtools::{
 pub use engine::{
     Diagnostics, DrawableExtent, Engine, EngineControl, Game, GraphicsLifecycle,
     GraphicsMaintenance, GraphicsRenderTexture, GraphicsSubmission, GraphicsSubmissionError,
-    MAX_GRAPHICS_RENDER_TEXTURE_EDGE, MAX_GRAPHICS_RENDER_TEXTURES, WindowExtent, WindowState,
+    MAX_GRAPHICS_RENDER_TEXTURE_EDGE, MAX_GRAPHICS_RENDER_TEXTURES, SystemCursor, WindowExtent,
+    WindowState,
 };
 pub use frame::{Bloom, ColorGrade, Frame, FrameBlend, FrameClip, Fxaa, RoundedShadow};
 pub use frustum::{Frustum, Plane, transform_aabb};

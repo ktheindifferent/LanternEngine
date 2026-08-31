@@ -642,6 +642,27 @@ fn first_packet_target_reference(
     None
 }
 
+/// Platform cursor shapes for editor-style and pointer-driven applications.
+///
+/// The enum stays backend-neutral; SDL system cursors are resolved inside the
+/// platform layer so applications never retain or free native handles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SystemCursor {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+    Crosshair,
+    Progress,
+    Wait,
+    Move,
+    NotAllowed,
+    ResizeHorizontal,
+    ResizeVertical,
+    ResizeNwSe,
+    ResizeNeSw,
+}
+
 pub struct EngineControl {
     fullscreen: bool,
     pub(crate) requested_fullscreen: Option<bool>,
@@ -650,6 +671,7 @@ pub struct EngineControl {
     pub(crate) requested_minimize: bool,
     mouse_captured: bool,
     pub(crate) requested_mouse_capture: Option<bool>,
+    pub(crate) requested_system_cursor: Option<SystemCursor>,
     pub(crate) requested_text_input: Option<bool>,
     pub(crate) requested_clipboard_text: Option<String>,
     pub(crate) requested_audio_volume: Option<f32>,
@@ -674,6 +696,7 @@ impl EngineControl {
             requested_minimize: false,
             mouse_captured: diagnostics.mouse_captured,
             requested_mouse_capture: None,
+            requested_system_cursor: None,
             requested_text_input: None,
             requested_clipboard_text: None,
             requested_audio_volume: None,
@@ -740,6 +763,15 @@ impl EngineControl {
     pub fn set_mouse_capture(&mut self, captured: bool) {
         self.mouse_captured = captured;
         self.requested_mouse_capture = Some(captured);
+    }
+
+    /// Selects the platform cursor shown after this update.
+    ///
+    /// Applications can issue this request every frame. Lantern keeps the
+    /// native cursor resource alive and only replaces it when the requested
+    /// shape changes.
+    pub fn set_system_cursor(&mut self, cursor: SystemCursor) {
+        self.requested_system_cursor = Some(cursor);
     }
 
     /// Enables or disables the platform text-input/IME stream after this
@@ -1385,6 +1417,15 @@ impl Engine {
                 "mouse released"
             });
         }
+        if let Some(cursor) = control.requested_system_cursor
+            && let Err(err) = self.sdl.set_system_cursor(cursor)
+        {
+            // A compositor can decline an optional cursor shape even while the
+            // window remains usable. Keep the application alive with its last
+            // valid cursor and retain the diagnostic for platform QA.
+            self.log
+                .warn(&format!("system cursor change failed: {err}"));
+        }
         if let Some(active) = control.requested_text_input
             && let Err(err) = self.sdl.set_text_input(active)
         {
@@ -1639,10 +1680,10 @@ mod tests {
     use super::{
         DrawableExtent, GraphicsLifecycle, GraphicsMaintenance, GraphicsRenderTexture,
         GraphicsSubmission, GraphicsSubmissionError, NativePresentationBackend,
-        PendingCaptureRequests, RunClock, WindowExtent, WindowState, accumulate_fixed_steps,
-        fixed_audio_step_seconds, graphics_overlay_extent, prepare_native_presentation,
-        presentation_required, resize_frame_if_needed, software_frame_extent,
-        update_game_for_presentation,
+        PendingCaptureRequests, RunClock, SystemCursor, WindowExtent, WindowState,
+        accumulate_fixed_steps, fixed_audio_step_seconds, graphics_overlay_extent,
+        prepare_native_presentation, presentation_required, resize_frame_if_needed,
+        software_frame_extent, update_game_for_presentation,
     };
 
     struct SoftwareOnlyGame;
@@ -1817,6 +1858,21 @@ mod tests {
 
         control.set_text_input(false);
         assert_eq!(control.requested_text_input, Some(false));
+    }
+
+    #[test]
+    fn system_cursor_request_tracks_the_latest_interaction_state() {
+        let mut control = EngineControl::new(Default::default());
+        assert_eq!(control.requested_system_cursor, None);
+
+        control.set_system_cursor(SystemCursor::ResizeHorizontal);
+        assert_eq!(
+            control.requested_system_cursor,
+            Some(SystemCursor::ResizeHorizontal)
+        );
+
+        control.set_system_cursor(SystemCursor::Text);
+        assert_eq!(control.requested_system_cursor, Some(SystemCursor::Text));
     }
 
     #[test]
