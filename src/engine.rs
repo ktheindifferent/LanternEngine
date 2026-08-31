@@ -857,6 +857,56 @@ struct RunClock {
     capture_path: Option<String>,
 }
 
+/// Keeps requestAnimationFrame-driven browser builds at the configured
+/// presentation rate. Browsers invoke the main-loop callback at the display's
+/// refresh rate, which can be far above a game's target FPS and otherwise
+/// wastes enough GPU time to make a WebGL tab unresponsive.
+#[cfg(any(target_os = "emscripten", test))]
+#[derive(Clone, Copy, Debug)]
+struct FrameDeadlinePacer {
+    target_frame: Option<Duration>,
+    next_frame: Option<Instant>,
+}
+
+#[cfg(any(target_os = "emscripten", test))]
+impl FrameDeadlinePacer {
+    fn new(target_frame: Option<Duration>) -> Self {
+        Self {
+            target_frame,
+            next_frame: None,
+        }
+    }
+
+    fn ready(&mut self, now: Instant) -> bool {
+        let Some(target_frame) = self.target_frame else {
+            return true;
+        };
+        let Some(deadline) = self.next_frame else {
+            self.next_frame = Some(now + target_frame);
+            return true;
+        };
+
+        // A small tolerance prevents normal timer jitter from alternating a
+        // nominal 60 Hz display between 60 and 30 FPS.
+        let tolerance = target_frame.min(Duration::from_millis(1));
+        if now + tolerance < deadline {
+            return false;
+        }
+
+        if now.saturating_duration_since(deadline) >= target_frame.saturating_mul(4) {
+            // Do not render a burst of catch-up frames after a suspended tab.
+            self.next_frame = Some(now + target_frame);
+        } else {
+            let mut following = deadline + target_frame;
+            while following <= now {
+                following += target_frame;
+            }
+            self.next_frame = Some(following);
+        }
+        true
+    }
+}
+
 impl RunClock {
     #[cfg(not(target_os = "emscripten"))]
     fn new(capture_path: Option<String>) -> Self {
@@ -1050,6 +1100,7 @@ struct BrowserRunLoop<G: Game> {
     engine: Engine,
     game: G,
     clock: RunClock,
+    pacer: FrameDeadlinePacer,
 }
 
 #[cfg(target_os = "emscripten")]
@@ -1705,10 +1756,12 @@ impl Engine {
     #[cfg(target_os = "emscripten")]
     pub fn run_browser<G: Game + 'static>(mut self, game: G) -> Result<(), String> {
         let startup_capture_path = self.startup_capture_path.take();
+        let pacer = FrameDeadlinePacer::new(self.target_frame);
         let state = Box::new(BrowserRunLoop {
             engine: self,
             game,
             clock: RunClock::new(startup_capture_path),
+            pacer,
         });
         let ptr = Box::into_raw(state).cast::<c_void>();
         unsafe {
@@ -1752,12 +1805,12 @@ mod tests {
     };
 
     use super::{
-        DrawableExtent, GraphicsLifecycle, GraphicsMaintenance, GraphicsRenderTexture,
-        GraphicsSubmission, GraphicsSubmissionError, NativePresentationBackend,
-        PendingCaptureRequests, RunClock, WindowExtent, WindowState, accumulate_fixed_steps,
-        fixed_audio_step_seconds, graphics_overlay_extent, graphics_overlay_update_required,
-        prepare_native_presentation, presentation_required, resize_frame_if_needed,
-        software_frame_extent, update_game_for_presentation,
+        DrawableExtent, FrameDeadlinePacer, GraphicsLifecycle, GraphicsMaintenance,
+        GraphicsRenderTexture, GraphicsSubmission, GraphicsSubmissionError,
+        NativePresentationBackend, PendingCaptureRequests, RunClock, WindowExtent, WindowState,
+        accumulate_fixed_steps, fixed_audio_step_seconds, graphics_overlay_extent,
+        graphics_overlay_update_required, prepare_native_presentation, presentation_required,
+        resize_frame_if_needed, software_frame_extent, update_game_for_presentation,
     };
 
     struct SoftwareOnlyGame;
@@ -2117,6 +2170,34 @@ mod tests {
     }
 
     #[test]
+    fn browser_pacer_honors_sixty_fps_on_high_refresh_displays() {
+        let start = std::time::Instant::now();
+        let mut pacer =
+            FrameDeadlinePacer::new(Some(std::time::Duration::from_secs_f64(1.0 / 60.0)));
+        let rendered = (0..=240)
+            .filter(|tick| {
+                pacer.ready(start + std::time::Duration::from_secs_f64(f64::from(*tick) / 240.0))
+            })
+            .count();
+
+        assert!(
+            (60..=62).contains(&rendered),
+            "unexpected rendered frame count {rendered}"
+        );
+    }
+
+    #[test]
+    fn browser_pacer_does_not_burst_after_a_suspended_tab() {
+        let start = std::time::Instant::now();
+        let target = std::time::Duration::from_secs_f64(1.0 / 60.0);
+        let mut pacer = FrameDeadlinePacer::new(Some(target));
+
+        assert!(pacer.ready(start));
+        assert!(pacer.ready(start + std::time::Duration::from_secs(2)));
+        assert!(!pacer.ready(start + std::time::Duration::from_secs(2) + target / 4));
+    }
+
+    #[test]
     fn gpu_overlay_interval_never_defers_resize_or_capture_updates() {
         assert!(graphics_overlay_update_required(0, 2, false, false));
         assert!(!graphics_overlay_update_required(1, 2, false, false));
@@ -2466,6 +2547,9 @@ mod tests {
 #[cfg(target_os = "emscripten")]
 extern "C" fn browser_tick<G: Game>(ptr: *mut c_void) {
     let state = unsafe { &mut *ptr.cast::<BrowserRunLoop<G>>() };
+    if !state.pacer.ready(Instant::now()) {
+        return;
+    }
     match state.engine.run_frame(&mut state.game, &mut state.clock) {
         Ok(()) if state.engine.input.quit => unsafe {
             drop(Box::from_raw(ptr.cast::<BrowserRunLoop<G>>()));

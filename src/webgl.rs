@@ -18,6 +18,8 @@ use crate::{
 const MAX_POINT_LIGHTS: usize = 8;
 const STATIC_VERTEX_FLOATS: usize = 12;
 const INSTANCE_FLOATS: usize = 18;
+const INSTANCE_STRIDE_BYTES: usize = INSTANCE_FLOATS * std::mem::size_of::<f32>();
+const INSTANCE_BUFFER_FRAMES: usize = 3;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct MeshCacheKey {
@@ -69,6 +71,22 @@ struct SceneUniforms {
     low_power: Option<glow::UniformLocation>,
 }
 
+struct SkyUniforms {
+    clear_color: Option<glow::UniformLocation>,
+    viewport: Option<glow::UniformLocation>,
+}
+
+impl SkyUniforms {
+    fn new(gl: &glow::Context, program: glow::NativeProgram) -> Self {
+        unsafe {
+            Self {
+                clear_color: gl.get_uniform_location(program, "u_clear_color"),
+                viewport: gl.get_uniform_location(program, "u_viewport"),
+            }
+        }
+    }
+}
+
 impl SceneUniforms {
     unsafe fn new(gl: &glow::Context, program: glow::NativeProgram) -> Self {
         let location = |name| unsafe { gl.get_uniform_location(program, name) };
@@ -110,6 +128,7 @@ pub(crate) struct WebGlContext {
     scene_program: glow::NativeProgram,
     scene_uniforms: SceneUniforms,
     sky_program: glow::NativeProgram,
+    sky_uniforms: SkyUniforms,
     overlay_program: glow::NativeProgram,
     fullscreen_vao: glow::NativeVertexArray,
     instance_buffer: glow::NativeBuffer,
@@ -124,6 +143,8 @@ pub(crate) struct WebGlContext {
     texture_anisotropy: f32,
     low_power_adapter: bool,
     instance_bytes: Vec<u8>,
+    instance_slot_capacity: usize,
+    next_instance_slot: usize,
 }
 
 impl WebGlContext {
@@ -176,6 +197,7 @@ impl WebGlContext {
             );
 
             let sky_program = compile_program(&gl, FULLSCREEN_VERTEX_SHADER, SKY_FRAGMENT_SHADER)?;
+            let sky_uniforms = SkyUniforms::new(&gl, sky_program);
             let overlay_program =
                 compile_program(&gl, FULLSCREEN_VERTEX_SHADER, OVERLAY_FRAGMENT_SHADER)?;
             gl.use_program(Some(overlay_program));
@@ -201,6 +223,7 @@ impl WebGlContext {
                 scene_program,
                 scene_uniforms,
                 sky_program,
+                sky_uniforms,
                 overlay_program,
                 fullscreen_vao,
                 instance_buffer,
@@ -215,6 +238,8 @@ impl WebGlContext {
                 texture_anisotropy,
                 low_power_adapter,
                 instance_bytes: Vec::with_capacity(INSTANCE_FLOATS * 4 * 256),
+                instance_slot_capacity: 0,
+                next_instance_slot: 0,
             })
         }
     }
@@ -296,13 +321,13 @@ impl WebGlContext {
                 .clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
             self.gl.use_program(Some(self.sky_program));
             self.gl.bind_vertex_array(Some(self.fullscreen_vao));
-            let clear_location = self
-                .gl
-                .get_uniform_location(self.sky_program, "u_clear_color");
-            self.gl.uniform_3_f32_slice(clear_location.as_ref(), &clear);
-            let viewport = self.gl.get_uniform_location(self.sky_program, "u_viewport");
             self.gl
-                .uniform_2_f32(viewport.as_ref(), width as f32, height as f32);
+                .uniform_3_f32_slice(self.sky_uniforms.clear_color.as_ref(), &clear);
+            self.gl.uniform_2_f32(
+                self.sky_uniforms.viewport.as_ref(),
+                width as f32,
+                height as f32,
+            );
             self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
             self.gl.clear(glow::DEPTH_BUFFER_BIT);
         }
@@ -315,6 +340,21 @@ impl WebGlContext {
         width: i32,
         height: i32,
     ) -> Result<(), String> {
+        let draws = packet.draws();
+        self.instance_bytes.clear();
+        self.instance_bytes
+            .reserve(draws.len().saturating_mul(INSTANCE_STRIDE_BYTES));
+        for draw in draws {
+            push_matrix_bytes(&mut self.instance_bytes, draw.transform);
+            push_f32(&mut self.instance_bytes, draw.uv_scale.x);
+            push_f32(&mut self.instance_bytes, draw.uv_scale.y);
+        }
+        let instance_stream_base = if draws.is_empty() {
+            0
+        } else {
+            unsafe { self.upload_instance_stream()? }
+        };
+
         let gl = &self.gl;
         unsafe {
             gl.enable(glow::DEPTH_TEST);
@@ -339,7 +379,6 @@ impl WebGlContext {
             self.apply_environment(packet);
         }
 
-        let draws = packet.draws();
         let mut start = 0;
         while start < draws.len() {
             let first = draws[start];
@@ -370,21 +409,15 @@ impl WebGlContext {
             })?;
             unsafe { self.apply_material(material, first.material, resources)? };
 
-            self.instance_bytes.clear();
-            for draw in &draws[start..end] {
-                push_matrix_bytes(&mut self.instance_bytes, draw.transform);
-                push_f32(&mut self.instance_bytes, draw.uv_scale.x);
-                push_f32(&mut self.instance_bytes, draw.uv_scale.y);
-            }
             unsafe {
+                self.gl.bind_vertex_array(Some(vao));
                 self.gl
                     .bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_buffer));
-                self.gl.buffer_data_u8_slice(
-                    glow::ARRAY_BUFFER,
-                    &self.instance_bytes,
-                    glow::STREAM_DRAW,
-                );
-                self.gl.bind_vertex_array(Some(vao));
+                let run_offset = start
+                    .checked_mul(INSTANCE_STRIDE_BYTES)
+                    .and_then(|offset| instance_stream_base.checked_add(offset))
+                    .ok_or_else(|| "WebGL instance stream offset overflowed".to_string())?;
+                self.configure_instance_attributes(run_offset)?;
                 self.gl.draw_elements_instanced(
                     glow::TRIANGLES,
                     index_count,
@@ -400,6 +433,72 @@ impl WebGlContext {
             self.gl.bind_vertex_array(None);
             self.gl.depth_mask(true);
             self.gl.disable(glow::BLEND);
+        }
+        Ok(())
+    }
+
+    unsafe fn upload_instance_stream(&mut self) -> Result<usize, String> {
+        let required = self.instance_bytes.len().max(INSTANCE_STRIDE_BYTES);
+        if required > self.instance_slot_capacity {
+            let slot_capacity = required
+                .checked_next_power_of_two()
+                .ok_or_else(|| "WebGL instance stream capacity overflowed".to_string())?;
+            let total_capacity = slot_capacity
+                .checked_mul(INSTANCE_BUFFER_FRAMES)
+                .ok_or_else(|| "WebGL instance ring capacity overflowed".to_string())?;
+            let total_capacity = i32::try_from(total_capacity)
+                .map_err(|_| "WebGL instance ring exceeds i32".to_string())?;
+            unsafe {
+                self.gl
+                    .bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_buffer));
+                self.gl
+                    .buffer_data_size(glow::ARRAY_BUFFER, total_capacity, glow::DYNAMIC_DRAW);
+            }
+            self.instance_slot_capacity = slot_capacity;
+            self.next_instance_slot = 0;
+        }
+
+        let base = self
+            .next_instance_slot
+            .checked_mul(self.instance_slot_capacity)
+            .ok_or_else(|| "WebGL instance ring offset overflowed".to_string())?;
+        self.next_instance_slot = (self.next_instance_slot + 1) % INSTANCE_BUFFER_FRAMES;
+        let offset = i32::try_from(base)
+            .map_err(|_| "WebGL instance ring offset exceeds i32".to_string())?;
+        unsafe {
+            self.gl
+                .bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_buffer));
+            self.gl
+                .buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, offset, &self.instance_bytes);
+        }
+        Ok(base)
+    }
+
+    unsafe fn configure_instance_attributes(&self, base: usize) -> Result<(), String> {
+        let stride = i32::try_from(INSTANCE_STRIDE_BYTES)
+            .map_err(|_| "WebGL instance stride exceeds i32".to_string())?;
+        for column in 0..4_u32 {
+            let location = 4 + column;
+            let offset = base
+                .checked_add(column as usize * 16)
+                .and_then(|offset| i32::try_from(offset).ok())
+                .ok_or_else(|| "WebGL instance matrix offset exceeds i32".to_string())?;
+            unsafe {
+                self.gl.enable_vertex_attrib_array(location);
+                self.gl
+                    .vertex_attrib_pointer_f32(location, 4, glow::FLOAT, false, stride, offset);
+                self.gl.vertex_attrib_divisor(location, 1);
+            }
+        }
+        let uv_offset = base
+            .checked_add(64)
+            .and_then(|offset| i32::try_from(offset).ok())
+            .ok_or_else(|| "WebGL instance UV offset exceeds i32".to_string())?;
+        unsafe {
+            self.gl.enable_vertex_attrib_array(8);
+            self.gl
+                .vertex_attrib_pointer_f32(8, 2, glow::FLOAT, false, stride, uv_offset);
+            self.gl.vertex_attrib_divisor(8, 1);
         }
         Ok(())
     }
@@ -692,24 +791,7 @@ impl WebGlContext {
             }
             self.gl
                 .bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_buffer));
-            let instance_stride = (INSTANCE_FLOATS * 4) as i32;
-            for column in 0..4_u32 {
-                let location = 4 + column;
-                self.gl.enable_vertex_attrib_array(location);
-                self.gl.vertex_attrib_pointer_f32(
-                    location,
-                    4,
-                    glow::FLOAT,
-                    false,
-                    instance_stride,
-                    (column * 16) as i32,
-                );
-                self.gl.vertex_attrib_divisor(location, 1);
-            }
-            self.gl.enable_vertex_attrib_array(8);
-            self.gl
-                .vertex_attrib_pointer_f32(8, 2, glow::FLOAT, false, instance_stride, 64);
-            self.gl.vertex_attrib_divisor(8, 1);
+            self.configure_instance_attributes(0)?;
             self.gl.bind_vertex_array(None);
             self.mesh_cache.insert(
                 key,
