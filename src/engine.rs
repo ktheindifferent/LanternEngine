@@ -661,6 +661,12 @@ pub struct EngineControl {
     window_extent: WindowExtent,
 }
 
+impl Default for EngineControl {
+    fn default() -> Self {
+        Self::new(Diagnostics::default())
+    }
+}
+
 impl EngineControl {
     fn new(diagnostics: Diagnostics) -> Self {
         Self {
@@ -814,6 +820,8 @@ impl PendingCaptureRequests {
 pub struct Engine {
     // GPU resources must be released before the SDL window in `sdl`.
     gpu: Option<gpu::SdlGpuContext>,
+    #[cfg(target_os = "emscripten")]
+    webgl: Option<crate::webgl::WebGlContext>,
     sdl: sdl::SdlApp,
     input: Input,
     // `frame` normally keeps the authored logical extent. MatchDrawable
@@ -822,6 +830,8 @@ pub struct Engine {
     logical_frame_extent: (usize, usize),
     graphics_overlay_frame: Frame,
     graphics_overlay_resolution: GraphicsOverlayResolution,
+    graphics_overlay_frame_interval: u32,
+    graphics_overlay_present_index: u64,
     software_presentation: SoftwarePresentation,
     audio: Audio,
     log: Log,
@@ -899,7 +909,10 @@ fn graphics_overlay_extent(
     drawable_extent: DrawableExtent,
 ) -> (usize, usize) {
     if resolution == GraphicsOverlayResolution::Drawable
-        && backend == GraphicsBackendKind::SdlGpu
+        && matches!(
+            backend,
+            GraphicsBackendKind::SdlGpu | GraphicsBackendKind::WebGl
+        )
         && !drawable_extent.is_empty()
     {
         (
@@ -924,6 +937,15 @@ fn presentation_required(
     capture_requested: bool,
 ) -> bool {
     redraw_requested || software_frame_resized || graphics_overlay_resized || capture_requested
+}
+
+fn graphics_overlay_update_required(
+    present_index: u64,
+    frame_interval: u32,
+    resized: bool,
+    capture_requested: bool,
+) -> bool {
+    resized || capture_requested || present_index.is_multiple_of(u64::from(frame_interval.max(1)))
 }
 
 fn software_frame_extent(
@@ -1056,9 +1078,15 @@ impl Engine {
     }
 
     pub fn from_config(config: EngineConfig) -> Result<Self, String> {
+        #[cfg(not(target_os = "emscripten"))]
+        if config.graphics_backend == GraphicsBackendKind::WebGl {
+            return Err(
+                "the WebGl backend is available only for Emscripten browser builds".to_string(),
+            );
+        }
         let mut log = Log::new(config.log_path.as_deref());
         log.info(&format!(
-            "starting SDL title='{}' size={}x{} scale={} fullscreen={} window_decorations={} software_presentation={:?} high_pixel_density={} overlay_resolution={:?} native_multisampling={:?} capture_mouse={} relative_mouse_system_scale={} audio_enabled={}",
+            "starting SDL title='{}' size={}x{} scale={} fullscreen={} window_decorations={} software_presentation={:?} high_pixel_density={} overlay_resolution={:?} overlay_frame_interval={} native_multisampling={:?} capture_mouse={} relative_mouse_system_scale={} audio_enabled={}",
             config.title,
             config.width,
             config.height,
@@ -1068,11 +1096,17 @@ impl Engine {
             config.software_presentation,
             config.high_pixel_density,
             config.graphics_overlay_resolution,
+            config.graphics_overlay_frame_interval.max(1),
             config.native_multisampling,
             config.capture_mouse,
             config.relative_mouse_system_scale,
             config.audio_enabled,
         ));
+        let window_backend = match config.graphics_backend {
+            GraphicsBackendKind::Software => GraphicsBackendKind::Software,
+            GraphicsBackendKind::WebGl => GraphicsBackendKind::WebGl,
+            GraphicsBackendKind::Auto | GraphicsBackendKind::SdlGpu => GraphicsBackendKind::SdlGpu,
+        };
         let mut sdl = match sdl::SdlApp::new(
             &config.title,
             config.width as i32,
@@ -1085,11 +1119,8 @@ impl Engine {
             config.capture_mouse,
             config.relative_mouse_system_scale,
             config.audio_enabled,
-            if config.graphics_backend == GraphicsBackendKind::Software {
-                GraphicsBackendKind::Software
-            } else {
-                GraphicsBackendKind::SdlGpu
-            },
+            window_backend,
+            config.native_multisampling,
         ) {
             Ok(sdl) => sdl,
             Err(err) => {
@@ -1107,6 +1138,8 @@ impl Engine {
             ));
         }
         let sample_rate = sdl.audio_sample_rate();
+        #[cfg(target_os = "emscripten")]
+        let mut webgl = None;
         let (gpu, graphics_backend) = match config.graphics_backend {
             GraphicsBackendKind::Software => (None, GraphicsBackendKind::Software),
             GraphicsBackendKind::Auto => {
@@ -1152,6 +1185,17 @@ impl Engine {
                 ));
                 (Some(gpu), GraphicsBackendKind::SdlGpu)
             }
+            GraphicsBackendKind::WebGl => {
+                #[cfg(target_os = "emscripten")]
+                {
+                    let context = crate::webgl::WebGlContext::new(&sdl, config.texture_anisotropy)?;
+                    log.info("WebGL 2 initialized with instanced PBR scene rendering");
+                    webgl = Some(context);
+                    (None, GraphicsBackendKind::WebGl)
+                }
+                #[cfg(not(target_os = "emscripten"))]
+                unreachable!("native WebGl requests are rejected before SDL initialization")
+            }
         };
         let target_frame = config
             .target_fps
@@ -1189,6 +1233,8 @@ impl Engine {
         );
         let mut engine = Self {
             gpu,
+            #[cfg(target_os = "emscripten")]
+            webgl,
             sdl,
             input: Input::default(),
             frame: Frame::new(software_frame_extent.0, software_frame_extent.1),
@@ -1198,6 +1244,8 @@ impl Engine {
                 graphics_overlay_extent.1,
             ),
             graphics_overlay_resolution: config.graphics_overlay_resolution,
+            graphics_overlay_frame_interval: config.graphics_overlay_frame_interval.max(1),
+            graphics_overlay_present_index: 0,
             software_presentation: config.software_presentation,
             audio: Audio::new(sample_rate, config.audio_volume),
             log,
@@ -1282,6 +1330,15 @@ impl Engine {
             let (mut width, mut height) = (drawable_width, drawable_height);
             #[cfg(not(target_os = "emscripten"))]
             let (width, height) = (drawable_width, drawable_height);
+            #[cfg(target_os = "emscripten")]
+            if self.graphics_backend == GraphicsBackendKind::WebGl {
+                // Responsive browser hosts resize the canvas backing store
+                // after SDL creates its WebGL window. Acknowledge that change
+                // through SDL before drawing; otherwise SDL can keep swapping
+                // the stale-sized surface while the GL viewport targets the
+                // new canvas, yielding a blank/white compositor frame.
+                self.sdl.sync_browser_drawable_extent(width, height)?;
+            }
             #[cfg(target_os = "emscripten")]
             if self.software_presentation == SoftwarePresentation::MatchDrawable
                 && self.graphics_backend == GraphicsBackendKind::Software
@@ -1440,6 +1497,13 @@ impl Engine {
         if !should_present {
             return Ok(());
         }
+        let update_graphics_overlay = graphics_overlay_update_required(
+            self.graphics_overlay_present_index,
+            self.graphics_overlay_frame_interval,
+            graphics_overlay_resized,
+            capture_requested,
+        );
+        self.graphics_overlay_present_index = self.graphics_overlay_present_index.wrapping_add(1);
 
         if let Some(gpu) = &mut self.gpu {
             // Maintenance intentionally precedes swapchain acquisition. A
@@ -1461,12 +1525,57 @@ impl Engine {
         let mut rendered_software = false;
         let mut rendered_native_scene = false;
         let mut captured_frame = None;
-        if let Some(gpu) = &mut self.gpu {
+        #[cfg(target_os = "emscripten")]
+        let rendered_webgl = if let Some(webgl) = &mut self.webgl {
+            if update_graphics_overlay {
+                self.graphics_overlay_frame.clear_transparent();
+                game.render_graphics_overlay(&mut self.graphics_overlay_frame);
+            }
+            if let Some(submission) = game.graphics_submission()? {
+                if !submission.render_textures().is_empty() {
+                    return Err(
+                        "WebGL 2 does not yet support GraphicsRenderTexture submissions"
+                            .to_string(),
+                    );
+                }
+                rendered_native_scene = true;
+                captured_frame = webgl.present_scene_with_overlay_capture(
+                    submission.packet(),
+                    submission.resources(),
+                    &self.graphics_overlay_frame,
+                    self.drawable_extent.width,
+                    self.drawable_extent.height,
+                    update_graphics_overlay,
+                    capture_requested,
+                )?;
+            } else {
+                game.render(&mut self.frame);
+                rendered_software = true;
+                captured_frame = webgl.present_frame_capture(
+                    &self.frame,
+                    self.drawable_extent.width,
+                    self.drawable_extent.height,
+                    capture_requested,
+                )?;
+            }
+            self.sdl.swap_webgl()?;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "emscripten"))]
+        let rendered_webgl = false;
+
+        if rendered_webgl {
+            // The WebGL path already presented above.
+        } else if let Some(gpu) = &mut self.gpu {
             // Build the owned CPU overlay before borrowing game resources for
             // the native submission. This ordering keeps the API safe for
             // games that store their GraphicsResources internally.
-            self.graphics_overlay_frame.clear_transparent();
-            game.render_graphics_overlay(&mut self.graphics_overlay_frame);
+            if update_graphics_overlay {
+                self.graphics_overlay_frame.clear_transparent();
+                game.render_graphics_overlay(&mut self.graphics_overlay_frame);
+            }
             if let Some(submission) = game.graphics_submission()? {
                 rendered_native_scene = true;
                 captured_frame = gpu.present_scene_with_overlay_capture(
@@ -1646,9 +1755,9 @@ mod tests {
         DrawableExtent, GraphicsLifecycle, GraphicsMaintenance, GraphicsRenderTexture,
         GraphicsSubmission, GraphicsSubmissionError, NativePresentationBackend,
         PendingCaptureRequests, RunClock, WindowExtent, WindowState, accumulate_fixed_steps,
-        fixed_audio_step_seconds, graphics_overlay_extent, prepare_native_presentation,
-        presentation_required, resize_frame_if_needed, software_frame_extent,
-        update_game_for_presentation,
+        fixed_audio_step_seconds, graphics_overlay_extent, graphics_overlay_update_required,
+        prepare_native_presentation, presentation_required, resize_frame_if_needed,
+        software_frame_extent, update_game_for_presentation,
     };
 
     struct SoftwareOnlyGame;
@@ -2005,6 +2114,16 @@ mod tests {
         assert!(presentation_required(false, true, false, false));
         assert!(presentation_required(false, false, true, false));
         assert!(presentation_required(false, false, false, true));
+    }
+
+    #[test]
+    fn gpu_overlay_interval_never_defers_resize_or_capture_updates() {
+        assert!(graphics_overlay_update_required(0, 2, false, false));
+        assert!(!graphics_overlay_update_required(1, 2, false, false));
+        assert!(graphics_overlay_update_required(2, 2, false, false));
+        assert!(graphics_overlay_update_required(1, 2, true, false));
+        assert!(graphics_overlay_update_required(1, 2, false, true));
+        assert!(graphics_overlay_update_required(37, 0, false, false));
     }
 
     #[test]

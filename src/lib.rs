@@ -46,6 +46,8 @@ pub mod text;
 pub mod typeface;
 pub mod visit;
 pub mod visual;
+#[cfg(target_os = "emscripten")]
+mod webgl;
 pub mod world3d;
 
 /// Exports SDL's Android shared-library entry point for an application's

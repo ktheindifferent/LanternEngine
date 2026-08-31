@@ -6,7 +6,7 @@ mod native {
 
     use crate::{
         Frame, GamepadAxis, GamepadButton, GraphicsBackendKind, Input, KEY_COUNT,
-        PresentationInput, SoftwarePresentation,
+        NativeMultisampling, PresentationInput, SoftwarePresentation,
     };
     use sdl3_sys::audio::{SDL_AUDIO_F32, SDL_AudioSpec};
     #[cfg(not(target_os = "emscripten"))]
@@ -20,6 +20,13 @@ mod native {
     #[cfg(not(target_os = "emscripten"))]
     use sdl3_sys::version::{
         SDL_GetVersion, SDL_VERSIONNUM_MAJOR, SDL_VERSIONNUM_MICRO, SDL_VERSIONNUM_MINOR,
+    };
+    #[cfg(target_os = "emscripten")]
+    use sdl3_sys::video::{
+        SDL_GL_CONTEXT_MAJOR_VERSION, SDL_GL_CONTEXT_MINOR_VERSION, SDL_GL_CONTEXT_PROFILE_ES,
+        SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CreateContext, SDL_GL_DEPTH_SIZE,
+        SDL_GL_DestroyContext, SDL_GL_GetProcAddress, SDL_GL_MULTISAMPLEBUFFERS,
+        SDL_GL_MULTISAMPLESAMPLES, SDL_GL_SetAttribute, SDL_GL_SetSwapInterval, SDL_GL_SwapWindow,
     };
     #[cfg(not(target_os = "emscripten"))]
     use sdl3_sys::{
@@ -35,6 +42,7 @@ mod native {
     const SDL_INIT_AUDIO: u32 = 0x0000_0010;
     const SDL_INIT_GAMEPAD: u32 = 0x0000_2000;
     const SDL_WINDOW_FULLSCREEN: u64 = 0x0000_0000_0000_0001;
+    const SDL_WINDOW_OPENGL: u64 = 0x0000_0000_0000_0002;
     const SDL_WINDOW_BORDERLESS: u64 = 0x0000_0000_0000_0010;
     const SDL_WINDOW_RESIZABLE: u64 = 0x0000_0000_0000_0020;
     const SDL_WINDOW_MINIMIZED: u64 = 0x0000_0000_0000_0040;
@@ -301,6 +309,8 @@ mod native {
     pub struct SdlApp {
         window: *mut SDL_Window,
         renderer: Option<SoftwarePresenter>,
+        #[cfg(target_os = "emscripten")]
+        gl_context: *mut c_void,
         audio_stream: *mut SDL_AudioStream,
         sample_rate: i32,
         width: i32,
@@ -347,6 +357,7 @@ mod native {
             relative_mouse_system_scale: bool,
             audio_enabled: bool,
             graphics_backend: GraphicsBackendKind,
+            _native_multisampling: NativeMultisampling,
         ) -> Result<Self, String> {
             unsafe {
                 // Set this before mouse initialization so the first relative
@@ -363,6 +374,29 @@ mod native {
                 if !SDL_Init(init_flags) {
                     return Err(last_error());
                 }
+                #[cfg(target_os = "emscripten")]
+                if graphics_backend == GraphicsBackendKind::WebGl {
+                    if !SDL_GL_SetAttribute(
+                        SDL_GL_CONTEXT_PROFILE_MASK,
+                        SDL_GL_CONTEXT_PROFILE_ES.0,
+                    ) || !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3)
+                        || !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0)
+                        || !SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24)
+                        || !SDL_GL_SetAttribute(
+                            SDL_GL_MULTISAMPLEBUFFERS,
+                            i32::from(_native_multisampling.samples() > 1),
+                        )
+                        || !SDL_GL_SetAttribute(
+                            SDL_GL_MULTISAMPLESAMPLES,
+                            i32::from(_native_multisampling.samples()),
+                        )
+                    {
+                        return Err(format!(
+                            "failed to request the WebGL 2 context: {}",
+                            last_error()
+                        ));
+                    }
+                }
                 let title =
                     CString::new(title).map_err(|_| "window title contains null".to_string())?;
                 let flags = window_flags(
@@ -375,6 +409,36 @@ mod native {
                 if window.is_null() {
                     return Err(last_error());
                 }
+
+                #[cfg(target_os = "emscripten")]
+                let gl_context = if graphics_backend == GraphicsBackendKind::WebGl {
+                    let mut context = SDL_GL_CreateContext(window.cast());
+                    if context.is_null() && _native_multisampling.samples() > 1 {
+                        // Browsers expose antialiasing as a context capability,
+                        // not a guaranteed exact sample count. Retry without it
+                        // instead of turning an unsupported quality request into
+                        // a startup failure.
+                        let _ = SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
+                        let _ = SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 1);
+                        context = SDL_GL_CreateContext(window.cast());
+                    }
+                    if context.is_null() {
+                        SDL_DestroyWindow(window);
+                        return Err(format!(
+                            "failed to create the WebGL 2 context: {}",
+                            last_error()
+                        ));
+                    }
+                    // Browser presentation is already paced by
+                    // requestAnimationFrame. Asking ANGLE for an additional
+                    // swap interval can serialize the WebGL command queue a
+                    // second time (and is especially costly on Vulkan-backed
+                    // browsers), so keep SDL's swap unthrottled here.
+                    let _ = SDL_GL_SetSwapInterval(0);
+                    context.cast()
+                } else {
+                    std::ptr::null_mut()
+                };
 
                 let renderer = if graphics_backend == GraphicsBackendKind::Software {
                     #[cfg(target_os = "emscripten")]
@@ -465,6 +529,8 @@ mod native {
                 Ok(Self {
                     window,
                     renderer,
+                    #[cfg(target_os = "emscripten")]
+                    gl_context,
                     audio_stream,
                     sample_rate,
                     width,
@@ -592,6 +658,31 @@ mod native {
 
         pub(crate) fn raw_window(&self) -> *mut c_void {
             self.window.cast()
+        }
+
+        #[cfg(target_os = "emscripten")]
+        pub(crate) fn webgl_proc_address(&self, name: &str) -> *const c_void {
+            let Ok(name) = CString::new(name) else {
+                return std::ptr::null();
+            };
+            unsafe {
+                SDL_GL_GetProcAddress(name.as_ptr()).map_or(std::ptr::null(), |function| {
+                    function as *const () as *const c_void
+                })
+            }
+        }
+
+        #[cfg(target_os = "emscripten")]
+        pub(crate) fn swap_webgl(&self) -> Result<(), String> {
+            if self.gl_context.is_null() {
+                return Err("WebGL presentation requested without a current context".to_string());
+            }
+            unsafe {
+                if !SDL_GL_SwapWindow(self.window.cast()) {
+                    return Err(last_error());
+                }
+            }
+            Ok(())
         }
 
         pub(crate) fn enable_software_presenter(
@@ -1110,6 +1201,11 @@ mod native {
                     SDL_DestroyTexture(presenter.texture);
                     SDL_DestroyRenderer(presenter.renderer);
                 }
+                #[cfg(target_os = "emscripten")]
+                if !self.gl_context.is_null() {
+                    let _ = SDL_GL_DestroyContext(self.gl_context.cast());
+                    self.gl_context = std::ptr::null_mut();
+                }
                 SDL_DestroyWindow(self.window);
                 SDL_Quit();
             }
@@ -1209,6 +1305,9 @@ mod native {
             && (graphics_backend != GraphicsBackendKind::Software || cfg!(target_os = "android"))
         {
             flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        }
+        if graphics_backend == GraphicsBackendKind::WebGl {
+            flags |= SDL_WINDOW_OPENGL;
         }
         flags
     }
