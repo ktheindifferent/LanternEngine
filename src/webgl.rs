@@ -159,7 +159,7 @@ impl WebGlContext {
                 .max(1.0);
             let scene_program = compile_program(&gl, SCENE_VERTEX_SHADER, SCENE_FRAGMENT_SHADER)?;
             let scene_uniforms = SceneUniforms::new(&gl, scene_program);
-            let low_power_adapter = browser_low_power_adapter();
+            let low_power_adapter = crate::config::browser_low_power_adapter();
             gl.use_program(Some(scene_program));
             for (name, unit) in [
                 ("u_albedo_texture", 0),
@@ -1009,16 +1009,6 @@ fn texture_rgba(texture: &TextureAsset) -> Vec<u8> {
         ]);
     }
     rgba
-}
-
-fn browser_low_power_adapter() -> bool {
-    use std::ffi::{c_char, c_int};
-
-    unsafe extern "C" {
-        fn emscripten_run_script_int(script: *const c_char) -> c_int;
-    }
-    const SCRIPT: &[u8] = b"Number(Boolean(window.__lanternLowPowerWebGl))\0";
-    unsafe { emscripten_run_script_int(SCRIPT.as_ptr().cast()) != 0 }
 }
 
 const FULLSCREEN_VERTEX_SHADER: &str = r#"#version 300 es

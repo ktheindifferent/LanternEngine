@@ -1,3 +1,40 @@
+#[cfg(target_os = "emscripten")]
+use std::sync::atomic::{AtomicU32, Ordering};
+
+#[cfg(target_os = "emscripten")]
+static BROWSER_LOW_POWER_ADAPTER: AtomicU32 = AtomicU32::new(1);
+
+/// Reports the browser adapter tier configured by the JavaScript host before
+/// application startup. Native targets always return `false`.
+///
+/// The Emscripten host must call `lantern_browser_configure` from its
+/// `onRuntimeInitialized` callback, before `main`. Passing the numeric result
+/// across the WASM boundary keeps strict Content Security Policies intact;
+/// querying JavaScript through Emscripten's string-eval helpers would require
+/// `unsafe-eval` and can prevent the application main loop from starting.
+pub fn browser_low_power_adapter() -> bool {
+    #[cfg(target_os = "emscripten")]
+    {
+        BROWSER_LOW_POWER_ADAPTER.load(Ordering::Relaxed) != 0
+    }
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        false
+    }
+}
+
+/// Configures the browser adapter tier without evaluating JavaScript strings.
+/// Returns one for a valid `0`/`1` value and zero for malformed input.
+#[cfg(target_os = "emscripten")]
+#[unsafe(no_mangle)]
+pub extern "C" fn lantern_browser_configure(low_power: u32) -> u32 {
+    if low_power > 1 {
+        return 0;
+    }
+    BROWSER_LOW_POWER_ADAPTER.store(low_power, Ordering::Relaxed);
+    1
+}
+
 /// Selects the graphics implementation requested by an [`EngineConfig`].
 ///
 /// `Auto` allows the engine to prefer a platform hardware backend and fall
