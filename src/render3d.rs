@@ -1182,6 +1182,121 @@ impl Renderer3D {
             return;
         }
 
+        // Large terrain meshes deliberately vary their vertex tint to carry
+        // biome and elevation color while using the same opaque nearest-
+        // filtered ground tile. Keep that common case out of the general
+        // interpolation bundle: UV and RGB-over-W can all advance as simple
+        // row accumulators, with one shared reciprocal per visible pixel.
+        let fast_varying_nearest_texture = (self.lighting != SoftwareLighting::Fragment
+            && immediate_depth
+            && material.texture_filter == TextureFilter::Nearest
+            && fog.is_none()
+            && self.options.perspective_correct
+            && constant_color.is_none()
+            && raster_bounds_area <= 65_536)
+            .then_some(material.texture)
+            .flatten()
+            .filter(|texture| !texture.has_alpha());
+        if let Some(texture) = fast_varying_nearest_texture {
+            let emissive = (material.emissive_intensity > 0.0)
+                .then(|| material.emissive.shade(material.emissive_intensity));
+            let shade_texel = |texel: Color, vertex_color: Color| {
+                let color = material.albedo.multiply(vertex_color).multiply(texel);
+                let lit = flat_light.map_or(color, |light| color.multiply(light));
+                emissive.map_or(lit, |emissive| add_color(lit, emissive))
+            };
+            let weighted_u = [a.uv.x * a.inv_w, b.uv.x * b.inv_w, c.uv.x * c.inv_w];
+            let weighted_v = [a.uv.y * a.inv_w, b.uv.y * b.inv_w, c.uv.y * c.inv_w];
+            let weighted_r = [
+                f32::from(a.color.r()) * a.inv_w,
+                f32::from(b.color.r()) * b.inv_w,
+                f32::from(c.color.r()) * c.inv_w,
+            ];
+            let weighted_g = [
+                f32::from(a.color.g()) * a.inv_w,
+                f32::from(b.color.g()) * b.inv_w,
+                f32::from(c.color.g()) * c.inv_w,
+            ];
+            let weighted_blue = [
+                f32::from(a.color.b()) * a.inv_w,
+                f32::from(b.color.b()) * b.inv_w,
+                f32::from(c.color.b()) * c.inv_w,
+            ];
+            let weighted_value = |values: [f32; 3], w0: f32, w1: f32, w2: f32| {
+                values[0] * w0 + values[1] * w1 + values[2] * w2
+            };
+            let mut row_inverse_w = a.inv_w * row_w0 + b.inv_w * row_w1 + c.inv_w * row_w2;
+            let mut row_u = weighted_value(weighted_u, row_w0, row_w1, row_w2);
+            let mut row_v = weighted_value(weighted_v, row_w0, row_w1, row_w2);
+            let mut row_r = weighted_value(weighted_r, row_w0, row_w1, row_w2);
+            let mut row_g = weighted_value(weighted_g, row_w0, row_w1, row_w2);
+            let mut row_blue = weighted_value(weighted_blue, row_w0, row_w1, row_w2);
+            let gradient = |values: [f32; 3], dw0: f32, dw1: f32, dw2: f32| {
+                values[0] * dw0 + values[1] * dw1 + values[2] * dw2
+            };
+            let inverse_w_dx = a.inv_w * w0_dx + b.inv_w * w1_dx + c.inv_w * w2_dx;
+            let inverse_w_dy = a.inv_w * w0_dy + b.inv_w * w1_dy + c.inv_w * w2_dy;
+            let u_dx = gradient(weighted_u, w0_dx, w1_dx, w2_dx);
+            let u_dy = gradient(weighted_u, w0_dy, w1_dy, w2_dy);
+            let v_dx = gradient(weighted_v, w0_dx, w1_dx, w2_dx);
+            let v_dy = gradient(weighted_v, w0_dy, w1_dy, w2_dy);
+            let r_dx = gradient(weighted_r, w0_dx, w1_dx, w2_dx);
+            let r_dy = gradient(weighted_r, w0_dy, w1_dy, w2_dy);
+            let g_dx = gradient(weighted_g, w0_dx, w1_dx, w2_dx);
+            let g_dy = gradient(weighted_g, w0_dy, w1_dy, w2_dy);
+            let blue_dx = gradient(weighted_blue, w0_dx, w1_dx, w2_dx);
+            let blue_dy = gradient(weighted_blue, w0_dy, w1_dy, w2_dy);
+            for y in min_y..=max_y {
+                let mut w0 = row_w0;
+                let mut w1 = row_w1;
+                let mut w2 = row_w2;
+                let mut inverse_w = row_inverse_w;
+                let mut u = row_u;
+                let mut v = row_v;
+                let mut r = row_r;
+                let mut g = row_g;
+                let mut blue = row_blue;
+                for x in min_x..=max_x {
+                    if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0)
+                        || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0)
+                    {
+                        let pixel_index = y as usize * frame_width + x as usize;
+                        let depth = a.z * w0 + b.z * w1 + c.z * w2;
+                        if self.depth.test_and_write_index(pixel_index, depth) {
+                            let reciprocal_w = inverse_w.max(0.000_001).recip();
+                            let vertex_color = Color::rgb(
+                                (r * reciprocal_w).clamp(0.0, 255.0) as u8,
+                                (g * reciprocal_w).clamp(0.0, 255.0) as u8,
+                                (blue * reciprocal_w).clamp(0.0, 255.0) as u8,
+                            );
+                            let texel = texture.sample_nearest(u * reciprocal_w, v * reciprocal_w);
+                            frame.set_physical_index(pixel_index, shade_texel(texel, vertex_color));
+                            self.stats.pixels_drawn += 1;
+                        }
+                    }
+                    w0 += w0_dx;
+                    w1 += w1_dx;
+                    w2 += w2_dx;
+                    inverse_w += inverse_w_dx;
+                    u += u_dx;
+                    v += v_dx;
+                    r += r_dx;
+                    g += g_dx;
+                    blue += blue_dx;
+                }
+                row_w0 += w0_dy;
+                row_w1 += w1_dy;
+                row_w2 += w2_dy;
+                row_inverse_w += inverse_w_dy;
+                row_u += u_dy;
+                row_v += v_dy;
+                row_r += r_dy;
+                row_g += g_dy;
+                row_blue += blue_dy;
+            }
+            return;
+        }
+
         for y in min_y..=max_y {
             let mut w0 = row_w0;
             let mut w1 = row_w1;
@@ -1808,7 +1923,7 @@ fn mix3_weighted(a: Color, b: Color, c: Color, w0: f32, w1: f32, w2: f32) -> Col
 #[cfg(test)]
 mod tests {
     use super::{
-        AmbientOcclusion, HemisphereLight, Material, PointLight, RenderOptions, Renderer3D,
+        AmbientOcclusion, Fog, HemisphereLight, Material, PointLight, RenderOptions, Renderer3D,
         ScreenVertex, SoftwareLighting, SpotLight, TextureFilter, flat_light_color,
     };
     use crate::{
@@ -1985,6 +2100,92 @@ mod tests {
         let center = frame.height() / 2 * frame.width() + frame.width() / 2;
         assert_eq!(frame.pixels()[center], 0xff2c_a370);
         assert!(renderer.stats().pixels_drawn > 0);
+    }
+
+    #[test]
+    fn varying_tint_nearest_texture_fast_path_matches_general_interpolation() {
+        let texture =
+            TextureAsset::checkerboard(8, 8, 2, Color::rgb(72, 154, 96), Color::rgb(184, 198, 132));
+        let mesh = Mesh::new(
+            vec![
+                Vertex::with_normal_uv(
+                    Vec3::new(-1.25, -0.85, 0.2),
+                    Vec3::Y,
+                    Vec2::new(0.0, 0.0),
+                    Color::rgb(238, 190, 132),
+                ),
+                Vertex::with_normal_uv(
+                    Vec3::new(1.35, -0.8, -0.4),
+                    Vec3::Y,
+                    Vec2::new(3.0, 0.0),
+                    Color::rgb(142, 232, 177),
+                ),
+                Vertex::with_normal_uv(
+                    Vec3::new(-0.15, 1.15, -1.1),
+                    Vec3::Y,
+                    Vec2::new(1.4, 3.0),
+                    Color::rgb(176, 186, 240),
+                ),
+            ],
+            vec![0, 1, 2],
+        );
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let mut renderer = Renderer3D::new(96, 72);
+        renderer.set_software_lighting(SoftwareLighting::Unlit);
+        renderer.set_options(RenderOptions {
+            backface_culling: false,
+            capture_surface: false,
+            ..RenderOptions::default()
+        });
+        let projection = camera.view_projection(96.0 / 72.0);
+        let mut fast = Frame::new(96, 72);
+        fast.clear(Color::BLACK);
+        renderer.begin(&fast);
+        renderer.draw_mesh_material(
+            &mut fast,
+            &mesh,
+            Mat4::IDENTITY,
+            projection,
+            &Material {
+                albedo: Color::rgb(214, 241, 228),
+                texture: Some(&texture),
+                texture_filter: TextureFilter::Nearest,
+                ..Material::default()
+            },
+        );
+
+        // A zero-contribution fog value deliberately selects the general
+        // interpolation path without changing the expected output color.
+        let mut general = Frame::new(96, 72);
+        general.clear(Color::BLACK);
+        renderer.begin(&general);
+        renderer.draw_mesh_material(
+            &mut general,
+            &mesh,
+            Mat4::IDENTITY,
+            projection,
+            &Material {
+                albedo: Color::rgb(214, 241, 228),
+                texture: Some(&texture),
+                texture_filter: TextureFilter::Nearest,
+                fog: Some(Fog {
+                    color: Color::rgb(17, 29, 43),
+                    start: 10_000.0,
+                    end: 20_000.0,
+                }),
+                ..Material::default()
+            },
+        );
+
+        assert_eq!(fast.pixels(), general.pixels());
+        assert!(
+            fast.pixels()
+                .iter()
+                .any(|pixel| *pixel != Color::BLACK.argb())
+        );
     }
 
     #[test]
