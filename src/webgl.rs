@@ -69,6 +69,19 @@ struct SceneUniforms {
     grain: Option<glow::UniformLocation>,
     viewport: Option<glow::UniformLocation>,
     low_power: Option<glow::UniformLocation>,
+    shadow_view_projection: Option<glow::UniformLocation>,
+    shadow_parameters: Option<glow::UniformLocation>,
+    has_shadow: Option<glow::UniformLocation>,
+}
+
+struct ShadowUniforms {
+    light_view_projection: Option<glow::UniformLocation>,
+}
+
+struct ShadowTarget {
+    framebuffer: glow::NativeFramebuffer,
+    depth_texture: glow::NativeTexture,
+    resolution: i32,
 }
 
 struct SkyUniforms {
@@ -119,6 +132,9 @@ impl SceneUniforms {
             grain: location("u_grain"),
             viewport: location("u_viewport"),
             low_power: location("u_low_power"),
+            shadow_view_projection: location("u_shadow_view_projection"),
+            shadow_parameters: location("u_shadow_parameters"),
+            has_shadow: location("u_has_shadow"),
         }
     }
 }
@@ -127,6 +143,9 @@ pub(crate) struct WebGlContext {
     gl: glow::Context,
     scene_program: glow::NativeProgram,
     scene_uniforms: SceneUniforms,
+    shadow_program: glow::NativeProgram,
+    shadow_uniforms: ShadowUniforms,
+    shadow_target: Option<ShadowTarget>,
     sky_program: glow::NativeProgram,
     sky_uniforms: SkyUniforms,
     overlay_program: glow::NativeProgram,
@@ -187,6 +206,7 @@ impl WebGlContext {
                 ("u_normal_texture", 1),
                 ("u_orm_texture", 2),
                 ("u_emissive_texture", 3),
+                ("u_shadow_map", 4),
             ] {
                 let location = gl.get_uniform_location(scene_program, name);
                 gl.uniform_1_i32(location.as_ref(), unit);
@@ -195,6 +215,13 @@ impl WebGlContext {
                 scene_uniforms.low_power.as_ref(),
                 i32::from(low_power_adapter),
             );
+
+            let shadow_program =
+                compile_program(&gl, SHADOW_VERTEX_SHADER, SHADOW_FRAGMENT_SHADER)?;
+            let shadow_uniforms = ShadowUniforms {
+                light_view_projection: gl
+                    .get_uniform_location(shadow_program, "u_light_view_projection"),
+            };
 
             let sky_program = compile_program(&gl, FULLSCREEN_VERTEX_SHADER, SKY_FRAGMENT_SHADER)?;
             let sky_uniforms = SkyUniforms::new(&gl, sky_program);
@@ -222,6 +249,9 @@ impl WebGlContext {
                 gl,
                 scene_program,
                 scene_uniforms,
+                shadow_program,
+                shadow_uniforms,
+                shadow_target: None,
                 sky_program,
                 sky_uniforms,
                 overlay_program,
@@ -355,8 +385,16 @@ impl WebGlContext {
             unsafe { self.upload_instance_stream()? }
         };
 
+        let shadow_rendered = if self.low_power_adapter {
+            false
+        } else {
+            unsafe { self.draw_shadow_map(packet, resources, instance_stream_base)? }
+        };
+
         let gl = &self.gl;
         unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(0, 0, width, height);
             gl.enable(glow::DEPTH_TEST);
             gl.enable(glow::CULL_FACE);
             gl.disable(glow::BLEND);
@@ -376,7 +414,7 @@ impl WebGlContext {
                 width as f32,
                 height as f32,
             );
-            self.apply_environment(packet);
+            self.apply_environment(packet, shadow_rendered);
         }
 
         let mut start = 0;
@@ -433,6 +471,205 @@ impl WebGlContext {
             self.gl.bind_vertex_array(None);
             self.gl.depth_mask(true);
             self.gl.disable(glow::BLEND);
+        }
+        Ok(())
+    }
+
+    unsafe fn draw_shadow_map(
+        &mut self,
+        packet: &ScenePacket,
+        resources: &GraphicsResources,
+        instance_stream_base: usize,
+    ) -> Result<bool, String> {
+        let Some(shadow) = packet.shadow() else {
+            return Ok(false);
+        };
+        let requested_resolution = i32::try_from(shadow.settings.resolution)
+            .map_err(|_| "WebGL shadow resolution exceeds i32".to_string())?;
+        self.ensure_shadow_target(requested_resolution)?;
+        let target = self
+            .shadow_target
+            .as_ref()
+            .ok_or_else(|| "WebGL shadow target allocation failed".to_string())?;
+        let framebuffer = target.framebuffer;
+        let resolution = target.resolution;
+        let draws = packet.draws();
+
+        unsafe {
+            self.gl
+                .bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+            self.gl.viewport(0, 0, resolution, resolution);
+            self.gl.enable(glow::DEPTH_TEST);
+            self.gl.depth_func(glow::LEQUAL);
+            self.gl.depth_mask(true);
+            self.gl.enable(glow::CULL_FACE);
+            self.gl.cull_face(glow::FRONT);
+            self.gl.disable(glow::BLEND);
+            self.gl.clear_depth_f32(1.0);
+            self.gl.clear(glow::DEPTH_BUFFER_BIT);
+            self.gl.use_program(Some(self.shadow_program));
+            let light_view_projection = matrix_columns(shadow.light_view_projection);
+            self.gl.uniform_matrix_4_f32_slice(
+                self.shadow_uniforms.light_view_projection.as_ref(),
+                false,
+                &light_view_projection,
+            );
+        }
+
+        let mut start = 0;
+        while start < draws.len() {
+            let first = draws[start];
+            let mut end = start + 1;
+            while end < draws.len()
+                && draws[end].mesh == first.mesh
+                && draws[end].mesh_revision == first.mesh_revision
+                && draws[end].material == first.material
+                && draws[end].material_revision == first.material_revision
+            {
+                end += 1;
+            }
+
+            let material = resources.material(first.material).ok_or_else(|| {
+                format!(
+                    "WebGL shadow pass references missing material {}",
+                    first.material
+                )
+            })?;
+            // Transparent surfaces, emissive sky cards, and the camera-local
+            // dome do not belong in the sunlight occluder set. Arena foliage
+            // uses authored geometry, so the remaining opaque pass needs no
+            // fragment texture lookups or alpha-discard branch.
+            let casts_shadow = material.opacity >= 0.999
+                && material.ambient < 1.5
+                && material.emissive_intensity < 1.5;
+            if casts_shadow {
+                let mesh_key = MeshCacheKey {
+                    handle: first.mesh,
+                    revision: first.mesh_revision,
+                };
+                self.ensure_mesh(mesh_key, resources)?;
+                let (vao, index_count) = {
+                    let cached = self
+                        .mesh_cache
+                        .get(&mesh_key)
+                        .ok_or_else(|| "WebGL shadow mesh cache insertion failed".to_string())?;
+                    (cached.vao, cached.index_count)
+                };
+                unsafe {
+                    self.gl.bind_vertex_array(Some(vao));
+                    self.gl
+                        .bind_buffer(glow::ARRAY_BUFFER, Some(self.instance_buffer));
+                    let run_offset = start
+                        .checked_mul(INSTANCE_STRIDE_BYTES)
+                        .and_then(|offset| instance_stream_base.checked_add(offset))
+                        .ok_or_else(|| {
+                            "WebGL shadow instance stream offset overflowed".to_string()
+                        })?;
+                    self.configure_instance_attributes(run_offset)?;
+                    self.gl.draw_elements_instanced(
+                        glow::TRIANGLES,
+                        index_count,
+                        glow::UNSIGNED_INT,
+                        0,
+                        i32::try_from(end - start)
+                            .map_err(|_| "WebGL shadow instance count exceeds i32".to_string())?,
+                    );
+                }
+            }
+            start = end;
+        }
+
+        unsafe {
+            self.gl.bind_vertex_array(None);
+            self.gl.cull_face(glow::BACK);
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        Ok(true)
+    }
+
+    fn ensure_shadow_target(&mut self, resolution: i32) -> Result<(), String> {
+        let resolution = resolution.clamp(64, 8_192);
+        if self
+            .shadow_target
+            .as_ref()
+            .is_some_and(|target| target.resolution == resolution)
+        {
+            return Ok(());
+        }
+        unsafe {
+            if let Some(previous) = self.shadow_target.take() {
+                self.gl.delete_framebuffer(previous.framebuffer);
+                self.gl.delete_texture(previous.depth_texture);
+            }
+            let framebuffer = self.gl.create_framebuffer()?;
+            let depth_texture = self.gl.create_texture()?;
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(depth_texture));
+            self.gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::DEPTH_COMPONENT24 as i32,
+                resolution,
+                resolution,
+                0,
+                glow::DEPTH_COMPONENT,
+                glow::UNSIGNED_INT,
+                None,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_COMPARE_MODE,
+                glow::COMPARE_REF_TO_TEXTURE as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_COMPARE_FUNC,
+                glow::LEQUAL as i32,
+            );
+            self.gl
+                .bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+            self.gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::DEPTH_ATTACHMENT,
+                glow::TEXTURE_2D,
+                Some(depth_texture),
+                0,
+            );
+            self.gl.draw_buffers(&[glow::NONE]);
+            self.gl.read_buffer(glow::NONE);
+            let status = self.gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                self.gl.delete_framebuffer(framebuffer);
+                self.gl.delete_texture(depth_texture);
+                return Err(format!(
+                    "WebGL shadow framebuffer is incomplete: 0x{status:04x}"
+                ));
+            }
+            self.shadow_target = Some(ShadowTarget {
+                framebuffer,
+                depth_texture,
+                resolution,
+            });
         }
         Ok(())
     }
@@ -503,7 +740,7 @@ impl WebGlContext {
         Ok(())
     }
 
-    unsafe fn apply_environment(&self, packet: &ScenePacket) {
+    unsafe fn apply_environment(&self, packet: &ScenePacket, shadow_rendered: bool) {
         let gl = &self.gl;
         let environment = packet.environment();
         unsafe {
@@ -606,6 +843,36 @@ impl WebGlContext {
                 post.grain_intensity,
                 post.grain_seed,
             );
+
+            if shadow_rendered
+                && let (Some(shadow), Some(target)) = (packet.shadow(), &self.shadow_target)
+            {
+                let light_view_projection = matrix_columns(shadow.light_view_projection);
+                gl.uniform_matrix_4_f32_slice(
+                    self.scene_uniforms.shadow_view_projection.as_ref(),
+                    false,
+                    &light_view_projection,
+                );
+                gl.uniform_4_f32(
+                    self.scene_uniforms.shadow_parameters.as_ref(),
+                    1.0 / target.resolution as f32,
+                    shadow.settings.depth_bias,
+                    shadow.settings.normal_bias,
+                    shadow.settings.strength,
+                );
+                gl.uniform_1_i32(self.scene_uniforms.has_shadow.as_ref(), 1);
+                gl.active_texture(glow::TEXTURE4);
+                gl.bind_texture(glow::TEXTURE_2D, Some(target.depth_texture));
+            } else {
+                gl.uniform_1_i32(self.scene_uniforms.has_shadow.as_ref(), 0);
+                gl.uniform_4_f32(
+                    self.scene_uniforms.shadow_parameters.as_ref(),
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                );
+            }
         }
     }
 
@@ -824,6 +1091,14 @@ impl WebGlContext {
             .map_err(|_| "WebGL texture height exceeds i32".to_string())?;
         unsafe {
             let gpu_texture = self.gl.create_texture()?;
+            // Material uploads can happen after apply_environment has left
+            // the directional depth texture on unit 4. Uploading through that
+            // inherited unit replaced the sampler2DShadow binding for the rest
+            // of frame one, making every scene draw report INVALID_OPERATION.
+            // Use unit 0 as scratch and restore the caller's active unit; the
+            // material binder assigns the finished texture immediately after.
+            let previous_active_texture = self.gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32;
+            self.gl.active_texture(glow::TEXTURE0);
             self.gl.bind_texture(glow::TEXTURE_2D, Some(gpu_texture));
             self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             self.gl.tex_image_2d(
@@ -861,6 +1136,7 @@ impl WebGlContext {
             self.gl
                 .tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
             self.texture_cache.insert(key, gpu_texture);
+            self.gl.active_texture(previous_active_texture);
         }
         Ok(())
     }
@@ -1189,6 +1465,27 @@ void main() {
 }
 "#;
 
+const SHADOW_VERTEX_SHADER: &str = r#"#version 300 es
+precision highp float;
+layout(location=0) in vec3 a_position;
+layout(location=4) in vec4 i_model_0;
+layout(location=5) in vec4 i_model_1;
+layout(location=6) in vec4 i_model_2;
+layout(location=7) in vec4 i_model_3;
+
+uniform mat4 u_light_view_projection;
+
+void main() {
+    mat4 model = mat4(i_model_0, i_model_1, i_model_2, i_model_3);
+    gl_Position = u_light_view_projection * model * vec4(a_position, 1.0);
+}
+"#;
+
+const SHADOW_FRAGMENT_SHADER: &str = r#"#version 300 es
+precision highp float;
+void main() {}
+"#;
+
 const SCENE_VERTEX_SHADER: &str = r#"#version 300 es
 precision highp float;
 layout(location=0) in vec3 a_position;
@@ -1202,12 +1499,14 @@ layout(location=7) in vec4 i_model_3;
 layout(location=8) in vec2 i_uv_scale;
 
 uniform mat4 u_view_projection;
+uniform mat4 u_shadow_view_projection;
 uniform vec2 u_material_uv_scale;
 
 out vec3 v_world_position;
 out vec3 v_normal;
 out vec2 v_uv;
 out vec4 v_color;
+out vec4 v_shadow_position;
 
 void main() {
     mat4 model = mat4(i_model_0, i_model_1, i_model_2, i_model_3);
@@ -1216,22 +1515,26 @@ void main() {
     v_normal = normalize(mat3(model) * a_normal);
     v_uv = a_uv * i_uv_scale * u_material_uv_scale;
     v_color = a_color;
+    v_shadow_position = u_shadow_view_projection * world;
     gl_Position = u_view_projection * world;
 }
 "#;
 
 const SCENE_FRAGMENT_SHADER: &str = r#"#version 300 es
 precision highp float;
+precision highp sampler2DShadow;
 
 in vec3 v_world_position;
 in vec3 v_normal;
 in vec2 v_uv;
 in vec4 v_color;
+in vec4 v_shadow_position;
 
 uniform sampler2D u_albedo_texture;
 uniform sampler2D u_normal_texture;
 uniform sampler2D u_orm_texture;
 uniform sampler2D u_emissive_texture;
+uniform sampler2DShadow u_shadow_map;
 uniform vec2 u_material_uv_scale;
 uniform vec4 u_albedo_factor;
 uniform vec4 u_emissive_factor;
@@ -1259,6 +1562,8 @@ uniform vec2 u_vignette;
 uniform vec2 u_grain;
 uniform vec2 u_viewport;
 uniform int u_low_power;
+uniform vec4 u_shadow_parameters;
+uniform int u_has_shadow;
 
 out vec4 out_color;
 
@@ -1300,6 +1605,27 @@ float hash12(vec2 value) {
     return fract((p.x + p.y) * p.z);
 }
 
+float sun_shadow(vec3 n, vec3 light_direction) {
+    if (u_has_shadow == 0 || v_shadow_position.w <= 0.0) return 1.0;
+    vec3 projected = v_shadow_position.xyz / v_shadow_position.w;
+    vec3 coordinate = projected * 0.5 + 0.5;
+    if (coordinate.x <= 0.0 || coordinate.x >= 1.0
+        || coordinate.y <= 0.0 || coordinate.y >= 1.0
+        || coordinate.z <= 0.0 || coordinate.z >= 1.0) return 1.0;
+    float receiver_bias = u_shadow_parameters.y
+        + (1.0 - max(dot(n, light_direction), 0.0)) * u_shadow_parameters.z;
+    float visibility = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            vec2 offset = vec2(float(x), float(y)) * u_shadow_parameters.x;
+            visibility += texture(u_shadow_map, vec3(coordinate.xy + offset,
+                                                      coordinate.z - receiver_bias));
+        }
+    }
+    visibility /= 9.0;
+    return mix(1.0, visibility, clamp(u_shadow_parameters.w, 0.0, 1.0));
+}
+
 void main() {
     vec4 sampled_albedo = texture(u_albedo_texture, v_uv);
     bool ground_surface = max(u_material_uv_scale.x, u_material_uv_scale.y) > 64.0;
@@ -1318,6 +1644,20 @@ void main() {
         float distant = smoothstep(75.0, 430.0, material_distance);
         float luminance = dot(sampled_albedo.rgb, vec3(0.2126, 0.7152, 0.0722));
         sampled_albedo.rgb = mix(sampled_albedo.rgb, vec3(luminance) * vec3(0.88, 1.02, 0.84), distant * 0.16);
+
+        // Let steep/high terrain expose cooler slate and compacted soil. This
+        // consumes the real mesh normal and world height, so mountains read as
+        // formed land instead of a uniformly stretched green sheet.
+        float slope = 1.0 - clamp(normalize(v_normal).y, 0.0, 1.0);
+        float altitude = smoothstep(24.0, 68.0, v_world_position.y);
+        float exposure_noise = sin(v_world_position.x * 0.021 - v_world_position.z * 0.017)
+                             * sin(v_world_position.z * 0.013 + 1.7);
+        float exposed = smoothstep(0.24, 0.66, slope + altitude * 0.16
+                                   + exposure_noise * 0.055);
+        vec3 earth = sampled_albedo.rgb * vec3(0.83, 0.76, 0.66);
+        vec3 slate = vec3(luminance) * vec3(0.70, 0.76, 0.77);
+        sampled_albedo.rgb = mix(sampled_albedo.rgb, earth, exposed * 0.34);
+        sampled_albedo.rgb = mix(sampled_albedo.rgb, slate, exposed * exposed * 0.43);
     }
     vec4 base_srgb = vec4(sampled_albedo.rgb * u_albedo_factor.rgb * v_color.rgb,
                           sampled_albedo.a * u_albedo_factor.a * v_color.a);
@@ -1364,12 +1704,29 @@ void main() {
     float metallic = clamp(u_material_params.y * (u_has_orm != 0 ? orm.b : 1.0), 0.0, 1.0);
     float ao = mix(1.0, u_has_orm != 0 ? orm.r : 1.0, u_occlusion_strength);
     vec3 v = normalize(u_view_position - v_world_position);
+    bool water_surface = u_has_albedo == 0 && base_srgb.a > 0.70 && base_srgb.a < 0.94
+                      && roughness < 0.40 && u_material_params.z > 0.70;
+    if (water_surface) {
+        float time = u_grain.y;
+        float wave_a = sin(v_world_position.x * 0.48 + v_world_position.z * 0.29 + time * 1.18);
+        float wave_b = sin(v_world_position.x * -0.23 + v_world_position.z * 0.61 - time * 0.91);
+        float wave_c = sin((v_world_position.x + v_world_position.z) * 1.17 + time * 1.73);
+        n = normalize(n + vec3((wave_a + wave_c * 0.35) * 0.075, 0.0,
+                               (wave_b - wave_c * 0.28) * 0.075));
+        float fresnel = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 4.0);
+        vec3 reflected_sky = srgb_to_linear(mix(u_ambient_ground, u_ambient_sky, 0.88));
+        albedo = mix(albedo, reflected_sky, 0.18 + fresnel * 0.64);
+        roughness = mix(0.24, 0.09, fresnel);
+        ao = 1.0;
+    }
     float hemi = n.y * 0.5 + 0.5;
     vec3 ambient_color = srgb_to_linear(mix(u_ambient_ground, u_ambient_sky, hemi));
     vec3 color = albedo * ambient_color * u_ambient_intensity * ao;
     vec3 sun_radiance = srgb_to_linear(u_directional_color.rgb) * u_directional_color.a;
-    color += direct_light(n, v, normalize(-u_directional_direction), sun_radiance,
-                          albedo, roughness, metallic);
+    vec3 sun_direction = normalize(-u_directional_direction);
+    float shadow = sun_shadow(n, sun_direction);
+    color += direct_light(n, v, sun_direction, sun_radiance,
+                          albedo, roughness, metallic) * shadow;
 
     for (int index = 0; index < 8; ++index) {
         if (index >= u_point_count) break;
