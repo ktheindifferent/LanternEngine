@@ -653,12 +653,20 @@ pub struct EngineControl {
     pub(crate) requested_text_input: Option<bool>,
     pub(crate) requested_clipboard_text: Option<String>,
     pub(crate) requested_audio_volume: Option<f32>,
+    requested_gamepad_rumble: Option<GamepadRumble>,
     pub(crate) requested_capture: Option<String>,
     pub(crate) requested_capture_pixels: bool,
     quit: bool,
     frame_seconds: f32,
     diagnostics: Diagnostics,
     window_extent: WindowExtent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GamepadRumble {
+    low_frequency: f32,
+    high_frequency: f32,
+    duration_ms: u32,
 }
 
 impl Default for EngineControl {
@@ -683,6 +691,7 @@ impl EngineControl {
             requested_text_input: None,
             requested_clipboard_text: None,
             requested_audio_volume: None,
+            requested_gamepad_rumble: None,
             requested_capture: None,
             requested_capture_pixels: false,
             quit: false,
@@ -762,6 +771,25 @@ impl EngineControl {
     /// Applies master gain before this frame's samples are queued.
     pub fn set_audio_volume(&mut self, volume: f32) {
         self.requested_audio_volume = Some(volume.clamp(0.0, 1.0));
+    }
+
+    /// Requests optional whole-controller haptics after the current update.
+    /// Multiple requests in one fixed-step catch-up frame are merged so the
+    /// strongest feedback is retained. Unsupported pads fail silently.
+    pub fn rumble_gamepad(&mut self, low_frequency: f32, high_frequency: f32, duration: Duration) {
+        let requested = GamepadRumble {
+            low_frequency: low_frequency.clamp(0.0, 1.0),
+            high_frequency: high_frequency.clamp(0.0, 1.0),
+            duration_ms: duration.as_millis().min(5_000) as u32,
+        };
+        self.requested_gamepad_rumble = Some(match self.requested_gamepad_rumble {
+            Some(current) => GamepadRumble {
+                low_frequency: current.low_frequency.max(requested.low_frequency),
+                high_frequency: current.high_frequency.max(requested.high_frequency),
+                duration_ms: current.duration_ms.max(requested.duration_ms),
+            },
+            None => requested,
+        });
     }
 
     pub fn capture_frame(&mut self, path: impl Into<String>) {
@@ -1520,6 +1548,13 @@ impl Engine {
         if let Some(volume) = control.requested_audio_volume {
             self.audio.set_volume(volume);
         }
+        if let Some(rumble) = control.requested_gamepad_rumble {
+            let _ = self.sdl.rumble_gamepad(
+                rumble.low_frequency,
+                rumble.high_frequency,
+                rumble.duration_ms,
+            );
+        }
         if let Err(err) = self.sdl.queue_audio(self.audio.drain()) {
             self.log.warn(&format!("audio queue failed: {err}"));
             return Err(err);
@@ -1798,6 +1833,8 @@ fn prepare_native_presentation<G: Game>(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use crate::{
         Audio, Color, EngineControl, Frame, Game, GraphicsBackendKind, GraphicsMaterial,
         GraphicsOverlayResolution, GraphicsResources, Input, Mat4, Mesh, PresentationInput,
@@ -1805,7 +1842,7 @@ mod tests {
     };
 
     use super::{
-        DrawableExtent, FrameDeadlinePacer, GraphicsLifecycle, GraphicsMaintenance,
+        DrawableExtent, FrameDeadlinePacer, GamepadRumble, GraphicsLifecycle, GraphicsMaintenance,
         GraphicsRenderTexture, GraphicsSubmission, GraphicsSubmissionError,
         NativePresentationBackend, PendingCaptureRequests, RunClock, WindowExtent, WindowState,
         accumulate_fixed_steps, fixed_audio_step_seconds, graphics_overlay_extent,
@@ -1997,6 +2034,22 @@ mod tests {
         assert_eq!(
             control.requested_clipboard_text.as_deref(),
             Some("selected moon 🌙")
+        );
+    }
+
+    #[test]
+    fn gamepad_rumble_requests_are_clamped_and_merged() {
+        let mut control = EngineControl::new(Default::default());
+        control.rumble_gamepad(-0.5, 0.8, Duration::from_millis(45));
+        control.rumble_gamepad(0.6, 1.7, Duration::from_millis(80));
+
+        assert_eq!(
+            control.requested_gamepad_rumble,
+            Some(GamepadRumble {
+                low_frequency: 0.6,
+                high_frequency: 1.0,
+                duration_ms: 80,
+            })
         );
     }
 

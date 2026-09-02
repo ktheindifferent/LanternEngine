@@ -461,7 +461,11 @@ impl Input {
         self.gamepad_released[button as usize]
     }
 
-    pub(crate) fn set_gamepad_connected(&mut self, connected: bool) {
+    /// Updates the connected state for an embedded or synthetic gamepad
+    /// backend. Platform integrations normally call this on the application's
+    /// behalf; it is public so games can exercise their complete controller
+    /// paths in deterministic tests.
+    pub fn set_gamepad_connected(&mut self, connected: bool) {
         self.gamepad_connected = connected;
         if !connected {
             self.gamepad_axes = [0.0; GAMEPAD_AXIS_COUNT];
@@ -471,7 +475,8 @@ impl Input {
         }
     }
 
-    pub(crate) fn set_gamepad_axis(&mut self, axis: GamepadAxis, value: f32) {
+    /// Updates one normalized gamepad axis for embedded backends and tests.
+    pub fn set_gamepad_axis(&mut self, axis: GamepadAxis, value: f32) {
         self.gamepad_axes[axis as usize] = if value.is_finite() {
             value.clamp(-1.0, 1.0)
         } else {
@@ -479,7 +484,8 @@ impl Input {
         };
     }
 
-    pub(crate) fn set_gamepad_button(&mut self, button: GamepadButton, down: bool) {
+    /// Updates one gamepad button while preserving pressed/released edges.
+    pub fn set_gamepad_button(&mut self, button: GamepadButton, down: bool) {
         self.set_gamepad_button_index(button as usize, down);
     }
 

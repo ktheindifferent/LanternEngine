@@ -14,6 +14,7 @@ mod native {
     use sdl3_sys::gamepad::{
         SDL_CloseGamepad, SDL_Gamepad, SDL_GamepadAxis, SDL_GamepadButton, SDL_GamepadConnected,
         SDL_GetGamepadAxis, SDL_GetGamepadButton, SDL_GetGamepads, SDL_OpenGamepad,
+        SDL_RumbleGamepad,
     };
     use sdl3_sys::hints::{SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, SDL_SetHint};
     use sdl3_sys::stdinc::SDL_free;
@@ -63,6 +64,9 @@ mod native {
     const SDL_EVENT_MOUSE_BUTTON_DOWN: u32 = 0x401;
     const SDL_EVENT_MOUSE_BUTTON_UP: u32 = 0x402;
     const SDL_EVENT_MOUSE_WHEEL: u32 = 0x403;
+    const SDL_EVENT_GAMEPAD_ADDED: u32 = 1619;
+    const SDL_EVENT_GAMEPAD_REMOVED: u32 = 1620;
+    const SDL_EVENT_GAMEPAD_REMAPPED: u32 = 1621;
     const SDL_EVENT_DROP_FILE: u32 = 0x1000;
     const SDL_EVENT_DROP_BEGIN: u32 = 0x1002;
     const SDL_EVENT_DROP_COMPLETE: u32 = 0x1003;
@@ -1029,6 +1033,15 @@ mod native {
                             input.mouse_x = wheel.mouse_x as i32;
                             input.mouse_y = wheel.mouse_y as i32;
                         }
+                        SDL_EVENT_GAMEPAD_ADDED
+                        | SDL_EVENT_GAMEPAD_REMOVED
+                        | SDL_EVENT_GAMEPAD_REMAPPED => {
+                            // Do not make a Bluetooth controller wait for the
+                            // disconnected polling interval. The poll below
+                            // closes a removed handle or opens the newly added
+                            // standard gamepad during this same frame.
+                            self.gamepad_probe_countdown = 0;
+                        }
                         SDL_EVENT_DROP_BEGIN => input.begin_drop_batch(),
                         SDL_EVENT_DROP_FILE => {
                             let drop_event = event.drop_event;
@@ -1107,6 +1120,30 @@ mod native {
                         SDL_GetGamepadButton(self.gamepad, SDL_GamepadButton::new(button as i32)),
                     );
                 }
+            }
+        }
+
+        /// Starts an optional whole-controller rumble effect. Unsupported
+        /// devices and browser backends fail softly because haptics must never
+        /// interrupt input or presentation.
+        pub fn rumble_gamepad(
+            &mut self,
+            low_frequency: f32,
+            high_frequency: f32,
+            duration_ms: u32,
+        ) -> bool {
+            if self.gamepad.is_null() {
+                return false;
+            }
+            let strength =
+                |value: f32| (value.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16;
+            unsafe {
+                SDL_RumbleGamepad(
+                    self.gamepad,
+                    strength(low_frequency),
+                    strength(high_frequency),
+                    duration_ms.min(5_000),
+                )
             }
         }
 
