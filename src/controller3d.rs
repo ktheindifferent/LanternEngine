@@ -172,7 +172,16 @@ impl FirstPersonController {
         };
         let forward = Vec3::new(camera.forward().x, 0.0, camera.forward().z).normalized();
         let right = Vec3::new(camera.right().x, 0.0, camera.right().z).normalized();
-        let wish = right * movement.x + forward * movement.y;
+        let mut wish = right * movement.x + forward * movement.y;
+        // Cardinal camera headings still carry tiny sine/cosine residue. Do
+        // not let a blocked forward move become sub-micrometre sideways drift
+        // through an interaction-only doorway or other exact route boundary.
+        if wish.x.abs() < 1.0e-6 {
+            wish.x = 0.0;
+        }
+        if wish.z.abs() < 1.0e-6 {
+            wish.z = 0.0;
+        }
 
         let speed = if self.crouched {
             self.walk_speed * self.crouch_speed_scale.clamp(0.05, 1.0)
@@ -413,5 +422,28 @@ mod tests {
 
         assert!((controller.velocity.x - 1.0).abs() < 0.001);
         assert!(camera.pos.x > 0.09 && camera.pos.x < 0.11);
+    }
+
+    #[test]
+    fn blocked_cardinal_movement_does_not_leak_across_the_open_axis() {
+        let mut input = Input::default();
+        input.set_key_down(Key::W, true);
+        let mut camera = Camera3D {
+            pos: Vec3::new(0.0, 1.65, 0.0),
+            yaw: std::f32::consts::PI,
+            ..Camera3D::default()
+        };
+        let mut controller = FirstPersonController::default();
+
+        controller.update(
+            &input,
+            &mut camera,
+            0.1,
+            |_, _| 0.0,
+            |position, _| position.z > 0.0,
+        );
+
+        assert_eq!(camera.pos.x, 0.0);
+        assert_eq!(camera.pos.z, 0.0);
     }
 }
