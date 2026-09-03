@@ -29,6 +29,7 @@ pub mod model_asset_pack;
 pub mod model_gltf;
 pub mod model_graphics;
 pub mod pathfinding;
+pub mod platform;
 pub mod prelude;
 pub mod registry;
 pub mod render3d;
@@ -38,6 +39,7 @@ pub mod scene2d;
 pub mod scene3d;
 mod sdl;
 pub mod settings;
+pub mod sidebar_nav;
 pub mod storage;
 pub mod terrain;
 pub mod text;
@@ -45,6 +47,33 @@ pub mod typeface;
 pub mod visit;
 pub mod visual;
 pub mod world3d;
+
+/// Exports SDL's Android shared-library entry point for an application's
+/// `fn() -> Result<(), String>` runner. Desktop and browser builds compile no
+/// symbol from this macro.
+///
+/// Android packages load the Rust `cdylib` as `libmain.so` through SDLActivity.
+/// Keep ordinary desktop `main` functions as thin callers of the same runner.
+#[macro_export]
+macro_rules! android_main {
+    ($run:path, $application:expr) => {
+        #[cfg(target_os = "android")]
+        #[allow(non_snake_case)]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn SDL_main(
+            _argument_count: core::ffi::c_int,
+            _arguments: *mut *mut core::ffi::c_char,
+        ) -> core::ffi::c_int {
+            match $run() {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("{} could not start: {error}", $application);
+                    1
+                }
+            }
+        }
+    };
+}
 
 pub use action::{ActionBinding, ActionInput, ActionMap, ButtonBinding};
 pub use animation::{
@@ -82,7 +111,8 @@ pub use devtools::{
 pub use engine::{
     Diagnostics, DrawableExtent, Engine, EngineControl, Game, GraphicsLifecycle,
     GraphicsMaintenance, GraphicsRenderTexture, GraphicsSubmission, GraphicsSubmissionError,
-    MAX_GRAPHICS_RENDER_TEXTURE_EDGE, MAX_GRAPHICS_RENDER_TEXTURES, WindowExtent, WindowState,
+    MAX_GRAPHICS_RENDER_TEXTURE_EDGE, MAX_GRAPHICS_RENDER_TEXTURES, SystemCursor, WindowExtent,
+    WindowState,
 };
 pub use frame::{Bloom, ColorGrade, Frame, FrameBlend, FrameClip, Fxaa, RoundedShadow};
 pub use frustum::{Frustum, Plane, transform_aabb};
@@ -97,7 +127,8 @@ pub use graphics::{
 pub use input::{
     DEFAULT_GAMEPAD_STICK_DEAD_ZONE, DroppedFile, GAMEPAD_AXIS_COUNT, GAMEPAD_BUTTON_COUNT,
     GAMEPAD_DIGITAL_STICK_THRESHOLD, GAMEPAD_TRIGGER_BUTTON_THRESHOLD, GamepadAxis, GamepadButton,
-    Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton, PresentationInput,
+    Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton, PHYSICAL_GAMEPAD_BUTTON_COUNT,
+    PresentationInput,
 };
 pub use log::Log;
 pub use manifest::{AssetEntry, AssetManifest};
@@ -129,6 +160,9 @@ pub use model_graphics::{
     PbrTextureSlot, PreparedModelDraw, prepare_model_draws, prepare_validated_model_draws,
 };
 pub use pathfinding::{GridPathError, GridPathfinder, GridPoint};
+#[cfg(target_os = "android")]
+pub use platform::android_external_storage_path;
+pub use platform::application_data_path;
 pub use registry::{AssetLoadDiagnostics, AssetRegistry};
 pub use render3d::{
     AmbientOcclusion, DepthBuffer, DirectionalLight, Fog, HemisphereLight, Material, MeshBatch,
@@ -146,6 +180,10 @@ pub use scene2d::{
 };
 pub use scene3d::{MeshInstance, Scene3D, Transform3D};
 pub use settings::Settings;
+pub use sidebar_nav::{
+    SidebarNav, SidebarNavAction, SidebarNavConfig, SidebarNavItem, SidebarNavLayout,
+    SidebarNavPresentation, SidebarNavRect, SidebarNavStyle, draw_sidebar_nav,
+};
 pub use storage::{
     BlockingHttpLanternApiClient, FileStorage, LanternApiClient, LanternApiMethod,
     LanternApiRequest, LanternApiResponse, LanternApiStorage, LocalStorageBackend, MemoryStorage,

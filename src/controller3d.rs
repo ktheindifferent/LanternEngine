@@ -1,4 +1,4 @@
-use crate::{Camera3D, DEFAULT_GAMEPAD_STICK_DEAD_ZONE, GamepadButton, Input, Key, Vec3};
+use crate::{Camera3D, DEFAULT_GAMEPAD_STICK_DEAD_ZONE, GamepadButton, Input, Key, Vec2, Vec3};
 
 #[derive(Clone, Copy, Debug)]
 pub struct FirstPersonController {
@@ -19,6 +19,8 @@ pub struct FirstPersonController {
     pub crouch_speed_scale: f32,
     pub crouch_transition_speed: f32,
     pub crouched: bool,
+    pub ground_acceleration: f32,
+    pub air_acceleration: f32,
     pub grounded: bool,
 }
 
@@ -40,6 +42,8 @@ impl Default for FirstPersonController {
             crouch_speed_scale: 0.52,
             crouch_transition_speed: 3.8,
             crouched: false,
+            ground_acceleration: 34.0,
+            air_acceleration: 12.0,
             grounded: true,
         }
     }
@@ -74,7 +78,7 @@ impl FirstPersonController {
         // Only query stand-up clearance after the body has actually begun to
         // crouch. A restored standing camera can legitimately touch a door or
         // wall collider; treating that horizontal contact as a low ceiling
-        // silently lowered the eye even though no crouch key was held.
+        // silently lowers the eye even though no crouch control is held.
         let needs_stand_check = self.eye_height < standing_eye_height - 0.01;
         let standing_clear =
             !needs_stand_check || crouch_held || !blocked(standing_position, standing_eye_height);
@@ -96,42 +100,98 @@ impl FirstPersonController {
         self.crouched =
             crouch_held || !standing_clear || self.eye_height < standing_eye_height - 0.01;
 
-        let (move_x, move_y) = input.gamepad_left_stick(self.gamepad_stick_dead_zone);
-        let mut wish = Vec3::ZERO;
+        let (stick_x, stick_y) = input.gamepad_left_stick(self.gamepad_stick_dead_zone);
+        let movement = Vec2::new(
+            f32::from(input.down(Key::D)) - f32::from(input.down(Key::A)) + stick_x,
+            f32::from(input.down(Key::W)) - f32::from(input.down(Key::S)) - stick_y,
+        );
+        let sprint = !self.crouched
+            && (input.down(Key::LeftShift)
+                || input.down(Key::RightShift)
+                || input.gamepad_down(GamepadButton::LeftStick));
+        let jump_pressed = !self.crouched
+            && (input.pressed(Key::Space) || input.gamepad_pressed(GamepadButton::South));
+        self.update_locomotion(
+            camera,
+            dt,
+            movement,
+            sprint,
+            jump_pressed,
+            ground_height,
+            blocked,
+        );
+    }
+
+    /// Updates first-person locomotion from normalized movement controls.
+    /// `movement.x` strafes right and `movement.y` moves forward, making this
+    /// suitable for keyboards, gamepads, touch sticks, or replayed input.
+    /// This explicit-input path leaves posture unchanged; [`Self::update`]
+    /// owns Lantern's standard keyboard/gamepad crouch behavior.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_movement(
+        &mut self,
+        camera: &mut Camera3D,
+        dt: f32,
+        movement: Vec2,
+        sprint: bool,
+        jump_pressed: bool,
+        ground_height: impl Fn(Vec3) -> f32,
+        blocked: impl Fn(Vec3) -> bool,
+    ) {
+        self.update_locomotion(
+            camera,
+            dt,
+            movement,
+            sprint,
+            jump_pressed,
+            |position, _| ground_height(position),
+            |position, _| blocked(position),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_locomotion(
+        &mut self,
+        camera: &mut Camera3D,
+        dt: f32,
+        movement: Vec2,
+        sprint: bool,
+        jump_pressed: bool,
+        ground_height: impl Fn(Vec3, f32) -> f32,
+        blocked: impl Fn(Vec3, f32) -> bool,
+    ) {
+        let dt = dt.clamp(0.0, 0.1);
+        let movement = if movement.x.is_finite() && movement.y.is_finite() {
+            if movement.len() > 1.0 {
+                movement.normalized()
+            } else {
+                movement
+            }
+        } else {
+            Vec2::new(0.0, 0.0)
+        };
         let forward = Vec3::new(camera.forward().x, 0.0, camera.forward().z).normalized();
         let right = Vec3::new(camera.right().x, 0.0, camera.right().z).normalized();
-        wish += forward * -move_y;
-        wish += right * move_x;
-        if input.down(Key::W) {
-            wish += forward;
-        }
-        if input.down(Key::S) {
-            wish += forward * -1.0;
-        }
-        if input.down(Key::D) {
-            wish += right;
-        }
-        if input.down(Key::A) {
-            wish += right * -1.0;
-        }
-        if wish.len() > 1.0 {
-            wish = wish.normalized();
-        }
+        let wish = right * movement.x + forward * movement.y;
 
         let speed = if self.crouched {
             self.walk_speed * self.crouch_speed_scale.clamp(0.05, 1.0)
-        } else if input.down(Key::LeftShift) || input.gamepad_down(GamepadButton::LeftStick) {
+        } else if sprint {
             self.sprint_speed
         } else {
             self.walk_speed
         };
-        self.velocity.x = wish.x * speed;
-        self.velocity.z = wish.z * speed;
+        let desired = wish * speed;
+        let acceleration = if self.grounded {
+            self.ground_acceleration
+        } else {
+            self.air_acceleration
+        }
+        .max(0.0);
+        self.velocity.x = approach(self.velocity.x, desired.x, acceleration * dt);
+        self.velocity.z = approach(self.velocity.z, desired.z, acceleration * dt);
 
-        if self.grounded
-            && !self.crouched
-            && (input.pressed(Key::Space) || input.gamepad_pressed(GamepadButton::South))
-        {
+        if self.grounded && jump_pressed {
             self.velocity.y = self.jump_speed;
             self.grounded = false;
         }
@@ -178,17 +238,13 @@ impl FirstPersonController {
 }
 
 fn approach(current: f32, target: f32, max_delta: f32) -> f32 {
-    if (target - current).abs() <= max_delta {
-        target
-    } else {
-        current + (target - current).signum() * max_delta
-    }
+    current + (target - current).clamp(-max_delta, max_delta)
 }
 
 #[cfg(test)]
 mod tests {
     use super::FirstPersonController;
-    use crate::{Camera3D, GamepadAxis, GamepadButton, Input, Key, Vec3};
+    use crate::{Camera3D, GamepadAxis, GamepadButton, Input, Key, Vec2, Vec3};
 
     #[test]
     fn controller_moves_camera_forward() {
@@ -200,7 +256,9 @@ mod tests {
         };
         let mut controller = FirstPersonController::default();
 
-        controller.update(&input, &mut camera, 1.0, |_, _| 0.0, |_, _| false);
+        for _ in 0..60 {
+            controller.update(&input, &mut camera, 1.0 / 60.0, |_, _| 0.0, |_, _| false);
+        }
 
         assert!(camera.pos.z < -3.0);
     }
@@ -216,7 +274,9 @@ mod tests {
         };
         let mut controller = FirstPersonController::default();
 
-        controller.update(&input, &mut camera, 0.25, |_, _| 0.0, |_, _| false);
+        for _ in 0..4 {
+            controller.update(&input, &mut camera, 0.0625, |_, _| 0.0, |_, _| false);
+        }
 
         assert!(camera.pos.z < -0.3);
         assert!(camera.pos.z > -1.0);
@@ -285,8 +345,8 @@ mod tests {
 
         assert!(controller.is_crouched());
         assert!((controller.eye_height - controller.crouch_eye_height).abs() < 0.001);
-        assert!(camera.pos.z < -0.3);
-        assert!(camera.pos.z > -0.6);
+        assert!(camera.pos.z < -0.15);
+        assert!(camera.pos.z > -0.3);
         assert!((camera.pos.y - controller.crouch_eye_height).abs() < 0.001);
     }
 
@@ -328,5 +388,30 @@ mod tests {
         assert!(!controller.is_crouched());
         assert!((controller.eye_height - controller.standing_eye_height).abs() < 0.001);
         assert!((camera.pos.y - controller.standing_eye_height).abs() < 0.001);
+    }
+
+    #[test]
+    fn explicit_analog_movement_accelerates_instead_of_snapping() {
+        let mut camera = Camera3D {
+            pos: Vec3::new(0.0, 1.65, 0.0),
+            ..Camera3D::default()
+        };
+        let mut controller = FirstPersonController {
+            ground_acceleration: 10.0,
+            ..FirstPersonController::default()
+        };
+
+        controller.update_with_movement(
+            &mut camera,
+            0.1,
+            Vec2::new(1.0, 0.0),
+            false,
+            false,
+            |_| 0.0,
+            |_| false,
+        );
+
+        assert!((controller.velocity.x - 1.0).abs() < 0.001);
+        assert!(camera.pos.x > 0.09 && camera.pos.x < 0.11);
     }
 }

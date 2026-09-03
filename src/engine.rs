@@ -188,6 +188,19 @@ pub trait Game {
     /// drawable so responsive applications can render one-to-one pixels.
     fn render(&mut self, frame: &mut Frame);
 
+    /// Reports whether this update changed anything that needs presenting.
+    ///
+    /// The default keeps the continuous-rendering behavior expected by games.
+    /// Event-driven desktop utilities may return `false` while their image is
+    /// unchanged; Lantern will skip software drawing, framebuffer upload, and
+    /// swapchain presentation. Native event polling then sleeps on SDL's event
+    /// queue with a bounded timeout, waking immediately for input while still
+    /// running periodic updates. A framebuffer resize or frame-capture request
+    /// always forces a render.
+    fn redraw_requested(&self) -> bool {
+        true
+    }
+
     /// Draws CPU-side UI over a native GPU scene.
     ///
     /// Lantern clears `frame` to transparent black before calling this hook,
@@ -629,6 +642,27 @@ fn first_packet_target_reference(
     None
 }
 
+/// Platform cursor shapes for editor-style and pointer-driven applications.
+///
+/// The enum stays backend-neutral; SDL system cursors are resolved inside the
+/// platform layer so applications never retain or free native handles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SystemCursor {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+    Crosshair,
+    Progress,
+    Wait,
+    Move,
+    NotAllowed,
+    ResizeHorizontal,
+    ResizeVertical,
+    ResizeNwSe,
+    ResizeNeSw,
+}
+
 pub struct EngineControl {
     fullscreen: bool,
     pub(crate) requested_fullscreen: Option<bool>,
@@ -637,6 +671,7 @@ pub struct EngineControl {
     pub(crate) requested_minimize: bool,
     mouse_captured: bool,
     pub(crate) requested_mouse_capture: Option<bool>,
+    pub(crate) requested_system_cursor: Option<SystemCursor>,
     pub(crate) requested_text_input: Option<bool>,
     pub(crate) requested_clipboard_text: Option<String>,
     pub(crate) requested_audio_volume: Option<f32>,
@@ -661,6 +696,7 @@ impl EngineControl {
             requested_minimize: false,
             mouse_captured: diagnostics.mouse_captured,
             requested_mouse_capture: None,
+            requested_system_cursor: None,
             requested_text_input: None,
             requested_clipboard_text: None,
             requested_audio_volume: None,
@@ -727,6 +763,15 @@ impl EngineControl {
     pub fn set_mouse_capture(&mut self, captured: bool) {
         self.mouse_captured = captured;
         self.requested_mouse_capture = Some(captured);
+    }
+
+    /// Selects the platform cursor shown after this update.
+    ///
+    /// Applications can issue this request every frame. Lantern keeps the
+    /// native cursor resource alive and only replaces it when the requested
+    /// shape changes.
+    pub fn set_system_cursor(&mut self, cursor: SystemCursor) {
+        self.requested_system_cursor = Some(cursor);
     }
 
     /// Enables or disables the platform text-input/IME stream after this
@@ -904,6 +949,15 @@ fn resize_frame_if_needed(frame: &mut Frame, extent: (usize, usize)) {
     }
 }
 
+fn presentation_required(
+    redraw_requested: bool,
+    software_frame_resized: bool,
+    graphics_overlay_resized: bool,
+    capture_requested: bool,
+) -> bool {
+    redraw_requested || software_frame_resized || graphics_overlay_resized || capture_requested
+}
+
 fn software_frame_extent(
     presentation: SoftwarePresentation,
     _backend: GraphicsBackendKind,
@@ -1036,7 +1090,7 @@ impl Engine {
     pub fn from_config(config: EngineConfig) -> Result<Self, String> {
         let mut log = Log::new(config.log_path.as_deref());
         log.info(&format!(
-            "starting SDL title='{}' size={}x{} scale={} fullscreen={} window_decorations={} software_presentation={:?} high_pixel_density={} overlay_resolution={:?} native_multisampling={:?} capture_mouse={} relative_mouse_system_scale={} audio_enabled={}",
+            "starting SDL title='{}' size={}x{} scale={} fullscreen={} window_decorations={} software_presentation={:?} high_pixel_density={} overlay_resolution={:?} native_multisampling={:?} capture_mouse={} relative_mouse_system_scale={} android_background_updates={} audio_enabled={}",
             config.title,
             config.width,
             config.height,
@@ -1049,6 +1103,7 @@ impl Engine {
             config.native_multisampling,
             config.capture_mouse,
             config.relative_mouse_system_scale,
+            config.android_background_updates,
             config.audio_enabled,
         ));
         let mut sdl = match sdl::SdlApp::new(
@@ -1062,6 +1117,7 @@ impl Engine {
             config.high_pixel_density,
             config.capture_mouse,
             config.relative_mouse_system_scale,
+            config.android_background_updates,
             config.audio_enabled,
             if config.graphics_backend == GraphicsBackendKind::Software {
                 GraphicsBackendKind::Software
@@ -1075,6 +1131,8 @@ impl Engine {
                 return Err(err);
             }
         };
+        #[cfg(target_os = "android")]
+        crate::platform::initialize_android_context()?;
         #[cfg(not(target_os = "emscripten"))]
         {
             let (sdl_major, sdl_minor, sdl_micro) = sdl.runtime_version();
@@ -1230,6 +1288,21 @@ impl Engine {
     }
 
     fn run_frame<G: Game>(&mut self, game: &mut G, clock: &mut RunClock) -> Result<(), String> {
+        // SDL's nonblocking Android pause mode lets media/network state keep
+        // advancing with the display off. Ten updates per second are ample
+        // for queue transitions and receiver health while avoiding a hidden
+        // full-rate render loop.
+        #[cfg(target_os = "android")]
+        if self.sdl.backgrounded() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        #[cfg(not(target_os = "emscripten"))]
+        if !game.redraw_requested() {
+            self.sdl.wait_for_event_timeout(
+                self.target_frame
+                    .unwrap_or_else(|| Duration::from_millis(16)),
+            );
+        }
         // Variable-step input is frame-scoped. Fixed-step input remains
         // pending across presentation frames until a simulation tick consumes
         // it, preventing clicks and key presses from disappearing when the
@@ -1237,7 +1310,7 @@ impl Engine {
         if self.fixed_timestep.is_none() {
             self.input.begin_frame();
         }
-        let presentation_input = self.sdl.poll(&mut self.input);
+        let mut presentation_input = self.sdl.poll(&mut self.input);
 
         #[cfg(not(target_os = "emscripten"))]
         let frame_start = self.sdl.now_ticks();
@@ -1245,6 +1318,7 @@ impl Engine {
         let dt = clock.tick(&self.sdl);
         #[cfg(target_os = "emscripten")]
         let dt = clock.tick();
+        presentation_input.frame_seconds = dt;
         if let Ok((width, height)) = self.sdl.drawable_extent() {
             #[cfg(target_os = "emscripten")]
             if self.software_presentation == SoftwarePresentation::MatchDrawable
@@ -1263,6 +1337,8 @@ impl Engine {
             self.logical_frame_extent,
             self.drawable_extent,
         );
+        let software_frame_resized =
+            (self.frame.width(), self.frame.height()) != software_frame_extent;
         resize_frame_if_needed(&mut self.frame, software_frame_extent);
 
         let mut control = EngineControl::new(Diagnostics {
@@ -1341,6 +1417,15 @@ impl Engine {
                 "mouse released"
             });
         }
+        if let Some(cursor) = control.requested_system_cursor
+            && let Err(err) = self.sdl.set_system_cursor(cursor)
+        {
+            // A compositor can decline an optional cursor shape even while the
+            // window remains usable. Keep the application alive with its last
+            // valid cursor and retain the diagnostic for platform QA.
+            self.log
+                .warn(&format!("system cursor change failed: {err}"));
+        }
         if let Some(active) = control.requested_text_input
             && let Err(err) = self.sdl.set_text_input(active)
         {
@@ -1366,6 +1451,30 @@ impl Engine {
         let capture_requested = self
             .pending_capture
             .requested(clock.capture_path.as_deref());
+        #[cfg(target_os = "android")]
+        if self.sdl.backgrounded() && !capture_requested {
+            return Ok(());
+        }
+        let graphics_overlay_extent = graphics_overlay_extent(
+            self.graphics_overlay_resolution,
+            self.graphics_backend,
+            (self.frame.width(), self.frame.height()),
+            self.drawable_extent,
+        );
+        let graphics_overlay_resized = (
+            self.graphics_overlay_frame.width(),
+            self.graphics_overlay_frame.height(),
+        ) != graphics_overlay_extent;
+        resize_frame_if_needed(&mut self.graphics_overlay_frame, graphics_overlay_extent);
+        let should_present = presentation_required(
+            game.redraw_requested(),
+            software_frame_resized,
+            graphics_overlay_resized,
+            capture_requested,
+        );
+        if !should_present {
+            return Ok(());
+        }
 
         if let Some(gpu) = &mut self.gpu {
             // Maintenance intentionally precedes swapchain acquisition. A
@@ -1387,13 +1496,6 @@ impl Engine {
         let mut rendered_software = false;
         let mut rendered_native_scene = false;
         let mut captured_frame = None;
-        let graphics_overlay_extent = graphics_overlay_extent(
-            self.graphics_overlay_resolution,
-            self.graphics_backend,
-            (self.frame.width(), self.frame.height()),
-            self.drawable_extent,
-        );
-        resize_frame_if_needed(&mut self.graphics_overlay_frame, graphics_overlay_extent);
         if let Some(gpu) = &mut self.gpu {
             // Build the owned CPU overlay before borrowing game resources for
             // the native submission. This ordering keeps the API safe for
@@ -1453,18 +1555,24 @@ impl Engine {
         }
 
         #[cfg(not(target_os = "emscripten"))]
-        {
-            if let Some(target_frame) = self.target_frame {
-                let elapsed_ticks = self.sdl.now_ticks().saturating_sub(frame_start);
-                let perf_freq = self.sdl.performance_frequency().max(1.0);
-                let elapsed = Duration::from_secs_f64(elapsed_ticks as f64 / perf_freq);
-                if elapsed < target_frame {
-                    std::thread::sleep(target_frame - elapsed);
-                }
-            }
+        if game.redraw_requested() {
+            self.pace_frame(frame_start);
         }
 
         Ok(())
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    fn pace_frame(&self, frame_start: u64) {
+        let Some(target_frame) = self.target_frame else {
+            return;
+        };
+        let elapsed_ticks = self.sdl.now_ticks().saturating_sub(frame_start);
+        let perf_freq = self.sdl.performance_frequency().max(1.0);
+        let elapsed = Duration::from_secs_f64(elapsed_ticks as f64 / perf_freq);
+        if elapsed < target_frame {
+            std::thread::sleep(target_frame - elapsed);
+        }
     }
 
     /// Returns the graphics implementation chosen during initialization.
@@ -1572,9 +1680,10 @@ mod tests {
     use super::{
         DrawableExtent, GraphicsLifecycle, GraphicsMaintenance, GraphicsRenderTexture,
         GraphicsSubmission, GraphicsSubmissionError, NativePresentationBackend,
-        PendingCaptureRequests, RunClock, WindowExtent, WindowState, accumulate_fixed_steps,
-        fixed_audio_step_seconds, graphics_overlay_extent, prepare_native_presentation,
-        resize_frame_if_needed, software_frame_extent, update_game_for_presentation,
+        PendingCaptureRequests, RunClock, SystemCursor, WindowExtent, WindowState,
+        accumulate_fixed_steps, fixed_audio_step_seconds, graphics_overlay_extent,
+        prepare_native_presentation, presentation_required, resize_frame_if_needed,
+        software_frame_extent, update_game_for_presentation,
     };
 
     struct SoftwareOnlyGame;
@@ -1752,6 +1861,21 @@ mod tests {
     }
 
     #[test]
+    fn system_cursor_request_tracks_the_latest_interaction_state() {
+        let mut control = EngineControl::new(Default::default());
+        assert_eq!(control.requested_system_cursor, None);
+
+        control.set_system_cursor(SystemCursor::ResizeHorizontal);
+        assert_eq!(
+            control.requested_system_cursor,
+            Some(SystemCursor::ResizeHorizontal)
+        );
+
+        control.set_system_cursor(SystemCursor::Text);
+        assert_eq!(control.requested_system_cursor, Some(SystemCursor::Text));
+    }
+
+    #[test]
     fn clipboard_request_retains_owned_utf8_text() {
         let mut control = EngineControl::new(Default::default());
         assert!(control.requested_clipboard_text.is_none());
@@ -1925,6 +2049,15 @@ mod tests {
     }
 
     #[test]
+    fn idle_games_skip_presentation_unless_an_engine_owned_surface_changed() {
+        assert!(!presentation_required(false, false, false, false));
+        assert!(presentation_required(true, false, false, false));
+        assert!(presentation_required(false, true, false, false));
+        assert!(presentation_required(false, false, true, false));
+        assert!(presentation_required(false, false, false, true));
+    }
+
+    #[test]
     fn fixed_step_accumulates_fractional_render_frames() {
         let mut accumulator = 0.0;
         let step = 1.0 / 60.0;
@@ -1957,6 +2090,7 @@ mod tests {
             let frame_input = PresentationInput {
                 mouse_dx: 0.5,
                 mouse_dy: 0.0,
+                frame_seconds: 1.0 / 120.0,
             };
             // SDL retains this aggregate for fixed-step compatibility while
             // exposing only the fresh half-count to update_frame.

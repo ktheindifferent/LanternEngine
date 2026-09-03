@@ -1,12 +1,15 @@
 pub const KEY_COUNT: usize = 512;
 pub const MOUSE_BUTTON_COUNT: usize = 8;
 pub const GAMEPAD_AXIS_COUNT: usize = 6;
-pub const GAMEPAD_BUTTON_COUNT: usize = 22;
+pub const PHYSICAL_GAMEPAD_BUTTON_COUNT: usize = 26;
+pub const GAMEPAD_BUTTON_COUNT: usize = 32;
 pub const DEFAULT_GAMEPAD_STICK_DEAD_ZONE: f32 = 0.18;
 pub const GAMEPAD_TRIGGER_BUTTON_THRESHOLD: f32 = 0.5;
 pub const GAMEPAD_DIGITAL_STICK_THRESHOLD: f32 = 0.55;
 
+/// Standard SDL3 gamepad axes exposed with a backend-neutral layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
 pub enum GamepadAxis {
     LeftX = 0,
     LeftY = 1,
@@ -16,10 +19,23 @@ pub enum GamepadAxis {
     RightTrigger = 5,
 }
 
-/// SDL's platform-independent gamepad layout plus virtual trigger and
-/// left-stick directions. Face positions are Xbox A/B/X/Y in
-/// south/east/west/north order.
+impl GamepadAxis {
+    pub const ALL: [Self; GAMEPAD_AXIS_COUNT] = [
+        Self::LeftX,
+        Self::LeftY,
+        Self::RightX,
+        Self::RightY,
+        Self::LeftTrigger,
+        Self::RightTrigger,
+    ];
+}
+
+/// Standard SDL3 gamepad buttons. Face-button names describe their physical
+/// position so mappings remain correct across common controller layouts.
+/// Trigger and left-stick direction variants are virtual buttons derived from
+/// the normalized axes after SDL's physical button range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
 pub enum GamepadButton {
     South = 0,
     East = 1,
@@ -37,12 +53,59 @@ pub enum GamepadButton {
     DpadLeft = 13,
     DpadRight = 14,
     Misc1 = 15,
-    LeftTrigger = 16,
-    RightTrigger = 17,
-    LeftStickUp = 18,
-    LeftStickDown = 19,
-    LeftStickLeft = 20,
-    LeftStickRight = 21,
+    RightPaddle1 = 16,
+    LeftPaddle1 = 17,
+    RightPaddle2 = 18,
+    LeftPaddle2 = 19,
+    Touchpad = 20,
+    Misc2 = 21,
+    Misc3 = 22,
+    Misc4 = 23,
+    Misc5 = 24,
+    Misc6 = 25,
+    LeftTrigger = 26,
+    RightTrigger = 27,
+    LeftStickUp = 28,
+    LeftStickDown = 29,
+    LeftStickLeft = 30,
+    LeftStickRight = 31,
+}
+
+impl GamepadButton {
+    pub const ALL: [Self; GAMEPAD_BUTTON_COUNT] = [
+        Self::South,
+        Self::East,
+        Self::West,
+        Self::North,
+        Self::Back,
+        Self::Guide,
+        Self::Start,
+        Self::LeftStick,
+        Self::RightStick,
+        Self::LeftShoulder,
+        Self::RightShoulder,
+        Self::DpadUp,
+        Self::DpadDown,
+        Self::DpadLeft,
+        Self::DpadRight,
+        Self::Misc1,
+        Self::RightPaddle1,
+        Self::LeftPaddle1,
+        Self::RightPaddle2,
+        Self::LeftPaddle2,
+        Self::Touchpad,
+        Self::Misc2,
+        Self::Misc3,
+        Self::Misc4,
+        Self::Misc5,
+        Self::Misc6,
+        Self::LeftTrigger,
+        Self::RightTrigger,
+        Self::LeftStickUp,
+        Self::LeftStickDown,
+        Self::LeftStickLeft,
+        Self::LeftStickRight,
+    ];
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +136,7 @@ pub enum Key {
     X = 27,
     Y = 28,
     Z = 29,
+    F6 = 63,
     F11 = 68,
     Home = 74,
     PageUp = 75,
@@ -194,6 +258,9 @@ pub enum MouseButton {
 pub struct PresentationInput {
     pub mouse_dx: f32,
     pub mouse_dy: f32,
+    /// Wall-clock seconds since the prior presentation, clamped by Lantern's
+    /// run clock. Held camera controls can therefore remain frame-rate neutral.
+    pub frame_seconds: f32,
 }
 
 /// A file dropped onto the application during the current input frame.
@@ -229,6 +296,11 @@ pub struct Input {
     pub(crate) mouse_pressed: [bool; MOUSE_BUTTON_COUNT],
     pub(crate) mouse_released: [bool; MOUSE_BUTTON_COUNT],
     pub(crate) mouse_dragged: [bool; MOUSE_BUTTON_COUNT],
+    pub(crate) gamepad_connected: bool,
+    pub(crate) gamepad_axes: [f32; GAMEPAD_AXIS_COUNT],
+    pub(crate) gamepad_buttons: [bool; GAMEPAD_BUTTON_COUNT],
+    pub(crate) gamepad_pressed: [bool; GAMEPAD_BUTTON_COUNT],
+    pub(crate) gamepad_released: [bool; GAMEPAD_BUTTON_COUNT],
     mouse_pressed_pos: [Option<(i32, i32)>; MOUSE_BUTTON_COUNT],
     mouse_released_pos: [Option<(i32, i32)>; MOUSE_BUTTON_COUNT],
     /// Relative horizontal mouse motion pending for the next simulation update.
@@ -249,19 +321,12 @@ pub struct Input {
     pub mouse_wheel_precise_y: f32,
     pub mouse_x: i32,
     pub mouse_y: i32,
-    pub(crate) gamepad_axes: [f32; GAMEPAD_AXIS_COUNT],
-    pub(crate) gamepad_buttons: [bool; GAMEPAD_BUTTON_COUNT],
-    pub(crate) gamepad_pressed: [bool; GAMEPAD_BUTTON_COUNT],
-    pub(crate) gamepad_released: [bool; GAMEPAD_BUTTON_COUNT],
-    gamepad_connected: bool,
     gamepad_name: Option<String>,
     pub quit: bool,
     text_input: String,
     text_input_fallback: String,
     dropped_files: Vec<String>,
     dropped_file_events: Vec<DroppedFile>,
-    drop_batch_active: bool,
-    pending_dropped_file_events: Vec<DroppedFile>,
 }
 
 impl Default for Input {
@@ -274,6 +339,11 @@ impl Default for Input {
             mouse_pressed: [false; MOUSE_BUTTON_COUNT],
             mouse_released: [false; MOUSE_BUTTON_COUNT],
             mouse_dragged: [false; MOUSE_BUTTON_COUNT],
+            gamepad_connected: false,
+            gamepad_axes: [0.0; GAMEPAD_AXIS_COUNT],
+            gamepad_buttons: [false; GAMEPAD_BUTTON_COUNT],
+            gamepad_pressed: [false; GAMEPAD_BUTTON_COUNT],
+            gamepad_released: [false; GAMEPAD_BUTTON_COUNT],
             mouse_pressed_pos: [None; MOUSE_BUTTON_COUNT],
             mouse_released_pos: [None; MOUSE_BUTTON_COUNT],
             mouse_dx: 0.0,
@@ -284,19 +354,12 @@ impl Default for Input {
             mouse_wheel_precise_y: 0.0,
             mouse_x: 0,
             mouse_y: 0,
-            gamepad_axes: [0.0; GAMEPAD_AXIS_COUNT],
-            gamepad_buttons: [false; GAMEPAD_BUTTON_COUNT],
-            gamepad_pressed: [false; GAMEPAD_BUTTON_COUNT],
-            gamepad_released: [false; GAMEPAD_BUTTON_COUNT],
-            gamepad_connected: false,
             gamepad_name: None,
             quit: false,
             text_input: String::new(),
             text_input_fallback: String::new(),
             dropped_files: Vec::new(),
             dropped_file_events: Vec::new(),
-            drop_batch_active: false,
-            pending_dropped_file_events: Vec::new(),
         }
     }
 }
@@ -582,6 +645,36 @@ impl Input {
         }
     }
 
+    /// Returns whether this frame contains input that can change an
+    /// event-driven application's presentation.
+    ///
+    /// Held keys and buttons remain activity so continuous keyboard movement
+    /// and pointer drags keep rendering without each application duplicating
+    /// Lantern's private input-state bookkeeping.
+    pub fn has_frame_activity(&self) -> bool {
+        self.keys.iter().any(|down| *down)
+            || self.pressed.iter().any(|pressed| *pressed)
+            || self.repeated.iter().any(|repeated| *repeated)
+            || self.mouse_buttons.iter().any(|down| *down)
+            || self.mouse_pressed.iter().any(|pressed| *pressed)
+            || self.mouse_released.iter().any(|released| *released)
+            || self.mouse_dragged.iter().any(|dragged| *dragged)
+            || self.gamepad_axes.iter().any(|axis| axis.abs() > 0.0001)
+            || self.gamepad_buttons.iter().any(|down| *down)
+            || self.gamepad_pressed.iter().any(|pressed| *pressed)
+            || self.gamepad_released.iter().any(|released| *released)
+            || self.mouse_dx != 0.0
+            || self.mouse_dy != 0.0
+            || self.mouse_wheel_x != 0
+            || self.mouse_wheel_y != 0
+            || self.mouse_wheel_precise_x != 0.0
+            || self.mouse_wheel_precise_y != 0.0
+            || self.quit
+            || !self.text_input.is_empty()
+            || !self.text_input_fallback.is_empty()
+            || !self.dropped_file_events.is_empty()
+    }
+
     pub(crate) fn set_mouse_button(&mut self, button: u8, down: bool, x: i32, y: i32) {
         let index = button as usize;
         if index < MOUSE_BUTTON_COUNT {
@@ -626,29 +719,18 @@ impl Input {
             x,
             y,
         };
-        if self.drop_batch_active {
-            self.pending_dropped_file_events.push(dropped);
-        } else {
-            self.dropped_files.push(dropped.path.clone());
-            self.dropped_file_events.push(dropped);
-        }
+        // Emit each file immediately. Some SDL3/Wayland combinations send a
+        // DROP_BEGIN event without a matching DROP_COMPLETE, so gating file
+        // delivery on that boundary can swallow both single- and multi-file
+        // drops forever. Applications that want one logical batch can debounce
+        // these frame-scoped events without risking data loss.
+        self.dropped_files.push(dropped.path.clone());
+        self.dropped_file_events.push(dropped);
     }
 
-    pub(crate) fn begin_drop_batch(&mut self) {
-        self.drop_batch_active = true;
-        self.pending_dropped_file_events.clear();
-    }
+    pub(crate) fn begin_drop_batch(&mut self) {}
 
-    pub(crate) fn complete_drop_batch(&mut self) {
-        if !self.drop_batch_active {
-            return;
-        }
-        self.drop_batch_active = false;
-        for dropped in self.pending_dropped_file_events.drain(..) {
-            self.dropped_files.push(dropped.path.clone());
-            self.dropped_file_events.push(dropped);
-        }
-    }
+    pub(crate) fn complete_drop_batch(&mut self) {}
 
     pub(crate) fn begin_frame(&mut self) {
         self.consume_transient();
@@ -665,11 +747,20 @@ impl Input {
         self.repeated = [false; KEY_COUNT];
         self.mouse_pressed = [false; MOUSE_BUTTON_COUNT];
         self.mouse_released = [false; MOUSE_BUTTON_COUNT];
-        self.mouse_dragged = [false; MOUSE_BUTTON_COUNT];
-        self.mouse_pressed_pos = [None; MOUSE_BUTTON_COUNT];
-        self.mouse_released_pos = [None; MOUSE_BUTTON_COUNT];
         self.gamepad_pressed = [false; GAMEPAD_BUTTON_COUNT];
         self.gamepad_released = [false; GAMEPAD_BUTTON_COUNT];
+        // A pointer drag commonly spans many presentation frames, especially
+        // for touch-generated mouse events on Android. Keep the press origin
+        // and dragged state for held buttons so releasing a swipe cannot be
+        // misreported as a click. Released buttons are cleared after callers
+        // have observed this frame's release edge.
+        for index in 0..MOUSE_BUTTON_COUNT {
+            if !self.mouse_buttons[index] {
+                self.mouse_dragged[index] = false;
+                self.mouse_pressed_pos[index] = None;
+            }
+        }
+        self.mouse_released_pos = [None; MOUSE_BUTTON_COUNT];
         self.consume_mouse_motion();
         self.mouse_wheel_x = 0;
         self.mouse_wheel_y = 0;
@@ -796,11 +887,14 @@ mod tests {
 
     #[test]
     fn exposed_gamepad_controls_fit_input_storage() {
-        assert_eq!(GamepadAxis::RightTrigger as usize + 1, GAMEPAD_AXIS_COUNT);
-        assert_eq!(
-            GamepadButton::LeftStickRight as usize + 1,
-            GAMEPAD_BUTTON_COUNT
-        );
+        assert_eq!(GamepadAxis::ALL.len(), GAMEPAD_AXIS_COUNT);
+        assert_eq!(GamepadButton::ALL.len(), GAMEPAD_BUTTON_COUNT);
+        for axis in GamepadAxis::ALL {
+            assert!((axis as usize) < GAMEPAD_AXIS_COUNT);
+        }
+        for button in GamepadButton::ALL {
+            assert!((button as usize) < GAMEPAD_BUTTON_COUNT);
+        }
     }
 
     #[test]
@@ -923,6 +1017,46 @@ mod tests {
     }
 
     #[test]
+    fn frame_activity_covers_transient_and_held_editor_input() {
+        let mut input = Input::default();
+        assert!(!input.has_frame_activity());
+
+        input.mouse_dx = 0.5;
+        assert!(input.has_frame_activity());
+        input.consume_transient();
+        assert!(!input.has_frame_activity());
+
+        input.set_key_down(Key::E, true);
+        assert!(input.has_frame_activity());
+        input.set_key_down(Key::E, false);
+        assert!(!input.has_frame_activity());
+
+        input.push_text_input("x");
+        assert!(input.has_frame_activity());
+        input.consume_transient();
+        assert!(!input.has_frame_activity());
+    }
+
+    #[test]
+    fn drag_state_survives_frames_until_pointer_release_is_consumed() {
+        let mut input = Input::default();
+        input.set_mouse_button(MouseButton::Left as u8, true, 10, 10);
+        input.consume_transient();
+
+        input.update_drag_state(10, 40);
+        assert!(input.mouse_dragged(MouseButton::Left));
+        input.consume_transient();
+        assert!(input.mouse_dragged(MouseButton::Left));
+
+        input.set_mouse_button(MouseButton::Left as u8, false, 10, 40);
+        assert!(input.mouse_released(MouseButton::Left));
+        assert!(!input.mouse_clicked(MouseButton::Left));
+
+        input.consume_transient();
+        assert!(!input.mouse_dragged(MouseButton::Left));
+    }
+
+    #[test]
     fn text_and_file_drop_input_are_frame_scoped() {
         let mut input = Input::default();
         input.push_text_input("cafe\u{301}");
@@ -947,21 +1081,20 @@ mod tests {
     }
 
     #[test]
-    fn multi_file_drop_survives_frames_until_the_batch_is_complete() {
+    fn multi_file_drop_is_delivered_immediately_even_without_batch_completion() {
         let mut input = Input::default();
         input.begin_drop_batch();
         input.push_dropped_file("/tmp/one.csv", 10.0, 20.0);
+        assert_eq!(input.dropped_files(), &["/tmp/one.csv"]);
 
         input.consume_transient();
         assert!(input.dropped_files().is_empty());
 
         input.push_dropped_file("/tmp/two.csv", 11.0, 21.0);
-        input.consume_transient();
-        assert!(input.dropped_files().is_empty());
-
+        assert_eq!(input.dropped_files(), &["/tmp/two.csv"]);
         input.complete_drop_batch();
-        assert_eq!(input.dropped_files(), &["/tmp/one.csv", "/tmp/two.csv"]);
-        assert_eq!(input.dropped_file_events().len(), 2);
+        assert_eq!(input.dropped_files(), &["/tmp/two.csv"]);
+        assert_eq!(input.dropped_file_events().len(), 1);
 
         input.consume_transient();
         assert!(input.dropped_files().is_empty());
