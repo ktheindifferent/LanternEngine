@@ -23,6 +23,17 @@ pub const MAX_GRAPHICS_RENDER_TEXTURES: usize = 32;
 /// Largest width or height accepted for a submission render texture.
 pub const MAX_GRAPHICS_RENDER_TEXTURE_EDGE: u32 = 2_048;
 
+#[cfg(any(target_os = "emscripten", test))]
+const MAX_BROWSER_DRAWABLE_EDGE: u32 = 8_192;
+
+#[cfg(any(target_os = "emscripten", test))]
+const fn browser_drawable_extent_safe(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_BROWSER_DRAWABLE_EDGE
+        && height <= MAX_BROWSER_DRAWABLE_EDGE
+}
+
 /// Physical pixel extent of the native window drawable.
 ///
 /// This is intentionally backend-neutral: games can use it to choose camera
@@ -1411,12 +1422,16 @@ impl Engine {
             let (width, height) = (drawable_width, drawable_height);
             #[cfg(target_os = "emscripten")]
             if self.graphics_backend == GraphicsBackendKind::WebGl {
-                // Responsive browser hosts resize the canvas backing store
-                // after SDL creates its WebGL window. Acknowledge that change
-                // through SDL before drawing; otherwise SDL can keep swapping
-                // the stale-sized surface while the GL viewport targets the
-                // new canvas, yielding a blank/white compositor frame.
-                self.sdl.sync_browser_drawable_extent(width, height)?;
+                if !browser_drawable_extent_safe(width, height) {
+                    return Err(format!(
+                        "browser drawable {width}x{height} exceeds the {MAX_BROWSER_DRAWABLE_EDGE}px safety limit"
+                    ));
+                }
+                // JavaScript owns WebGL backing pixels. Record its bounded
+                // extent for SDL input/window bookkeeping, but never pass
+                // physical pixels to SDL_SetWindowSize: Firefox interprets
+                // those as CSS coordinates and reapplies device scale.
+                self.sdl.observe_browser_drawable_extent(width, height)?;
             }
             #[cfg(target_os = "emscripten")]
             if self.software_presentation == SoftwarePresentation::MatchDrawable
@@ -1845,9 +1860,10 @@ mod tests {
         DrawableExtent, FrameDeadlinePacer, GamepadRumble, GraphicsLifecycle, GraphicsMaintenance,
         GraphicsRenderTexture, GraphicsSubmission, GraphicsSubmissionError,
         NativePresentationBackend, PendingCaptureRequests, RunClock, WindowExtent, WindowState,
-        accumulate_fixed_steps, fixed_audio_step_seconds, graphics_overlay_extent,
-        graphics_overlay_update_required, prepare_native_presentation, presentation_required,
-        resize_frame_if_needed, software_frame_extent, update_game_for_presentation,
+        accumulate_fixed_steps, browser_drawable_extent_safe, fixed_audio_step_seconds,
+        graphics_overlay_extent, graphics_overlay_update_required, prepare_native_presentation,
+        presentation_required, resize_frame_if_needed, software_frame_extent,
+        update_game_for_presentation,
     };
 
     struct SoftwareOnlyGame;
@@ -2095,6 +2111,15 @@ mod tests {
 
         assert!(DrawableExtent::new(1280, 0).is_empty());
         assert_eq!(DrawableExtent::new(1280, 0).aspect_ratio(), None);
+    }
+
+    #[test]
+    fn browser_drawable_extent_rejects_runaway_backing_stores() {
+        assert!(browser_drawable_extent_safe(1_366, 768));
+        assert!(browser_drawable_extent_safe(7_680, 4_320));
+        assert!(!browser_drawable_extent_safe(0, 768));
+        assert!(!browser_drawable_extent_safe(8_193, 4_320));
+        assert!(!browser_drawable_extent_safe(u32::MAX, u32::MAX));
     }
 
     #[test]

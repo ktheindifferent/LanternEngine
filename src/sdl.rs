@@ -636,6 +636,24 @@ mod native {
             Ok(())
         }
 
+        /// Records a browser-owned WebGL backing extent without asking SDL to
+        /// resize the window. On high-density Firefox builds, feeding physical
+        /// canvas pixels back through `SDL_SetWindowSize` treats them as CSS
+        /// coordinates and multiplies them by device scale on every frame.
+        #[cfg(target_os = "emscripten")]
+        pub fn observe_browser_drawable_extent(
+            &mut self,
+            width: u32,
+            height: u32,
+        ) -> Result<(), String> {
+            let width = i32::try_from(width)
+                .map_err(|_| "browser drawable width exceeds SDL limits".to_string())?;
+            let height = i32::try_from(height)
+                .map_err(|_| "browser drawable height exceeds SDL limits".to_string())?;
+            self.browser_drawable_extent = (width, height);
+            Ok(())
+        }
+
         /// Reasserts the authored software framebuffer after responsive CSS
         /// has laid out an Emscripten canvas. SDL's browser resize observer can
         /// otherwise promote the backing store to the element's CSS extent,
