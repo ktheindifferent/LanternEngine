@@ -555,6 +555,38 @@ impl WorldRuntime {
         })
     }
 
+    /// True when a thin authored floor exists anywhere below this foot
+    /// sample. Games can use this while the controller is airborne to reject
+    /// horizontal movement through an interaction-only aperture without
+    /// mistaking ordinary jump height for a loss of support.
+    pub fn has_floor_column_below_at(&self, x: f32, z: f32, feet_y: f32) -> bool {
+        self.collider_bounds_iter().any(|bounds| {
+            let height = bounds.max.y - bounds.min.y;
+            x >= bounds.min.x
+                && x <= bounds.max.x
+                && z >= bounds.min.z
+                && z <= bounds.max.z
+                && height <= 0.5
+                && bounds.max.y <= feet_y + 0.36
+        })
+    }
+
+    /// True when the controller's feet are resting on the top of any active
+    /// collider. Unlike [`Self::has_floor_support_at`], this deliberately
+    /// accepts furniture and other jump-reachable solids: a controller that
+    /// lands on a table must be able to jump or walk off it instead of being
+    /// rolled back forever by a game's void guard.
+    pub fn has_standing_support_at(&self, x: f32, z: f32, feet_y: f32) -> bool {
+        const SUPPORT_EPSILON: f32 = 0.06;
+        self.collider_bounds_iter().any(|bounds| {
+            x >= bounds.min.x
+                && x <= bounds.max.x
+                && z >= bounds.min.z
+                && z <= bounds.max.z
+                && (bounds.max.y - feet_y).abs() <= SUPPORT_EPSILON
+        })
+    }
+
     pub fn update_first_person(
         &self,
         controller: &mut FirstPersonController,
@@ -563,12 +595,12 @@ impl WorldRuntime {
         dt: f32,
         config: WorldControllerConfig,
     ) {
-        let eye_height = controller.eye_height;
+        let standing_eye_height = controller.standing_eye_height;
         controller.update(
             input,
             camera,
             dt,
-            |position| {
+            |position, eye_height| {
                 let feet_y = position.y - eye_height;
                 self.reachable_ground_height_at(
                     position.x,
@@ -578,7 +610,14 @@ impl WorldRuntime {
                     config.ground_fallback,
                 )
             },
-            |position| self.collides(player_world_bounds(position, config)),
+            |position, eye_height| {
+                self.collides(player_world_bounds_for_eye_height(
+                    position,
+                    config,
+                    standing_eye_height,
+                    eye_height,
+                ))
+            },
         );
     }
 
@@ -658,12 +697,27 @@ fn transform_finite(transform: Transform3D) -> bool {
 }
 
 pub fn player_world_bounds(position: Vec3, config: WorldControllerConfig) -> Aabb {
+    player_world_bounds_for_eye_height(position, config, config.body_size.y, config.body_size.y)
+}
+
+/// Builds a standing or crouched player body around the same foot position.
+/// The authored profile remains the standing body; lowering the eye removes
+/// the same amount from the body's top without changing its width or depth.
+pub fn player_world_bounds_for_eye_height(
+    position: Vec3,
+    config: WorldControllerConfig,
+    standing_eye_height: f32,
+    eye_height: f32,
+) -> Aabb {
     let half_width = config.body_size.x.max(0.0) * 0.5;
     let half_depth = config.body_size.z.max(0.0) * 0.5;
+    let posture_reduction = (standing_eye_height - eye_height).max(0.0);
+    let body_height = (config.body_size.y.max(0.0) - posture_reduction)
+        .max(config.ground_clearance.max(0.0) + 0.05);
     Aabb::new(
         Vec3::new(
             position.x - half_width,
-            position.y - config.body_size.y.max(0.0) + config.ground_clearance.max(0.0),
+            position.y - body_height + config.ground_clearance.max(0.0),
             position.z - half_depth,
         ),
         Vec3::new(position.x + half_width, position.y, position.z + half_depth),
@@ -686,12 +740,12 @@ pub fn update_first_person_in_world(
     dt: f32,
     config: WorldControllerConfig,
 ) {
-    let eye_height = controller.eye_height;
+    let standing_eye_height = controller.standing_eye_height;
     controller.update(
         input,
         camera,
         dt,
-        |position| {
+        |position, eye_height| {
             let feet_y = position.y - eye_height;
             world.reachable_ground_height_at(
                 position.x,
@@ -701,7 +755,14 @@ pub fn update_first_person_in_world(
                 config.ground_fallback,
             )
         },
-        |position| world_position_blocked(world, position, config),
+        |position, eye_height| {
+            world.collides(player_world_bounds_for_eye_height(
+                position,
+                config,
+                standing_eye_height,
+                eye_height,
+            ))
+        },
     );
 }
 

@@ -95,7 +95,9 @@ pub use graphics::{
     TextureHandle, ToneMapper,
 };
 pub use input::{
-    DroppedFile, Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton, PresentationInput,
+    DEFAULT_GAMEPAD_STICK_DEAD_ZONE, DroppedFile, GAMEPAD_AXIS_COUNT, GAMEPAD_BUTTON_COUNT,
+    GAMEPAD_DIGITAL_STICK_THRESHOLD, GAMEPAD_TRIGGER_BUTTON_THRESHOLD, GamepadAxis, GamepadButton,
+    Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton, PresentationInput,
 };
 pub use log::Log;
 pub use manifest::{AssetEntry, AssetManifest};
@@ -184,7 +186,8 @@ pub use world3d::{
     WorldStaticVisual, WorldTerrain, WorldTerrainHeight, WorldTransition, WorldTransitionKind,
     WorldTransitionState, WorldTrigger, bob_transform, build_world_selection_marker,
     camera_center_ray, collider_for_entity, default_world_render_config, draw_world_debug_overlay,
-    flicker_light, player_world_bounds, raycast_world, raycast_world_colliders,
-    raycast_world_entities, scatter_world_entities, selection_marker_transform, spin_transform,
-    update_first_person_in_world, world_position_blocked,
+    flicker_light, player_world_bounds, player_world_bounds_for_eye_height, raycast_world,
+    raycast_world_colliders, raycast_world_entities, scatter_world_entities,
+    selection_marker_transform, spin_transform, update_first_person_in_world,
+    world_position_blocked,
 };

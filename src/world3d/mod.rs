@@ -44,7 +44,10 @@ pub use picking::{
     raycast_world_entities, selection_marker_transform,
 };
 pub use prefab::{WorldPrefab, WorldPrefabCatalog, WorldPrefabCollider, WorldPrefabInteractable};
-pub use runtime::{player_world_bounds, update_first_person_in_world, world_position_blocked};
+pub use runtime::{
+    player_world_bounds, player_world_bounds_for_eye_height, update_first_person_in_world,
+    world_position_blocked,
+};
 pub use save::{SaveSlot, WorldSaveStore};
 pub use session::{
     LevelCatalog, LevelDescriptor, LevelId, LevelIdError, LevelLoadCommand, LevelSession,
@@ -300,6 +303,8 @@ impl WorldControllerProfile {
             gravity: self.gravity,
             mouse_sensitivity: self.mouse_sensitivity,
             eye_height: self.eye_height,
+            standing_eye_height: self.eye_height,
+            crouch_eye_height: (self.eye_height - 0.60).max(self.eye_height * 0.62),
             ..FirstPersonController::default()
         }
     }

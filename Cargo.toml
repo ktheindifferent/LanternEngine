@@ -23,7 +23,7 @@ gltf-import = ["dep:gltf", "dep:image-webp", "dep:jpeg-decoder", "dep:serde_json
 # loading an older system ABI. Static linkage also prevents the dynamic loader
 # from substituting a different libSDL3.so at runtime.
 [target.'cfg(target_os = "linux")'.dependencies]
-sdl3-sys = { version = "0.6.8", default-features = false, features = ["build-from-source-static", "assert-level-release", "no-sdl-hidapi", "no-sdl-joystick", "no-sdl-haptic", "no-sdl-camera", "no-sdl-power", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
+sdl3-sys = { version = "0.6.8", default-features = false, features = ["build-from-source-static", "assert-level-release", "no-sdl-hidapi", "no-sdl-haptic", "no-sdl-camera", "no-sdl-power", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
 
 [target.'cfg(all(not(target_os = "linux"), not(target_os = "emscripten")))'.dependencies]
 sdl3-sys = { version = "0.6.8", default-features = false, features = ["no-link"] }
@@ -32,7 +32,7 @@ sdl3-sys = { version = "0.6.8", default-features = false, features = ["no-link"]
 # satisfy Lantern's SDL3 window, input, audio, or GPU symbols. Build the same
 # pinned SDL3 source used on Linux for the browser target instead.
 [target.'cfg(target_os = "emscripten")'.dependencies]
-sdl3-sys = { version = "0.6.8", default-features = false, features = ["build-from-source-static", "assert-level-release", "no-sdl-hidapi", "no-sdl-joystick", "no-sdl-haptic", "no-sdl-camera", "no-sdl-power", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
+sdl3-sys = { version = "0.6.8", default-features = false, features = ["build-from-source-static", "assert-level-release", "no-sdl-hidapi", "no-sdl-haptic", "no-sdl-camera", "no-sdl-power", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
 
 [target.'cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))'.dependencies]
 wasm-bindgen = "0.2"

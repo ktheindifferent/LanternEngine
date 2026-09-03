@@ -1146,6 +1146,20 @@ fn controller_ground_query_does_not_climb_door_jambs() {
 }
 
 #[test]
+fn runtime_standing_support_accepts_a_landed_prop_but_not_empty_void() {
+    let world = World3D::parse("collider floor -5 -0.2 -5 5 0 5\ncollider table -1 0 -1 1 0.8 1\n")
+        .unwrap();
+    let runtime = WorldRuntime::new(world);
+
+    assert!(runtime.has_floor_support_at(3.0, 3.0, 0.0));
+    assert!(!runtime.has_floor_support_at(0.0, 0.0, 0.8));
+    assert!(runtime.has_floor_column_below_at(0.0, 0.0, 0.8));
+    assert!(!runtime.has_floor_column_below_at(6.0, 6.0, 0.8));
+    assert!(runtime.has_standing_support_at(0.0, 0.0, 0.8));
+    assert!(!runtime.has_standing_support_at(6.0, 6.0, 0.0));
+}
+
+#[test]
 fn world_controller_uses_floor_and_wall_colliders() {
     let mut world = World3D::default();
     world.add_collider(WorldCollider {

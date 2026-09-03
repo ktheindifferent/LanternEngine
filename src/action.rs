@@ -1,9 +1,10 @@
-use crate::{Input, Key, MouseButton};
+use crate::{GamepadButton, Input, Key, MouseButton};
 
 #[derive(Clone, Copy)]
 pub enum ActionInput {
     Key(Key),
     Mouse(MouseButton),
+    Gamepad(GamepadButton),
 }
 
 #[derive(Clone, Copy)]
@@ -30,6 +31,13 @@ impl<A> ButtonBinding<A> {
         Self {
             action,
             input: ActionInput::Mouse(button),
+        }
+    }
+
+    pub const fn gamepad(action: A, button: GamepadButton) -> Self {
+        Self {
+            action,
+            input: ActionInput::Gamepad(button),
         }
     }
 }
@@ -61,6 +69,7 @@ impl<A: Copy + PartialEq> ActionMap<A> {
                 && match binding.input {
                     ActionInput::Key(key) => input.down(key),
                     ActionInput::Mouse(button) => input.mouse_down(button),
+                    ActionInput::Gamepad(button) => input.gamepad_down(button),
                 }
         })
     }
@@ -71,6 +80,7 @@ impl<A: Copy + PartialEq> ActionMap<A> {
                 && match binding.input {
                     ActionInput::Key(key) => input.pressed(key),
                     ActionInput::Mouse(button) => input.mouse_pressed(button),
+                    ActionInput::Gamepad(button) => input.gamepad_pressed(button),
                 }
         })
     }
@@ -79,7 +89,7 @@ impl<A: Copy + PartialEq> ActionMap<A> {
 #[cfg(test)]
 mod tests {
     use super::{ActionBinding, ActionMap, ButtonBinding};
-    use crate::{Key, MouseButton};
+    use crate::{GamepadButton, Input, Key, MouseButton};
 
     #[derive(Clone, Copy, PartialEq)]
     enum TestAction {
@@ -102,5 +112,18 @@ mod tests {
             MouseButton::Left,
         )]);
         assert!(!map.pressed(&Default::default(), TestAction::Use));
+    }
+
+    #[test]
+    fn action_map_accepts_gamepad_bindings() {
+        let map = ActionMap::new_buttons(vec![ButtonBinding::gamepad(
+            TestAction::Use,
+            GamepadButton::West,
+        )]);
+        let mut input = Input::default();
+        input.set_gamepad_button_down(GamepadButton::West, true);
+
+        assert!(map.down(&input, TestAction::Use));
+        assert!(map.pressed(&input, TestAction::Use));
     }
 }

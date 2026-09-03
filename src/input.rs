@@ -1,5 +1,49 @@
 pub const KEY_COUNT: usize = 512;
 pub const MOUSE_BUTTON_COUNT: usize = 8;
+pub const GAMEPAD_AXIS_COUNT: usize = 6;
+pub const GAMEPAD_BUTTON_COUNT: usize = 22;
+pub const DEFAULT_GAMEPAD_STICK_DEAD_ZONE: f32 = 0.18;
+pub const GAMEPAD_TRIGGER_BUTTON_THRESHOLD: f32 = 0.5;
+pub const GAMEPAD_DIGITAL_STICK_THRESHOLD: f32 = 0.55;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GamepadAxis {
+    LeftX = 0,
+    LeftY = 1,
+    RightX = 2,
+    RightY = 3,
+    LeftTrigger = 4,
+    RightTrigger = 5,
+}
+
+/// SDL's platform-independent gamepad layout plus virtual trigger and
+/// left-stick directions. Face positions are Xbox A/B/X/Y in
+/// south/east/west/north order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GamepadButton {
+    South = 0,
+    East = 1,
+    West = 2,
+    North = 3,
+    Back = 4,
+    Guide = 5,
+    Start = 6,
+    LeftStick = 7,
+    RightStick = 8,
+    LeftShoulder = 9,
+    RightShoulder = 10,
+    DpadUp = 11,
+    DpadDown = 12,
+    DpadLeft = 13,
+    DpadRight = 14,
+    Misc1 = 15,
+    LeftTrigger = 16,
+    RightTrigger = 17,
+    LeftStickUp = 18,
+    LeftStickDown = 19,
+    LeftStickLeft = 20,
+    LeftStickRight = 21,
+}
 
 #[derive(Clone, Copy)]
 pub enum Key {
@@ -176,6 +220,7 @@ impl PresentationInput {
     }
 }
 
+#[derive(Clone)]
 pub struct Input {
     pub(crate) keys: [bool; KEY_COUNT],
     pub(crate) pressed: [bool; KEY_COUNT],
@@ -204,6 +249,12 @@ pub struct Input {
     pub mouse_wheel_precise_y: f32,
     pub mouse_x: i32,
     pub mouse_y: i32,
+    pub(crate) gamepad_axes: [f32; GAMEPAD_AXIS_COUNT],
+    pub(crate) gamepad_buttons: [bool; GAMEPAD_BUTTON_COUNT],
+    pub(crate) gamepad_pressed: [bool; GAMEPAD_BUTTON_COUNT],
+    pub(crate) gamepad_released: [bool; GAMEPAD_BUTTON_COUNT],
+    gamepad_connected: bool,
+    gamepad_name: Option<String>,
     pub quit: bool,
     text_input: String,
     text_input_fallback: String,
@@ -233,6 +284,12 @@ impl Default for Input {
             mouse_wheel_precise_y: 0.0,
             mouse_x: 0,
             mouse_y: 0,
+            gamepad_axes: [0.0; GAMEPAD_AXIS_COUNT],
+            gamepad_buttons: [false; GAMEPAD_BUTTON_COUNT],
+            gamepad_pressed: [false; GAMEPAD_BUTTON_COUNT],
+            gamepad_released: [false; GAMEPAD_BUTTON_COUNT],
+            gamepad_connected: false,
+            gamepad_name: None,
             quit: false,
             text_input: String::new(),
             text_input_fallback: String::new(),
@@ -267,6 +324,175 @@ impl Input {
 
     pub fn set_key_down(&mut self, key: Key, down: bool) {
         self.keys[key as usize] = down;
+    }
+
+    /// Sets the one-frame pressed edge for synthetic input, tests, and replay
+    /// adapters that do not pass through the platform event pump.
+    pub fn set_key_pressed(&mut self, key: Key, pressed: bool) {
+        self.pressed[key as usize] = pressed;
+    }
+
+    /// Returns whether SDL currently exposes an opened standard gamepad.
+    pub const fn gamepad_connected(&self) -> bool {
+        self.gamepad_connected
+    }
+
+    /// Returns the active gamepad's platform name when SDL supplied one.
+    pub fn gamepad_name(&self) -> Option<&str> {
+        self.gamepad_name.as_deref()
+    }
+
+    /// Returns a normalized gamepad axis. Stick axes use -1..=1 with positive
+    /// Y pointing down; triggers use 0..=1.
+    pub fn gamepad_axis(&self, axis: GamepadAxis) -> f32 {
+        self.gamepad_axes[axis as usize]
+    }
+
+    pub fn gamepad_down(&self, button: GamepadButton) -> bool {
+        self.gamepad_buttons[button as usize]
+    }
+
+    pub fn gamepad_pressed(&self, button: GamepadButton) -> bool {
+        self.gamepad_pressed[button as usize]
+    }
+
+    pub fn gamepad_released(&self, button: GamepadButton) -> bool {
+        self.gamepad_released[button as usize]
+    }
+
+    /// Returns a radially dead-zoned left stick while preserving analog
+    /// magnitude outside the dead zone.
+    pub fn gamepad_left_stick(&self, dead_zone: f32) -> (f32, f32) {
+        radial_dead_zone(
+            self.gamepad_axis(GamepadAxis::LeftX),
+            self.gamepad_axis(GamepadAxis::LeftY),
+            dead_zone,
+        )
+    }
+
+    /// Returns a radially dead-zoned right stick while preserving analog
+    /// magnitude outside the dead zone.
+    pub fn gamepad_right_stick(&self, dead_zone: f32) -> (f32, f32) {
+        radial_dead_zone(
+            self.gamepad_axis(GamepadAxis::RightX),
+            self.gamepad_axis(GamepadAxis::RightY),
+            dead_zone,
+        )
+    }
+
+    /// Sets active-device metadata for tests, replays, and platform adapters.
+    pub fn set_gamepad_connected(&mut self, connected: bool, name: Option<&str>) {
+        self.gamepad_connected = connected;
+        self.gamepad_name = connected.then(|| name.unwrap_or("GAMEPAD").to_string());
+        if !connected {
+            self.gamepad_axes = [0.0; GAMEPAD_AXIS_COUNT];
+            for index in 0..GAMEPAD_BUTTON_COUNT {
+                self.update_gamepad_button(index, false);
+            }
+        }
+    }
+
+    /// Sets one normalized axis for synthetic input and tests.
+    pub fn set_gamepad_axis(&mut self, axis: GamepadAxis, value: f32) {
+        if !self.gamepad_connected {
+            self.set_gamepad_connected(true, None);
+        }
+        self.gamepad_axes[axis as usize] = sanitize_gamepad_axis(axis, value);
+        self.refresh_virtual_gamepad_buttons();
+    }
+
+    /// Sets one held gamepad button and derives its press/release edges.
+    pub fn set_gamepad_button_down(&mut self, button: GamepadButton, down: bool) {
+        if !self.gamepad_connected {
+            self.set_gamepad_connected(true, None);
+        }
+        self.update_gamepad_button(button as usize, down);
+    }
+
+    /// Sets the one-frame gamepad press edge for tests and replay adapters.
+    pub fn set_gamepad_button_pressed(&mut self, button: GamepadButton, pressed: bool) {
+        self.gamepad_pressed[button as usize] = pressed;
+    }
+
+    pub(crate) fn sync_gamepad_state(
+        &mut self,
+        connected: bool,
+        name: Option<&str>,
+        axes: [f32; GAMEPAD_AXIS_COUNT],
+        buttons: [bool; GAMEPAD_BUTTON_COUNT],
+        event_pressed: [bool; GAMEPAD_BUTTON_COUNT],
+        event_released: [bool; GAMEPAD_BUTTON_COUNT],
+    ) {
+        if !connected {
+            self.set_gamepad_connected(false, None);
+            return;
+        }
+        self.gamepad_connected = true;
+        let name = name.unwrap_or("GAMEPAD");
+        if self.gamepad_name.as_deref() != Some(name) {
+            self.gamepad_name = Some(name.to_string());
+        }
+        for (index, axis) in [
+            GamepadAxis::LeftX,
+            GamepadAxis::LeftY,
+            GamepadAxis::RightX,
+            GamepadAxis::RightY,
+            GamepadAxis::LeftTrigger,
+            GamepadAxis::RightTrigger,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            self.gamepad_axes[index] = sanitize_gamepad_axis(axis, axes[index]);
+        }
+        for index in 0..GamepadButton::LeftTrigger as usize {
+            self.update_gamepad_button(index, buttons[index]);
+            self.gamepad_pressed[index] |= event_pressed[index];
+            self.gamepad_released[index] |= event_released[index];
+        }
+        self.refresh_virtual_gamepad_buttons();
+        for index in GamepadButton::LeftTrigger as usize..GAMEPAD_BUTTON_COUNT {
+            self.gamepad_pressed[index] |= event_pressed[index];
+            self.gamepad_released[index] |= event_released[index];
+        }
+    }
+
+    fn refresh_virtual_gamepad_buttons(&mut self) {
+        let left_trigger =
+            self.gamepad_axis(GamepadAxis::LeftTrigger) >= GAMEPAD_TRIGGER_BUTTON_THRESHOLD;
+        let right_trigger =
+            self.gamepad_axis(GamepadAxis::RightTrigger) >= GAMEPAD_TRIGGER_BUTTON_THRESHOLD;
+        let left_x = self.gamepad_axis(GamepadAxis::LeftX);
+        let left_y = self.gamepad_axis(GamepadAxis::LeftY);
+        for (button, down) in [
+            (GamepadButton::LeftTrigger, left_trigger),
+            (GamepadButton::RightTrigger, right_trigger),
+            (
+                GamepadButton::LeftStickUp,
+                left_y <= -GAMEPAD_DIGITAL_STICK_THRESHOLD,
+            ),
+            (
+                GamepadButton::LeftStickDown,
+                left_y >= GAMEPAD_DIGITAL_STICK_THRESHOLD,
+            ),
+            (
+                GamepadButton::LeftStickLeft,
+                left_x <= -GAMEPAD_DIGITAL_STICK_THRESHOLD,
+            ),
+            (
+                GamepadButton::LeftStickRight,
+                left_x >= GAMEPAD_DIGITAL_STICK_THRESHOLD,
+            ),
+        ] {
+            self.update_gamepad_button(button as usize, down);
+        }
+    }
+
+    fn update_gamepad_button(&mut self, index: usize, down: bool) {
+        let was_down = self.gamepad_buttons[index];
+        self.gamepad_pressed[index] |= down && !was_down;
+        self.gamepad_released[index] |= !down && was_down;
+        self.gamepad_buttons[index] = down;
     }
 
     /// Returns UTF-8 text entered during the current input frame.
@@ -442,6 +668,8 @@ impl Input {
         self.mouse_dragged = [false; MOUSE_BUTTON_COUNT];
         self.mouse_pressed_pos = [None; MOUSE_BUTTON_COUNT];
         self.mouse_released_pos = [None; MOUSE_BUTTON_COUNT];
+        self.gamepad_pressed = [false; GAMEPAD_BUTTON_COUNT];
+        self.gamepad_released = [false; GAMEPAD_BUTTON_COUNT];
         self.consume_mouse_motion();
         self.mouse_wheel_x = 0;
         self.mouse_wheel_y = 0;
@@ -459,9 +687,46 @@ impl Input {
     }
 }
 
+fn sanitize_gamepad_axis(axis: GamepadAxis, value: f32) -> f32 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    match axis {
+        GamepadAxis::LeftTrigger | GamepadAxis::RightTrigger => value.clamp(0.0, 1.0),
+        _ => value.clamp(-1.0, 1.0),
+    }
+}
+
+fn radial_dead_zone(x: f32, y: f32, dead_zone: f32) -> (f32, f32) {
+    let x = if x.is_finite() {
+        x.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let y = if y.is_finite() {
+        y.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let dead_zone = if dead_zone.is_finite() {
+        dead_zone.clamp(0.0, 0.95)
+    } else {
+        DEFAULT_GAMEPAD_STICK_DEAD_ZONE
+    };
+    let length = (x * x + y * y).sqrt();
+    if length <= dead_zone || length <= f32::EPSILON {
+        return (0.0, 0.0);
+    }
+    let magnitude = ((length.min(1.0) - dead_zone) / (1.0 - dead_zone)).clamp(0.0, 1.0);
+    (x / length * magnitude, y / length * magnitude)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DroppedFile, Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton};
+    use super::{
+        DEFAULT_GAMEPAD_STICK_DEAD_ZONE, DroppedFile, GAMEPAD_AXIS_COUNT, GAMEPAD_BUTTON_COUNT,
+        GamepadAxis, GamepadButton, Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton,
+    };
 
     #[test]
     fn exposed_key_scancodes_fit_input_storage() {
@@ -527,6 +792,82 @@ mod tests {
         for button in buttons {
             assert!((button as usize) < MOUSE_BUTTON_COUNT);
         }
+    }
+
+    #[test]
+    fn exposed_gamepad_controls_fit_input_storage() {
+        assert_eq!(GamepadAxis::RightTrigger as usize + 1, GAMEPAD_AXIS_COUNT);
+        assert_eq!(
+            GamepadButton::LeftStickRight as usize + 1,
+            GAMEPAD_BUTTON_COUNT
+        );
+    }
+
+    #[test]
+    fn gamepad_buttons_keep_edges_transient_and_held_state_persistent() {
+        let mut input = Input::default();
+        input.set_gamepad_connected(true, Some("Xbox Wireless Controller"));
+        input.set_gamepad_button_down(GamepadButton::South, true);
+
+        assert!(input.gamepad_connected());
+        assert_eq!(input.gamepad_name(), Some("Xbox Wireless Controller"));
+        assert!(input.gamepad_down(GamepadButton::South));
+        assert!(input.gamepad_pressed(GamepadButton::South));
+
+        input.consume_transient();
+        assert!(input.gamepad_down(GamepadButton::South));
+        assert!(!input.gamepad_pressed(GamepadButton::South));
+
+        input.set_gamepad_button_down(GamepadButton::South, false);
+        assert!(!input.gamepad_down(GamepadButton::South));
+        assert!(input.gamepad_released(GamepadButton::South));
+    }
+
+    #[test]
+    fn gamepad_sticks_use_radial_dead_zones_and_virtual_directions() {
+        let mut input = Input::default();
+        input.set_gamepad_axis(GamepadAxis::LeftX, DEFAULT_GAMEPAD_STICK_DEAD_ZONE * 0.5);
+        assert_eq!(
+            input.gamepad_left_stick(DEFAULT_GAMEPAD_STICK_DEAD_ZONE),
+            (0.0, 0.0)
+        );
+
+        input.set_gamepad_axis(GamepadAxis::LeftX, 0.8);
+        let (x, y) = input.gamepad_left_stick(DEFAULT_GAMEPAD_STICK_DEAD_ZONE);
+        assert!(x > 0.7 && x < 0.8);
+        assert_eq!(y, 0.0);
+        assert!(input.gamepad_down(GamepadButton::LeftStickRight));
+        assert!(input.gamepad_pressed(GamepadButton::LeftStickRight));
+    }
+
+    #[test]
+    fn gamepad_triggers_are_normalized_virtual_buttons() {
+        let mut input = Input::default();
+        input.set_gamepad_axis(GamepadAxis::RightTrigger, 0.75);
+        assert_eq!(input.gamepad_axis(GamepadAxis::RightTrigger), 0.75);
+        assert!(input.gamepad_down(GamepadButton::RightTrigger));
+        assert!(input.gamepad_pressed(GamepadButton::RightTrigger));
+
+        input.consume_transient();
+        input.set_gamepad_axis(GamepadAxis::RightTrigger, -1.0);
+        assert_eq!(input.gamepad_axis(GamepadAxis::RightTrigger), 0.0);
+        assert!(input.gamepad_released(GamepadButton::RightTrigger));
+    }
+
+    #[test]
+    fn disconnect_clears_axes_and_held_buttons_without_stuck_input() {
+        let mut input = Input::default();
+        input.set_gamepad_axis(GamepadAxis::LeftX, 0.8);
+        input.set_gamepad_button_down(GamepadButton::South, true);
+        input.consume_transient();
+
+        input.set_gamepad_connected(false, None);
+
+        assert!(!input.gamepad_connected());
+        assert_eq!(input.gamepad_name(), None);
+        assert_eq!(input.gamepad_axis(GamepadAxis::LeftX), 0.0);
+        assert!(!input.gamepad_down(GamepadButton::South));
+        assert!(input.gamepad_released(GamepadButton::South));
     }
 
     #[test]
