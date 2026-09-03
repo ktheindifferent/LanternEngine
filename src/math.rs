@@ -504,28 +504,54 @@ impl Mat4 {
     /// ordinary vector transform so malformed or deliberately flat instances
     /// still produce a finite direction.
     pub fn transform_normal(self, normal: Vec3) -> Vec3 {
+        transform_normal_with_matrix(self.normal_matrix(), normal)
+    }
+
+    /// Computes the inverse-transpose upper 3x3 used to transform normals.
+    ///
+    /// Renderers should compute this once per model transform and reuse it for
+    /// every vertex. Singular transforms return the ordinary upper 3x3, which
+    /// matches [`Self::transform_normal`]'s finite fallback.
+    pub fn normal_matrix(self) -> [[f32; 3]; 3] {
         let [a, b, c] = [self.m[0][0], self.m[0][1], self.m[0][2]];
         let [d, e, f] = [self.m[1][0], self.m[1][1], self.m[1][2]];
         let [g, h, i] = [self.m[2][0], self.m[2][1], self.m[2][2]];
         let determinant = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
         if determinant.abs() <= 0.000_001 {
-            return self.transform_vector(normal).normalized();
+            return [[a, b, c], [d, e, f], [g, h, i]];
         }
         let inv_det = determinant.recip();
-        Vec3::new(
-            ((e * i - f * h) * normal.x + (f * g - d * i) * normal.y + (d * h - e * g) * normal.z)
-                * inv_det,
-            ((c * h - b * i) * normal.x + (a * i - c * g) * normal.y + (b * g - a * h) * normal.z)
-                * inv_det,
-            ((b * f - c * e) * normal.x + (c * d - a * f) * normal.y + (a * e - b * d) * normal.z)
-                * inv_det,
-        )
-        .normalized()
+        [
+            [
+                (e * i - f * h) * inv_det,
+                (f * g - d * i) * inv_det,
+                (d * h - e * g) * inv_det,
+            ],
+            [
+                (c * h - b * i) * inv_det,
+                (a * i - c * g) * inv_det,
+                (b * g - a * h) * inv_det,
+            ],
+            [
+                (b * f - c * e) * inv_det,
+                (c * d - a * f) * inv_det,
+                (a * e - b * d) * inv_det,
+            ],
+        ]
     }
 
     pub fn is_finite(self) -> bool {
         self.m.iter().flatten().all(|value| value.is_finite())
     }
+}
+
+fn transform_normal_with_matrix(matrix: [[f32; 3]; 3], normal: Vec3) -> Vec3 {
+    Vec3::new(
+        matrix[0][0] * normal.x + matrix[0][1] * normal.y + matrix[0][2] * normal.z,
+        matrix[1][0] * normal.x + matrix[1][1] * normal.y + matrix[1][2] * normal.z,
+        matrix[2][0] * normal.x + matrix[2][1] * normal.y + matrix[2][2] * normal.z,
+    )
+    .normalized()
 }
 
 impl Mul for Mat4 {

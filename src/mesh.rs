@@ -37,13 +37,20 @@ pub struct Mesh {
     // preserves value semantics for the authoring helpers that do mutate.
     vertices: Arc<Vec<Vertex>>,
     indices: Arc<Vec<usize>>,
+    // Positions are immutable after construction, so retain their bounds with
+    // the mesh instead of rescanning large authored vertex arrays for every
+    // culled instance on every frame.
+    bounds: Aabb,
 }
 
 impl Mesh {
     pub fn new(vertices: impl Into<Vec<Vertex>>, indices: impl Into<Vec<usize>>) -> Self {
+        let vertices = vertices.into();
+        let bounds = vertex_bounds(&vertices);
         Self {
-            vertices: Arc::new(vertices.into()),
+            vertices: Arc::new(vertices),
             indices: Arc::new(indices.into()),
+            bounds,
         }
     }
 
@@ -56,24 +63,7 @@ impl Mesh {
     }
 
     pub fn bounds(&self) -> Aabb {
-        let Some(first) = self.vertices.first() else {
-            return Aabb::default();
-        };
-        let mut min = first.pos;
-        let mut max = first.pos;
-        for vertex in &self.vertices[1..] {
-            min = Vec3::new(
-                min.x.min(vertex.pos.x),
-                min.y.min(vertex.pos.y),
-                min.z.min(vertex.pos.z),
-            );
-            max = Vec3::new(
-                max.x.max(vertex.pos.x),
-                max.y.max(vertex.pos.y),
-                max.z.max(vertex.pos.z),
-            );
-        }
-        Aabb::new(min, max)
+        self.bounds
     }
 
     pub fn load_obj(path: &str, color: Color) -> Result<Self, String> {
@@ -597,6 +587,27 @@ impl Mesh {
             vertex.normal = vertex.normal.normalized();
         }
     }
+}
+
+fn vertex_bounds(vertices: &[Vertex]) -> Aabb {
+    let Some(first) = vertices.first() else {
+        return Aabb::default();
+    };
+    let mut min = first.pos;
+    let mut max = first.pos;
+    for vertex in &vertices[1..] {
+        min = Vec3::new(
+            min.x.min(vertex.pos.x),
+            min.y.min(vertex.pos.y),
+            min.z.min(vertex.pos.z),
+        );
+        max = Vec3::new(
+            max.x.max(vertex.pos.x),
+            max.y.max(vertex.pos.y),
+            max.z.max(vertex.pos.z),
+        );
+    }
+    Aabb::new(min, max)
 }
 
 fn parse_f32(value: &str, line_number: usize) -> Result<f32, String> {

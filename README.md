@@ -36,9 +36,20 @@ retain the system-SDL link path and require SDL3 development files.
 ## Graphics backends and scene packets
 
 `EngineConfig::graphics_backend` accepts `GraphicsBackendKind::Auto`,
-`SdlGpu`, or `Software`. `Auto` is the normal application setting: it allows
+`SdlGpu`, `WebGl`, or `Software`. `Auto` is the normal desktop application setting: it allows
 Lantern to prefer the SDL GPU renderer while retaining the software path for
 unsupported machines and deterministic headless tests.
+
+Emscripten games can explicitly select `WebGl`. Lantern creates a WebGL 2 /
+OpenGL ES 3 context and consumes the same validated `ScenePacket`, revisioned
+meshes, materials, lights, fog, and post-process values used by SDL GPU. Static
+draws are grouped into instanced indexed calls; mesh and mipmapped texture
+objects are cached by handle plus revision. The CPU graphics overlay is uploaded
+at its configured refresh interval and composited after depth-tested 3D. The application
+still owns asset LOD selection and can keep the software backend as a separate
+fallback. `texture_anisotropy` is clamped to the browser extension limit, and
+`native_multisampling` controls the WebGL default framebuffer request as well as
+the SDL GPU scene target.
 
 Software-authored frames preserve their configured aspect ratio by default. Choose
 `SoftwarePresentation::Stretch` to scale the configured logical framebuffer
@@ -78,6 +89,10 @@ HiDPI displays; HUD layout code should use the `Frame` dimensions it receives
 rather than assuming the configured logical size. A minimized or zero-sized
 drawable temporarily falls back to the logical extent. CPU-authored frame
 sizing follows `software_presentation` independently.
+`EngineConfig::graphics_overlay_frame_interval` defaults to `1`; a value of
+`2`, for example, keeps the 3D scene at presentation cadence while redrawing
+and uploading a CPU-authored HUD every other presented frame. Resizes and frame
+captures always force a current overlay, regardless of the interval.
 
 Native scene anti-aliasing is configured with
 `EngineConfig::native_multisampling` and `NativeMultisampling::{Off, X2, X4}`.
@@ -266,7 +281,9 @@ the indexed 3D pass on the same swapchain image. Empty overlays skip the upload
 and pass entirely. Its dimensions follow
 `EngineConfig::graphics_overlay_resolution`: the backward-compatible
 `Logical` default uses `width` by `height`, while `Drawable` follows physical
-swapchain pixels and reallocates after window/display changes. The hook defaults
+swapchain pixels and reallocates after window/display changes. Its refresh can
+be decimated with `graphics_overlay_frame_interval` when a large HUD texture
+does not need the same cadence as camera motion. The hook defaults
 to a no-op and is not used by the software path, where `Game::render` remains
 the complete logical-resolution frame renderer.
 
@@ -594,6 +611,20 @@ so 3D silhouettes are smoothed without softening interface elements. It cannot
 recover detail discarded by a low native render resolution; realistic projects
 should render near the presentation resolution rather than integer-upscaling a
 small pixel-art framebuffer.
+`Frame::blit_argb_scaled_linear` provides a center-aligned bilinear composite
+for adaptive 3D scene buffers that are already close to the presentation size.
+It writes directly at the destination frame's physical density and reuses its
+horizontal and row scratch storage across frames; draw the HUD afterward at the
+native logical extent. `Frame::blit_argb_scaled` remains the cheaper choice for
+deliberately crisp pixel art.
+`Renderer3D::set_software_lighting` selects `Unlit`, per-triangle `Flat`, or
+complete per-fragment lighting. Flat mode preserves hemisphere and directional
+shape while omitting fragment normal/world interpolation and view-dependent,
+point, and spot-light work. Opaque nearest-filtered flat/unlit faces use a
+bounded incremental-UV path, making this mode suitable for dense CPU-rendered
+browser scenes without changing their depth, texture, emissive, or opacity
+contracts. The older `set_lighting_enabled` call remains a compatibility
+shortcut between unlit and fragment modes.
 Use `TextureFilter::Trilinear` for detailed terrain, roads, walls, and other
 surfaces that recede through depth. The rasterizer computes a perspective-aware
 texture footprint per triangle, bilinearly samples the two surrounding mip levels,

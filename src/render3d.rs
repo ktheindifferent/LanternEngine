@@ -225,6 +225,24 @@ pub enum TextureFilter {
     Trilinear,
 }
 
+/// Selects the cost and fidelity of the software renderer's lighting path.
+///
+/// Flat lighting evaluates hemisphere and directional light once per triangle,
+/// retaining readable mesh shape without interpolating normals or evaluating
+/// material light equations for every covered pixel. Point lights, spotlights,
+/// view-dependent specular highlights, and captured surface normals require
+/// [`SoftwareLighting::Fragment`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SoftwareLighting {
+    /// Retains albedo, textures, emissive color, opacity, depth, and fog only.
+    Unlit,
+    /// Evaluates ambient and directional lighting once for each triangle.
+    Flat,
+    /// Evaluates complete material and scene lighting for every covered pixel.
+    #[default]
+    Fragment,
+}
+
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct TextureCacheKey {
     width: usize,
@@ -325,19 +343,15 @@ impl DepthBuffer {
         self.values.fill(f32::INFINITY);
     }
 
-    fn test(&self, x: i32, y: i32, depth: f32) -> bool {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
-            return false;
-        }
-        let index = y as usize * self.width + x as usize;
+    #[inline]
+    fn test_index(&self, index: usize, depth: f32) -> bool {
+        debug_assert!(index < self.values.len());
         depth < self.values[index]
     }
 
-    fn test_and_write(&mut self, x: i32, y: i32, depth: f32) -> bool {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
-            return false;
-        }
-        let index = y as usize * self.width + x as usize;
+    #[inline]
+    fn test_and_write_index(&mut self, index: usize, depth: f32) -> bool {
+        debug_assert!(index < self.values.len());
         if depth < self.values[index] {
             self.values[index] = depth;
             true
@@ -346,11 +360,9 @@ impl DepthBuffer {
         }
     }
 
-    fn write(&mut self, x: i32, y: i32, depth: f32) {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
-            return;
-        }
-        let index = y as usize * self.width + x as usize;
+    #[inline]
+    fn write_index(&mut self, index: usize, depth: f32) {
+        debug_assert!(index < self.values.len());
         self.values[index] = depth;
     }
 }
@@ -388,11 +400,19 @@ impl SurfaceBuffer {
         self.normals.fill(Vec3::ZERO);
     }
 
+    #[cfg(test)]
     fn write(&mut self, x: i32, y: i32, view_depth: f32, normal: Vec3) {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return;
         }
         let index = y as usize * self.width + x as usize;
+        self.view_depth[index] = view_depth;
+        self.normals[index] = normal;
+    }
+
+    #[inline]
+    fn write_index(&mut self, index: usize, view_depth: f32, normal: Vec3) {
+        debug_assert!(index < self.view_depth.len());
         self.view_depth[index] = view_depth;
         self.normals[index] = normal;
     }
@@ -424,9 +444,11 @@ pub struct Renderer3D {
     surface: SurfaceBuffer,
     stats: RenderStats,
     options: RenderOptions,
+    lighting: SoftwareLighting,
     view_position: Option<Vec3>,
     spot_lights: Vec<SpotLight>,
     texture_mip_cache: HashMap<TextureCacheKey, Arc<TextureMipChain>>,
+    clip_vertex_scratch: Vec<ClipVertex>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -470,9 +492,11 @@ impl Renderer3D {
             surface: SurfaceBuffer::new(width, height),
             stats: RenderStats::default(),
             options: RenderOptions::default(),
+            lighting: SoftwareLighting::Fragment,
             view_position: None,
             spot_lights: Vec::new(),
             texture_mip_cache: HashMap::new(),
+            clip_vertex_scratch: Vec::new(),
         }
     }
 
@@ -490,6 +514,27 @@ impl Renderer3D {
 
     pub fn set_options(&mut self, options: RenderOptions) {
         self.options = options;
+    }
+
+    /// Enables or disables per-fragment material and scene lighting.
+    ///
+    /// The unlit path retains albedo, textures, depth, opacity, emissive color,
+    /// and fog, providing a bounded fallback for constrained software targets.
+    pub fn set_lighting_enabled(&mut self, enabled: bool) {
+        self.lighting = if enabled {
+            SoftwareLighting::Fragment
+        } else {
+            SoftwareLighting::Unlit
+        };
+    }
+
+    /// Selects unlit, flat per-triangle, or complete per-fragment lighting.
+    pub fn set_software_lighting(&mut self, lighting: SoftwareLighting) {
+        self.lighting = lighting;
+    }
+
+    pub fn software_lighting(&self) -> SoftwareLighting {
+        self.lighting
     }
 
     /// Replaces the renderer-wide spotlights used for subsequent mesh draws.
@@ -708,11 +753,31 @@ impl Renderer3D {
             None
         };
         let mvp = view_projection * transform;
-        let clipped_vertices: Vec<ClipVertex> = mesh
-            .vertices()
-            .iter()
-            .map(|vertex| clip_vertex(*vertex, transform, mvp))
-            .collect();
+        let normal_matrix = transform.normal_matrix();
+        let needs_normal = self.lighting != SoftwareLighting::Unlit || self.options.capture_surface;
+        let needs_world_pos = self.lighting == SoftwareLighting::Fragment
+            && material_needs_world_position(
+                material,
+                self.view_position,
+                !self.spot_lights.is_empty(),
+            );
+        let mut clipped_vertices = std::mem::take(&mut self.clip_vertex_scratch);
+        clipped_vertices.clear();
+        clipped_vertices.reserve(
+            mesh.vertices()
+                .len()
+                .saturating_sub(clipped_vertices.capacity()),
+        );
+        clipped_vertices.extend(mesh.vertices().iter().map(|vertex| {
+            clip_vertex(
+                *vertex,
+                transform,
+                mvp,
+                normal_matrix,
+                needs_normal,
+                needs_world_pos,
+            )
+        }));
 
         for triangle in mesh.indices().as_chunks::<3>().0 {
             self.stats.triangles_submitted += 1;
@@ -726,10 +791,27 @@ impl Renderer3D {
                 continue;
             };
 
-            // Almost every submitted triangle is wholly within the near/far
-            // clip planes. Keep that hot path allocation-free; only build a
-            // temporary polygon when a triangle actually crosses a plane.
-            if !self.options.depth_clipping || triangle_inside_depth(a, b, c) {
+            if ![a, b, c].into_iter().all(clip_vertex_is_finite) {
+                self.stats.triangles_culled += 1;
+                continue;
+            }
+
+            // Keep only wholly in-frustum triangles on the direct hot path.
+            // Any partial homogeneous-plane crossing must be clipped before
+            // perspective division; merely bounding the raster rectangle can
+            // still turn a close wall or foliage triangle into screen-sized
+            // fragments when it crosses a side plane.
+            let clip_codes = [clip_code(a), clip_code(b), clip_code(c)];
+            if clip_codes
+                .into_iter()
+                .fold(u8::MAX, |mask, code| mask & code)
+                != 0
+            {
+                self.stats.triangles_culled += 1;
+                continue;
+            }
+            let inside_frustum = clip_codes.into_iter().all(|code| code == 0);
+            if !self.options.depth_clipping || inside_frustum {
                 let Some(a) = project_vertex(a, frame.width(), frame.height()) else {
                     continue;
                 };
@@ -743,13 +825,13 @@ impl Renderer3D {
                 continue;
             }
 
-            let polygon = clip_depth_polygon([a, b, c].as_slice());
             self.stats.triangles_clipped += 1;
-            if polygon.len() < 3 {
+            let (polygon, polygon_len) = clip_frustum_triangle(a, b, c);
+            if polygon_len < 3 {
                 self.stats.triangles_culled += 1;
                 continue;
             }
-            for i in 1..polygon.len() - 1 {
+            for i in 1..polygon_len - 1 {
                 let Some(a) = project_vertex(polygon[0], frame.width(), frame.height()) else {
                     continue;
                 };
@@ -762,6 +844,7 @@ impl Renderer3D {
                 self.draw_triangle(frame, a, b, c, material, texture_mips.as_deref());
             }
         }
+        self.clip_vertex_scratch = clipped_vertices;
     }
 
     pub fn draw_mesh_material_culled(
@@ -881,10 +964,34 @@ impl Renderer3D {
         let writes_depth = opacity >= 1.0;
         let texture_has_alpha = material.texture.is_some_and(TextureAsset::has_alpha);
         let immediate_depth = writes_depth && material.alpha_cutoff <= 0.0 && !texture_has_alpha;
-        let light_dir = material.light.direction.normalized() * -1.0;
+        let light_dir = if self.lighting != SoftwareLighting::Unlit {
+            material.light.direction.normalized() * -1.0
+        } else {
+            Vec3::ZERO
+        };
         let fog = material
             .fog
             .map(|fog| (fog, 1.0 / (fog.end - fog.start).max(0.001)));
+        let constant_color = (a.color == b.color && a.color == c.color).then_some(a.color);
+        let flat_light = (self.lighting == SoftwareLighting::Flat)
+            .then(|| flat_light_color((a.normal + b.normal + c.normal).normalized(), material));
+        let flat_opaque_color = (self.lighting != SoftwareLighting::Fragment
+            && immediate_depth
+            && material.texture.is_none()
+            && fog.is_none())
+        .then(|| {
+            let mut color = material
+                .albedo
+                .multiply(constant_color.unwrap_or(Color::WHITE));
+            if let Some(light) = flat_light {
+                color = color.multiply(light);
+            }
+            if material.emissive_intensity > 0.0 {
+                color = add_color(color, material.emissive.shade(material.emissive_intensity));
+            }
+            color
+        })
+        .filter(|_| constant_color.is_some());
         let texture_lod = material.texture.and_then(|texture| {
             (material.texture_filter == TextureFilter::Trilinear).then(|| {
                 triangle_texture_lod(
@@ -897,31 +1004,327 @@ impl Renderer3D {
                 )
             })
         });
+        let interpolation = InterpolationNeeds {
+            uv: material.texture.is_some(),
+            normal: self.lighting == SoftwareLighting::Fragment || self.options.capture_surface,
+            world_pos: self.lighting == SoftwareLighting::Fragment
+                && material_needs_world_position(
+                    material,
+                    self.view_position,
+                    !self.spot_lights.is_empty(),
+                ),
+            view_depth: fog.is_some() || self.options.capture_surface,
+            constant_color,
+        };
+
+        let inv_area = area.recip();
+        let sample_x = min_x as f32 + 0.5;
+        let sample_y = min_y as f32 + 0.5;
+        let mut row_w0 = edge(b.x, b.y, c.x, c.y, sample_x, sample_y) * inv_area;
+        let mut row_w1 = edge(c.x, c.y, a.x, a.y, sample_x, sample_y) * inv_area;
+        let mut row_w2 = edge(a.x, a.y, b.x, b.y, sample_x, sample_y) * inv_area;
+        let w0_dx = (c.y - b.y) * inv_area;
+        let w1_dx = (a.y - c.y) * inv_area;
+        let w2_dx = (b.y - a.y) * inv_area;
+        let w0_dy = (b.x - c.x) * inv_area;
+        let w1_dy = (c.x - a.x) * inv_area;
+        let w2_dy = (a.x - b.x) * inv_area;
+        let frame_width = frame.width();
+
+        // Emergency software tiers use opaque, untextured flat materials.
+        // Keep their inner loop to coverage + depth + one framebuffer store;
+        // constructing interpolation bundles and repeatedly multiplying the
+        // same colors is disproportionately expensive in WebAssembly.
+        if let Some(final_color) = flat_opaque_color {
+            for y in min_y..=max_y {
+                let mut w0 = row_w0;
+                let mut w1 = row_w1;
+                let mut w2 = row_w2;
+                for x in min_x..=max_x {
+                    if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0)
+                        || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0)
+                    {
+                        let pixel_index = y as usize * frame_width + x as usize;
+                        let depth = a.z * w0 + b.z * w1 + c.z * w2;
+                        if self.depth.test_and_write_index(pixel_index, depth) {
+                            frame.set_physical_index(pixel_index, final_color);
+                            self.stats.pixels_drawn += 1;
+                        }
+                    }
+                    w0 += w0_dx;
+                    w1 += w1_dx;
+                    w2 += w2_dx;
+                }
+                row_w0 += w0_dy;
+                row_w1 += w1_dy;
+                row_w2 += w2_dy;
+            }
+            return;
+        }
+
+        // Opaque nearest-filtered materials are the workhorse of constrained
+        // software scenes. With flat/unlit shading, every attribute except UV
+        // is constant across a triangle, so advance the perspective numerator
+        // and reciprocal denominator incrementally instead of constructing a
+        // complete interpolation bundle for every covered pixel.
+        let raster_bounds_area = ((max_x - min_x + 1).max(0) as usize)
+            .saturating_mul((max_y - min_y + 1).max(0) as usize);
+        let fast_nearest_texture = (self.lighting != SoftwareLighting::Fragment
+            && immediate_depth
+            && material.texture_filter == TextureFilter::Nearest
+            && fog.is_none()
+            // For very large triangles LLVM's general interpolation loop is
+            // already excellent and its fewer live row accumulators win.
+            // This specialization targets the many modest prop/actor faces
+            // that dominate real software scenes.
+            && raster_bounds_area <= 65_536)
+            .then_some(material.texture)
+            .flatten()
+            .filter(|texture| !texture.has_alpha())
+            .zip(constant_color);
+        if let Some((texture, vertex_color)) = fast_nearest_texture {
+            let base_color = material.albedo.multiply(vertex_color);
+            let emissive = (material.emissive_intensity > 0.0)
+                .then(|| material.emissive.shade(material.emissive_intensity));
+            let shade_texel = |texel: Color| {
+                let color = base_color.multiply(texel);
+                let lit = flat_light.map_or(color, |light| color.multiply(light));
+                emissive.map_or(lit, |emissive| add_color(lit, emissive))
+            };
+
+            if self.options.perspective_correct {
+                let weighted_u = [a.uv.x * a.inv_w, b.uv.x * b.inv_w, c.uv.x * c.inv_w];
+                let weighted_v = [a.uv.y * a.inv_w, b.uv.y * b.inv_w, c.uv.y * c.inv_w];
+                let mut row_inverse_w = a.inv_w * row_w0 + b.inv_w * row_w1 + c.inv_w * row_w2;
+                let mut row_u =
+                    weighted_u[0] * row_w0 + weighted_u[1] * row_w1 + weighted_u[2] * row_w2;
+                let mut row_v =
+                    weighted_v[0] * row_w0 + weighted_v[1] * row_w1 + weighted_v[2] * row_w2;
+                let inverse_w_dx = a.inv_w * w0_dx + b.inv_w * w1_dx + c.inv_w * w2_dx;
+                let inverse_w_dy = a.inv_w * w0_dy + b.inv_w * w1_dy + c.inv_w * w2_dy;
+                let u_dx = weighted_u[0] * w0_dx + weighted_u[1] * w1_dx + weighted_u[2] * w2_dx;
+                let u_dy = weighted_u[0] * w0_dy + weighted_u[1] * w1_dy + weighted_u[2] * w2_dy;
+                let v_dx = weighted_v[0] * w0_dx + weighted_v[1] * w1_dx + weighted_v[2] * w2_dx;
+                let v_dy = weighted_v[0] * w0_dy + weighted_v[1] * w1_dy + weighted_v[2] * w2_dy;
+                for y in min_y..=max_y {
+                    let mut w0 = row_w0;
+                    let mut w1 = row_w1;
+                    let mut w2 = row_w2;
+                    let mut inverse_w = row_inverse_w;
+                    let mut u = row_u;
+                    let mut v = row_v;
+                    for x in min_x..=max_x {
+                        if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0)
+                            || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0)
+                        {
+                            let pixel_index = y as usize * frame_width + x as usize;
+                            let depth = a.z * w0 + b.z * w1 + c.z * w2;
+                            if self.depth.test_and_write_index(pixel_index, depth) {
+                                let reciprocal_w = inverse_w.max(0.000_001).recip();
+                                let texel =
+                                    texture.sample_nearest(u * reciprocal_w, v * reciprocal_w);
+                                frame.set_physical_index(pixel_index, shade_texel(texel));
+                                self.stats.pixels_drawn += 1;
+                            }
+                        }
+                        w0 += w0_dx;
+                        w1 += w1_dx;
+                        w2 += w2_dx;
+                        inverse_w += inverse_w_dx;
+                        u += u_dx;
+                        v += v_dx;
+                    }
+                    row_w0 += w0_dy;
+                    row_w1 += w1_dy;
+                    row_w2 += w2_dy;
+                    row_inverse_w += inverse_w_dy;
+                    row_u += u_dy;
+                    row_v += v_dy;
+                }
+            } else {
+                let mut row_u = a.uv.x * row_w0 + b.uv.x * row_w1 + c.uv.x * row_w2;
+                let mut row_v = a.uv.y * row_w0 + b.uv.y * row_w1 + c.uv.y * row_w2;
+                let u_dx = a.uv.x * w0_dx + b.uv.x * w1_dx + c.uv.x * w2_dx;
+                let u_dy = a.uv.x * w0_dy + b.uv.x * w1_dy + c.uv.x * w2_dy;
+                let v_dx = a.uv.y * w0_dx + b.uv.y * w1_dx + c.uv.y * w2_dx;
+                let v_dy = a.uv.y * w0_dy + b.uv.y * w1_dy + c.uv.y * w2_dy;
+                for y in min_y..=max_y {
+                    let mut w0 = row_w0;
+                    let mut w1 = row_w1;
+                    let mut w2 = row_w2;
+                    let mut u = row_u;
+                    let mut v = row_v;
+                    for x in min_x..=max_x {
+                        if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0)
+                            || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0)
+                        {
+                            let pixel_index = y as usize * frame_width + x as usize;
+                            let depth = a.z * w0 + b.z * w1 + c.z * w2;
+                            if self.depth.test_and_write_index(pixel_index, depth) {
+                                let texel = texture.sample_nearest(u, v);
+                                frame.set_physical_index(pixel_index, shade_texel(texel));
+                                self.stats.pixels_drawn += 1;
+                            }
+                        }
+                        w0 += w0_dx;
+                        w1 += w1_dx;
+                        w2 += w2_dx;
+                        u += u_dx;
+                        v += v_dx;
+                    }
+                    row_w0 += w0_dy;
+                    row_w1 += w1_dy;
+                    row_w2 += w2_dy;
+                    row_u += u_dy;
+                    row_v += v_dy;
+                }
+            }
+            return;
+        }
+
+        // Large terrain meshes deliberately vary their vertex tint to carry
+        // biome and elevation color while using the same opaque nearest-
+        // filtered ground tile. Keep that common case out of the general
+        // interpolation bundle: UV and RGB-over-W can all advance as simple
+        // row accumulators, with one shared reciprocal per visible pixel.
+        let fast_varying_nearest_texture = (self.lighting != SoftwareLighting::Fragment
+            && immediate_depth
+            && material.texture_filter == TextureFilter::Nearest
+            && fog.is_none()
+            && self.options.perspective_correct
+            && constant_color.is_none()
+            && raster_bounds_area <= 65_536)
+            .then_some(material.texture)
+            .flatten()
+            .filter(|texture| !texture.has_alpha());
+        if let Some(texture) = fast_varying_nearest_texture {
+            let emissive = (material.emissive_intensity > 0.0)
+                .then(|| material.emissive.shade(material.emissive_intensity));
+            let shade_texel = |texel: Color, vertex_color: Color| {
+                let color = material.albedo.multiply(vertex_color).multiply(texel);
+                let lit = flat_light.map_or(color, |light| color.multiply(light));
+                emissive.map_or(lit, |emissive| add_color(lit, emissive))
+            };
+            let weighted_u = [a.uv.x * a.inv_w, b.uv.x * b.inv_w, c.uv.x * c.inv_w];
+            let weighted_v = [a.uv.y * a.inv_w, b.uv.y * b.inv_w, c.uv.y * c.inv_w];
+            let weighted_r = [
+                f32::from(a.color.r()) * a.inv_w,
+                f32::from(b.color.r()) * b.inv_w,
+                f32::from(c.color.r()) * c.inv_w,
+            ];
+            let weighted_g = [
+                f32::from(a.color.g()) * a.inv_w,
+                f32::from(b.color.g()) * b.inv_w,
+                f32::from(c.color.g()) * c.inv_w,
+            ];
+            let weighted_blue = [
+                f32::from(a.color.b()) * a.inv_w,
+                f32::from(b.color.b()) * b.inv_w,
+                f32::from(c.color.b()) * c.inv_w,
+            ];
+            let weighted_value = |values: [f32; 3], w0: f32, w1: f32, w2: f32| {
+                values[0] * w0 + values[1] * w1 + values[2] * w2
+            };
+            let mut row_inverse_w = a.inv_w * row_w0 + b.inv_w * row_w1 + c.inv_w * row_w2;
+            let mut row_u = weighted_value(weighted_u, row_w0, row_w1, row_w2);
+            let mut row_v = weighted_value(weighted_v, row_w0, row_w1, row_w2);
+            let mut row_r = weighted_value(weighted_r, row_w0, row_w1, row_w2);
+            let mut row_g = weighted_value(weighted_g, row_w0, row_w1, row_w2);
+            let mut row_blue = weighted_value(weighted_blue, row_w0, row_w1, row_w2);
+            let gradient = |values: [f32; 3], dw0: f32, dw1: f32, dw2: f32| {
+                values[0] * dw0 + values[1] * dw1 + values[2] * dw2
+            };
+            let inverse_w_dx = a.inv_w * w0_dx + b.inv_w * w1_dx + c.inv_w * w2_dx;
+            let inverse_w_dy = a.inv_w * w0_dy + b.inv_w * w1_dy + c.inv_w * w2_dy;
+            let u_dx = gradient(weighted_u, w0_dx, w1_dx, w2_dx);
+            let u_dy = gradient(weighted_u, w0_dy, w1_dy, w2_dy);
+            let v_dx = gradient(weighted_v, w0_dx, w1_dx, w2_dx);
+            let v_dy = gradient(weighted_v, w0_dy, w1_dy, w2_dy);
+            let r_dx = gradient(weighted_r, w0_dx, w1_dx, w2_dx);
+            let r_dy = gradient(weighted_r, w0_dy, w1_dy, w2_dy);
+            let g_dx = gradient(weighted_g, w0_dx, w1_dx, w2_dx);
+            let g_dy = gradient(weighted_g, w0_dy, w1_dy, w2_dy);
+            let blue_dx = gradient(weighted_blue, w0_dx, w1_dx, w2_dx);
+            let blue_dy = gradient(weighted_blue, w0_dy, w1_dy, w2_dy);
+            for y in min_y..=max_y {
+                let mut w0 = row_w0;
+                let mut w1 = row_w1;
+                let mut w2 = row_w2;
+                let mut inverse_w = row_inverse_w;
+                let mut u = row_u;
+                let mut v = row_v;
+                let mut r = row_r;
+                let mut g = row_g;
+                let mut blue = row_blue;
+                for x in min_x..=max_x {
+                    if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0)
+                        || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0)
+                    {
+                        let pixel_index = y as usize * frame_width + x as usize;
+                        let depth = a.z * w0 + b.z * w1 + c.z * w2;
+                        if self.depth.test_and_write_index(pixel_index, depth) {
+                            let reciprocal_w = inverse_w.max(0.000_001).recip();
+                            let vertex_color = Color::rgb(
+                                (r * reciprocal_w).clamp(0.0, 255.0) as u8,
+                                (g * reciprocal_w).clamp(0.0, 255.0) as u8,
+                                (blue * reciprocal_w).clamp(0.0, 255.0) as u8,
+                            );
+                            let texel = texture.sample_nearest(u * reciprocal_w, v * reciprocal_w);
+                            frame.set_physical_index(pixel_index, shade_texel(texel, vertex_color));
+                            self.stats.pixels_drawn += 1;
+                        }
+                    }
+                    w0 += w0_dx;
+                    w1 += w1_dx;
+                    w2 += w2_dx;
+                    inverse_w += inverse_w_dx;
+                    u += u_dx;
+                    v += v_dx;
+                    r += r_dx;
+                    g += g_dx;
+                    blue += blue_dx;
+                }
+                row_w0 += w0_dy;
+                row_w1 += w1_dy;
+                row_w2 += w2_dy;
+                row_inverse_w += inverse_w_dy;
+                row_u += u_dy;
+                row_v += v_dy;
+                row_r += r_dy;
+                row_g += g_dy;
+                row_blue += blue_dy;
+            }
+            return;
+        }
 
         for y in min_y..=max_y {
+            let mut w0 = row_w0;
+            let mut w1 = row_w1;
+            let mut w2 = row_w2;
             for x in min_x..=max_x {
-                let px = x as f32 + 0.5;
-                let py = y as f32 + 0.5;
-                let w0 = edge(b.x, b.y, c.x, c.y, px, py) / area;
-                let w1 = edge(c.x, c.y, a.x, a.y, px, py) / area;
-                let w2 = edge(a.x, a.y, b.x, b.y, px, py) / area;
-                if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0) || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0) {
+                let pixel_index = y as usize * frame_width + x as usize;
+                'pixel: {
+                    if !((w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0)
+                        || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0))
+                    {
+                        break 'pixel;
+                    }
                     let depth = a.z * w0 + b.z * w1 + c.z * w2;
                     let visible = if immediate_depth {
-                        self.depth.test_and_write(x, y, depth)
+                        self.depth.test_and_write_index(pixel_index, depth)
                     } else {
-                        self.depth.test(x, y, depth)
+                        self.depth.test_index(pixel_index, depth)
                     };
                     if visible {
-                        let attrs = interpolate_attrs(a, b, c, w0, w1, w2, self.options);
+                        let attrs =
+                            interpolate_attrs(a, b, c, w0, w1, w2, self.options, interpolation);
                         let mut color = material.albedo.multiply(attrs.color);
                         let mut texel_alpha = 1.0;
                         if let Some(texture) = material.texture {
                             let (texel, alpha) = match material.texture_filter {
-                                TextureFilter::Nearest => (
-                                    texture.sample_nearest(attrs.uv.x, attrs.uv.y),
-                                    texture.sample_alpha_nearest(attrs.uv.x, attrs.uv.y),
-                                ),
+                                TextureFilter::Nearest => {
+                                    texture.sample_nearest_with_alpha(attrs.uv.x, attrs.uv.y)
+                                }
                                 TextureFilter::Linear => (
                                     texture.sample_linear(attrs.uv.x, attrs.uv.y),
                                     texture.sample_alpha_linear(attrs.uv.x, attrs.uv.y),
@@ -951,73 +1354,80 @@ impl Renderer3D {
                                     color_luma(texel)
                                 };
                                 if cutout_sample < material.alpha_cutoff {
-                                    continue;
+                                    break 'pixel;
                                 }
                                 texel_alpha = 1.0;
                             } else if texel_alpha <= 0.0 {
-                                continue;
+                                break 'pixel;
                             }
                             color = color.multiply(texel);
                         }
                         let pixel_opacity = opacity * texel_alpha;
-                        let diffuse =
-                            attrs.normal.dot(light_dir).max(0.0) * material.light.intensity;
-                        let ambient_color = material.ambient_light.map_or(Color::WHITE, |light| {
-                            let amount = (attrs.normal.y * 0.5 + 0.5).clamp(0.0, 1.0);
-                            light.ground_color.mix(light.sky_color, amount)
-                        });
-                        let ambient_intensity = material
-                            .ambient_light
-                            .map_or(1.0, |light| light.intensity.max(0.0));
-                        let mut lit = color
-                            .shade(material.ambient.max(0.0) * ambient_intensity)
-                            .multiply(ambient_color);
-                        lit = add_color(lit, color.shade(diffuse).multiply(material.light.color));
-                        if let Some(view_position) = self.view_position {
-                            let specular = specular_factor(
-                                attrs.normal,
-                                light_dir,
-                                view_position - attrs.world_pos,
-                                material.specular,
-                                material.roughness,
-                            ) * material.light.intensity;
-                            lit = add_color(lit, material.light.color.shade(specular));
-                        }
-                        if let Some(point) = material.point_light {
-                            lit = apply_point_light(
-                                lit,
-                                color,
-                                attrs.normal,
-                                attrs.world_pos,
-                                point,
-                                self.view_position,
-                                material.specular,
-                                material.roughness,
-                            );
-                        }
-                        for &point in material.point_lights {
-                            lit = apply_point_light(
-                                lit,
-                                color,
-                                attrs.normal,
-                                attrs.world_pos,
-                                point,
-                                self.view_position,
-                                material.specular,
-                                material.roughness,
-                            );
-                        }
-                        for &spot in &self.spot_lights {
-                            lit = apply_spot_light(
-                                lit,
-                                color,
-                                attrs.normal,
-                                attrs.world_pos,
-                                spot,
-                                self.view_position,
-                                material.specular,
-                                material.roughness,
-                            );
+                        let mut lit = color;
+                        if self.lighting == SoftwareLighting::Fragment {
+                            let diffuse =
+                                attrs.normal.dot(light_dir).max(0.0) * material.light.intensity;
+                            let ambient_color =
+                                material.ambient_light.map_or(Color::WHITE, |light| {
+                                    let amount = (attrs.normal.y * 0.5 + 0.5).clamp(0.0, 1.0);
+                                    light.ground_color.mix(light.sky_color, amount)
+                                });
+                            let ambient_intensity = material
+                                .ambient_light
+                                .map_or(1.0, |light| light.intensity.max(0.0));
+                            lit = color
+                                .shade(material.ambient.max(0.0) * ambient_intensity)
+                                .multiply(ambient_color);
+                            lit =
+                                add_color(lit, color.shade(diffuse).multiply(material.light.color));
+                            if let Some(view_position) = self.view_position {
+                                let specular = specular_factor(
+                                    attrs.normal,
+                                    light_dir,
+                                    view_position - attrs.world_pos,
+                                    material.specular,
+                                    material.roughness,
+                                ) * material.light.intensity;
+                                lit = add_color(lit, material.light.color.shade(specular));
+                            }
+                            if let Some(point) = material.point_light {
+                                lit = apply_point_light(
+                                    lit,
+                                    color,
+                                    attrs.normal,
+                                    attrs.world_pos,
+                                    point,
+                                    self.view_position,
+                                    material.specular,
+                                    material.roughness,
+                                );
+                            }
+                            for &point in material.point_lights {
+                                lit = apply_point_light(
+                                    lit,
+                                    color,
+                                    attrs.normal,
+                                    attrs.world_pos,
+                                    point,
+                                    self.view_position,
+                                    material.specular,
+                                    material.roughness,
+                                );
+                            }
+                            for &spot in &self.spot_lights {
+                                lit = apply_spot_light(
+                                    lit,
+                                    color,
+                                    attrs.normal,
+                                    attrs.world_pos,
+                                    spot,
+                                    self.view_position,
+                                    material.specular,
+                                    material.roughness,
+                                );
+                            }
+                        } else if let Some(light) = flat_light {
+                            lit = color.multiply(light);
                         }
                         if material.emissive_intensity > 0.0 {
                             lit = add_color(
@@ -1034,50 +1444,111 @@ impl Renderer3D {
                         };
                         let pixel_writes_depth = writes_depth && pixel_opacity >= 1.0;
                         if pixel_writes_depth && !immediate_depth {
-                            self.depth.write(x, y, depth);
+                            self.depth.write_index(pixel_index, depth);
                         }
                         if pixel_writes_depth && self.options.capture_surface {
-                            self.surface.write(x, y, attrs.view_depth, attrs.normal);
+                            self.surface
+                                .write_index(pixel_index, attrs.view_depth, attrs.normal);
                         }
                         if pixel_writes_depth {
-                            frame.set(x, y, final_color);
+                            frame.set_physical_index(pixel_index, final_color);
                         } else {
-                            let destination =
-                                frame.pixels()[y as usize * frame.width() + x as usize];
+                            let destination = frame.pixels()[pixel_index];
                             let destination = Color::rgb(
                                 ((destination >> 16) & 0xff) as u8,
                                 ((destination >> 8) & 0xff) as u8,
                                 (destination & 0xff) as u8,
                             );
-                            frame.set(x, y, destination.mix(final_color, pixel_opacity));
+                            frame.set_physical_index(
+                                pixel_index,
+                                destination.mix(final_color, pixel_opacity),
+                            );
                         }
                         self.stats.pixels_drawn += 1;
                     }
                 }
+                w0 += w0_dx;
+                w1 += w1_dx;
+                w2 += w2_dx;
             }
+            row_w0 += w0_dy;
+            row_w1 += w1_dy;
+            row_w2 += w2_dy;
         }
     }
 }
 
-fn clip_vertex(vertex: Vertex, transform: Mat4, mvp: Mat4) -> ClipVertex {
-    let world = transform.transform_point(vertex.pos);
+fn clip_vertex(
+    vertex: Vertex,
+    transform: Mat4,
+    mvp: Mat4,
+    normal_matrix: [[f32; 3]; 3],
+    needs_normal: bool,
+    needs_world_pos: bool,
+) -> ClipVertex {
     ClipVertex {
         clip: mvp.transform_point(vertex.pos),
         uv: vertex.uv,
-        normal: transform.transform_normal(vertex.normal),
-        world_pos: point3(world),
+        normal: if needs_normal {
+            transform_normal(normal_matrix, vertex.normal)
+        } else {
+            Vec3::Y
+        },
+        world_pos: if needs_world_pos {
+            point3(transform.transform_point(vertex.pos))
+        } else {
+            Vec3::ZERO
+        },
         color: vertex.color,
     }
 }
 
+#[inline]
+fn transform_normal(matrix: [[f32; 3]; 3], normal: Vec3) -> Vec3 {
+    Vec3::new(
+        matrix[0][0] * normal.x + matrix[0][1] * normal.y + matrix[0][2] * normal.z,
+        matrix[1][0] * normal.x + matrix[1][1] * normal.y + matrix[1][2] * normal.z,
+        matrix[2][0] * normal.x + matrix[2][1] * normal.y + matrix[2][2] * normal.z,
+    )
+    .normalized()
+}
+
+fn material_needs_world_position(
+    material: &Material<'_>,
+    view_position: Option<Vec3>,
+    has_spot_lights: bool,
+) -> bool {
+    material.point_light.is_some()
+        || !material.point_lights.is_empty()
+        || has_spot_lights
+        || (view_position.is_some() && material.specular > 0.0)
+}
+
+fn flat_light_color(normal: Vec3, material: &Material<'_>) -> Color {
+    let normal = normal.normalized();
+    let light_dir = material.light.direction.normalized() * -1.0;
+    let diffuse = normal.dot(light_dir).max(0.0) * material.light.intensity.max(0.0);
+    let ambient_color = material.ambient_light.map_or(Color::WHITE, |light| {
+        let amount = (normal.y * 0.5 + 0.5).clamp(0.0, 1.0);
+        light.ground_color.mix(light.sky_color, amount)
+    });
+    let ambient_intensity = material
+        .ambient_light
+        .map_or(1.0, |light| light.intensity.max(0.0));
+    let ambient = Color::WHITE
+        .shade(material.ambient.max(0.0) * ambient_intensity)
+        .multiply(ambient_color);
+    add_color(ambient, material.light.color.shade(diffuse))
+}
+
 fn project_vertex(vertex: ClipVertex, width: usize, height: usize) -> Option<ScreenVertex> {
     let clip = vertex.clip;
-    if clip[3].abs() < 0.0001 {
+    if !clip.into_iter().all(f32::is_finite) || clip[3] <= 0.0001 {
         return None;
     }
     let inv_w = 1.0 / clip[3];
     let mut ndc = Vec3::new(clip[0] * inv_w, clip[1] * inv_w, clip[2] * inv_w);
-    if ndc.z < -1.0001 || ndc.z > 1.0001 {
+    if ![ndc.x, ndc.y, ndc.z].into_iter().all(f32::is_finite) || ndc.z < -1.0001 || ndc.z > 1.0001 {
         return None;
     }
     ndc.z = ndc.z.clamp(-1.0, 1.0);
@@ -1093,42 +1564,90 @@ fn project_vertex(vertex: ClipVertex, width: usize, height: usize) -> Option<Scr
     })
 }
 
-fn clip_depth_polygon(vertices: &[ClipVertex]) -> Vec<ClipVertex> {
-    let near = clip_against_plane(vertices, |v| v.clip[2] + v.clip[3]);
-    clip_against_plane(&near, |v| v.clip[3] - v.clip[2])
+const CLIPPED_TRIANGLE_CAPACITY: usize = 12;
+
+fn clip_frustum_triangle(
+    a: ClipVertex,
+    b: ClipVertex,
+    c: ClipVertex,
+) -> ([ClipVertex; CLIPPED_TRIANGLE_CAPACITY], usize) {
+    let mut polygon = [a; CLIPPED_TRIANGLE_CAPACITY];
+    polygon[1] = b;
+    polygon[2] = c;
+    let mut polygon_len = 3;
+    let mut scratch = [a; CLIPPED_TRIANGLE_CAPACITY];
+    for plane in 0..6 {
+        polygon_len = clip_against_plane(&polygon[..polygon_len], plane, &mut scratch);
+        std::mem::swap(&mut polygon, &mut scratch);
+        if polygon_len == 0 {
+            break;
+        }
+    }
+    (polygon, polygon_len)
 }
 
-fn triangle_inside_depth(a: ClipVertex, b: ClipVertex, c: ClipVertex) -> bool {
-    [a, b, c].into_iter().all(|vertex| {
-        vertex.clip[2] + vertex.clip[3] >= 0.0 && vertex.clip[3] - vertex.clip[2] >= 0.0
-    })
+#[cfg(test)]
+fn triangle_inside_frustum(a: ClipVertex, b: ClipVertex, c: ClipVertex) -> bool {
+    [a, b, c].into_iter().all(|vertex| clip_code(vertex) == 0)
+}
+
+fn clip_vertex_is_finite(vertex: ClipVertex) -> bool {
+    vertex.clip.into_iter().all(f32::is_finite)
+        && [vertex.uv.x, vertex.uv.y].into_iter().all(f32::is_finite)
+        && vertex.normal.is_finite()
+        && vertex.world_pos.is_finite()
+}
+
+fn clip_plane_distance(vertex: ClipVertex, plane: usize) -> f32 {
+    let [x, y, z, w] = vertex.clip;
+    match plane {
+        0 => z + w,
+        1 => w - z,
+        2 => x + w,
+        3 => w - x,
+        4 => y + w,
+        _ => w - y,
+    }
+}
+
+fn clip_code(vertex: ClipVertex) -> u8 {
+    let [x, y, z, w] = vertex.clip;
+    u8::from(z + w < 0.0)
+        | (u8::from(w - z < 0.0) << 1)
+        | (u8::from(x + w < 0.0) << 2)
+        | (u8::from(w - x < 0.0) << 3)
+        | (u8::from(y + w < 0.0) << 4)
+        | (u8::from(w - y < 0.0) << 5)
 }
 
 fn clip_against_plane(
     vertices: &[ClipVertex],
-    distance: impl Fn(ClipVertex) -> f32,
-) -> Vec<ClipVertex> {
-    let mut out = Vec::new();
+    plane: usize,
+    out: &mut [ClipVertex; CLIPPED_TRIANGLE_CAPACITY],
+) -> usize {
     let Some(mut prev) = vertices.last().copied() else {
-        return out;
+        return 0;
     };
-    let mut prev_dist = distance(prev);
+    let mut out_len = 0;
+    let mut prev_dist = clip_plane_distance(prev, plane);
     let mut prev_inside = prev_dist >= 0.0;
     for current in vertices.iter().copied() {
-        let current_dist = distance(current);
+        let current_dist = clip_plane_distance(current, plane);
         let current_inside = current_dist >= 0.0;
         if current_inside != prev_inside {
             let t = prev_dist / (prev_dist - current_dist);
-            out.push(lerp_clip_vertex(prev, current, t));
+            out[out_len] = lerp_clip_vertex(prev, current, t);
+            out_len += 1;
         }
         if current_inside {
-            out.push(current);
+            out[out_len] = current;
+            out_len += 1;
         }
         prev = current;
         prev_dist = current_dist;
         prev_inside = current_inside;
     }
-    out
+    out_len
 }
 
 fn lerp_clip_vertex(a: ClipVertex, b: ClipVertex, t: f32) -> ClipVertex {
@@ -1158,6 +1677,15 @@ struct InterpolatedAttrs {
     world_pos: Vec3,
     color: Color,
     view_depth: f32,
+}
+
+#[derive(Clone, Copy)]
+struct InterpolationNeeds {
+    uv: bool,
+    normal: bool,
+    world_pos: bool,
+    view_depth: bool,
+    constant_color: Option<Color>,
 }
 
 fn triangle_texture_lod(
@@ -1197,6 +1725,8 @@ fn triangle_texture_lod(
     footprint(uv_dx).max(footprint(uv_dy)).max(1.0).log2()
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn interpolate_attrs(
     a: ScreenVertex,
     b: ScreenVertex,
@@ -1205,39 +1735,74 @@ fn interpolate_attrs(
     w1: f32,
     w2: f32,
     options: RenderOptions,
+    needs: InterpolationNeeds,
 ) -> InterpolatedAttrs {
     if options.perspective_correct {
-        let inv_w = (a.inv_w * w0 + b.inv_w * w1 + c.inv_w * w2).max(0.000001);
-        let uv = (a.uv * a.inv_w * w0 + b.uv * b.inv_w * w1 + c.uv * c.inv_w * w2) / inv_w;
-        let normal =
-            ((a.normal * a.inv_w * w0 + b.normal * b.inv_w * w1 + c.normal * c.inv_w * w2) / inv_w)
-                .normalized();
-        let world_pos =
-            (a.world_pos * a.inv_w * w0 + b.world_pos * b.inv_w * w1 + c.world_pos * c.inv_w * w2)
-                / inv_w;
-        let color = mix3_weighted(
-            a.color,
-            b.color,
-            c.color,
-            a.inv_w * w0 / inv_w,
-            b.inv_w * w1 / inv_w,
-            c.inv_w * w2 / inv_w,
-        );
+        let perspective_w0 = a.inv_w * w0;
+        let perspective_w1 = b.inv_w * w1;
+        let perspective_w2 = c.inv_w * w2;
+        let inv_w = (perspective_w0 + perspective_w1 + perspective_w2).max(0.000001);
+        let reciprocal_w = inv_w.recip();
+        let uv = if needs.uv {
+            (a.uv * perspective_w0 + b.uv * perspective_w1 + c.uv * perspective_w2) * reciprocal_w
+        } else {
+            Vec2::new(0.0, 0.0)
+        };
+        // Normalization cancels the shared perspective denominator, avoiding
+        // three divisions for every shaded fragment.
+        let normal = if needs.normal {
+            (a.normal * perspective_w0 + b.normal * perspective_w1 + c.normal * perspective_w2)
+                .normalized()
+        } else {
+            Vec3::Y
+        };
+        let world_pos = if needs.world_pos {
+            (a.world_pos * perspective_w0
+                + b.world_pos * perspective_w1
+                + c.world_pos * perspective_w2)
+                * reciprocal_w
+        } else {
+            Vec3::ZERO
+        };
+        let color = needs.constant_color.unwrap_or_else(|| {
+            mix3_weighted(
+                a.color,
+                b.color,
+                c.color,
+                perspective_w0 * reciprocal_w,
+                perspective_w1 * reciprocal_w,
+                perspective_w2 * reciprocal_w,
+            )
+        });
         InterpolatedAttrs {
             uv,
             normal,
             world_pos,
             color,
-            view_depth: 1.0 / inv_w,
+            view_depth: if needs.view_depth { reciprocal_w } else { 0.0 },
         }
     } else {
         let inv_w = (a.inv_w * w0 + b.inv_w * w1 + c.inv_w * w2).max(0.000001);
         InterpolatedAttrs {
-            uv: a.uv * w0 + b.uv * w1 + c.uv * w2,
-            normal: (a.normal * w0 + b.normal * w1 + c.normal * w2).normalized(),
-            world_pos: a.world_pos * w0 + b.world_pos * w1 + c.world_pos * w2,
-            color: mix3_weighted(a.color, b.color, c.color, w0, w1, w2),
-            view_depth: 1.0 / inv_w,
+            uv: if needs.uv {
+                a.uv * w0 + b.uv * w1 + c.uv * w2
+            } else {
+                Vec2::new(0.0, 0.0)
+            },
+            normal: if needs.normal {
+                (a.normal * w0 + b.normal * w1 + c.normal * w2).normalized()
+            } else {
+                Vec3::Y
+            },
+            world_pos: if needs.world_pos {
+                a.world_pos * w0 + b.world_pos * w1 + c.world_pos * w2
+            } else {
+                Vec3::ZERO
+            },
+            color: needs
+                .constant_color
+                .unwrap_or_else(|| mix3_weighted(a.color, b.color, c.color, w0, w1, w2)),
+            view_depth: if needs.view_depth { inv_w.recip() } else { 0.0 },
         }
     }
 }
@@ -1358,8 +1923,8 @@ fn mix3_weighted(a: Color, b: Color, c: Color, w0: f32, w1: f32, w2: f32) -> Col
 #[cfg(test)]
 mod tests {
     use super::{
-        AmbientOcclusion, HemisphereLight, Material, PointLight, RenderOptions, Renderer3D,
-        ScreenVertex, SpotLight, TextureFilter,
+        AmbientOcclusion, Fog, HemisphereLight, Material, PointLight, RenderOptions, Renderer3D,
+        ScreenVertex, SoftwareLighting, SpotLight, TextureFilter, flat_light_color,
     };
     use crate::{
         Camera3D, Color, Frame, Mat4, Mesh, MeshBatch, MeshInstance, Scene3D, TextureAsset,
@@ -1395,6 +1960,82 @@ mod tests {
     }
 
     #[test]
+    fn disabled_lighting_keeps_flat_opaque_albedo_visible() {
+        let mut frame = Frame::new(64, 48);
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        renderer.set_options(RenderOptions {
+            capture_surface: false,
+            ..RenderOptions::default()
+        });
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let albedo = Color::rgb(92, 147, 63);
+        let material = Material {
+            albedo,
+            ambient: 0.0,
+            light: super::DirectionalLight {
+                intensity: 0.0,
+                ..Default::default()
+            },
+            ..Material::default()
+        };
+        let view_projection = camera.view_projection(frame.width() as f32 / frame.height() as f32);
+
+        frame.clear(Color::BLACK);
+        renderer.begin(&frame);
+        renderer.draw_mesh_material(
+            &mut frame,
+            &Mesh::cube(1.0, Color::WHITE),
+            Mat4::IDENTITY,
+            view_projection,
+            &material,
+        );
+        let center = frame.height() / 2 * frame.width() + frame.width() / 2;
+        assert_eq!(frame.pixels()[center], Color::BLACK.argb());
+
+        frame.clear(Color::BLACK);
+        renderer.set_lighting_enabled(false);
+        renderer.begin(&frame);
+        renderer.draw_mesh_material(
+            &mut frame,
+            &Mesh::cube(1.0, Color::WHITE),
+            Mat4::IDENTITY,
+            view_projection,
+            &material,
+        );
+        assert_eq!(frame.pixels()[center], albedo.argb());
+        assert!(renderer.stats().pixels_drawn > 0);
+    }
+
+    #[test]
+    fn flat_lighting_keeps_directional_shape_without_fragment_lighting() {
+        let material = Material {
+            ambient: 0.2,
+            ambient_light: Some(HemisphereLight {
+                sky_color: Color::rgb(210, 225, 240),
+                ground_color: Color::rgb(90, 75, 60),
+                intensity: 0.8,
+            }),
+            light: super::DirectionalLight {
+                direction: Vec3::new(0.0, -1.0, 0.0),
+                color: Color::rgb(255, 240, 220),
+                intensity: 0.75,
+            },
+            ..Material::default()
+        };
+
+        let top = flat_light_color(Vec3::Y, &material);
+        let bottom = flat_light_color(Vec3::Y * -1.0, &material);
+        assert!(super::color_luma(top) > super::color_luma(bottom) + 0.4);
+
+        let mut renderer = Renderer3D::new(8, 8);
+        renderer.set_software_lighting(SoftwareLighting::Flat);
+        assert_eq!(renderer.software_lighting(), SoftwareLighting::Flat);
+    }
+
+    #[test]
     fn renderer_draws_textured_material() {
         let mut frame = Frame::new(64, 48);
         frame.clear(Color::BLACK);
@@ -1422,6 +2063,126 @@ mod tests {
         assert!(
             frame
                 .pixels()
+                .iter()
+                .any(|pixel| *pixel != Color::BLACK.argb())
+        );
+    }
+
+    #[test]
+    fn unlit_opaque_nearest_texture_fast_path_preserves_tint_and_emissive() {
+        let mut frame = Frame::new(64, 48);
+        frame.clear(Color::BLACK);
+        let texture = TextureAsset::solid(2, 2, Color::rgb(80, 160, 220));
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        renderer.set_software_lighting(SoftwareLighting::Unlit);
+        let material = Material {
+            albedo: Color::rgb(128, 255, 128),
+            texture: Some(&texture),
+            texture_filter: TextureFilter::Nearest,
+            emissive: Color::rgb(4, 3, 2),
+            emissive_intensity: 1.0,
+            ..Material::default()
+        };
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let aspect = frame.width() as f32 / frame.height() as f32;
+        renderer.begin(&frame);
+        renderer.draw_mesh_material(
+            &mut frame,
+            &Mesh::cube(1.0, Color::WHITE),
+            Mat4::IDENTITY,
+            camera.view_projection(aspect),
+            &material,
+        );
+
+        let center = frame.height() / 2 * frame.width() + frame.width() / 2;
+        assert_eq!(frame.pixels()[center], 0xff2c_a370);
+        assert!(renderer.stats().pixels_drawn > 0);
+    }
+
+    #[test]
+    fn varying_tint_nearest_texture_fast_path_matches_general_interpolation() {
+        let texture =
+            TextureAsset::checkerboard(8, 8, 2, Color::rgb(72, 154, 96), Color::rgb(184, 198, 132));
+        let mesh = Mesh::new(
+            vec![
+                Vertex::with_normal_uv(
+                    Vec3::new(-1.25, -0.85, 0.2),
+                    Vec3::Y,
+                    Vec2::new(0.0, 0.0),
+                    Color::rgb(238, 190, 132),
+                ),
+                Vertex::with_normal_uv(
+                    Vec3::new(1.35, -0.8, -0.4),
+                    Vec3::Y,
+                    Vec2::new(3.0, 0.0),
+                    Color::rgb(142, 232, 177),
+                ),
+                Vertex::with_normal_uv(
+                    Vec3::new(-0.15, 1.15, -1.1),
+                    Vec3::Y,
+                    Vec2::new(1.4, 3.0),
+                    Color::rgb(176, 186, 240),
+                ),
+            ],
+            vec![0, 1, 2],
+        );
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let mut renderer = Renderer3D::new(96, 72);
+        renderer.set_software_lighting(SoftwareLighting::Unlit);
+        renderer.set_options(RenderOptions {
+            backface_culling: false,
+            capture_surface: false,
+            ..RenderOptions::default()
+        });
+        let projection = camera.view_projection(96.0 / 72.0);
+        let mut fast = Frame::new(96, 72);
+        fast.clear(Color::BLACK);
+        renderer.begin(&fast);
+        renderer.draw_mesh_material(
+            &mut fast,
+            &mesh,
+            Mat4::IDENTITY,
+            projection,
+            &Material {
+                albedo: Color::rgb(214, 241, 228),
+                texture: Some(&texture),
+                texture_filter: TextureFilter::Nearest,
+                ..Material::default()
+            },
+        );
+
+        // A zero-contribution fog value deliberately selects the general
+        // interpolation path without changing the expected output color.
+        let mut general = Frame::new(96, 72);
+        general.clear(Color::BLACK);
+        renderer.begin(&general);
+        renderer.draw_mesh_material(
+            &mut general,
+            &mesh,
+            Mat4::IDENTITY,
+            projection,
+            &Material {
+                albedo: Color::rgb(214, 241, 228),
+                texture: Some(&texture),
+                texture_filter: TextureFilter::Nearest,
+                fog: Some(Fog {
+                    color: Color::rgb(17, 29, 43),
+                    start: 10_000.0,
+                    end: 20_000.0,
+                }),
+                ..Material::default()
+            },
+        );
+
+        assert_eq!(fast.pixels(), general.pixels());
+        assert!(
+            fast.pixels()
                 .iter()
                 .any(|pixel| *pixel != Color::BLACK.argb())
         );
@@ -2294,6 +3055,11 @@ mod tests {
             ..Camera3D::default()
         };
         let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        renderer.set_lighting_enabled(false);
+        renderer.set_options(RenderOptions {
+            perspective_correct: false,
+            ..RenderOptions::default()
+        });
 
         renderer.begin(&frame);
         let aspect = frame.width() as f32 / frame.height() as f32;
@@ -2307,5 +3073,63 @@ mod tests {
         assert_eq!(renderer.stats().triangles_submitted, 1);
         assert!(renderer.stats().triangles_clipped > 0);
         assert!(renderer.stats().pixels_drawn > 0);
+    }
+
+    #[test]
+    fn renderer_clips_ordinary_side_plane_crossings_before_projection() {
+        let mut frame = Frame::new(64, 48);
+        frame.clear(Color::BLACK);
+        let mesh = Mesh::new(
+            vec![
+                Vertex::new(Vec3::new(-0.4, -0.7, -4.0), Color::WHITE),
+                Vertex::new(Vec3::new(12.0, -0.7, -4.0), Color::WHITE),
+                Vertex::new(Vec3::new(-0.4, 0.7, -4.0), Color::WHITE),
+            ],
+            vec![0, 1, 2],
+        );
+        let camera = Camera3D::default();
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        renderer.set_lighting_enabled(false);
+
+        renderer.begin(&frame);
+        let aspect = frame.width() as f32 / frame.height() as f32;
+        renderer.draw_mesh(
+            &mut frame,
+            &mesh,
+            Mat4::IDENTITY,
+            camera.view_projection(aspect),
+        );
+
+        assert_eq!(renderer.stats().triangles_submitted, 1);
+        assert!(renderer.stats().triangles_clipped > 0);
+        assert!(renderer.stats().pixels_drawn > 0);
+        assert!(renderer.stats().pixels_drawn < frame.width() * frame.height());
+    }
+
+    #[test]
+    fn frustum_clipping_bounds_every_projected_vertex_to_the_viewport() {
+        let vertex = |clip| super::ClipVertex {
+            clip,
+            uv: Vec2::new(0.0, 0.0),
+            normal: Vec3::Y,
+            world_pos: Vec3::ZERO,
+            color: Color::WHITE,
+        };
+        assert_ne!(super::clip_code(vertex([2.0, 0.0, 0.0, 0.5])), 0);
+        assert_eq!(super::clip_code(vertex([0.5, 0.0, 0.0, 0.5])), 0);
+        let (polygon, polygon_len) = super::clip_frustum_triangle(
+            vertex([-4.0, 0.0, 0.0, 1.0]),
+            vertex([0.0, 4.0, 0.0, 1.0]),
+            vertex([0.0, 0.0, 0.0, 1.0]),
+        );
+
+        assert!(polygon_len >= 3);
+        assert!(polygon[..polygon_len].iter().copied().all(|point| {
+            super::triangle_inside_frustum(point, point, point)
+                && super::project_vertex(point, 64, 48).is_some_and(|projected| {
+                    (-0.001..=64.001).contains(&projected.x)
+                        && (-0.001..=48.001).contains(&projected.y)
+                })
+        }));
     }
 }

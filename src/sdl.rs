@@ -8,16 +8,18 @@ mod native {
 
     use crate::{
         Frame, GAMEPAD_AXIS_COUNT, GAMEPAD_BUTTON_COUNT, GamepadButton, GraphicsBackendKind, Input,
-        KEY_COUNT, PresentationInput, SoftwarePresentation, SystemCursor,
+        KEY_COUNT, NativeMultisampling, PresentationInput, SoftwarePresentation, SystemCursor,
     };
     use sdl3_sys::audio::{SDL_AUDIO_F32, SDL_AudioSpec};
     #[cfg(not(target_os = "emscripten"))]
     use sdl3_sys::clipboard::{SDL_GetClipboardText, SDL_SetClipboardText};
+    #[cfg(not(target_os = "emscripten"))]
+    use sdl3_sys::gamepad::SDL_GetGamepads;
     use sdl3_sys::gamepad::{
         SDL_CloseGamepad, SDL_Gamepad, SDL_GamepadAxis as SysGamepadAxis,
         SDL_GamepadButton as SysGamepadButton, SDL_GamepadConnected, SDL_GetGamepadAxis,
-        SDL_GetGamepadButton, SDL_GetGamepadID, SDL_GetGamepadName, SDL_GetGamepads,
-        SDL_OpenGamepad,
+        SDL_GetGamepadButton, SDL_GetGamepadID, SDL_GetGamepadName, SDL_OpenGamepad,
+        SDL_RumbleGamepad,
     };
     #[cfg(target_os = "android")]
     use sdl3_sys::hints::SDL_HINT_ANDROID_BLOCK_ON_PAUSE;
@@ -33,6 +35,13 @@ mod native {
     use sdl3_sys::version::{
         SDL_GetVersion, SDL_VERSIONNUM_MAJOR, SDL_VERSIONNUM_MICRO, SDL_VERSIONNUM_MINOR,
     };
+    #[cfg(target_os = "emscripten")]
+    use sdl3_sys::video::{
+        SDL_GL_CONTEXT_MAJOR_VERSION, SDL_GL_CONTEXT_MINOR_VERSION, SDL_GL_CONTEXT_PROFILE_ES,
+        SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CreateContext, SDL_GL_DEPTH_SIZE,
+        SDL_GL_DestroyContext, SDL_GL_GetProcAddress, SDL_GL_MULTISAMPLEBUFFERS,
+        SDL_GL_MULTISAMPLESAMPLES, SDL_GL_SetAttribute, SDL_GL_SetSwapInterval, SDL_GL_SwapWindow,
+    };
     #[cfg(not(target_os = "emscripten"))]
     use sdl3_sys::{
         pixels::SDL_PIXELFORMAT_RGBA32,
@@ -47,6 +56,7 @@ mod native {
     const SDL_INIT_AUDIO: u32 = 0x0000_0010;
     const SDL_INIT_GAMEPAD: u32 = 0x0000_2000;
     const SDL_WINDOW_FULLSCREEN: u64 = 0x0000_0000_0000_0001;
+    const SDL_WINDOW_OPENGL: u64 = 0x0000_0000_0000_0002;
     const SDL_WINDOW_BORDERLESS: u64 = 0x0000_0000_0000_0010;
     const SDL_WINDOW_RESIZABLE: u64 = 0x0000_0000_0000_0020;
     const SDL_WINDOW_MINIMIZED: u64 = 0x0000_0000_0000_0040;
@@ -321,6 +331,12 @@ mod native {
             width: *mut c_int,
             height: *mut c_int,
         ) -> c_int;
+        #[cfg(target_os = "emscripten")]
+        fn emscripten_set_canvas_element_size(
+            target: *const c_char,
+            width: c_int,
+            height: c_int,
+        ) -> c_int;
         fn SDL_PollEvent(event: *mut SDL_Event) -> bool;
         #[cfg(target_os = "android")]
         fn SDL_AddEventWatch(filter: SdlEventFilter, userdata: *mut c_void) -> bool;
@@ -369,6 +385,8 @@ mod native {
     pub struct SdlApp {
         window: *mut SDL_Window,
         renderer: Option<SoftwarePresenter>,
+        #[cfg(target_os = "emscripten")]
+        gl_context: *mut c_void,
         audio_stream: *mut SDL_AudioStream,
         gamepads: Vec<OpenedGamepad>,
         active_gamepad_id: Option<u32>,
@@ -426,6 +444,7 @@ mod native {
             android_background_updates: bool,
             audio_enabled: bool,
             graphics_backend: GraphicsBackendKind,
+            _native_multisampling: NativeMultisampling,
         ) -> Result<Self, String> {
             unsafe {
                 // Set this before mouse initialization so the first relative
@@ -449,6 +468,29 @@ mod native {
                 if !SDL_Init(init_flags) {
                     return Err(last_error());
                 }
+                #[cfg(target_os = "emscripten")]
+                if graphics_backend == GraphicsBackendKind::WebGl {
+                    if !SDL_GL_SetAttribute(
+                        SDL_GL_CONTEXT_PROFILE_MASK,
+                        SDL_GL_CONTEXT_PROFILE_ES.0,
+                    ) || !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3)
+                        || !SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0)
+                        || !SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24)
+                        || !SDL_GL_SetAttribute(
+                            SDL_GL_MULTISAMPLEBUFFERS,
+                            i32::from(_native_multisampling.samples() > 1),
+                        )
+                        || !SDL_GL_SetAttribute(
+                            SDL_GL_MULTISAMPLESAMPLES,
+                            i32::from(_native_multisampling.samples()),
+                        )
+                    {
+                        return Err(format!(
+                            "failed to request the WebGL 2 context: {}",
+                            last_error()
+                        ));
+                    }
+                }
                 let title =
                     CString::new(title).map_err(|_| "window title contains null".to_string())?;
                 let flags = window_flags(
@@ -462,7 +504,39 @@ mod native {
                     return Err(last_error());
                 }
 
+                #[cfg(target_os = "emscripten")]
+                let gl_context = if graphics_backend == GraphicsBackendKind::WebGl {
+                    let mut context = SDL_GL_CreateContext(window.cast());
+                    if context.is_null() && _native_multisampling.samples() > 1 {
+                        // Browsers expose antialiasing as a context capability,
+                        // not a guaranteed exact sample count. Retry without it
+                        // instead of turning an unsupported quality request into
+                        // a startup failure.
+                        let _ = SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
+                        let _ = SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 1);
+                        context = SDL_GL_CreateContext(window.cast());
+                    }
+                    if context.is_null() {
+                        SDL_DestroyWindow(window);
+                        return Err(format!(
+                            "failed to create the WebGL 2 context: {}",
+                            last_error()
+                        ));
+                    }
+                    // Browser presentation is already paced by
+                    // requestAnimationFrame. Asking ANGLE for an additional
+                    // swap interval can serialize the WebGL command queue a
+                    // second time (and is especially costly on Vulkan-backed
+                    // browsers), so keep SDL's swap unthrottled here.
+                    let _ = SDL_GL_SetSwapInterval(0);
+                    context.cast()
+                } else {
+                    std::ptr::null_mut()
+                };
+
                 let renderer = if graphics_backend == GraphicsBackendKind::Software {
+                    #[cfg(target_os = "emscripten")]
+                    pin_browser_software_extent(window, width, height, software_presentation)?;
                     let renderer = SDL_CreateRenderer(window, null());
                     if renderer.is_null() {
                         return Err(last_error());
@@ -477,7 +551,7 @@ mod native {
                         return Err(last_error());
                     }
                     #[cfg(target_os = "emscripten")]
-                    let _ = SDL_SetRenderVSync(renderer, 1);
+                    let _ = SDL_SetRenderVSync(renderer, 0);
                     let texture = SDL_CreateTexture(
                         renderer,
                         SDL_PIXELFORMAT_ARGB8888,
@@ -564,6 +638,8 @@ mod native {
                 let mut app = Self {
                     window,
                     renderer,
+                    #[cfg(target_os = "emscripten")]
+                    gl_context,
                     audio_stream,
                     gamepads: Vec::new(),
                     active_gamepad_id: None,
@@ -806,8 +882,75 @@ mod native {
             Ok(())
         }
 
+        /// Records a browser-owned WebGL backing extent without asking SDL to
+        /// resize the window. On high-density Firefox builds, feeding physical
+        /// canvas pixels back through `SDL_SetWindowSize` treats them as CSS
+        /// coordinates and multiplies them by device scale on every frame.
+        #[cfg(target_os = "emscripten")]
+        pub fn observe_browser_drawable_extent(
+            &mut self,
+            width: u32,
+            height: u32,
+        ) -> Result<(), String> {
+            let width = i32::try_from(width)
+                .map_err(|_| "browser drawable width exceeds SDL limits".to_string())?;
+            let height = i32::try_from(height)
+                .map_err(|_| "browser drawable height exceeds SDL limits".to_string())?;
+            self.browser_drawable_extent = (width, height);
+            Ok(())
+        }
+
+        /// Reasserts the authored software framebuffer after responsive CSS
+        /// has laid out an Emscripten canvas. SDL's browser resize observer can
+        /// otherwise promote the backing store to the element's CSS extent,
+        /// making every software present repaint far more pixels than the game
+        /// requested. The CSS box remains responsive and the browser scales
+        /// the smaller backing store into it.
+        #[cfg(target_os = "emscripten")]
+        pub fn enforce_browser_software_extent(
+            &mut self,
+            width: u32,
+            height: u32,
+            software_presentation: SoftwarePresentation,
+        ) -> Result<(), String> {
+            let width = i32::try_from(width)
+                .map_err(|_| "browser software width exceeds SDL limits".to_string())?;
+            let height = i32::try_from(height)
+                .map_err(|_| "browser software height exceeds SDL limits".to_string())?;
+            unsafe {
+                pin_browser_software_extent(self.window, width, height, software_presentation)?;
+            }
+            self.browser_drawable_extent = (width, height);
+            Ok(())
+        }
+
         pub(crate) fn raw_window(&self) -> *mut c_void {
             self.window.cast()
+        }
+
+        #[cfg(target_os = "emscripten")]
+        pub(crate) fn webgl_proc_address(&self, name: &str) -> *const c_void {
+            let Ok(name) = CString::new(name) else {
+                return std::ptr::null();
+            };
+            unsafe {
+                SDL_GL_GetProcAddress(name.as_ptr()).map_or(std::ptr::null(), |function| {
+                    function as *const () as *const c_void
+                })
+            }
+        }
+
+        #[cfg(target_os = "emscripten")]
+        pub(crate) fn swap_webgl(&self) -> Result<(), String> {
+            if self.gl_context.is_null() {
+                return Err("WebGL presentation requested without a current context".to_string());
+            }
+            unsafe {
+                if !SDL_GL_SwapWindow(self.window.cast()) {
+                    return Err(last_error());
+                }
+            }
+            Ok(())
         }
 
         pub(crate) fn enable_software_presenter(
@@ -819,6 +962,13 @@ mod native {
                 return Ok(());
             }
             unsafe {
+                #[cfg(target_os = "emscripten")]
+                pin_browser_software_extent(
+                    self.window,
+                    self.width,
+                    height,
+                    software_presentation,
+                )?;
                 let renderer = SDL_CreateRenderer(self.window, null());
                 if renderer.is_null() {
                     return Err(last_error());
@@ -833,7 +983,7 @@ mod native {
                     return Err(last_error());
                 }
                 #[cfg(target_os = "emscripten")]
-                let _ = SDL_SetRenderVSync(renderer, 1);
+                let _ = SDL_SetRenderVSync(renderer, 0);
                 let texture = SDL_CreateTexture(
                     renderer,
                     SDL_PIXELFORMAT_ARGB8888,
@@ -1244,6 +1394,33 @@ mod native {
             presentation_input
         }
 
+        /// Starts an optional whole-controller rumble effect. Unsupported
+        /// devices and browser backends fail softly because haptics must never
+        /// interrupt input or presentation.
+        pub fn rumble_gamepad(
+            &mut self,
+            low_frequency: f32,
+            high_frequency: f32,
+            duration_ms: u32,
+        ) -> bool {
+            let gamepad = self
+                .active_gamepad_id
+                .and_then(|id| self.gamepads.iter().find(|gamepad| gamepad.id == id))
+                .or_else(|| self.gamepads.first());
+            let Some(gamepad) = gamepad else {
+                return false;
+            };
+            let strength =
+                |value: f32| (value.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16;
+            unsafe {
+                SDL_RumbleGamepad(
+                    gamepad.handle,
+                    strength(low_frequency),
+                    strength(high_frequency),
+                    duration_ms.min(5_000),
+                )
+            }
+        }
         #[cfg(not(target_os = "emscripten"))]
         pub fn wait_for_event_timeout(&mut self, timeout: std::time::Duration) {
             let timeout_ms = timeout.as_millis().clamp(1, c_int::MAX as u128) as c_int;
@@ -1347,6 +1524,11 @@ mod native {
                 if let Some(presenter) = self.renderer.take() {
                     SDL_DestroyTexture(presenter.texture);
                     SDL_DestroyRenderer(presenter.renderer);
+                }
+                #[cfg(target_os = "emscripten")]
+                if !self.gl_context.is_null() {
+                    let _ = SDL_GL_DestroyContext(self.gl_context.cast());
+                    self.gl_context = std::ptr::null_mut();
                 }
                 SDL_DestroyWindow(self.window);
                 SDL_Quit();
@@ -1468,6 +1650,9 @@ mod native {
             && (graphics_backend != GraphicsBackendKind::Software || cfg!(target_os = "android"))
         {
             flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        }
+        if graphics_backend == GraphicsBackendKind::WebGl {
+            flags |= SDL_WINDOW_OPENGL;
         }
         flags
     }
@@ -1695,6 +1880,31 @@ mod native {
             SoftwarePresentation::Stretch => SDL_LOGICAL_PRESENTATION_STRETCH,
             SoftwarePresentation::MatchDrawable => SDL_LOGICAL_PRESENTATION_DISABLED,
         }
+    }
+
+    /// Keeps the expensive browser canvas backing store at the authored
+    /// software resolution. CSS may still scale the element to fill its page
+    /// column; SDL then uploads/presents only the logical pixel budget instead
+    /// of repainting every CSS pixel on the CPU. MatchDrawable deliberately
+    /// opts out because responsive one-to-one framebuffer applications need
+    /// the live canvas extent.
+    #[cfg(target_os = "emscripten")]
+    unsafe fn pin_browser_software_extent(
+        window: *mut SDL_Window,
+        width: c_int,
+        height: c_int,
+        presentation: SoftwarePresentation,
+    ) -> Result<(), String> {
+        if presentation == SoftwarePresentation::MatchDrawable {
+            return Ok(());
+        }
+        if !unsafe { SDL_SetWindowSize(window, width, height) } {
+            return Err(unsafe { last_error() });
+        }
+        if unsafe { emscripten_set_canvas_element_size(c"#canvas".as_ptr(), width, height) } != 0 {
+            return Err("failed to size the browser software canvas".to_string());
+        }
+        Ok(())
     }
 
     #[cfg(test)]

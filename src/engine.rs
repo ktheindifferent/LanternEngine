@@ -23,6 +23,17 @@ pub const MAX_GRAPHICS_RENDER_TEXTURES: usize = 32;
 /// Largest width or height accepted for a submission render texture.
 pub const MAX_GRAPHICS_RENDER_TEXTURE_EDGE: u32 = 2_048;
 
+#[cfg(any(target_os = "emscripten", test))]
+const MAX_BROWSER_DRAWABLE_EDGE: u32 = 8_192;
+
+#[cfg(any(target_os = "emscripten", test))]
+const fn browser_drawable_extent_safe(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_BROWSER_DRAWABLE_EDGE
+        && height <= MAX_BROWSER_DRAWABLE_EDGE
+}
+
 /// Physical pixel extent of the native window drawable.
 ///
 /// This is intentionally backend-neutral: games can use it to choose camera
@@ -675,12 +686,26 @@ pub struct EngineControl {
     pub(crate) requested_text_input: Option<bool>,
     pub(crate) requested_clipboard_text: Option<String>,
     pub(crate) requested_audio_volume: Option<f32>,
+    requested_gamepad_rumble: Option<GamepadRumble>,
     pub(crate) requested_capture: Option<String>,
     pub(crate) requested_capture_pixels: bool,
     quit: bool,
     frame_seconds: f32,
     diagnostics: Diagnostics,
     window_extent: WindowExtent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GamepadRumble {
+    low_frequency: f32,
+    high_frequency: f32,
+    duration_ms: u32,
+}
+
+impl Default for EngineControl {
+    fn default() -> Self {
+        Self::new(Diagnostics::default())
+    }
 }
 
 impl EngineControl {
@@ -700,6 +725,7 @@ impl EngineControl {
             requested_text_input: None,
             requested_clipboard_text: None,
             requested_audio_volume: None,
+            requested_gamepad_rumble: None,
             requested_capture: None,
             requested_capture_pixels: false,
             quit: false,
@@ -790,6 +816,25 @@ impl EngineControl {
         self.requested_audio_volume = Some(volume.clamp(0.0, 1.0));
     }
 
+    /// Requests optional whole-controller haptics after the current update.
+    /// Multiple requests in one fixed-step catch-up frame are merged so the
+    /// strongest feedback is retained. Unsupported pads fail silently.
+    pub fn rumble_gamepad(&mut self, low_frequency: f32, high_frequency: f32, duration: Duration) {
+        let requested = GamepadRumble {
+            low_frequency: low_frequency.clamp(0.0, 1.0),
+            high_frequency: high_frequency.clamp(0.0, 1.0),
+            duration_ms: duration.as_millis().min(5_000) as u32,
+        };
+        self.requested_gamepad_rumble = Some(match self.requested_gamepad_rumble {
+            Some(current) => GamepadRumble {
+                low_frequency: current.low_frequency.max(requested.low_frequency),
+                high_frequency: current.high_frequency.max(requested.high_frequency),
+                duration_ms: current.duration_ms.max(requested.duration_ms),
+            },
+            None => requested,
+        });
+    }
+
     pub fn capture_frame(&mut self, path: impl Into<String>) {
         self.requested_capture = Some(path.into());
     }
@@ -846,6 +891,8 @@ impl PendingCaptureRequests {
 pub struct Engine {
     // GPU resources must be released before the SDL window in `sdl`.
     gpu: Option<gpu::SdlGpuContext>,
+    #[cfg(target_os = "emscripten")]
+    webgl: Option<crate::webgl::WebGlContext>,
     sdl: sdl::SdlApp,
     input: Input,
     // `frame` normally keeps the authored logical extent. MatchDrawable
@@ -854,6 +901,8 @@ pub struct Engine {
     logical_frame_extent: (usize, usize),
     graphics_overlay_frame: Frame,
     graphics_overlay_resolution: GraphicsOverlayResolution,
+    graphics_overlay_frame_interval: u32,
+    graphics_overlay_present_index: u64,
     software_presentation: SoftwarePresentation,
     audio: Audio,
     log: Log,
@@ -877,6 +926,56 @@ struct RunClock {
     #[cfg(target_os = "emscripten")]
     last: Instant,
     capture_path: Option<String>,
+}
+
+/// Keeps requestAnimationFrame-driven browser builds at the configured
+/// presentation rate. Browsers invoke the main-loop callback at the display's
+/// refresh rate, which can be far above a game's target FPS and otherwise
+/// wastes enough GPU time to make a WebGL tab unresponsive.
+#[cfg(any(target_os = "emscripten", test))]
+#[derive(Clone, Copy, Debug)]
+struct FrameDeadlinePacer {
+    target_frame: Option<Duration>,
+    next_frame: Option<Instant>,
+}
+
+#[cfg(any(target_os = "emscripten", test))]
+impl FrameDeadlinePacer {
+    fn new(target_frame: Option<Duration>) -> Self {
+        Self {
+            target_frame,
+            next_frame: None,
+        }
+    }
+
+    fn ready(&mut self, now: Instant) -> bool {
+        let Some(target_frame) = self.target_frame else {
+            return true;
+        };
+        let Some(deadline) = self.next_frame else {
+            self.next_frame = Some(now + target_frame);
+            return true;
+        };
+
+        // A small tolerance prevents normal timer jitter from alternating a
+        // nominal 60 Hz display between 60 and 30 FPS.
+        let tolerance = target_frame.min(Duration::from_millis(1));
+        if now + tolerance < deadline {
+            return false;
+        }
+
+        if now.saturating_duration_since(deadline) >= target_frame.saturating_mul(4) {
+            // Do not render a burst of catch-up frames after a suspended tab.
+            self.next_frame = Some(now + target_frame);
+        } else {
+            let mut following = deadline + target_frame;
+            while following <= now {
+                following += target_frame;
+            }
+            self.next_frame = Some(following);
+        }
+        true
+    }
 }
 
 impl RunClock {
@@ -931,7 +1030,10 @@ fn graphics_overlay_extent(
     drawable_extent: DrawableExtent,
 ) -> (usize, usize) {
     if resolution == GraphicsOverlayResolution::Drawable
-        && backend == GraphicsBackendKind::SdlGpu
+        && matches!(
+            backend,
+            GraphicsBackendKind::SdlGpu | GraphicsBackendKind::WebGl
+        )
         && !drawable_extent.is_empty()
     {
         (
@@ -956,6 +1058,15 @@ fn presentation_required(
     capture_requested: bool,
 ) -> bool {
     redraw_requested || software_frame_resized || graphics_overlay_resized || capture_requested
+}
+
+fn graphics_overlay_update_required(
+    present_index: u64,
+    frame_interval: u32,
+    resized: bool,
+    capture_requested: bool,
+) -> bool {
+    resized || capture_requested || present_index.is_multiple_of(u64::from(frame_interval.max(1)))
 }
 
 fn software_frame_extent(
@@ -1060,6 +1171,7 @@ struct BrowserRunLoop<G: Game> {
     engine: Engine,
     game: G,
     clock: RunClock,
+    pacer: FrameDeadlinePacer,
 }
 
 #[cfg(target_os = "emscripten")]
@@ -1088,9 +1200,15 @@ impl Engine {
     }
 
     pub fn from_config(config: EngineConfig) -> Result<Self, String> {
+        #[cfg(not(target_os = "emscripten"))]
+        if config.graphics_backend == GraphicsBackendKind::WebGl {
+            return Err(
+                "the WebGl backend is available only for Emscripten browser builds".to_string(),
+            );
+        }
         let mut log = Log::new(config.log_path.as_deref());
         log.info(&format!(
-            "starting SDL title='{}' size={}x{} scale={} fullscreen={} window_decorations={} software_presentation={:?} high_pixel_density={} overlay_resolution={:?} native_multisampling={:?} capture_mouse={} relative_mouse_system_scale={} android_background_updates={} audio_enabled={}",
+            "starting SDL title='{}' size={}x{} scale={} fullscreen={} window_decorations={} software_presentation={:?} high_pixel_density={} overlay_resolution={:?} overlay_frame_interval={} native_multisampling={:?} capture_mouse={} relative_mouse_system_scale={} android_background_updates={} audio_enabled={}",
             config.title,
             config.width,
             config.height,
@@ -1100,12 +1218,18 @@ impl Engine {
             config.software_presentation,
             config.high_pixel_density,
             config.graphics_overlay_resolution,
+            config.graphics_overlay_frame_interval.max(1),
             config.native_multisampling,
             config.capture_mouse,
             config.relative_mouse_system_scale,
             config.android_background_updates,
             config.audio_enabled,
         ));
+        let window_backend = match config.graphics_backend {
+            GraphicsBackendKind::Software => GraphicsBackendKind::Software,
+            GraphicsBackendKind::WebGl => GraphicsBackendKind::WebGl,
+            GraphicsBackendKind::Auto | GraphicsBackendKind::SdlGpu => GraphicsBackendKind::SdlGpu,
+        };
         let mut sdl = match sdl::SdlApp::new(
             &config.title,
             config.width as i32,
@@ -1119,11 +1243,8 @@ impl Engine {
             config.relative_mouse_system_scale,
             config.android_background_updates,
             config.audio_enabled,
-            if config.graphics_backend == GraphicsBackendKind::Software {
-                GraphicsBackendKind::Software
-            } else {
-                GraphicsBackendKind::SdlGpu
-            },
+            window_backend,
+            config.native_multisampling,
         ) {
             Ok(sdl) => sdl,
             Err(err) => {
@@ -1141,6 +1262,8 @@ impl Engine {
             ));
         }
         let sample_rate = sdl.audio_sample_rate();
+        #[cfg(target_os = "emscripten")]
+        let mut webgl = None;
         let (gpu, graphics_backend) = match config.graphics_backend {
             GraphicsBackendKind::Software => (None, GraphicsBackendKind::Software),
             GraphicsBackendKind::Auto => {
@@ -1186,6 +1309,17 @@ impl Engine {
                 ));
                 (Some(gpu), GraphicsBackendKind::SdlGpu)
             }
+            GraphicsBackendKind::WebGl => {
+                #[cfg(target_os = "emscripten")]
+                {
+                    let context = crate::webgl::WebGlContext::new(&sdl, config.texture_anisotropy)?;
+                    log.info("WebGL 2 initialized with instanced PBR scene rendering");
+                    webgl = Some(context);
+                    (None, GraphicsBackendKind::WebGl)
+                }
+                #[cfg(not(target_os = "emscripten"))]
+                unreachable!("native WebGl requests are rejected before SDL initialization")
+            }
         };
         let target_frame = config
             .target_fps
@@ -1223,6 +1357,8 @@ impl Engine {
         );
         let mut engine = Self {
             gpu,
+            #[cfg(target_os = "emscripten")]
+            webgl,
             sdl,
             input: Input::default(),
             frame: Frame::new(software_frame_extent.0, software_frame_extent.1),
@@ -1232,6 +1368,8 @@ impl Engine {
                 graphics_overlay_extent.1,
             ),
             graphics_overlay_resolution: config.graphics_overlay_resolution,
+            graphics_overlay_frame_interval: config.graphics_overlay_frame_interval.max(1),
+            graphics_overlay_present_index: 0,
             software_presentation: config.software_presentation,
             audio: Audio::new(sample_rate, config.audio_volume),
             log,
@@ -1319,12 +1457,45 @@ impl Engine {
         #[cfg(target_os = "emscripten")]
         let dt = clock.tick();
         presentation_input.frame_seconds = dt;
-        if let Ok((width, height)) = self.sdl.drawable_extent() {
+        if let Ok((drawable_width, drawable_height)) = self.sdl.drawable_extent() {
+            #[cfg(target_os = "emscripten")]
+            let (mut width, mut height) = (drawable_width, drawable_height);
+            #[cfg(not(target_os = "emscripten"))]
+            let (width, height) = (drawable_width, drawable_height);
+            #[cfg(target_os = "emscripten")]
+            if self.graphics_backend == GraphicsBackendKind::WebGl {
+                if !browser_drawable_extent_safe(width, height) {
+                    return Err(format!(
+                        "browser drawable {width}x{height} exceeds the {MAX_BROWSER_DRAWABLE_EDGE}px safety limit"
+                    ));
+                }
+                // JavaScript owns WebGL backing pixels. Record its bounded
+                // extent for SDL input/window bookkeeping, but never pass
+                // physical pixels to SDL_SetWindowSize: Firefox interprets
+                // those as CSS coordinates and reapplies device scale.
+                self.sdl.observe_browser_drawable_extent(width, height)?;
+            }
             #[cfg(target_os = "emscripten")]
             if self.software_presentation == SoftwarePresentation::MatchDrawable
                 && self.graphics_backend == GraphicsBackendKind::Software
             {
                 self.sdl.sync_browser_drawable_extent(width, height)?;
+            }
+            #[cfg(target_os = "emscripten")]
+            if self.software_presentation != SoftwarePresentation::MatchDrawable
+                && self.graphics_backend == GraphicsBackendKind::Software
+                && (width as usize, height as usize) != self.logical_frame_extent
+            {
+                let logical_width = u32::try_from(self.logical_frame_extent.0)
+                    .map_err(|_| "logical software width exceeds browser limits".to_string())?;
+                let logical_height = u32::try_from(self.logical_frame_extent.1)
+                    .map_err(|_| "logical software height exceeds browser limits".to_string())?;
+                self.sdl.enforce_browser_software_extent(
+                    logical_width,
+                    logical_height,
+                    self.software_presentation,
+                )?;
+                (width, height) = (logical_width, logical_height);
             }
             self.drawable_extent = DrawableExtent::new(width, height);
         }
@@ -1443,6 +1614,13 @@ impl Engine {
         if let Some(volume) = control.requested_audio_volume {
             self.audio.set_volume(volume);
         }
+        if let Some(rumble) = control.requested_gamepad_rumble {
+            let _ = self.sdl.rumble_gamepad(
+                rumble.low_frequency,
+                rumble.high_frequency,
+                rumble.duration_ms,
+            );
+        }
         if let Err(err) = self.sdl.queue_audio(self.audio.drain()) {
             self.log.warn(&format!("audio queue failed: {err}"));
             return Err(err);
@@ -1475,6 +1653,13 @@ impl Engine {
         if !should_present {
             return Ok(());
         }
+        let update_graphics_overlay = graphics_overlay_update_required(
+            self.graphics_overlay_present_index,
+            self.graphics_overlay_frame_interval,
+            graphics_overlay_resized,
+            capture_requested,
+        );
+        self.graphics_overlay_present_index = self.graphics_overlay_present_index.wrapping_add(1);
 
         if let Some(gpu) = &mut self.gpu {
             // Maintenance intentionally precedes swapchain acquisition. A
@@ -1496,12 +1681,57 @@ impl Engine {
         let mut rendered_software = false;
         let mut rendered_native_scene = false;
         let mut captured_frame = None;
-        if let Some(gpu) = &mut self.gpu {
+        #[cfg(target_os = "emscripten")]
+        let rendered_webgl = if let Some(webgl) = &mut self.webgl {
+            if update_graphics_overlay {
+                self.graphics_overlay_frame.clear_transparent();
+                game.render_graphics_overlay(&mut self.graphics_overlay_frame);
+            }
+            if let Some(submission) = game.graphics_submission()? {
+                if !submission.render_textures().is_empty() {
+                    return Err(
+                        "WebGL 2 does not yet support GraphicsRenderTexture submissions"
+                            .to_string(),
+                    );
+                }
+                rendered_native_scene = true;
+                captured_frame = webgl.present_scene_with_overlay_capture(
+                    submission.packet(),
+                    submission.resources(),
+                    &self.graphics_overlay_frame,
+                    self.drawable_extent.width,
+                    self.drawable_extent.height,
+                    update_graphics_overlay,
+                    capture_requested,
+                )?;
+            } else {
+                game.render(&mut self.frame);
+                rendered_software = true;
+                captured_frame = webgl.present_frame_capture(
+                    &self.frame,
+                    self.drawable_extent.width,
+                    self.drawable_extent.height,
+                    capture_requested,
+                )?;
+            }
+            self.sdl.swap_webgl()?;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "emscripten"))]
+        let rendered_webgl = false;
+
+        if rendered_webgl {
+            // The WebGL path already presented above.
+        } else if let Some(gpu) = &mut self.gpu {
             // Build the owned CPU overlay before borrowing game resources for
             // the native submission. This ordering keeps the API safe for
             // games that store their GraphicsResources internally.
-            self.graphics_overlay_frame.clear_transparent();
-            game.render_graphics_overlay(&mut self.graphics_overlay_frame);
+            if update_graphics_overlay {
+                self.graphics_overlay_frame.clear_transparent();
+                game.render_graphics_overlay(&mut self.graphics_overlay_frame);
+            }
             if let Some(submission) = game.graphics_submission()? {
                 rendered_native_scene = true;
                 captured_frame = gpu.present_scene_with_overlay_capture(
@@ -1631,10 +1861,12 @@ impl Engine {
     #[cfg(target_os = "emscripten")]
     pub fn run_browser<G: Game + 'static>(mut self, game: G) -> Result<(), String> {
         let startup_capture_path = self.startup_capture_path.take();
+        let pacer = FrameDeadlinePacer::new(self.target_frame);
         let state = Box::new(BrowserRunLoop {
             engine: self,
             game,
             clock: RunClock::new(startup_capture_path),
+            pacer,
         });
         let ptr = Box::into_raw(state).cast::<c_void>();
         unsafe {
@@ -1671,6 +1903,8 @@ fn prepare_native_presentation<G: Game>(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use crate::{
         Audio, Color, EngineControl, Frame, Game, GraphicsBackendKind, GraphicsMaterial,
         GraphicsOverlayResolution, GraphicsResources, Input, Mat4, Mesh, PresentationInput,
@@ -1678,10 +1912,11 @@ mod tests {
     };
 
     use super::{
-        DrawableExtent, GraphicsLifecycle, GraphicsMaintenance, GraphicsRenderTexture,
-        GraphicsSubmission, GraphicsSubmissionError, NativePresentationBackend,
-        PendingCaptureRequests, RunClock, SystemCursor, WindowExtent, WindowState,
-        accumulate_fixed_steps, fixed_audio_step_seconds, graphics_overlay_extent,
+        DrawableExtent, FrameDeadlinePacer, GamepadRumble, GraphicsLifecycle, GraphicsMaintenance,
+        GraphicsRenderTexture, GraphicsSubmission, GraphicsSubmissionError,
+        NativePresentationBackend, PendingCaptureRequests, RunClock, SystemCursor, WindowExtent,
+        WindowState, accumulate_fixed_steps, browser_drawable_extent_safe,
+        fixed_audio_step_seconds, graphics_overlay_extent, graphics_overlay_update_required,
         prepare_native_presentation, presentation_required, resize_frame_if_needed,
         software_frame_extent, update_game_for_presentation,
     };
@@ -1889,6 +2124,22 @@ mod tests {
     }
 
     #[test]
+    fn gamepad_rumble_requests_are_clamped_and_merged() {
+        let mut control = EngineControl::new(Default::default());
+        control.rumble_gamepad(-0.5, 0.8, Duration::from_millis(45));
+        control.rumble_gamepad(0.6, 1.7, Duration::from_millis(80));
+
+        assert_eq!(
+            control.requested_gamepad_rumble,
+            Some(GamepadRumble {
+                low_frequency: 0.6,
+                high_frequency: 1.0,
+                duration_ms: 80,
+            })
+        );
+    }
+
+    #[test]
     fn capture_requests_survive_a_skipped_gpu_presentation() {
         let mut pending = PendingCaptureRequests::default();
         let mut requested = EngineControl::new(Default::default());
@@ -1930,6 +2181,15 @@ mod tests {
 
         assert!(DrawableExtent::new(1280, 0).is_empty());
         assert_eq!(DrawableExtent::new(1280, 0).aspect_ratio(), None);
+    }
+
+    #[test]
+    fn browser_drawable_extent_rejects_runaway_backing_stores() {
+        assert!(browser_drawable_extent_safe(1_366, 768));
+        assert!(browser_drawable_extent_safe(7_680, 4_320));
+        assert!(!browser_drawable_extent_safe(0, 768));
+        assert!(!browser_drawable_extent_safe(8_193, 4_320));
+        assert!(!browser_drawable_extent_safe(u32::MAX, u32::MAX));
     }
 
     #[test]
@@ -2055,6 +2315,44 @@ mod tests {
         assert!(presentation_required(false, true, false, false));
         assert!(presentation_required(false, false, true, false));
         assert!(presentation_required(false, false, false, true));
+    }
+
+    #[test]
+    fn browser_pacer_honors_sixty_fps_on_high_refresh_displays() {
+        let start = std::time::Instant::now();
+        let mut pacer =
+            FrameDeadlinePacer::new(Some(std::time::Duration::from_secs_f64(1.0 / 60.0)));
+        let rendered = (0..=240)
+            .filter(|tick| {
+                pacer.ready(start + std::time::Duration::from_secs_f64(f64::from(*tick) / 240.0))
+            })
+            .count();
+
+        assert!(
+            (60..=62).contains(&rendered),
+            "unexpected rendered frame count {rendered}"
+        );
+    }
+
+    #[test]
+    fn browser_pacer_does_not_burst_after_a_suspended_tab() {
+        let start = std::time::Instant::now();
+        let target = std::time::Duration::from_secs_f64(1.0 / 60.0);
+        let mut pacer = FrameDeadlinePacer::new(Some(target));
+
+        assert!(pacer.ready(start));
+        assert!(pacer.ready(start + std::time::Duration::from_secs(2)));
+        assert!(!pacer.ready(start + std::time::Duration::from_secs(2) + target / 4));
+    }
+
+    #[test]
+    fn gpu_overlay_interval_never_defers_resize_or_capture_updates() {
+        assert!(graphics_overlay_update_required(0, 2, false, false));
+        assert!(!graphics_overlay_update_required(1, 2, false, false));
+        assert!(graphics_overlay_update_required(2, 2, false, false));
+        assert!(graphics_overlay_update_required(1, 2, true, false));
+        assert!(graphics_overlay_update_required(1, 2, false, true));
+        assert!(graphics_overlay_update_required(37, 0, false, false));
     }
 
     #[test]
@@ -2397,6 +2695,9 @@ mod tests {
 #[cfg(target_os = "emscripten")]
 extern "C" fn browser_tick<G: Game>(ptr: *mut c_void) {
     let state = unsafe { &mut *ptr.cast::<BrowserRunLoop<G>>() };
+    if !state.pacer.ready(Instant::now()) {
+        return;
+    }
     match state.engine.run_frame(&mut state.game, &mut state.clock) {
         Ok(()) if state.engine.input.quit => unsafe {
             drop(Box::from_raw(ptr.cast::<BrowserRunLoop<G>>()));

@@ -1,13 +1,57 @@
+#[cfg(target_os = "emscripten")]
+use std::sync::atomic::{AtomicU32, Ordering};
+
+#[cfg(target_os = "emscripten")]
+static BROWSER_LOW_POWER_ADAPTER: AtomicU32 = AtomicU32::new(1);
+
+/// Reports the browser adapter tier configured by the JavaScript host before
+/// application startup. Native targets always return `false`.
+///
+/// The Emscripten host must call `lantern_browser_configure` from its
+/// `onRuntimeInitialized` callback, before `main`. Passing the numeric result
+/// across the WASM boundary keeps strict Content Security Policies intact;
+/// querying JavaScript through Emscripten's string-eval helpers would require
+/// `unsafe-eval` and can prevent the application main loop from starting.
+pub fn browser_low_power_adapter() -> bool {
+    #[cfg(target_os = "emscripten")]
+    {
+        BROWSER_LOW_POWER_ADAPTER.load(Ordering::Relaxed) != 0
+    }
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        false
+    }
+}
+
+/// Configures the browser adapter tier without evaluating JavaScript strings.
+/// Returns one for a valid `0`/`1` value and zero for malformed input.
+#[cfg(target_os = "emscripten")]
+#[unsafe(no_mangle)]
+pub extern "C" fn lantern_browser_configure(low_power: u32) -> u32 {
+    if low_power > 1 {
+        return 0;
+    }
+    BROWSER_LOW_POWER_ADAPTER.store(low_power, Ordering::Relaxed);
+    1
+}
+
 /// Selects the graphics implementation requested by an [`EngineConfig`].
 ///
-/// `Auto` allows the engine to prefer SDL GPU and fall back to the software
-/// renderer when hardware initialization is unavailable. Selecting `SdlGpu`
-/// explicitly lets applications treat that initialization failure as fatal.
+/// `Auto` allows the engine to prefer a platform hardware backend and fall
+/// back to the software renderer when hardware initialization is unavailable.
+/// Selecting a hardware backend explicitly lets applications treat that
+/// initialization failure as fatal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GraphicsBackendKind {
     #[default]
     Auto,
     SdlGpu,
+    /// OpenGL ES 3 / WebGL 2 scene rendering for Emscripten browser builds.
+    ///
+    /// This consumes the same backend-neutral [`crate::ScenePacket`] data as
+    /// SDL GPU, including authored PBR texture slots. It is intentionally an
+    /// explicit backend because SDL GPU does not currently expose WebGL.
+    WebGl,
     Software,
 }
 
@@ -49,13 +93,14 @@ pub enum GraphicsOverlayResolution {
     Drawable,
 }
 
-/// Requested multisample anti-aliasing quality for native 3D scene packets.
+/// Requested multisample anti-aliasing quality for GPU 3D scene packets.
 ///
 /// Lantern chooses the requested count when both the swapchain color format
 /// and scene depth format support it. If an adapter cannot provide that exact
 /// count, the native backend falls back through the lower levels instead of
-/// preventing the game from starting. Software rendering and the CPU overlay
-/// are unaffected.
+/// preventing the game from starting. WebGL requests the same default-
+/// framebuffer sample count. Software rendering and the CPU overlay are
+/// unaffected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NativeMultisampling {
     /// One raster sample per pixel. This disables multisample anti-aliasing.
@@ -108,16 +153,24 @@ pub struct EngineConfig {
     /// physical drawable size in GPU mode. Software presentation follows
     /// [`SoftwarePresentation`] independently.
     pub graphics_overlay_resolution: GraphicsOverlayResolution,
+    /// Number of presented GPU frames between CPU overlay redraws/uploads.
+    ///
+    /// `1` refreshes every presented frame. Values above one let games keep a
+    /// full-cadence 3D scene while updating maps, text, and other CPU-authored
+    /// HUD elements less often. Capture requests and drawable resizes always
+    /// force an immediate overlay refresh.
+    pub graphics_overlay_frame_interval: u32,
     /// Maximum anisotropy requested for native trilinear texture sampling.
     /// Values are clamped to the portable 1x..=16x range; non-finite values
     /// disable anisotropy while retaining mipmapped trilinear filtering.
     pub texture_anisotropy: f32,
-    /// Multisample anti-aliasing requested for native 3D scene packets.
+    /// Multisample anti-aliasing requested for GPU 3D scene packets.
     ///
     /// The native backend resolves the multisampled scene once before its CPU
     /// overlay or capture presentation pass. Unsupported counts gracefully
-    /// fall back to a lower count. This setting has no effect on the software
-    /// renderer or headless framebuffer tests.
+    /// fall back to a lower count. Emscripten uses the requested count when
+    /// creating its WebGL default framebuffer. This setting has no effect on
+    /// the software renderer or headless framebuffer tests.
     pub native_multisampling: NativeMultisampling,
     pub capture_mouse: bool,
     /// Uses the desktop's acceleration curve for relative mouse motion.
@@ -176,6 +229,7 @@ impl EngineConfig {
             software_presentation: SoftwarePresentation::Letterbox,
             high_pixel_density: false,
             graphics_overlay_resolution: GraphicsOverlayResolution::Logical,
+            graphics_overlay_frame_interval: 1,
             texture_anisotropy: 8.0,
             native_multisampling: NativeMultisampling::default(),
             capture_mouse: true,
@@ -216,6 +270,7 @@ mod tests {
             config.graphics_overlay_resolution,
             GraphicsOverlayResolution::Logical
         );
+        assert_eq!(config.graphics_overlay_frame_interval, 1);
         assert_eq!(config.texture_anisotropy, 8.0);
         assert_eq!(config.native_multisampling, NativeMultisampling::X2);
         assert!(!config.relative_mouse_system_scale);

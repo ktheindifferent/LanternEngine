@@ -46,6 +46,8 @@ pub mod text;
 pub mod typeface;
 pub mod visit;
 pub mod visual;
+#[cfg(target_os = "emscripten")]
+mod webgl;
 pub mod world3d;
 
 /// Exports SDL's Android shared-library entry point for an application's
@@ -101,7 +103,7 @@ pub use capture::{
 pub use collision3d::{Aabb, Ray3, resolve_aabb_move};
 pub use config::{
     EngineConfig, GraphicsBackendKind, GraphicsOverlayResolution, NativeMultisampling,
-    SoftwarePresentation,
+    SoftwarePresentation, browser_low_power_adapter,
 };
 pub use controller3d::FirstPersonController;
 pub use devtools::{
@@ -166,7 +168,7 @@ pub use platform::application_data_path;
 pub use registry::{AssetLoadDiagnostics, AssetRegistry};
 pub use render3d::{
     AmbientOcclusion, DepthBuffer, DirectionalLight, Fog, HemisphereLight, Material, MeshBatch,
-    PointLight, RenderOptions, RenderStats, Renderer3D, SpotLight, TextureFilter,
+    PointLight, RenderOptions, RenderStats, Renderer3D, SoftwareLighting, SpotLight, TextureFilter,
 };
 pub use replay::{InputFrame, InputReplay};
 pub use scene::{Scene, SceneSignal, SceneStack};

@@ -38,7 +38,7 @@ pub use crate::{
     SceneShadow, SceneSignal, SceneSprite2D, SceneStack, SceneTexture2D, SceneTilemap2D,
     SceneTrigger2D, SceneValidationError, SceneValidationReport, Settings, ShadowLight,
     ShadowMapSettings, SidebarNav, SidebarNavAction, SidebarNavConfig, SidebarNavItem,
-    SidebarNavLayout, SidebarNavPresentation, SidebarNavRect, SidebarNavStyle,
+    SidebarNavLayout, SidebarNavPresentation, SidebarNavRect, SidebarNavStyle, SoftwareLighting,
     SoftwarePresentation, SpawnHandoff, SpinAnimation, SpotLight, StorageBackend, StorageDocument,
     StorageNamespace, StoragePaths, StorageProvider, StorageScope, SystemCursor, TerrainChunk,
     TerrainChunkConfig, TerrainPatchConfig, TextureAsset, TextureFilter, TextureHandle,
