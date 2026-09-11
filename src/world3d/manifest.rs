@@ -49,12 +49,35 @@ impl World3D {
         Self::parse_with_base(text, None, 0)
     }
 
+    /// Parses an in-memory root document, resolving its relative `include`
+    /// records against `base_dir`. Nested includes retain their own parent
+    /// directories and the same depth limit and diagnostics as [`Self::load`].
+    ///
+    /// This never writes a staging file. Includes still read from disk, so
+    /// interactive editors should call it on a background worker.
+    pub fn parse_with_base_directory(text: &str, base_dir: &Path) -> Result<Self, String> {
+        Self::parse_with_base(text, Some(base_dir), 0)
+    }
+
     pub fn parse_with_prefabs(
         text: &str,
         prefabs: &WorldPrefabCatalog,
         visuals: &VisualAssetCatalog,
     ) -> Result<Self, String> {
         Self::parse_with_base_and_prefabs(text, None, 0, Some((prefabs, visuals)))
+    }
+
+    /// Like [`Self::parse_with_base_directory`], with prefab expansion available
+    /// to both the in-memory root and its included documents. As with
+    /// [`Self::load_with_prefabs`], call [`Self::validate`] separately when full
+    /// visual/reference validation is required.
+    pub fn parse_with_base_directory_and_prefabs(
+        text: &str,
+        base_dir: &Path,
+        prefabs: &WorldPrefabCatalog,
+        visuals: &VisualAssetCatalog,
+    ) -> Result<Self, String> {
+        Self::parse_with_base_and_prefabs(text, Some(base_dir), 0, Some((prefabs, visuals)))
     }
 
     fn load_with_depth(path: &Path, depth: usize) -> Result<Self, String> {

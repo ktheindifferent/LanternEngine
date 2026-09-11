@@ -101,6 +101,78 @@ tags crate prop pickup
 }
 
 #[test]
+fn in_memory_world_resolves_nested_includes_without_a_root_file() {
+    let dir = stable_test_dir("in-memory-world");
+    create_dir_all(dir.join("rooms/props")).unwrap();
+    write(
+        dir.join("rooms/room.world"),
+        "include props/crate.world\nspawn room 1 2 3 0\n",
+    )
+    .unwrap();
+    write(
+        dir.join("rooms/props/crate.world"),
+        "entity crate crate 0 0 0 0 0 0 1 1 1\ntags crate pickup\n",
+    )
+    .unwrap();
+    let source = "# Unsaved root\ninclude rooms/room.world\nspawn player 4 5 6 0\n";
+    let world = World3D::parse_with_base_directory(source, &dir).unwrap();
+    assert!(world.entity_has_tag("crate", "pickup"));
+    assert_eq!(
+        world.spawn("room").unwrap().position,
+        Vec3::new(1.0, 2.0, 3.0)
+    );
+    assert_eq!(
+        world.spawn("player").unwrap().position,
+        Vec3::new(4.0, 5.0, 6.0)
+    );
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    write(dir.join("saved.world"), source).unwrap();
+    let saved = World3D::load(dir.join("saved.world").to_str().unwrap()).unwrap();
+    assert_eq!(world.entities(), saved.entities());
+    assert_eq!(world.spawns(), saved.spawns());
+    remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn in_memory_world_keeps_prefabs_include_errors_and_depth_limits() {
+    let dir = stable_test_dir("in-memory-prefabs");
+    create_dir_all(&dir).unwrap();
+    write(
+        dir.join("props.world"),
+        "use_prefab box placed 2 0.5 1 0 0 0 1 1 1\n",
+    )
+    .unwrap();
+    let visuals = VisualAssetCatalog::from_manifest(
+        &VisualManifest::parse("crate cube - 255 255 255 1 1 1\n").unwrap(),
+        "",
+    )
+    .unwrap();
+    let prefabs = WorldPrefabCatalog::parse("prefab box crate 1 1 1\n").unwrap();
+    let world = World3D::parse_with_base_directory_and_prefabs(
+        "include props.world\n",
+        &dir,
+        &prefabs,
+        &visuals,
+    )
+    .unwrap();
+    assert_eq!(
+        world.entity("placed").unwrap().transform.position,
+        Vec3::new(2.0, 0.5, 1.0)
+    );
+    let error = World3D::parse_with_base_directory("include props.world\n", &dir).unwrap_err();
+    assert!(error.contains("world line 1 include"));
+    assert!(error.contains("without prefab catalog"));
+    let error =
+        World3D::parse_with_base_directory("# Draft\ninclude absent.world\n", &dir).unwrap_err();
+    assert!(error.contains("world line 2 include"));
+    assert!(error.contains("absent.world"));
+    write(dir.join("cycle.world"), "include cycle.world\n").unwrap();
+    let error = World3D::parse_with_base_directory("include cycle.world\n", &dir).unwrap_err();
+    assert!(error.contains("world include depth exceeded"));
+    remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn world_manifest_parses_camera_controller_and_transition_profiles() {
     let world = World3D::parse(
         "\
