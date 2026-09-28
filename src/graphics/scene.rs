@@ -267,8 +267,33 @@ pub struct ScenePacket {
     post_process: Option<ScenePostProcess>,
     shadow: Option<SceneShadow>,
     draws: Vec<SceneDraw>,
+    /// Packet-local results of the encoder's existing conservative bounds tests.
+    /// Kept separate from public draws so submission/resource identity is unchanged.
+    static_pass_visibility: Vec<DrawPassVisibility>,
     model_draws: Vec<SceneModelDraw>,
     validated_resources: Option<GraphicsResourceStamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DrawPassVisibility(u8);
+
+impl DrawPassVisibility {
+    pub(crate) const NONE: Self = Self(0);
+    pub(crate) const COLOR: Self = Self(1);
+    pub(crate) const SHADOW: Self = Self(2);
+    pub(crate) const BOTH: Self = Self(3);
+
+    const fn new(color: bool, shadow: bool) -> Self {
+        Self(color as u8 | ((shadow as u8) << 1))
+    }
+
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub(crate) const fn allows(self, pass: Self) -> bool {
+        self.0 & pass.0 != 0
+    }
 }
 
 impl ScenePacket {
@@ -296,6 +321,10 @@ impl ScenePacket {
     /// Returns draws in their original submission order.
     pub fn draws(&self) -> &[SceneDraw] {
         &self.draws
+    }
+
+    pub(crate) fn static_pass_visibility(&self) -> &[DrawPassVisibility] {
+        &self.static_pass_visibility
     }
 
     /// Returns animated model primitives in model-encoding order.
@@ -515,6 +544,7 @@ impl<'a> SceneEncoder<'a> {
                 post_process: None,
                 shadow: None,
                 draws: Vec::with_capacity(draw_capacity),
+                static_pass_visibility: Vec::with_capacity(draw_capacity),
                 model_draws: Vec::new(),
                 validated_resources: None,
             },
@@ -527,6 +557,13 @@ impl<'a> SceneEncoder<'a> {
     }
 
     pub fn set_view(&mut self, view_projection: Mat4, view_position: Option<Vec3>) -> &mut Self {
+        if self.packet.view_projection != view_projection {
+            // Existing draws use the final packet camera at execution time. Their
+            // earlier bounds classification must not survive a camera replacement.
+            self.packet
+                .static_pass_visibility
+                .fill(DrawPassVisibility::BOTH);
+        }
         self.packet.view_projection = view_projection;
         self.packet.view_position = view_position;
         if self.view_frustum.is_some() {
@@ -540,8 +577,9 @@ impl<'a> SceneEncoder<'a> {
     /// Culling is opt-in because a packet may intentionally contain off-camera
     /// geometry for a shadow pass. When the packet has a shadow map, culling
     /// retains geometry intersecting either the view or light frustum. The
-    /// color pass clips those off-camera casters normally, while the shadow
-    /// pass keeps silhouettes that can reach the visible scene.
+    /// color pass can omit complete off-camera instance runs, while the shadow
+    /// pass keeps silhouettes that can reach the visible scene. Mixed runs stay
+    /// conservative and use the same instance stream and submission order.
     pub fn set_frustum_culling(&mut self, enabled: bool) -> &mut Self {
         self.view_frustum = enabled.then(|| Frustum::from_matrix(self.packet.view_projection));
         self.shadow_frustum = if enabled {
@@ -609,6 +647,11 @@ impl<'a> SceneEncoder<'a> {
 
     /// Enables or disables the packet's single reusable shadow-map pass.
     pub fn set_shadow(&mut self, shadow: Option<SceneShadow>) -> &mut Self {
+        if self.packet.shadow != shadow {
+            self.packet
+                .static_pass_visibility
+                .fill(DrawPassVisibility::BOTH);
+        }
         self.packet.shadow = shadow;
         self.shadow_frustum = if self.view_frustum.is_some() {
             shadow.map(|shadow| Frustum::from_matrix(shadow.light_view_projection))
@@ -728,6 +771,7 @@ impl<'a> SceneEncoder<'a> {
         uv_scale: crate::Vec2,
         resolved: EncodedStaticResources,
     ) -> &mut Self {
+        let mut pass_visibility = DrawPassVisibility::BOTH;
         if let Some(view_frustum) = self.view_frustum
             && let Some(bounds) = resolved.bounds
         {
@@ -743,6 +787,7 @@ impl<'a> SceneEncoder<'a> {
             if !visible_to_view && !visible_to_shadow {
                 return self;
             }
+            pass_visibility = DrawPassVisibility::new(visible_to_view, visible_to_shadow);
         }
         let draw_index = self.packet.draws.len();
         let draw = SceneDraw {
@@ -765,6 +810,7 @@ impl<'a> SceneEncoder<'a> {
             &mut self.static_validation_errors,
         );
         self.packet.draws.push(draw);
+        self.packet.static_pass_visibility.push(pass_visibility);
         self.next_submission_index = self.next_submission_index.saturating_add(1);
         self
     }
@@ -864,6 +910,9 @@ impl<'a> SceneEncoder<'a> {
             // This keeps the strict packet error contract while avoiding the
             // same resource checks for thousands of vegetation instances.
             self.packet.draws.reserve(transforms.size_hint().0);
+            self.packet
+                .static_pass_visibility
+                .reserve(transforms.size_hint().0);
             for transform in transforms {
                 let draw_index = self.packet.draws.len();
                 if !mat4_finite(transform) {
@@ -883,6 +932,9 @@ impl<'a> SceneEncoder<'a> {
                     orm_texture_revision: resolved.orm_texture_revision,
                     emissive_texture_revision: resolved.emissive_texture_revision,
                 });
+                self.packet
+                    .static_pass_visibility
+                    .push(DrawPassVisibility::BOTH);
                 self.next_submission_index = self.next_submission_index.saturating_add(1);
             }
             return self;
@@ -942,6 +994,7 @@ impl<'a> SceneEncoder<'a> {
             ..
         } = self;
         let mut errors = Vec::new();
+        debug_assert_eq!(packet.draws.len(), packet.static_pass_visibility.len());
         validate_view(&packet, &mut errors);
         validate_environment(&packet.environment, &mut errors);
         validate_post_process(packet.post_process, &mut errors);
@@ -2105,9 +2158,100 @@ mod tests {
 
         assert_eq!(packet.draws().len(), 2);
         assert_eq!(
+            packet.static_pass_visibility(),
+            &[DrawPassVisibility::BOTH, DrawPassVisibility::SHADOW]
+        );
+        assert_eq!(
             packet.draws()[1].transform,
             Mat4::translation(Vec3::new(0.0, 0.0, 5.0))
         );
+    }
+
+    #[test]
+    fn pass_visibility_tracks_independent_frusta_and_unculled_batches() {
+        let mut resources = GraphicsResources::new();
+        let mesh = resources
+            .insert_mesh(Mesh::cube(0.2, Color::WHITE))
+            .unwrap();
+        let material = resources
+            .insert_material(GraphicsMaterial::default())
+            .unwrap();
+        let transform = |x| Mat4::translation(Vec3::new(x, 0.0, 0.0));
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder
+            .set_view(Mat4::IDENTITY, None)
+            .set_directional_light(Some(DirectionalLight::default()))
+            .set_shadow(Some(SceneShadow::directional(transform(-1.5))))
+            .set_frustum_culling(true)
+            .draw(mesh, material, transform(0.0))
+            .draw(mesh, material, transform(0.75))
+            .draw(mesh, material, transform(1.75))
+            .draw(mesh, material, transform(5.0))
+            .set_frustum_culling(false)
+            .draw_batch(mesh, material, [transform(5.0), transform(6.0)])
+            .set_frustum_culling(true)
+            .draw(mesh, material, transform(7.0))
+            .draw(mesh, material, transform(0.0));
+        let packet = encoder.finish().unwrap();
+        assert_eq!(packet.draws().len(), 6);
+        assert_eq!(
+            packet.static_pass_visibility(),
+            &[
+                DrawPassVisibility::COLOR,
+                DrawPassVisibility::BOTH,
+                DrawPassVisibility::SHADOW,
+                DrawPassVisibility::BOTH,
+                DrawPassVisibility::BOTH,
+                DrawPassVisibility::COLOR,
+            ]
+        );
+        assert_eq!(
+            packet.clone().static_pass_visibility(),
+            packet.static_pass_visibility()
+        );
+        let fresh = SceneEncoder::new(&resources).finish().unwrap();
+        assert!(fresh.draws().is_empty());
+        assert!(fresh.static_pass_visibility().is_empty());
+    }
+
+    #[test]
+    fn replacing_packet_cameras_invalidates_prior_pass_visibility() {
+        let mut resources = GraphicsResources::new();
+        let mesh = resources
+            .insert_mesh(Mesh::cube(0.2, Color::WHITE))
+            .unwrap();
+        let material = resources
+            .insert_material(GraphicsMaterial::default())
+            .unwrap();
+        for change in 0..3 {
+            let mut encoder = SceneEncoder::new(&resources);
+            encoder
+                .set_view(Mat4::IDENTITY, None)
+                .set_directional_light(Some(DirectionalLight::default()))
+                .set_shadow(Some(SceneShadow::directional(Mat4::translation(
+                    Vec3::new(-1.5, 0.0, 0.0),
+                ))))
+                .set_frustum_culling(true)
+                .draw(mesh, material, Mat4::IDENTITY);
+            assert_eq!(
+                encoder.packet.static_pass_visibility(),
+                &[DrawPassVisibility::COLOR]
+            );
+            match change {
+                0 => {
+                    encoder.set_view(Mat4::translation(Vec3::new(-0.5, 0.0, 0.0)), None);
+                }
+                1 => {
+                    encoder.set_shadow(None);
+                }
+                _ => {
+                    encoder.set_shadow(Some(SceneShadow::directional(Mat4::IDENTITY)));
+                }
+            }
+            let packet = encoder.finish().unwrap();
+            assert_eq!(packet.static_pass_visibility(), &[DrawPassVisibility::BOTH]);
+            assert_eq!(packet.draws().len(), 1);
+        }
     }
 
     #[test]

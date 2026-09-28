@@ -116,6 +116,12 @@ directly and do not require a shader compiler.
 
 The native static-mesh path combines compatible consecutive opaque/cutout
 draws into indexed GPU instances without reordering the scene packet.
+When frustum culling is enabled, the encoder retains each static draw's
+camera and shadow visibility separately. Each native pass omits only complete
+commands outside that pass; mixed instance runs retain their original instances,
+offsets, and order. Animated models and draws without bounds remain conservative.
+Replacing a packet's view or shadow settings invalidates earlier pass masks, and
+retained prepared state refreshes these packet-local masks on every submission.
 Immutable mesh uploads share paired 16 MiB vertex and 4 MiB index pages instead
 of allocating one GPU-buffer pair per mesh. Cached draws retain exact first-
 index and vertex offsets, while the renderer reuses page and instance-buffer
@@ -138,6 +144,9 @@ same exact static state.
 Set
 `LANTERN_GPU_INSTANCE_DIAGNOSTICS=1` to print each packet's source draw count,
 encoded command count, and instanced-run totals while profiling a capture.
+Set `LANTERN_GPU_PASS_DIAGNOSTICS=1` to print the commands and instances
+submitted separately to the color and shadow passes. These counts describe
+submitted work; measure native frame time separately before claiming a gain.
 Set `LANTERN_GPU_TEXTURE_DIAGNOSTICS=1` to report texture uploads and
 `LANTERN_GPU_PREPARE_CACHE_DIAGNOSTICS=1` to report static prepare runs,
 distinct visual keys, cache hits, whether the cache was retained across
@@ -145,6 +154,14 @@ frames, cached mesh count, and static mesh page count.
 Set `LANTERN_FRAME_DIAGNOSTICS=1` to print a periodic average frame rate, frame
 duration, drawable extent, and active backend. These switches are intended for
 profiling and remain silent by default.
+
+The separate-pass command filtering was validated in MrWane with exact Vulkan
+pixel parity for eight scenes and four presented-state turn/return checkpoints.
+Two release profile pairs in opposite orders at 1280×720 measured a combined
+3.26% throughput improvement in one stationary exterior scenario. The shared
+desktop measurements use five-second averages, not frame-time percentiles;
+they do not establish a gain for every scene or platform. Metal execution was
+not available for that validation.
 
 When `EngineConfig::fixed_timestep` is set, Lantern accumulates real elapsed
 time and may run several simulation updates before one render. The default

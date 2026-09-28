@@ -34,7 +34,7 @@ use crate::gpu_shader::{
     SHADOW_INSTANCED_VERTEX_SPIRV, SHADOW_METAL_SOURCE, SHADOW_VERTEX_SPIRV,
     SHADOW_VERTEX_UNIFORM_BUFFER_COUNT,
 };
-use crate::graphics::GraphicsResourceStamp;
+use crate::graphics::{DrawPassVisibility, GraphicsResourceStamp};
 use crate::{
     FrameCapture, GraphicsLifecycle, GraphicsMaterial, GraphicsRenderTexture, GraphicsResources,
     MaterialHandle, Mesh, MeshHandle, NativeMultisampling, PbrAlphaMode, PbrTextureBinding,
@@ -382,6 +382,7 @@ struct PreparedDraw {
     /// heavyweight `PreparedDraw` per run avoids repacking identical material,
     /// texture, and GPU-resource state for every transform.
     static_scene_draw_range: Option<StaticSceneDrawRange>,
+    pass_visibility: DrawPassVisibility,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -403,6 +404,28 @@ enum ShadowPipelineKey {
 }
 
 impl PreparedDraw {
+    fn refresh_static_instance_state(
+        &mut self,
+        draw: &SceneDraw,
+        start: usize,
+        pass_visibility: &[DrawPassVisibility],
+    ) {
+        self.uniform.model = draw.transform.into();
+        self.uniform.normal_matrix = GpuMatrix4::normal_from_mat4(draw.transform);
+        self.shadow_uniform.model = draw.transform.into();
+        self.submission_index = draw.submission_index;
+        self.static_scene_draw_range = (pass_visibility.len() >= 2).then(|| StaticSceneDrawRange {
+            start,
+            count: u32::try_from(pass_visibility.len())
+                .expect("a scene packet cannot contain more than u32::MAX draws"),
+        });
+        // Prepared resources can survive across frames/cameras, visibility cannot.
+        self.pass_visibility = pass_visibility
+            .iter()
+            .copied()
+            .fold(DrawPassVisibility::NONE, DrawPassVisibility::union);
+    }
+
     fn instance_key(&self) -> Option<StaticInstanceKey> {
         (!self.blend && self.model_face_mode.is_none())
             .then_some(self.static_instance_key)
@@ -895,6 +918,7 @@ impl SdlSceneRenderer {
             Err(err) => return Err(pending_frame.submit_after_error(err)),
         };
         let prepared_plan = PreparedDrawPlan::new(&prepared, packet.draws());
+        prepared_plan.log_pass_diagnostics(&prepared, packet.shadow().is_some());
         let main_stream_index = render_textures.len();
         if self.instance_streams.len() <= main_stream_index {
             self.instance_streams
@@ -943,7 +967,9 @@ impl SdlSceneRenderer {
                 let mut bound_pipeline = None;
                 let mut bound_draw_buffers = DrawBufferBindingState::default();
                 let mut bound_base_sampler = None;
-                for &command in prepared_plan.commands() {
+                for command in
+                    prepared_plan.commands_for_pass(&prepared, DrawPassVisibility::SHADOW)
+                {
                     let draw = &prepared[command.draw_index()];
                     let instanced = command.instance_offset().is_some();
                     let pipeline_key = draw.shadow_pipeline_key(instanced);
@@ -1033,7 +1059,7 @@ impl SdlSceneRenderer {
         let mut bound_draw_buffers = DrawBufferBindingState::default();
         let mut bound_material_samplers = None;
         let mut bound_shadow_sampler_slot = None;
-        for &command in prepared_plan.commands() {
+        for command in prepared_plan.commands_for_pass(&prepared, DrawPassVisibility::COLOR) {
             let draw = &prepared[command.draw_index()];
             let instanced = command.instance_offset().is_some();
             let pipeline_key = draw.color_pipeline_key(instanced);
@@ -1287,6 +1313,7 @@ impl SdlSceneRenderer {
         stream_index: usize,
     ) -> Result<(), String> {
         let prepared_plan = PreparedDrawPlan::new(prepared, packet.draws());
+        prepared_plan.log_pass_diagnostics(prepared, packet.shadow().is_some());
         if self.instance_streams.len() <= stream_index {
             self.instance_streams
                 .resize_with(stream_index + 1, InstanceStream::default);
@@ -1335,7 +1362,9 @@ impl SdlSceneRenderer {
                 let mut bound_pipeline = None;
                 let mut bound_draw_buffers = DrawBufferBindingState::default();
                 let mut bound_base_sampler = None;
-                for &command in prepared_plan.commands() {
+                for command in
+                    prepared_plan.commands_for_pass(&prepared, DrawPassVisibility::SHADOW)
+                {
                     let draw = &prepared[command.draw_index()];
                     let instanced = command.instance_offset().is_some();
                     let pipeline_key = draw.shadow_pipeline_key(instanced);
@@ -1424,7 +1453,7 @@ impl SdlSceneRenderer {
         let mut bound_draw_buffers = DrawBufferBindingState::default();
         let mut bound_material_samplers = None;
         let mut bound_shadow_sampler_slot = None;
-        for &command in prepared_plan.commands() {
+        for command in prepared_plan.commands_for_pass(&prepared, DrawPassVisibility::COLOR) {
             let draw = &prepared[command.draw_index()];
             let instanced = command.instance_offset().is_some();
             let pipeline_key = draw.color_pipeline_key(instanced);
@@ -1585,18 +1614,13 @@ impl SdlSceneRenderer {
         while draw_index < scene_draws.len() {
             let draw = &scene_draws[draw_index];
             let instance_key = static_instance_key(draw);
-            let mut prepared = if let Some(mut prepared) =
+            let mut prepared = if let Some(prepared) =
                 static_prepared_cache.get(&instance_key).copied()
             {
                 static_prepared_cache_hits += 1;
                 // Exact static identities vary only in transform and
                 // submission index. Reuse the already-resolved GPU buffers,
                 // textures, sampler, blend classification, and material factors.
-                prepared.uniform.model = draw.transform.into();
-                prepared.uniform.normal_matrix = GpuMatrix4::normal_from_mat4(draw.transform);
-                prepared.shadow_uniform.model = draw.transform.into();
-                prepared.submission_index = draw.submission_index;
-                prepared.static_scene_draw_range = None;
                 prepared
             } else {
                 let mesh = resources.mesh(draw.mesh).ok_or_else(|| {
@@ -1660,6 +1684,7 @@ impl SdlSceneRenderer {
                     submission_index: draw.submission_index,
                     static_instance_key: Some(instance_key),
                     static_scene_draw_range: None,
+                    pass_visibility: DrawPassVisibility::BOTH,
                 };
                 static_prepared_cache.insert(instance_key, prepared);
                 prepared
@@ -1667,14 +1692,11 @@ impl SdlSceneRenderer {
 
             let run_end =
                 static_scene_run_end(scene_draws, draw_index, instance_key, prepared.blend);
-            let run_count = run_end - draw_index;
-            if run_count >= 2 {
-                prepared.static_scene_draw_range = Some(StaticSceneDrawRange {
-                    start: draw_index,
-                    count: u32::try_from(run_count)
-                        .expect("a scene packet cannot contain more than u32::MAX draws"),
-                });
-            }
+            prepared.refresh_static_instance_state(
+                draw,
+                draw_index,
+                &packet.static_pass_visibility()[draw_index..run_end],
+            );
             static_prepared.push(prepared);
             draw_index = run_end;
         }
@@ -1770,6 +1792,7 @@ impl SdlSceneRenderer {
                 submission_index: draw.submission_index,
                 static_instance_key: None,
                 static_scene_draw_range: None,
+                pass_visibility: DrawPassVisibility::BOTH,
             });
         }
         Ok(merge_monotonic_by_key(

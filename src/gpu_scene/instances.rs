@@ -12,6 +12,7 @@ use sdl3_sys::everything::*;
 
 use crate::SceneDraw;
 use crate::gpu_shader::{GpuSceneInstance, SCENE_INSTANCE_STRIDE};
+use crate::graphics::DrawPassVisibility;
 
 #[cfg(test)]
 use super::StaticInstanceKey;
@@ -40,6 +41,20 @@ pub(super) enum InstanceSource {
 }
 
 impl DrawCommand {
+    fn visible_in(self, draws: &[PreparedDraw], pass: DrawPassVisibility) -> bool {
+        match self {
+            Self::Instanced {
+                draw_index,
+                instance_count,
+                source: InstanceSource::PreparedDraws,
+                ..
+            } => draws[draw_index..draw_index + instance_count as usize]
+                .iter()
+                .any(|draw| draw.pass_visibility.allows(pass)),
+            _ => draws[self.draw_index()].pass_visibility.allows(pass),
+        }
+    }
+
     pub(super) const fn draw_index(self) -> usize {
         match self {
             Self::Single { draw_index } | Self::Instanced { draw_index, .. } => draw_index,
@@ -167,6 +182,39 @@ impl PreparedDrawPlan {
 
     pub(super) fn commands(&self) -> &[DrawCommand] {
         &self.commands
+    }
+
+    pub(super) fn commands_for_pass<'a>(
+        &'a self,
+        draws: &'a [PreparedDraw],
+        pass: DrawPassVisibility,
+    ) -> impl Iterator<Item = DrawCommand> + 'a {
+        self.commands
+            .iter()
+            .copied()
+            .filter(move |command| command.visible_in(draws, pass))
+    }
+
+    pub(super) fn log_pass_diagnostics(&self, draws: &[PreparedDraw], has_shadow: bool) {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var_os("LANTERN_GPU_PASS_DIAGNOSTICS").is_some()) {
+            return;
+        }
+        let count = |pass| {
+            self.commands_for_pass(draws, pass)
+                .fold((0, 0), |(commands, instances), command| {
+                    (commands + 1, instances + command.instance_count() as usize)
+                })
+        };
+        let (color_commands, color_instances) = count(DrawPassVisibility::COLOR);
+        let (shadow_commands, shadow_instances) = if has_shadow {
+            count(DrawPassVisibility::SHADOW)
+        } else {
+            (0, 0)
+        };
+        eprintln!(
+            "Lantern GPU pass plan: color_commands={color_commands} color_instances={color_instances} shadow_commands={shadow_commands} shadow_instances={shadow_instances}"
+        );
     }
 
     pub(super) const fn instance_count(&self) -> usize {
@@ -502,6 +550,7 @@ mod tests {
             submission_index: 0,
             static_instance_key: Some(key),
             static_scene_draw_range: None,
+            pass_visibility: DrawPassVisibility::BOTH,
         }
     }
 
@@ -634,6 +683,112 @@ mod tests {
         for (instance, transform) in plan.instances().iter().zip(transforms) {
             assert_eq!(*instance, GpuSceneInstance::new(transform));
         }
+    }
+
+    #[test]
+    fn pass_filter_skips_only_complete_runs_without_changing_instance_offsets_or_order() {
+        let (resources, mesh, _, material) = resources();
+        let repeated = key(&resources, mesh, material, [1.0_f32.to_bits(); 2]);
+        let scene_draws = (0..6)
+            .map(|index| {
+                scene_draw(
+                    &resources,
+                    mesh,
+                    material,
+                    Mat4::translation(crate::Vec3::new(index as f32, 0.0, 0.0)),
+                    index,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut first = prepared_draw(repeated, Mat4::IDENTITY, false);
+        first.refresh_static_instance_state(&scene_draws[0], 0, &[DrawPassVisibility::COLOR; 2]);
+        let mut second = prepared_draw(repeated, Mat4::IDENTITY, false);
+        second.refresh_static_instance_state(&scene_draws[2], 2, &[DrawPassVisibility::SHADOW; 2]);
+        let mut mixed = prepared_draw(repeated, Mat4::IDENTITY, false);
+        mixed.refresh_static_instance_state(
+            &scene_draws[4],
+            4,
+            &[DrawPassVisibility::COLOR, DrawPassVisibility::SHADOW],
+        );
+        let mut ordered = prepared_draw(repeated, Mat4::IDENTITY, true);
+        ordered.pass_visibility = DrawPassVisibility::SHADOW;
+        let draws = [first, ordered, second, mixed];
+        let plan = PreparedDrawPlan::new(&draws, &scene_draws);
+        let color = plan
+            .commands_for_pass(&draws, DrawPassVisibility::COLOR)
+            .collect::<Vec<_>>();
+        let shadow = plan
+            .commands_for_pass(&draws, DrawPassVisibility::SHADOW)
+            .collect::<Vec<_>>();
+        assert_eq!(color, [plan.commands()[0], plan.commands()[3]]);
+        assert_eq!(
+            shadow,
+            [plan.commands()[1], plan.commands()[2], plan.commands()[3]]
+        );
+        assert_eq!(color[0].instance_offset(), Some(0));
+        assert_eq!(color[1].instance_offset(), Some(4));
+        assert_eq!(shadow[1].instance_offset(), Some(2));
+        assert_eq!(
+            plan.instance_count(),
+            6,
+            "both passes share the unchanged union upload"
+        );
+        assert_eq!(plan.instances().len(), 6);
+        for (instance, draw) in plan.instances().iter().zip(&scene_draws) {
+            assert_eq!(*instance, GpuSceneInstance::new(draw.transform));
+        }
+    }
+
+    #[test]
+    fn pass_filter_keeps_mixed_uncompressed_runs_conservative() {
+        let (resources, mesh, _, material) = resources();
+        let repeated = key(&resources, mesh, material, [1.0_f32.to_bits(); 2]);
+        let mut first = prepared_draw(repeated, Mat4::IDENTITY, false);
+        first.pass_visibility = DrawPassVisibility::COLOR;
+        let mut second = prepared_draw(repeated, Mat4::IDENTITY, false);
+        second.pass_visibility = DrawPassVisibility::SHADOW;
+        let draws = [first, second];
+        let plan = PreparedDrawPlan::new(&draws, &[]);
+        for pass in [DrawPassVisibility::COLOR, DrawPassVisibility::SHADOW] {
+            assert_eq!(
+                plan.commands_for_pass(&draws, pass).collect::<Vec<_>>(),
+                plan.commands()
+            );
+        }
+    }
+
+    #[test]
+    fn cached_prepared_state_refreshes_camera_visibility_and_run_length() {
+        let (resources, mesh, _, material) = resources();
+        let repeated = key(&resources, mesh, material, [1.0_f32.to_bits(); 2]);
+        let mut cached = prepared_draw(repeated, Mat4::IDENTITY, false);
+        let old_key = cached.instance_key();
+        let moved = scene_draw(
+            &resources,
+            mesh,
+            material,
+            Mat4::translation(crate::Vec3::new(3.0, 4.0, 5.0)),
+            42,
+        );
+        cached.refresh_static_instance_state(&moved, 7, &[DrawPassVisibility::SHADOW; 3]);
+        assert_eq!(cached.pass_visibility, DrawPassVisibility::SHADOW);
+        assert_eq!(
+            cached.static_scene_draw_range,
+            Some(super::super::StaticSceneDrawRange { start: 7, count: 3 })
+        );
+        assert_eq!(cached.uniform.model, moved.transform.into());
+        assert_eq!(cached.shadow_uniform.model, moved.transform.into());
+        assert_eq!(cached.submission_index, 42);
+        cached.refresh_static_instance_state(&moved, 2, &[DrawPassVisibility::COLOR]);
+        assert_eq!(cached.pass_visibility, DrawPassVisibility::COLOR);
+        assert_eq!(cached.static_scene_draw_range, None);
+        cached.refresh_static_instance_state(&moved, 0, &[DrawPassVisibility::BOTH]);
+        assert_eq!(cached.pass_visibility, DrawPassVisibility::BOTH);
+        assert_eq!(
+            cached.instance_key(),
+            old_key,
+            "per-camera masks never enter retained resource identity"
+        );
     }
 
     #[test]
