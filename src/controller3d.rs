@@ -1,4 +1,6 @@
-use crate::{Camera3D, DEFAULT_GAMEPAD_STICK_DEAD_ZONE, GamepadButton, Input, Key, Vec2, Vec3};
+use crate::{Camera3D, DEFAULT_GAMEPAD_STICK_DEAD_ZONE, Vec2, Vec3};
+#[cfg(not(feature = "rustv"))]
+use crate::{GamepadButton, Input, Key};
 
 #[derive(Clone, Copy, Debug)]
 pub struct FirstPersonController {
@@ -50,6 +52,7 @@ impl Default for FirstPersonController {
 }
 
 impl FirstPersonController {
+    #[cfg(not(feature = "rustv"))]
     pub fn update(
         &mut self,
         input: &Input,
@@ -150,6 +153,7 @@ impl FirstPersonController {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(not(feature = "rustv"))]
     fn update_locomotion(
         &mut self,
         camera: &mut Camera3D,
@@ -246,6 +250,7 @@ impl FirstPersonController {
     }
 }
 
+#[cfg(not(feature = "rustv"))]
 fn approach(current: f32, target: f32, max_delta: f32) -> f32 {
     current + (target - current).clamp(-max_delta, max_delta)
 }

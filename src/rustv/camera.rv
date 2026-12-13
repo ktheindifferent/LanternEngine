@@ -76,7 +76,7 @@ fn start_axis(f32 origin, f32 direction) -> Axis {
         if raw > 2147483647i64 { 2147483647i64 } else { raw }
     };
     let edge = math.from_i64(cell);
-    let delta = if direction == 0.0 { math.from_bits(0x7149f2ca) } else { math.abs(1.0 / direction) };
+    let delta = if direction == 0.0 { 1e30 } else { math.abs(1.0 / direction) };
     if direction < 0.0 { return Axis(cell, -1i64, delta, (origin - edge) * delta); }
     return Axis(cell, 1i64, delta, (edge + 1.0 - origin) * delta);
 }

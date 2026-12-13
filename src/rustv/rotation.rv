@@ -6,7 +6,7 @@ fn identity_rotation() -> Quaternion { return Quaternion(0.0, 0.0, 0.0, 1.0); }
 
 export fn axis_angle(V3 axis, f32 angle) -> Quaternion {
     let n = length3(axis);
-    if !math.finite(n) || n <= 0.000001 || !math.finite(angle) { return identity_rotation(); }
+    if !math.finite(n) || n <= 1e-6 || !math.finite(angle) { return identity_rotation(); }
     let v = scale3(div3(axis, n), math.sin(angle * 0.5));
     return unit_quat(Quaternion(v.x, v.y, v.z, math.cos(angle * 0.5)));
 }
@@ -17,7 +17,7 @@ export fn dot_quat(Quaternion a, Quaternion b) -> f32 {
 
 export fn unit_quat(Quaternion q) -> Quaternion {
     let norm = dot_quat(q, q);
-    if !math.finite(norm) || norm <= 0.000000000001 { return identity_rotation(); }
+    if !math.finite(norm) || norm <= 1e-12 { return identity_rotation(); }
     let inverse = 1.0 / sqrt(norm);
     return Quaternion(q.x * inverse, q.y * inverse, q.z * inverse, q.w * inverse);
 }
@@ -44,7 +44,7 @@ export fn slerp(Quaternion start, Quaternion end, f32 t) -> Quaternion {
     }
     let angle = math.acos(clamp(dot, -1.0, 1.0));
     let sine = math.sin(angle);
-    if math.abs(sine) <= 0.000001 { return a; }
+    if math.abs(sine) <= 1e-6 { return a; }
     let left = math.sin((1.0 - amount) * angle) / sine;
     let right = math.sin(amount * angle) / sine;
     return unit_quat(Quaternion(

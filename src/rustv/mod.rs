@@ -7,4 +7,5 @@ mod generated {
 pub(crate) use generated::rustv::*;
 mod bounds;
 pub(crate) mod camera;
+mod controller;
 mod math;

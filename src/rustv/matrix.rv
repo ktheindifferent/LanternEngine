@@ -129,7 +129,7 @@ export fn normal_matrix(Matrix m) -> Basis {
     let c = xyz(m.c);
     let bc = cross(b, c);
     let determinant = a.x * bc.x - a.y * (b.x * c.z - b.z * c.x) + a.z * bc.z;
-    if math.abs(determinant) <= 0.000001 { return Basis(a, b, c); }
+    if math.abs(determinant) <= 1e-6 { return Basis(a, b, c); }
     let inv = 1.0 / determinant;
     return Basis(scale3(bc, inv), scale3(cross(c, a), inv), scale3(cross(a, b), inv));
 }

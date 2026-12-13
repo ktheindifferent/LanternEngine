@@ -51,7 +51,7 @@ export fn ray_intersection(Bounds b, Ray r, f32 max_dist) -> Hit {
         let dir = component(r.dir, axis);
         let low = component(b.min, axis);
         let high = component(b.max, axis);
-        if math.abs(dir) < 0.00001 {
+        if math.abs(dir) < 1e-5 {
             if pos < low || pos > high { return Hit(false, 0.0); }
         } else {
             let inv = 1.0 / dir;

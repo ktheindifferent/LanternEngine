@@ -1,6 +1,7 @@
 //! Paired with scripts/check-rustv.sh. Compare the public APIs of both
 //! engines without a window, GPU, network or game assets.
 use lantern_engine::*;
+use std::cell::RefCell;
 use std::io::{self, Write};
 
 struct Cases(u32);
@@ -202,6 +203,89 @@ fn main() -> io::Result<()> {
             frustum.intersects_transformed_aabb(bounds, model),
             transform_aabb(bounds, model),
             transform_aabb(bounds, projection)
+        );
+
+        let mut input = Input::default();
+        input.mouse_dx = v.x;
+        input.mouse_dy = v.y;
+        for (axis, value) in [
+            (GamepadAxis::LeftX, v.x * 0.25),
+            (GamepadAxis::LeftY, v.y * 0.25),
+            (GamepadAxis::RightX, w.x * 0.25),
+            (GamepadAxis::RightY, angle * 0.25),
+            (GamepadAxis::LeftTrigger, angle),
+        ] {
+            input.set_gamepad_axis(axis, value);
+        }
+        input.set_gamepad_button_down(GamepadButton::East, i % 9 == 0);
+        input.set_gamepad_button_pressed(GamepadButton::South, i % 5 == 0);
+        for (bit, key) in [Key::A, Key::D, Key::W, Key::S, Key::LeftShift, Key::C]
+            .into_iter()
+            .enumerate()
+        {
+            input.set_key_down(key, i & (1 << bit) != 0);
+        }
+        input.set_key_pressed(Key::Space, i % 7 == 0);
+        record!(
+            "stick",
+            input.gamepad_left_stick(angle),
+            input.gamepad_right_stick(angle),
+            input.gamepad_axis(GamepadAxis::LeftTrigger)
+        );
+        let mut player = FirstPersonController {
+            velocity: b,
+            grounded: i % 3 != 2,
+            eye_height: if i % 2 == 0 { 1.65 } else { 1.05 },
+            gamepad_invert_y: i % 6 == 0,
+            ..FirstPersonController::default()
+        };
+        let dt = match i % 17 {
+            0 => -0.5,
+            1 => 0.0,
+            2 => 1.0,
+            _ => 1.0 / 60.0,
+        };
+        let queries = RefCell::new(Vec::new());
+        let ground = |p: Vec3, h: f32| {
+            queries.borrow_mut().push(("floor", p, h));
+            p.x * 0.05 - 1.25
+        };
+        let blocked = |p: Vec3, h: f32| {
+            queries.borrow_mut().push(("block", p, h));
+            p.x > 1.0 || p.z < -1.0 || (h > 1.25 && p.y > 1.6)
+        };
+        player.update(&input, &mut view, dt, ground, blocked);
+        record!(
+            "controller",
+            view,
+            player.velocity,
+            player.eye_height,
+            player.is_crouched(),
+            player.grounded,
+            queries.take()
+        );
+        let stick = if i % 4 == 0 {
+            Vec2::new(angle, 0.0)
+        } else {
+            w * 0.25
+        };
+        player.update_with_movement(
+            &mut view,
+            dt,
+            stick,
+            i % 2 == 0,
+            i % 5 == 0,
+            |p| ground(p, 0.0),
+            |p| blocked(p, 0.0),
+        );
+        record!(
+            "locomotion",
+            view,
+            player.velocity,
+            player.eye_height,
+            player.is_crouched(),
+            player.grounded,
+            queries.take()
         );
     }
     out.flush()

@@ -778,6 +778,13 @@ impl Input {
     }
 }
 
+#[cfg(feature = "rustv")]
+fn sanitize_gamepad_axis(axis: GamepadAxis, value: f32) -> f32 {
+    let trigger = matches!(axis, GamepadAxis::LeftTrigger | GamepadAxis::RightTrigger);
+    crate::rustv::rv_gamepad_axis(value, trigger)
+}
+
+#[cfg(not(feature = "rustv"))]
 fn sanitize_gamepad_axis(axis: GamepadAxis, value: f32) -> f32 {
     if !value.is_finite() {
         return 0.0;
@@ -788,6 +795,13 @@ fn sanitize_gamepad_axis(axis: GamepadAxis, value: f32) -> f32 {
     }
 }
 
+#[cfg(feature = "rustv")]
+fn radial_dead_zone(x: f32, y: f32, dead_zone: f32) -> (f32, f32) {
+    let stick = crate::rustv::rv_radial_stick(x, y, dead_zone, DEFAULT_GAMEPAD_STICK_DEAD_ZONE);
+    (stick.p_x, stick.p_y)
+}
+
+#[cfg(not(feature = "rustv"))]
 fn radial_dead_zone(x: f32, y: f32, dead_zone: f32) -> (f32, f32) {
     let x = if x.is_finite() {
         x.clamp(-1.0, 1.0)
