@@ -34,6 +34,8 @@ pub mod prelude;
 pub mod registry;
 pub mod render3d;
 pub mod replay;
+#[cfg(feature = "rustv")]
+mod rustv;
 pub mod scene;
 pub mod scene2d;
 pub mod scene3d;

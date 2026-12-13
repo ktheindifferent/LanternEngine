@@ -1,4 +1,8 @@
-use crate::{Mat4, Ray3, Vec2, Vec3};
+#[cfg(feature = "rustv")]
+pub use crate::rustv::camera::cast_grid_ray;
+#[cfg(not(feature = "rustv"))]
+use crate::{Mat4, Ray3};
+use crate::{Vec2, Vec3};
 
 #[derive(Clone, Copy)]
 pub struct Camera2D {
@@ -7,6 +11,7 @@ pub struct Camera2D {
     pub fov: f32,
 }
 
+#[cfg(not(feature = "rustv"))]
 impl Camera2D {
     pub fn forward(self) -> Vec2 {
         Vec2::new(self.angle.cos(), self.angle.sin())
@@ -57,6 +62,7 @@ impl Default for Camera3D {
     }
 }
 
+#[cfg(not(feature = "rustv"))]
 impl Camera3D {
     pub fn forward(self) -> Vec3 {
         let pitch = self.pitch.clamp(-1.5, 1.5);
@@ -132,6 +138,7 @@ pub struct RayHit {
     pub side: bool,
 }
 
+#[cfg(not(feature = "rustv"))]
 pub fn cast_grid_ray(
     origin: Vec2,
     dir: Vec2,

@@ -3,6 +3,14 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
+    #[cfg(feature = "rustv")]
+    compile_rustv();
+
+    // The worker backend doesn't use a platform SDL library.
+    if std::env::var("TARGET").as_deref() == Ok("wasm32-unknown-unknown") {
+        return;
+    }
+
     if std::env::var("TARGET")
         .ok()
         .is_some_and(|target| target.contains("emscripten"))
@@ -35,6 +43,44 @@ fn main() {
     }
 
     println!("cargo:rustc-link-lib=SDL3");
+}
+
+#[cfg(feature = "rustv")]
+fn compile_rustv() {
+    use std::{env, fs, path::PathBuf};
+
+    println!("cargo:rerun-if-env-changed=RUSTV_COMPILER");
+    println!("cargo:rerun-if-changed=src/rustv");
+    let compiler = env::var_os("RUSTV_COMPILER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("rustv1"));
+    if compiler.is_file() {
+        println!("cargo:rerun-if-changed={}", compiler.display());
+    }
+    let mut inputs = fs::read_dir("src/rustv")
+        .expect("read Lantern RustV sources")
+        .map(|entry| entry.expect("read RustV module").path())
+        .filter(|path| path.extension().is_some_and(|suffix| suffix == "rv"))
+        .collect::<Vec<_>>();
+    inputs.sort();
+    assert!(!inputs.is_empty(), "missing Lantern RustV sources");
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("lantern.rs");
+    let status = Command::new(&compiler)
+        .args(["emit-sync", "--slices"])
+        .args(inputs)
+        .arg("-o")
+        .arg(output)
+        .status()
+        .unwrap_or_else(|err| {
+            panic!(
+                "Could not run {} ({err}). Set RUSTV_COMPILER to the path to rustv1.",
+                compiler.display()
+            )
+        });
+    assert!(
+        status.success(),
+        "compiling Lantern RustV sources failed ({status})"
+    );
 }
 
 fn emit_link_flags(flags: &str) {

@@ -1,0 +1,107 @@
+use std math;
+
+copy struct Projection(bool visible, f32 x, f32 depth, f32 lateral);
+copy struct View(V3 pos, f32 yaw, f32 pitch, f32 fov_y, f32 near, f32 far);
+copy struct ScreenRay(bool valid, Ray value);
+
+export fn forward2(f32 angle) -> V2 { return V2(math.cos(angle), math.sin(angle)); }
+export fn right2(f32 angle) -> V2 { return V2(-math.sin(angle), math.cos(angle)); }
+
+export fn ray_dir(f32 angle, f32 fov, int column, int width) -> V2 {
+    let span = if width > 0 { width } else { 1 };
+    return forward2(angle + (math.from_int(column) / math.from_int(span) - 0.5) * fov);
+}
+
+export fn project_x(V2 eye, f32 angle, f32 fov, V2 pos, int width) -> Projection {
+    let rel = sub2(pos, eye);
+    let depth = dot2(rel, forward2(angle));
+    if depth <= 0.05 { return Projection(false, 0.0, depth, 0.0); }
+    let lateral = dot2(rel, right2(angle));
+    let w = math.from_int(width);
+    return Projection(true, w * 0.5 + (lateral / depth) * w / fov, depth, lateral);
+}
+
+fn vertical() -> V3 { return V3(0.0, 1.0, 0.0); }
+
+export fn forward3(View view) -> V3 {
+    let pitch = clamp(view.pitch, -1.5, 1.5);
+    return normalize3(V3(math.sin(view.yaw) * math.cos(pitch),
+                         math.sin(pitch), -math.cos(view.yaw) * math.cos(pitch)));
+}
+
+export fn right3(View view) -> V3 { return normalize3(cross(forward3(view), vertical())); }
+export fn up3(View view) -> V3 { return normalize3(cross(right3(view), forward3(view))); }
+
+export fn view_matrix(View view) -> Matrix {
+    return look_at(view.pos, add3(view.pos, forward3(view)), vertical());
+}
+
+export fn projection_matrix(View view, f32 aspect) -> Matrix {
+    return perspective(view.fov_y, aspect, view.near, view.far);
+}
+
+export fn view_projection(View view, f32 aspect) -> Matrix {
+    return mul_matrix(projection_matrix(view, aspect), view_matrix(view));
+}
+
+// Positions are relative to the top left of the logical viewport.
+export fn screen_ray(View view, V2 point, V2 size) -> ScreenRay {
+    let none = ScreenRay(false, Ray(view.pos, V3(0.0, 0.0, 0.0)));
+    if !finite2(point) || !finite2(size) || size.x <= 0.0 || size.y <= 0.0 ||
+       !math.finite(view.fov_y) || view.fov_y <= 0.0 { return none; }
+    let x = point.x / size.x * 2.0 - 1.0;
+    let y = 1.0 - point.y / size.y * 2.0;
+    let half_h = math.tan(view.fov_y * 0.5);
+    if !math.finite(half_h) { return none; }
+    let half_w = half_h * size.x / size.y;
+    let f = forward3(view);
+    let r = normalize3(cross(f, vertical()));
+    let u = normalize3(cross(r, f));
+    let direction = add3(add3(f, scale3(r, x * half_w)), scale3(u, y * half_h));
+    if !finite3(direction) { return none; }
+    return ScreenRay(true, ray(view.pos, direction));
+}
+
+export fn mouse_look(View view, f32 dx, f32 dy, f32 sensitivity) -> V2 {
+    return V2(view.yaw + dx * sensitivity, clamp(view.pitch - dy * sensitivity, -1.5, 1.5));
+}
+
+// Trace a tile grid. The host only supplies the cell lookup callback.
+copy struct Axis(i64 cell, i64 step, f32 delta, f32 next);
+copy struct Grid(Axis x, Axis y, bool side);
+
+fn start_axis(f32 origin, f32 direction) -> Axis {
+    let raw = math.saturating_i64(math.floor(origin));
+    let cell = if raw < -2147483648i64 { -2147483648i64 } else {
+        if raw > 2147483647i64 { 2147483647i64 } else { raw }
+    };
+    let edge = math.from_i64(cell);
+    let delta = if direction == 0.0 { math.from_bits(0x7149f2ca) } else { math.abs(1.0 / direction) };
+    if direction < 0.0 { return Axis(cell, -1i64, delta, (origin - edge) * delta); }
+    return Axis(cell, 1i64, delta, (edge + 1.0 - origin) * delta);
+}
+
+export fn grid_start(V2 origin, V2 dir) -> Grid {
+    return Grid(start_axis(origin.x, dir.x), start_axis(origin.y, dir.y), false);
+}
+
+fn advance_axis(Axis a) -> Axis { return Axis(a.cell + a.step, a.step, a.delta, a.next + a.delta); }
+
+export fn grid_step(Grid grid) -> Grid {
+    if grid.x.next < grid.y.next { return Grid(advance_axis(grid.x), grid.y, false); }
+    return Grid(grid.x, advance_axis(grid.y), true);
+}
+
+fn grid_distance(Axis a, f32 origin, f32 direction) -> f32 {
+    return (math.from_i64(a.cell) - origin + math.from_i64(1i64 - a.step) / 2.0) / direction;
+}
+
+export fn grid_hit(Grid grid, V2 origin, V2 dir) -> V2 {
+    let t = if grid.side { grid_distance(grid.y, origin.y, dir.y) } else {
+        grid_distance(grid.x, origin.x, dir.x)
+    };
+    let distance = math.max(math.abs(t), 0.001);
+    let wall = if grid.side { origin.x + distance * dir.x } else { origin.y + distance * dir.y };
+    let whole = if wall < 0.0 { math.ceil(wall) } else { math.floor(wall) };
+    return V2(distance, wall - whole);
+}

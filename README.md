@@ -12,6 +12,10 @@ counters for route pressure and repeated-area telemetry.
 
 Lantern uses SDL3 for native window, audio, and input plumbing.
 
+The optional [RustV engine port](docs/rustv.md) runs the same camera,
+transform, collision, visibility and color APIs from RustV source. The
+default build still works with the Rust toolchain alone.
+
 Desktop tools can set a minimum resize extent and an RGBA platform icon through
 `Engine::set_minimum_window_extent` and `Engine::set_window_icon_rgba`.
 Set `EngineConfig::window_decorations` to `false` when the application draws

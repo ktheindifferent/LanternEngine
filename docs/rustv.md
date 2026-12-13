@@ -1,0 +1,46 @@
+# Run Lantern with RustV
+
+Enable Cargo’s `rustv` feature to use the engine code in [src/rustv](../src/rustv). Existing callers keep their `Vec3`, `Mat4`, `Camera3D`, `Aabb` and `Color` types. The regular build uses the original Rust implementation. Both configurations use the same assets and game code.
+
+## Try it
+
+Start with the [native prerequisites](../README.md) and a checkout of the [private RustV SDK](https://github.com/ktheindifferent/RustV-dev/tree/3fa11d94a6f237d3fb48e8a81fedfdf7b87e852c). Run `make compiler` in RustV or use a matching installed `rustv1`. Select the executable by absolute path, or put `rustv1` on `PATH`. From the LanternEngine checkout, run
+
+```sh
+export RUSTV_COMPILER=/path/to/RustV/build/rustv1
+cargo test --locked
+cargo test --locked --features rustv
+scripts/check-rustv.sh
+```
+
+To opt in from a game that already uses Lantern as a dependency, add `--features lantern_engine/rustv` to the game’s Cargo command. To use a second checkout or package, update `RUSTV_COMPILER`. Use a host executable even when the game targets another platform.
+
+The feature requires a compiler with `emit-sync --slices`. Cargo runs it at build time and compiles the generated safe Rust module for the game’s target. The output stays under `OUT_DIR`. No generated source, runtime interpreter, extra Cargo dependency or second graphics loop is needed. A missing compiler or invalid RustV source fails the build.
+
+## Where to change the engine
+
+| Engine behavior | RustV implementation |
+| --- | --- |
+| Vector arithmetic and normalization thresholds | [vector.rv](../src/rustv/vector.rv) |
+| Quaternion rotation and shortest-arc interpolation | [rotation.rv](../src/rustv/rotation.rv) |
+| Matrices, perspective, scene transforms and inverse-transpose normals | [matrix.rv](../src/rustv/matrix.rv) |
+| 2D projection and grid traversal, 3D screen rays and mouse look | [camera.rv](../src/rustv/camera.rv) |
+| Ray intersections and axis-aligned boxes | [bounds.rv](../src/rustv/bounds.rv) |
+| View planes, culling and transformed bounds | [frustum.rv](../src/rustv/frustum.rv) |
+| Framebuffer colors, multiplication, shading and blending | [color.rv](../src/rustv/color.rv) |
+
+The Rust files beside those modules adapt public types and callbacks. For example, a grid ray’s next cell and wall distance are computed in RustV. Its caller still supplies the map lookup. Rust owns the window, storage, SDL and graphics resources, scene graph, model loading and other parts of the engine. The feature alone leaves the SDL source selection unchanged. The RustV SDK can also build against the separate private RustV-SDL fork.
+
+## Check a change
+
+The [trace program](../examples/rustv_trace.rs) runs the public engine API over 4,096 deterministic scenes without opening a window. It covers signed zero, tiny and non-finite values, antipodal rotations, collapsed scales, parallel rays, empty viewports and mirrored models. The script compares the ordered output byte for byte and reports the first differing line. Finite floats use round-trippable representations. NaN payloads are ignored.
+
+For a closer look at a difference, save both runs and inspect the named records around the reported line.
+
+```sh
+cargo run --locked --example rustv_trace -- rust > target/rust.trace
+cargo run --locked --features rustv --example rustv_trace -- rustv > target/rustv.trace
+diff -u target/rust.trace target/rustv.trace
+```
+
+Keep the trace focused on game-visible behavior. When adding a new RustV routine, cover it in the owning module’s tests and add a representative call to the trace.

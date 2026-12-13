@@ -1,4 +1,6 @@
-use std::ops::{Add, AddAssign, Div, Mul, Sub};
+use std::ops::AddAssign;
+#[cfg(not(feature = "rustv"))]
+use std::ops::{Add, Div, Mul, Sub};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec2 {
@@ -10,7 +12,10 @@ impl Vec2 {
     pub const fn new(x: f32, y: f32) -> Self {
         Self { x, y }
     }
+}
 
+#[cfg(not(feature = "rustv"))]
+impl Vec2 {
     pub fn len(self) -> f32 {
         (self.x * self.x + self.y * self.y).sqrt()
     }
@@ -33,6 +38,7 @@ impl Vec2 {
     }
 }
 
+#[cfg(not(feature = "rustv"))]
 impl Add for Vec2 {
     type Output = Self;
 
@@ -43,11 +49,11 @@ impl Add for Vec2 {
 
 impl AddAssign for Vec2 {
     fn add_assign(&mut self, rhs: Self) {
-        self.x += rhs.x;
-        self.y += rhs.y;
+        *self = *self + rhs;
     }
 }
 
+#[cfg(not(feature = "rustv"))]
 impl Sub for Vec2 {
     type Output = Self;
 
@@ -56,6 +62,7 @@ impl Sub for Vec2 {
     }
 }
 
+#[cfg(not(feature = "rustv"))]
 impl Mul<f32> for Vec2 {
     type Output = Self;
 
@@ -64,6 +71,7 @@ impl Mul<f32> for Vec2 {
     }
 }
 
+#[cfg(not(feature = "rustv"))]
 impl Div<f32> for Vec2 {
     type Output = Self;
 
@@ -88,7 +96,10 @@ impl Vec3 {
     pub const fn new(x: f32, y: f32, z: f32) -> Self {
         Self { x, y, z }
     }
+}
 
+#[cfg(not(feature = "rustv"))]
+impl Vec3 {
     pub fn len(self) -> f32 {
         (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
     }
@@ -115,6 +126,7 @@ impl Vec3 {
     }
 }
 
+#[cfg(not(feature = "rustv"))]
 impl Add for Vec3 {
     type Output = Self;
 
@@ -125,12 +137,11 @@ impl Add for Vec3 {
 
 impl AddAssign for Vec3 {
     fn add_assign(&mut self, rhs: Self) {
-        self.x += rhs.x;
-        self.y += rhs.y;
-        self.z += rhs.z;
+        *self = *self + rhs;
     }
 }
 
+#[cfg(not(feature = "rustv"))]
 impl Sub for Vec3 {
     type Output = Self;
 
@@ -139,6 +150,7 @@ impl Sub for Vec3 {
     }
 }
 
+#[cfg(not(feature = "rustv"))]
 impl Mul<f32> for Vec3 {
     type Output = Self;
 
@@ -147,6 +159,7 @@ impl Mul<f32> for Vec3 {
     }
 }
 
+#[cfg(not(feature = "rustv"))]
 impl Div<f32> for Vec3 {
     type Output = Self;
 
@@ -174,6 +187,13 @@ impl Quat {
         Self { x, y, z, w }
     }
 
+    pub const fn conjugate(self) -> Self {
+        Self::new(-self.x, -self.y, -self.z, self.w)
+    }
+}
+
+#[cfg(not(feature = "rustv"))]
+impl Quat {
     pub fn from_axis_angle(axis: Vec3, angle: f32) -> Self {
         let length = axis.len();
         if !length.is_finite() || length <= 0.000_001 || !angle.is_finite() {
@@ -205,10 +225,6 @@ impl Quat {
                 self.w * inverse_length,
             )
         }
-    }
-
-    pub const fn conjugate(self) -> Self {
-        Self::new(-self.x, -self.y, -self.z, self.w)
     }
 
     pub fn is_finite(self) -> bool {
@@ -273,6 +289,7 @@ impl Default for Quat {
     }
 }
 
+#[cfg(not(feature = "rustv"))]
 impl Mul for Quat {
     type Output = Self;
 
@@ -300,7 +317,10 @@ impl Mat4 {
             [0.0, 0.0, 0.0, 1.0],
         ],
     };
+}
 
+#[cfg(not(feature = "rustv"))]
+impl Mat4 {
     pub fn translation(offset: Vec3) -> Self {
         let mut mat = Self::IDENTITY;
         mat.m[0][3] = offset.x;
@@ -545,6 +565,7 @@ impl Mat4 {
     }
 }
 
+#[cfg(not(feature = "rustv"))]
 fn transform_normal_with_matrix(matrix: [[f32; 3]; 3], normal: Vec3) -> Vec3 {
     Vec3::new(
         matrix[0][0] * normal.x + matrix[0][1] * normal.y + matrix[0][2] * normal.z,
@@ -554,6 +575,7 @@ fn transform_normal_with_matrix(matrix: [[f32; 3]; 3], normal: Vec3) -> Vec3 {
     .normalized()
 }
 
+#[cfg(not(feature = "rustv"))]
 impl Mul for Mat4 {
     type Output = Self;
 
@@ -597,7 +619,10 @@ impl Color {
     pub const fn b(self) -> u8 {
         self.b
     }
+}
 
+#[cfg(not(feature = "rustv"))]
+impl Color {
     pub fn mix(self, other: Self, amount: f32) -> Self {
         let amount = amount.clamp(0.0, 1.0);
         Self::rgb(

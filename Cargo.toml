@@ -17,6 +17,7 @@ serde_json = { version = "1.0.145", optional = true }
 
 [features]
 default = []
+rustv = []
 gltf-import = ["dep:gltf", "dep:image-webp", "dep:jpeg-decoder", "dep:serde_json"]
 
 # Linux uses the SDL release that generated these bindings instead of silently

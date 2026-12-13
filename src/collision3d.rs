@@ -6,6 +6,7 @@ pub struct Ray3 {
     pub dir: Vec3,
 }
 
+#[cfg(not(feature = "rustv"))]
 impl Ray3 {
     pub fn new(origin: Vec3, dir: Vec3) -> Self {
         Self {
@@ -29,7 +30,10 @@ impl Aabb {
     pub const fn new(min: Vec3, max: Vec3) -> Self {
         Self { min, max }
     }
+}
 
+#[cfg(not(feature = "rustv"))]
+impl Aabb {
     pub fn from_center_size(center: Vec3, size: Vec3) -> Self {
         let half = size * 0.5;
         Self {

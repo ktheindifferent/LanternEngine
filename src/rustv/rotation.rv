@@ -1,0 +1,68 @@
+use std math;
+
+copy struct Quaternion(f32 x, f32 y, f32 z, f32 w);
+
+fn identity_rotation() -> Quaternion { return Quaternion(0.0, 0.0, 0.0, 1.0); }
+
+export fn axis_angle(V3 axis, f32 angle) -> Quaternion {
+    let n = length3(axis);
+    if !math.finite(n) || n <= 0.000001 || !math.finite(angle) { return identity_rotation(); }
+    let v = scale3(div3(axis, n), math.sin(angle * 0.5));
+    return unit_quat(Quaternion(v.x, v.y, v.z, math.cos(angle * 0.5)));
+}
+
+export fn dot_quat(Quaternion a, Quaternion b) -> f32 {
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+export fn unit_quat(Quaternion q) -> Quaternion {
+    let norm = dot_quat(q, q);
+    if !math.finite(norm) || norm <= 0.000000000001 { return identity_rotation(); }
+    let inverse = 1.0 / sqrt(norm);
+    return Quaternion(q.x * inverse, q.y * inverse, q.z * inverse, q.w * inverse);
+}
+
+export fn finite_quat(Quaternion q) -> bool {
+    return math.finite(q.x) && math.finite(q.y) && math.finite(q.z) && math.finite(q.w);
+}
+
+export fn slerp(Quaternion start, Quaternion end, f32 t) -> Quaternion {
+    let amount = if math.finite(t) { clamp(t, 0.0, 1.0) } else { 0.0 };
+    let a = unit_quat(start);
+    let mut b = unit_quat(end);
+    let mut dot = dot_quat(a, b);
+
+    // q and -q describe the same rotation. Choose the shorter arc.
+    if dot < 0.0 {
+        b = Quaternion(-b.x, -b.y, -b.z, -b.w);
+        dot = -dot;
+    }
+    if dot > 0.9995 {
+        return unit_quat(Quaternion(
+            a.x + (b.x - a.x) * amount, a.y + (b.y - a.y) * amount,
+            a.z + (b.z - a.z) * amount, a.w + (b.w - a.w) * amount));
+    }
+    let angle = math.acos(clamp(dot, -1.0, 1.0));
+    let sine = math.sin(angle);
+    if math.abs(sine) <= 0.000001 { return a; }
+    let left = math.sin((1.0 - amount) * angle) / sine;
+    let right = math.sin(amount * angle) / sine;
+    return unit_quat(Quaternion(
+        a.x * left + b.x * right, a.y * left + b.y * right,
+        a.z * left + b.z * right, a.w * left + b.w * right));
+}
+
+export fn mul_quat(Quaternion a, Quaternion b) -> Quaternion {
+    return Quaternion(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z);
+}
+
+export fn rotate_vector(Quaternion q, V3 v) -> V3 {
+    let r = unit_quat(q);
+    let a = mul_quat(r, Quaternion(v.x, v.y, v.z, 0.0));
+    let result = mul_quat(a, Quaternion(-r.x, -r.y, -r.z, r.w));
+    return V3(result.x, result.y, result.z);
+}

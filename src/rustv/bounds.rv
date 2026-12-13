@@ -1,0 +1,67 @@
+use std math;
+
+copy struct Ray(V3 origin, V3 dir);
+copy struct Bounds(V3 min, V3 max);
+copy struct Hit(bool found, f32 distance);
+
+export fn ray(V3 origin, V3 dir) -> Ray { return Ray(origin, normalize3(dir)); }
+export fn point_at(Ray r, f32 t) -> V3 { return add3(r.origin, scale3(r.dir, t)); }
+
+export fn from_center_size(V3 center, V3 size) -> Bounds {
+    let half = scale3(size, 0.5);
+    return Bounds(sub3(center, half), add3(center, half));
+}
+
+export fn translated(Bounds b, V3 offset) -> Bounds {
+    return Bounds(add3(b.min, offset), add3(b.max, offset));
+}
+
+fn lower(V3 a, V3 b) -> V3 { return V3(math.min(a.x, b.x), math.min(a.y, b.y), math.min(a.z, b.z)); }
+fn upper(V3 a, V3 b) -> V3 { return V3(math.max(a.x, b.x), math.max(a.y, b.y), math.max(a.z, b.z)); }
+
+export fn bounds_union(Bounds a, Bounds b) -> Bounds {
+    return Bounds(lower(a.min, b.min), upper(a.max, b.max));
+}
+
+export fn center(Bounds b) -> V3 { return scale3(add3(b.min, b.max), 0.5); }
+export fn size(Bounds b) -> V3 { return sub3(b.max, b.min); }
+
+export fn corner(Bounds b, int index) -> V3 {
+    return V3(if (index & 1) == 0 { b.min.x } else { b.max.x },
+              if (index & 2) == 0 { b.min.y } else { b.max.y },
+              if (index & 4) == 0 { b.min.z } else { b.max.z });
+}
+
+fn at_most(V3 a, V3 b) -> bool { return a.x <= b.x && a.y <= b.y && a.z <= b.z; }
+
+export fn contains(Bounds b, V3 p) -> bool { return at_most(b.min, p) && at_most(p, b.max); }
+export fn intersects(Bounds a, Bounds b) -> bool { return at_most(a.min, b.max) && at_most(b.min, a.max); }
+
+fn component(V3 v, int axis) -> f32 {
+    if axis == 0 { return v.x; }
+    if axis == 1 { return v.y; }
+    return v.z;
+}
+
+export fn ray_intersection(Bounds b, Ray r, f32 max_dist) -> Hit {
+    let mut near = 0.0;
+    let mut far = max_dist;
+    for axis in 0..3 {
+        let pos = component(r.origin, axis);
+        let dir = component(r.dir, axis);
+        let low = component(b.min, axis);
+        let high = component(b.max, axis);
+        if math.abs(dir) < 0.00001 {
+            if pos < low || pos > high { return Hit(false, 0.0); }
+        } else {
+            let inv = 1.0 / dir;
+            let left = (low - pos) * inv;
+            let right = (high - pos) * inv;
+            let reverse = left > right;
+            near = math.max(near, if reverse { right } else { left });
+            far = math.min(far, if reverse { left } else { right });
+            if near > far { return Hit(false, 0.0); }
+        }
+    }
+    return Hit(true, near);
+}

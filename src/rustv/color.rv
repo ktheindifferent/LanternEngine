@@ -1,0 +1,31 @@
+use std math;
+
+// Pack colors into the engine's 0xAARRGGBB format for the framebuffer.
+// Clamp before narrowing so negative light and NaN become black.
+fn channel(f32 intensity) -> int { return math.saturating_int(clamp(intensity, 0.0, 255.0)); }
+
+fn blend_channel(int a, int b, f32 t) -> int {
+    let from = math.from_int(a & 255);
+    return channel(from + (math.from_int(b & 255) - from) * t);
+}
+
+fn product_channel(int a, int b) -> int { return ((a & 255) * (b & 255)) / 255; }
+
+export fn argb(int r, int g, int b) -> int {
+    return 0xff000000 | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255);
+}
+
+export fn color_mix(int a, int b, f32 amount) -> int {
+    let t = clamp(amount, 0.0, 1.0);
+    return argb(blend_channel(a >> 16, b >> 16, t), blend_channel(a >> 8, b >> 8, t), blend_channel(a, b, t));
+}
+
+export fn color_multiply(int a, int b) -> int {
+    return argb(product_channel(a >> 16, b >> 16), product_channel(a >> 8, b >> 8), product_channel(a, b));
+}
+
+export fn color_shade(int a, f32 amount) -> int {
+    return argb(channel(math.from_int((a >> 16) & 255) * amount),
+                channel(math.from_int((a >> 8) & 255) * amount),
+                channel(math.from_int(a & 255) * amount));
+}

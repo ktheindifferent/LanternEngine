@@ -1,11 +1,18 @@
 use crate::{Aabb, Mat4, Vec3};
 
+#[cfg(feature = "rustv")]
+#[path = "rustv/frustum.rs"]
+mod port;
+#[cfg(feature = "rustv")]
+pub use port::transform_aabb;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Plane {
     pub normal: Vec3,
     pub d: f32,
 }
 
+#[cfg(not(feature = "rustv"))]
 impl Plane {
     pub fn new(a: f32, b: f32, c: f32, d: f32) -> Self {
         let normal = Vec3::new(a, b, c);
@@ -30,6 +37,7 @@ pub struct Frustum {
     planes: [Plane; 6],
 }
 
+#[cfg(not(feature = "rustv"))]
 impl Frustum {
     pub fn from_matrix(matrix: Mat4) -> Self {
         let m = matrix.m;
@@ -112,6 +120,7 @@ impl Frustum {
     }
 }
 
+#[cfg(not(feature = "rustv"))]
 /// Returns the world-axis-aligned enclosure of `bounds` after `transform`.
 ///
 /// Perspective matrices are supported by dividing transformed corners by w,
@@ -155,6 +164,7 @@ pub fn transform_aabb(bounds: Aabb, transform: Mat4) -> Aabb {
     Aabb::new(min, max)
 }
 
+#[cfg(not(feature = "rustv"))]
 fn transformed_point(transform: Mat4, point: Vec3) -> Vec3 {
     let point = transform.transform_point(point);
     if point[3].abs() > 0.0001 {
