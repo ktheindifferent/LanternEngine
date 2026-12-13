@@ -28,9 +28,27 @@ The feature requires a compiler with `emit-sync --slices` and scientific notatio
 | Ray intersections and axis-aligned boxes | [bounds.rv](../src/rustv/bounds.rv) |
 | View planes, culling and transformed bounds | [frustum.rv](../src/rustv/frustum.rv) |
 | Stick filtering, camera look, crouch clearance, acceleration and gravity | [controller.rv](../src/rustv/controller.rv) |
+| Pointer motion, pressure, tilt, focus changes and cancellations | [pointer.rv](../src/rustv/pointer.rv) |
 | Framebuffer colors, multiplication, shading and blending | [color.rv](../src/rustv/color.rv) |
 
 The Rust files beside those modules adapt public types and callbacks. For example, a grid ray’s next cell and wall distance are computed in RustV. Its caller still supplies the map lookup. Rust owns the window, storage, SDL and graphics resources, scene graph, model loading and other parts of the engine. The feature alone leaves the SDL source selection unchanged. The RustV SDK can also build against the separate private RustV-SDL fork.
+
+## Read a stroke
+
+Inside an update, `input.contacts()` yields at most 16 finger and pen samples in press order. Use the short-lived `id` to associate a sample with its previous position. The original hardware identifiers stay private to each window. A tap can begin and end during one update. Check both edges before dropping its ID.
+
+```rust
+for point in input.contacts() {
+    if point.canceled { continue; }
+    let start = (point.x - point.dx, point.y - point.dy);
+    let end = (point.x, point.y);
+    draw_segment(start, end, point.pressure, point.eraser);
+}
+```
+
+Read `input.window_focused()` for the current state. Check `input.focus_lost()` and `input.focus_gained()` for changes. Both can be true if focus leaves and returns between ticks. A lost window cancels its active strokes. Lantern accounts for the renderer’s logical viewport before recording a sample. Synthetic touches from a mouse or pen are filtered out.
+
+`AudioClip::stereo_frames()` borrows the decoded master as stereo pairs in left/right order. Read a window with `clip.stereo_frames().get(first..end)`. The underlying storage stays with the clip.
 
 ## Check a change
 

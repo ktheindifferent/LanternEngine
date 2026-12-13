@@ -36,6 +36,8 @@ pub mod render3d;
 pub mod replay;
 #[cfg(feature = "rustv")]
 mod rustv;
+#[cfg(feature = "rustv")]
+pub use rustv::pointer::PointerContact;
 pub mod scene;
 pub mod scene2d;
 pub mod scene3d;

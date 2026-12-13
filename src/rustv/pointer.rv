@@ -1,0 +1,68 @@
+// Pointer coordinates are already in Lantern's logical viewport. The host
+// maps device identities to short-lived numbers and stores the live slots.
+use std math;
+
+copy struct Focus(bool focused, bool lost, bool gained);
+copy struct Axes(f32 pressure, f32 tilt_x, f32 tilt_y);
+copy struct Tip(bool pen, bool eraser, bool barrel);
+copy struct Edges(bool pressed, bool released, bool canceled);
+copy struct Contact(int id, Tip tip, V2 pos, V2 delta, Axes axes, Edges edges);
+
+export fn focus_change(Focus prior, bool focused) -> Focus {
+    let lost = prior.lost || (prior.focused && !focused);
+    let gained = prior.gained || (!prior.focused && focused);
+    return Focus(focused, lost, gained);
+}
+
+export fn focus_next(Focus prior) -> Focus { return Focus(prior.focused, false, false); }
+
+export fn pen_axes(Axes prior, int axis, f32 value) -> Axes {
+    if !math.finite(value) { return prior; }
+    if axis == 0 { return Axes(clamp(value, 0.0, 1.0), prior.tilt_x, prior.tilt_y); }
+    if axis == 1 { return Axes(prior.pressure, clamp(value, -90.0, 90.0), prior.tilt_y); }
+    if axis == 2 { return Axes(prior.pressure, prior.tilt_x, clamp(value, -90.0, 90.0)); }
+    return prior;
+}
+
+export fn new_contact(int id, bool pen, V2 pos) -> Contact {
+    return Contact(id, Tip(pen, false, false), pos, V2(0.0, 0.0),
+                   Axes(0.0, 0.0, 0.0), Edges(true, false, false));
+}
+
+export fn pointer_move(Contact prior, V2 pos, Axes axes, bool eraser, bool barrel, bool released) -> Contact {
+    let mut c = prior;
+    let change = add2(c.delta, sub2(pos, prior.pos));
+    if finite2(pos) && finite2(change) {
+        c.pos = pos;
+        c.delta = change;
+    }
+    c.axes = axes;
+    c.tip.eraser = eraser;
+    c.tip.barrel = barrel;
+    c.edges.released = released;
+    return c;
+}
+
+export fn touch_move(Contact prior, V2 pos, f32 pressure, bool released, bool canceled) -> Contact {
+    let axes = pen_axes(prior.axes, 0, pressure);
+    let c = pointer_move(prior, pos, axes, false, false, released);
+    if canceled { return cancel_contact(c); }
+    return c;
+}
+
+export fn cancel_contact(Contact prior) -> Contact {
+    let mut c = prior;
+    c.axes.pressure = 0.0;
+    c.edges.released = true;
+    c.edges.canceled = true;
+    return c;
+}
+
+// Consume edges once per simulation update, even when the engine renders
+// several times between updates or runs several catch-up steps in a row.
+export fn pointer_next(Contact prior) -> Contact {
+    let mut c = prior;
+    c.delta = V2(0.0, 0.0);
+    c.edges.pressed = false;
+    return c;
+}

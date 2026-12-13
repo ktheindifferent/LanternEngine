@@ -93,3 +93,6 @@ pub use crate::text::{
     draw_text_wrapped, measure_text, measure_text_styled, measure_text_wrapped,
 };
 pub use crate::typeface::{TextClip, TrueTypeFont, TrueTypeTextMetrics};
+
+#[cfg(feature = "rustv")]
+pub use crate::PointerContact;

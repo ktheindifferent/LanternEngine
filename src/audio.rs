@@ -133,6 +133,12 @@ impl AudioClip {
         self.source_channels
     }
 
+    /// Read the original left/right frames without resampling or copying.
+    /// The two samples of a decoded mono frame have the same value.
+    pub fn stereo_frames(&self) -> &[[f32; 2]] {
+        self.samples.as_chunks::<2>().0
+    }
+
     pub fn frame_count(&self) -> usize {
         self.samples.len() / 2
     }
@@ -520,6 +526,16 @@ mod tests {
         audio.begin_update(0.002);
         assert!(!audio.mix_clip(&clip, &mut cursor, 0.002, AudioClipPlayback::default()));
         assert!(cursor.finished());
+    }
+
+    #[test]
+    fn stereo_frames_borrow_the_decoded_master_in_channel_order() {
+        let samples = vec![0.75, -0.5, -0.25, 0.0];
+        let first = samples.as_ptr();
+        let clip = AudioClip::from_stereo_samples(48_000, samples).unwrap();
+        assert_eq!(clip.stereo_frames(), &[[0.75, -0.5], [-0.25, 0.0]]);
+        assert_eq!(clip.stereo_frames().len(), clip.frame_count());
+        assert_eq!(clip.stereo_frames().as_flattened().as_ptr(), first);
     }
 
     #[test]

@@ -289,6 +289,8 @@ impl PresentationInput {
 
 #[derive(Clone)]
 pub struct Input {
+    #[cfg(feature = "rustv")]
+    pub(crate) pointers: crate::rustv::pointer::Pointers,
     pub(crate) keys: [bool; KEY_COUNT],
     pub(crate) pressed: [bool; KEY_COUNT],
     pub(crate) repeated: [bool; KEY_COUNT],
@@ -332,6 +334,8 @@ pub struct Input {
 impl Default for Input {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "rustv")]
+            pointers: Default::default(),
             keys: [false; KEY_COUNT],
             pressed: [false; KEY_COUNT],
             repeated: [false; KEY_COUNT],
@@ -743,6 +747,8 @@ impl Input {
     /// press, click, wheel notch, or mouse delta cannot fire repeatedly merely
     /// because rendering stalled for a frame.
     pub(crate) fn consume_transient(&mut self) {
+        #[cfg(feature = "rustv")]
+        self.pointers.advance();
         self.pressed = [false; KEY_COUNT];
         self.repeated = [false; KEY_COUNT];
         self.mouse_pressed = [false; MOUSE_BUTTON_COUNT];

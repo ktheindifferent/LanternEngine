@@ -9,3 +9,4 @@ mod bounds;
 pub(crate) mod camera;
 mod controller;
 mod math;
+pub(crate) mod pointer;

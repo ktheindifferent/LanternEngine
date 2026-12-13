@@ -1,3 +1,7 @@
+#[cfg(feature = "rustv")]
+#[path = "rustv/pointer_sdl.rs"]
+mod pointer;
+
 mod native {
     #[cfg(not(target_os = "emscripten"))]
     use std::ffi::CStr;
@@ -132,6 +136,8 @@ mod native {
 
     #[repr(C)]
     union SDL_Event {
+        #[cfg(feature = "rustv")]
+        typed: sdl3_sys::events::SDL_Event,
         type_: u32,
         key: SDL_KeyboardEvent,
         text: SDL_TextInputEvent,
@@ -1263,6 +1269,8 @@ mod native {
                         // coordinates at every native or CSS scale.
                         let _ = SDL_ConvertEventToRenderCoordinates(presenter.renderer, &mut event);
                     }
+                    #[cfg(feature = "rustv")]
+                    super::pointer::capture(&mut input.pointers, self.window.cast(), &event.typed);
                     let kind = event.type_;
                     match kind {
                         SDL_EVENT_QUIT => input.quit = true,
