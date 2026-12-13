@@ -1,0 +1,130 @@
+use rust native;
+use crate::{GamepadButton, Input, Key, MouseButton};
+
+#[derive(Clone, Copy)]
+pub enum ActionInput {
+    Key(Key),
+    Mouse(MouseButton),
+    Gamepad(GamepadButton),
+}
+
+#[derive(Clone, Copy)]
+pub struct ActionBinding<A> {
+    pub A action,
+    pub Key key,
+}
+
+#[derive(Clone, Copy)]
+pub struct ButtonBinding<A> {
+    pub A action,
+    pub ActionInput input,
+}
+
+impl<A> ButtonBinding<A> {
+    pub const fn key(A action, Key key) -> Self {
+        Self {
+            action,
+            input: ActionInput::Key(key),
+        }
+    }
+
+    pub const fn mouse(A action, MouseButton button) -> Self {
+        Self {
+            action,
+            input: ActionInput::Mouse(button),
+        }
+    }
+
+    pub const fn gamepad(A action, GamepadButton button) -> Self {
+        Self {
+            action,
+            input: ActionInput::Gamepad(button),
+        }
+    }
+}
+
+pub struct ActionMap<A> {
+    list<ButtonBinding<A>> bindings,
+}
+
+impl<A: Copy + PartialEq> ActionMap<A> {
+    pub fn new(impl Into<list<ActionBinding<A>>> bindings) -> Self {
+        Self {
+            bindings: bindings
+                .into()
+                .into_iter()
+                .map(|binding| ButtonBinding::key(binding.action, binding.key))
+                .collect(),
+        }
+    }
+
+    pub fn new_buttons(impl Into<list<ButtonBinding<A>>> bindings) -> Self {
+        Self {
+            bindings: bindings.into(),
+        }
+    }
+
+    pub fn down(&self, &Input input, A action) -> bool {
+        self.bindings.iter().any(|binding| {
+            binding.action == action
+                && match binding.input {
+                    ActionInput::Key(key) => input.down(key),
+                    ActionInput::Mouse(button) => input.mouse_down(button),
+                    ActionInput::Gamepad(button) => input.gamepad_down(button),
+                }
+        })
+    }
+
+    pub fn pressed(&self, &Input input, A action) -> bool {
+        self.bindings.iter().any(|binding| {
+            binding.action == action
+                && match binding.input {
+                    ActionInput::Key(key) => input.pressed(key),
+                    ActionInput::Mouse(button) => input.mouse_pressed(button),
+                    ActionInput::Gamepad(button) => input.gamepad_pressed(button),
+                }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ActionBinding, ActionMap, ButtonBinding};
+    use crate::{GamepadButton, Input, Key, MouseButton};
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum TestAction {
+        Use,
+    }
+
+    #[test]
+    fn action_map_can_be_created() {
+        let map = ActionMap::new(list![ActionBinding {
+            action: TestAction::Use,
+            key: Key::E,
+        }]);
+        assert!(!map.down(&Default::default(), TestAction::Use));
+    }
+
+    #[test]
+    fn action_map_accepts_mouse_bindings() {
+        let map = ActionMap::new_buttons(list![ButtonBinding::mouse(
+            TestAction::Use,
+            MouseButton::Left,
+        )]);
+        assert!(!map.pressed(&Default::default(), TestAction::Use));
+    }
+
+    #[test]
+    fn action_map_accepts_gamepad_bindings() {
+        let map = ActionMap::new_buttons(list![ButtonBinding::gamepad(
+            TestAction::Use,
+            GamepadButton::West,
+        )]);
+        let mut input = Input::default();
+        input.set_gamepad_button_down(GamepadButton::West, true);
+
+        assert!(map.down(&input, TestAction::Use));
+        assert!(map.pressed(&input, TestAction::Use));
+    }
+}

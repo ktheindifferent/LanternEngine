@@ -1,0 +1,86 @@
+use rust native;
+use crate::{Audio, EngineControl, Frame, Input};
+
+pub enum SceneSignal<S> {
+    None,
+    Push(S),
+    Replace(S),
+    Pop,
+    Clear,
+}
+
+pub trait Scene {
+    fn update(
+        &mut self,
+        &Input input,
+        &mut Audio audio,
+        &mut EngineControl control,
+        f32 dt,
+    ) -> SceneSignal<Self>
+    where
+        Self: Sized;
+
+    fn render(&mut self, &mut Frame frame);
+}
+
+pub struct SceneStack<S> {
+    list<S> scenes,
+}
+
+impl<S> SceneStack<S> {
+    pub fn new(S root) -> Self {
+        Self { scenes: list![root] }
+    }
+
+    pub fn current(&self) -> option<&S> {
+        self.scenes.last()
+    }
+
+    pub fn current_mut(&mut self) -> option<&mut S> {
+        self.scenes.last_mut()
+    }
+
+    pub fn len(&self) -> usize {
+        len(self.scenes)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        is_empty(self.scenes)
+    }
+
+    pub fn apply(&mut self, SceneSignal<S> signal) {
+        match signal {
+            SceneSignal::None => {}
+            SceneSignal::Push(scene) => push(self.scenes, scene),
+            SceneSignal::Replace(scene) => {
+                if let some(slot) = self.scenes.last_mut() {
+                    *slot = scene;
+                } else {
+                    push(self.scenes, scene);
+                }
+            }
+            SceneSignal::Pop => {
+                pop(self.scenes);
+            }
+            SceneSignal::Clear => clear(self.scenes),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SceneSignal, SceneStack};
+
+    #[test]
+    fn scene_stack_applies_basic_transitions() {
+        let mut stack = SceneStack::new(1);
+        stack.apply(SceneSignal::Push(2));
+        assert_eq!(stack.current(), Some(&2));
+        stack.apply(SceneSignal::Replace(3));
+        assert_eq!(stack.current(), Some(&3));
+        stack.apply(SceneSignal::Pop);
+        assert_eq!(stack.current(), Some(&1));
+        stack.apply(SceneSignal::<i32>::Clear);
+        assert!(stack.is_empty());
+    }
+}

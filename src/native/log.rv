@@ -1,0 +1,32 @@
+use rust native;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::Path;
+
+pub struct Log {
+    option<File> file,
+}
+
+impl Log {
+    pub fn new(option<&str> path) -> Self {
+        let file = path.and_then(|path| {
+            if let some(parent) = Path::new(path).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            OpenOptions::new().create(true).append(true).open(path).ok()
+        });
+        Self { file }
+    }
+
+    pub fn info(&mut self, &str message) {
+        if let some(file) = &mut self.file {
+            let _ = writeln!(file, "INFO {message}");
+        }
+    }
+
+    pub fn warn(&mut self, &str message) {
+        if let some(file) = &mut self.file {
+            let _ = writeln!(file, "WARN {message}");
+        }
+    }
+}

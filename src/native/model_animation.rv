@@ -1,0 +1,1064 @@
+use rust native;
+use std::collections::HashSet;
+use std::error::Error;
+use std::fmt::{Display, Formatter};
+
+use crate::model::{MODEL_VALIDATION_ERROR_LIMIT, ModelAsset, TransformTrs};
+use crate::{Mat4, Quat, Vec3};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AnimationInterpolation {
+    Step,
+    #[default]
+    Linear,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Vec3AnimationTrack {
+    pub list<f32> times,
+    pub list<Vec3> values,
+    pub AnimationInterpolation interpolation,
+}
+
+impl Vec3AnimationTrack {
+    pub fn linear(impl Into<list<f32>> times, impl Into<list<Vec3>> values) -> Self {
+        Self {
+            times: times.into(),
+            values: values.into(),
+            interpolation: AnimationInterpolation::Linear,
+        }
+    }
+
+    pub fn sample(&self, f32 time) -> option<Vec3> {
+        let span = sample_span(&self.times, time)?;
+        let from = *self.values.get(span.from)?;
+        if span.from == span.to || self.interpolation == AnimationInterpolation::Step {
+            return some(from);
+        }
+        let to = *self.values.get(span.to)?;
+        some(from + (to - from) * span.amount)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QuatAnimationTrack {
+    pub list<f32> times,
+    pub list<Quat> values,
+    pub AnimationInterpolation interpolation,
+}
+
+impl QuatAnimationTrack {
+    pub fn linear(impl Into<list<f32>> times, impl Into<list<Quat>> values) -> Self {
+        Self {
+            times: times.into(),
+            values: values.into(),
+            interpolation: AnimationInterpolation::Linear,
+        }
+    }
+
+    pub fn sample(&self, f32 time) -> option<Quat> {
+        let span = sample_span(&self.times, time)?;
+        let from = *self.values.get(span.from)?;
+        if span.from == span.to || self.interpolation == AnimationInterpolation::Step {
+            return some(from.normalized());
+        }
+        some(from.slerp(*self.values.get(span.to)?, span.amount))
+    }
+}
+
+/// Frame-major blend-shape weights. Every value row must contain the same
+/// number of weights as the target node's mesh.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MorphWeightAnimationTrack {
+    pub list<f32> times,
+    pub list<list<f32>> values,
+    pub AnimationInterpolation interpolation,
+}
+
+impl MorphWeightAnimationTrack {
+    pub fn linear(impl Into<list<f32>> times, impl Into<list<list<f32>>> values) -> Self {
+        Self {
+            times: times.into(),
+            values: values.into(),
+            interpolation: AnimationInterpolation::Linear,
+        }
+    }
+
+    pub fn sample(&self, f32 time) -> option<list<f32>> {
+        let span = sample_span(&self.times, time)?;
+        let from = self.values.get(span.from)?;
+        if span.from == span.to || self.interpolation == AnimationInterpolation::Step {
+            return some(from.clone());
+        }
+        let to = self.values.get(span.to)?;
+        if len(from) != len(to) {
+            return none();
+        }
+        some(
+            from.iter()
+                .copied()
+                .zip(to.iter().copied())
+                .map(|(from, to)| from + (to - from) * span.amount)
+                .collect(),
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AnimationChannel {
+    Translation {
+        node: usize,
+        track: Vec3AnimationTrack,
+    },
+    Rotation {
+        node: usize,
+        track: QuatAnimationTrack,
+    },
+    Scale {
+        node: usize,
+        track: Vec3AnimationTrack,
+    },
+    MorphWeights {
+        node: usize,
+        track: MorphWeightAnimationTrack,
+    },
+}
+
+impl AnimationChannel {
+    pub fn node(&self) -> usize {
+        match self {
+            Self::Translation { node, .. }
+            | Self::Rotation { node, .. }
+            | Self::Scale { node, .. }
+            | Self::MorphWeights { node, .. } => *node,
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Translation { .. } => "translation",
+            Self::Rotation { .. } => "rotation",
+            Self::Scale { .. } => "scale",
+            Self::MorphWeights { .. } => "morph weights",
+        }
+    }
+
+    fn kind_id(&self) -> u8 {
+        match self {
+            Self::Translation { .. } => 0,
+            Self::Rotation { .. } => 1,
+            Self::Scale { .. } => 2,
+            Self::MorphWeights { .. } => 3,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnimationClip {
+    pub text name,
+    pub f32 duration,
+    pub list<AnimationChannel> channels,
+}
+
+impl AnimationClip {
+    pub fn validate(&self, usize node_count) -> AnimationValidationDiagnostics {
+        let mut diagnostics = AnimationValidationDiagnostics::default();
+        if !self.duration.is_finite() || self.duration < 0.0 {
+            diagnostics
+                .errors
+                .push("duration must be finite and non-negative".to_string());
+        }
+        if is_empty(self.channels) {
+            push(diagnostics.errors, "clip has no channels".to_string());
+        }
+        let mut targets = HashSet::new();
+        if is_err(targets.try_reserve(len(self.channels))) {
+            diagnostics
+                .errors
+                .push("animation validation could not allocate channel target state".to_string());
+            return diagnostics;
+        }
+        for (channel_index, channel) in self.channels.iter().enumerate() {
+            if len(diagnostics.errors) >= MODEL_VALIDATION_ERROR_LIMIT {
+                diagnostics.errors.truncate(MODEL_VALIDATION_ERROR_LIMIT);
+                break;
+            }
+            let node = channel.node();
+            let label = format!("channel {channel_index} {}", channel.kind());
+            if node >= node_count {
+                diagnostics
+                    .errors
+                    .push(format!("{label} references missing node {node}"));
+            }
+            if !targets.insert((node, channel.kind_id())) {
+                push(diagnostics.errors, format!(
+                    "{label} duplicates the {kind} channel for node {node}",
+                    kind = channel.kind()
+                ));
+            }
+            match channel {
+                AnimationChannel::Translation { track, .. }
+                | AnimationChannel::Scale { track, .. } => {
+                    validate_vec3_track(&label, track, self.duration, &mut diagnostics.errors)
+                }
+                AnimationChannel::Rotation { track, .. } => {
+                    validate_quat_track(&label, track, self.duration, &mut diagnostics.errors)
+                }
+                AnimationChannel::MorphWeights { track, .. } => {
+                    validate_morph_track(&label, track, self.duration, &mut diagnostics.errors)
+                }
+            }
+            diagnostics.errors.truncate(MODEL_VALIDATION_ERROR_LIMIT);
+        }
+        diagnostics
+    }
+
+    pub fn validate_for_model(&self, &ModelAsset model) -> AnimationValidationDiagnostics {
+        let mut diagnostics = self.validate(len(model.nodes));
+        for (channel_index, channel) in self.channels.iter().enumerate() {
+            if len(diagnostics.errors) >= MODEL_VALIDATION_ERROR_LIMIT {
+                diagnostics.errors.truncate(MODEL_VALIDATION_ERROR_LIMIT);
+                break;
+            }
+            let AnimationChannel::MorphWeights { node, track } = channel else {
+                continue;
+            };
+            let some(node_asset) = model.nodes.get(*node) else {
+                continue;
+            };
+            let expected = node_asset
+                .mesh
+                .and_then(|mesh| model.meshes.get(mesh))
+                .and_then(|mesh| {
+                    mesh.primitives
+                        .iter()
+                        .map(|primitive| len(primitive.morph_targets))
+                        .max()
+                })
+                .unwrap_or(0);
+            if track.values.iter().any(|weights| len(weights) != expected) {
+                push(diagnostics.errors, format!(
+                    "channel {channel_index} morph weights for node {node} must contain {expected} values per key"
+                ));
+            }
+            diagnostics.errors.truncate(MODEL_VALIDATION_ERROR_LIMIT);
+        }
+        diagnostics
+    }
+
+    /// Samples this clip into an existing pose. Channels not present in the
+    /// clip retain their current values, allowing callers to begin from the
+    /// bind pose or layer clips deliberately.
+    pub fn sample(&self, f32 time, &mut ModelPose pose) -> result<(), ModelAnimationError> {
+        let time = if time.is_finite() {
+            time.clamp(0.0, self.duration.max(0.0))
+        } else {
+            0.0
+        };
+        for (channel_index, channel) in self.channels.iter().enumerate() {
+            let node = channel.node();
+            let local = pose
+                .local_transforms
+                .get_mut(node)
+                .ok_or(ModelAnimationError::NodeOutOfRange { node })?;
+            match channel {
+                AnimationChannel::Translation { track, .. } => {
+                    local.translation =
+                        track
+                            .sample(time)
+                            .ok_or_else(|| ModelAnimationError::InvalidTrack {
+                                channel: channel_index,
+                                reason: "translation keys are missing or mismatched".to_string(),
+                            })?;
+                }
+                AnimationChannel::Rotation { track, .. } => {
+                    local.rotation =
+                        track
+                            .sample(time)
+                            .ok_or_else(|| ModelAnimationError::InvalidTrack {
+                                channel: channel_index,
+                                reason: "rotation keys are missing or mismatched".to_string(),
+                            })?;
+                }
+                AnimationChannel::Scale { track, .. } => {
+                    local.scale =
+                        track
+                            .sample(time)
+                            .ok_or_else(|| ModelAnimationError::InvalidTrack {
+                                channel: channel_index,
+                                reason: "scale keys are missing or mismatched".to_string(),
+                            })?;
+                }
+                AnimationChannel::MorphWeights { track, .. } => {
+                    let weights =
+                        track
+                            .sample(time)
+                            .ok_or_else(|| ModelAnimationError::InvalidTrack {
+                                channel: channel_index,
+                                reason: "morph keys are missing or mismatched".to_string(),
+                            })?;
+                    let target = pose
+                        .morph_weights
+                        .get_mut(node)
+                        .ok_or(ModelAnimationError::NodeOutOfRange { node })?;
+                    if len(target) != len(weights) {
+                        return err(ModelAnimationError::MorphWeightCountMismatch {
+                            node,
+                            expected: len(target),
+                            actual: len(weights),
+                        });
+                    }
+                    *target = weights;
+                }
+            }
+        }
+        ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnimationValidationDiagnostics {
+    pub list<text> errors,
+}
+
+impl AnimationValidationDiagnostics {
+    pub fn is_ok(&self) -> bool {
+        is_empty(self.errors)
+    }
+
+    pub fn require_ok(self) -> result<(), text> {
+        if is_empty(self.errors) {
+            ok(())
+        } else {
+            err(self.errors.join("\n"))
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelPose {
+    list<TransformTrs> local_transforms,
+    list<list<f32>> morph_weights,
+}
+
+impl ModelPose {
+    pub fn from_bind_pose(&ModelAsset model) -> Self {
+        let local_transforms = model
+            .nodes
+            .iter()
+            .map(|node| node.local_transform)
+            .collect();
+        let morph_weights = model
+            .nodes
+            .iter()
+            .map(|node| {
+                if !is_empty(node.morph_weights) {
+                    return node.morph_weights.clone();
+                }
+                list![0.0; morph_target_count(model, node.mesh)]
+            })
+            .collect();
+        Self {
+            local_transforms,
+            morph_weights,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        len(self.local_transforms)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        is_empty(self.local_transforms)
+    }
+
+    pub fn local_transforms(&self) -> &[TransformTrs] {
+        &self.local_transforms
+    }
+
+    pub fn local(&self, usize node) -> option<TransformTrs> {
+        self.local_transforms.get(node).copied()
+    }
+
+    pub fn local_mut(&mut self, usize node) -> option<&mut TransformTrs> {
+        self.local_transforms.get_mut(node)
+    }
+
+    pub fn morph_weights(&self, usize node) -> option<&[f32]> {
+        self.morph_weights.get(node).map(Vec::as_slice)
+    }
+
+    pub fn morph_weights_mut(&mut self, usize node) -> option<&mut [f32]> {
+        self.morph_weights.get_mut(node).map(Vec::as_mut_slice)
+    }
+
+    pub fn blended(&self, &Self target, f32 amount) -> result<Self, ModelAnimationError> {
+        if len(self.local_transforms) != len(target.local_transforms) {
+            return err(ModelAnimationError::PoseNodeCountMismatch {
+                expected: len(self.local_transforms),
+                actual: len(target.local_transforms),
+            });
+        }
+        if len(self.morph_weights) != len(target.morph_weights) {
+            return err(ModelAnimationError::PoseNodeCountMismatch {
+                expected: len(self.morph_weights),
+                actual: len(target.morph_weights),
+            });
+        }
+        let amount = if amount.is_finite() {
+            amount.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let local_transforms = self
+            .local_transforms
+            .iter()
+            .copied()
+            .zip(target.local_transforms.iter().copied())
+            .map(|(from, to)| from.interpolated(to, amount))
+            .collect();
+        let mut morph_weights = Vec::with_capacity(len(self.morph_weights));
+        for (node, (from, to)) in self
+            .morph_weights
+            .iter()
+            .zip(target.morph_weights.iter())
+            .enumerate()
+        {
+            if len(from) != len(to) {
+                return err(ModelAnimationError::MorphWeightCountMismatch {
+                    node,
+                    expected: len(from),
+                    actual: len(to),
+                });
+            }
+            push(morph_weights,
+                from.iter()
+                    .copied()
+                    .zip(to.iter().copied())
+                    .map(|(from, to)| from + (to - from) * amount)
+                    .collect(),
+            );
+        }
+        ok(Self {
+            local_transforms,
+            morph_weights,
+        })
+    }
+
+    pub fn global_matrices(&self, &ModelAsset model) -> result<list<Mat4>, ModelAnimationError> {
+        if len(self.local_transforms) != len(model.nodes) {
+            return err(ModelAnimationError::PoseNodeCountMismatch {
+                expected: len(model.nodes),
+                actual: len(self.local_transforms),
+            });
+        }
+        let mut matrices = list![Mat4::IDENTITY; model.nodes.len()];
+        let mut states = list![0_u8; model.nodes.len()];
+        for node in 0..len(model.nodes) {
+            resolve_global_matrix(node, model, self, &mut matrices, &mut states)?;
+        }
+        ok(matrices)
+    }
+
+    pub fn skin_palette(
+        &self,
+        &ModelAsset model,
+        usize skin_index,
+    ) -> result<SkinPalette, ModelAnimationError> {
+        let skin = model
+            .skins
+            .get(skin_index)
+            .ok_or(ModelAnimationError::SkinOutOfRange { skin: skin_index })?;
+        if len(skin.joints) != len(skin.inverse_bind_matrices) {
+            return err(ModelAnimationError::InvalidSkin {
+                skin: skin_index,
+                reason: format!(
+                    "{} joints have {} inverse bind matrices",
+                    skin.joints.len(),
+                    skin.inverse_bind_matrices.len()
+                ),
+            });
+        }
+        let global = self.global_matrices(model)?;
+        let mut matrices = Vec::with_capacity(len(skin.joints));
+        for (joint, inverse_bind) in skin
+            .joints
+            .iter()
+            .copied()
+            .zip(skin.inverse_bind_matrices.iter().copied())
+        {
+            let joint_matrix = global
+                .get(joint)
+                .ok_or(ModelAnimationError::NodeOutOfRange { node: joint })?;
+            push(matrices, *joint_matrix * inverse_bind);
+        }
+        ok(SkinPalette { matrices })
+    }
+}
+
+/// Model-space joint matrices ready for CPU skinning or renderer upload.
+/// Instance/world transforms are intentionally applied after this palette.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SkinPalette {
+    pub list<Mat4> matrices,
+}
+
+impl SkinPalette {
+    pub fn len(&self) -> usize {
+        len(self.matrices)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        is_empty(self.matrices)
+    }
+
+    pub fn as_slice(&self) -> &[Mat4] {
+        &self.matrices
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlaybackMode {
+    Once,
+    #[default]
+    Loop,
+}
+
+/// Lightweight playback clock. Clips and poses remain caller-owned so one clip
+/// can drive many model instances without cloning animation data.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimationPlayer {
+    f32 time,
+    f32 speed,
+    PlaybackMode mode,
+    bool playing,
+}
+
+impl AnimationPlayer {
+    pub fn new(PlaybackMode mode) -> Self {
+        Self {
+            time: 0.0,
+            speed: 1.0,
+            mode,
+            playing: true,
+        }
+    }
+
+    pub fn time(&self) -> f32 {
+        self.time
+    }
+
+    pub fn speed(&self) -> f32 {
+        self.speed
+    }
+
+    pub fn set_speed(&mut self, f32 speed) {
+        if speed.is_finite() {
+            self.speed = speed;
+        }
+    }
+
+    pub fn mode(&self) -> PlaybackMode {
+        self.mode
+    }
+
+    pub fn set_mode(&mut self, PlaybackMode mode) {
+        self.mode = mode;
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playing
+    }
+
+    pub fn play(&mut self) {
+        self.playing = true;
+    }
+
+    pub fn pause(&mut self) {
+        self.playing = false;
+    }
+
+    pub fn restart(&mut self) {
+        self.time = 0.0;
+        self.playing = true;
+    }
+
+    pub fn seek(&mut self, f32 time, f32 duration) {
+        if time.is_finite() && duration.is_finite() {
+            self.time = time.clamp(0.0, duration.max(0.0));
+        }
+    }
+
+    pub fn advance(&mut self, f32 dt, f32 duration) {
+        if !self.playing || !dt.is_finite() || !duration.is_finite() || duration <= 0.0 {
+            return;
+        }
+        let next = self.time + dt * self.speed;
+        match self.mode {
+            PlaybackMode::Loop => self.time = next.rem_euclid(duration),
+            PlaybackMode::Once => {
+                self.time = next.clamp(0.0, duration);
+                if next <= 0.0 || next >= duration {
+                    self.playing = false;
+                }
+            }
+        }
+    }
+
+    pub fn sample(
+        &self,
+        &AnimationClip clip,
+        &mut ModelPose pose,
+    ) -> result<(), ModelAnimationError> {
+        clip.sample(self.time, pose)
+    }
+
+    pub fn advance_and_sample(
+        &mut self,
+        f32 dt,
+        &AnimationClip clip,
+        &mut ModelPose pose,
+    ) -> result<(), ModelAnimationError> {
+        self.advance(dt, clip.duration);
+        self.sample(clip, pose)
+    }
+}
+
+impl Default for AnimationPlayer {
+    fn default() -> Self {
+        Self::new(PlaybackMode::Loop)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelAnimationError {
+    NodeOutOfRange {
+        node: usize,
+    },
+    SkinOutOfRange {
+        skin: usize,
+    },
+    PoseNodeCountMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    MorphWeightCountMismatch {
+        node: usize,
+        expected: usize,
+        actual: usize,
+    },
+    InvalidTrack {
+        channel: usize,
+        reason: text,
+    },
+    InvalidHierarchy {
+        node: usize,
+        reason: text,
+    },
+    InvalidSkin {
+        skin: usize,
+        reason: text,
+    },
+}
+
+impl Display for ModelAnimationError {
+    fn fmt(&self, &mut Formatter<'_> formatter) -> std::fmt::Result {
+        match self {
+            Self::NodeOutOfRange { node } => write!(formatter, "model node {node} is out of range"),
+            Self::SkinOutOfRange { skin } => write!(formatter, "model skin {skin} is out of range"),
+            Self::PoseNodeCountMismatch { expected, actual } => {
+                write!(formatter, "pose has {actual} nodes, expected {expected}")
+            }
+            Self::MorphWeightCountMismatch {
+                node,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "pose node {node} has {actual} morph weights, expected {expected}"
+            ),
+            Self::InvalidTrack { channel, reason } => {
+                write!(
+                    formatter,
+                    "animation channel {channel} is invalid: {reason}"
+                )
+            }
+            Self::InvalidHierarchy { node, reason } => {
+                write!(
+                    formatter,
+                    "model hierarchy is invalid at node {node}: {reason}"
+                )
+            }
+            Self::InvalidSkin { skin, reason } => {
+                write!(formatter, "model skin {skin} is invalid: {reason}")
+            }
+        }
+    }
+}
+
+impl Error for ModelAnimationError {}
+
+#[derive(Clone, Copy)]
+struct SampleSpan {
+    usize from,
+    usize to,
+    f32 amount,
+}
+
+fn sample_span(&[f32] times, f32 time) -> option<SampleSpan> {
+    let first = *times.first()?;
+    if len(times) == 1 || !time.is_finite() || time <= first {
+        return some(SampleSpan {
+            from: 0,
+            to: 0,
+            amount: 0.0,
+        });
+    }
+    let last_index = len(times) - 1;
+    if time >= times[last_index] {
+        return some(SampleSpan {
+            from: last_index,
+            to: last_index,
+            amount: 0.0,
+        });
+    }
+    let to = times.partition_point(|key| *key <= time);
+    let from = to - 1;
+    let duration = times[to] - times[from];
+    let amount = if duration > 0.0 {
+        ((time - times[from]) / duration).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    some(SampleSpan { from, to, amount })
+}
+
+fn validate_times(
+    &str label,
+    &[f32] times,
+    usize value_count,
+    f32 duration,
+    &mut list<text> errors,
+) {
+    if is_empty(times) {
+        push(errors, format!("{label} has no keys"));
+    }
+    if len(times) != value_count {
+        push(errors, format!(
+            "{label} has {} key times and {value_count} values",
+            times.len()
+        ));
+    }
+    if times.iter().any(|time| !time.is_finite() || *time < 0.0) {
+        push(errors, format!("{label} key times must be finite and non-negative"));
+    }
+    if times.windows(2).any(|window| window[0] >= window[1]) {
+        push(errors, format!("{label} key times must be strictly increasing"));
+    }
+    if duration.is_finite()
+        && let some(last) = times.last()
+        && *last > duration + 0.000_001
+    {
+        push(errors, format!(
+            "{label} final key at {last} exceeds clip duration {duration}"
+        ));
+    }
+}
+
+fn validate_vec3_track(
+    &str label,
+    &Vec3AnimationTrack track,
+    f32 duration,
+    &mut list<text> errors,
+) {
+    validate_times(label, &track.times, len(track.values), duration, errors);
+    if track.values.iter().any(|value| !value.is_finite()) {
+        push(errors, format!("{label} contains non-finite values"));
+    }
+}
+
+fn validate_quat_track(
+    &str label,
+    &QuatAnimationTrack track,
+    f32 duration,
+    &mut list<text> errors,
+) {
+    validate_times(label, &track.times, len(track.values), duration, errors);
+    if track
+        .values
+        .iter()
+        .any(|value| !value.is_finite() || value.len_squared() <= 0.000_000_000_001)
+    {
+        push(errors, format!("{label} contains invalid rotations"));
+    }
+}
+
+fn validate_morph_track(
+    &str label,
+    &MorphWeightAnimationTrack track,
+    f32 duration,
+    &mut list<text> errors,
+) {
+    validate_times(label, &track.times, len(track.values), duration, errors);
+    let expected = track.values.first().map_or(0, Vec::len);
+    if expected == 0 {
+        push(errors, format!("{label} has no target weights"));
+    }
+    if track.values.iter().any(|values| len(values) != expected) {
+        push(errors, format!("{label} keys do not share a morph target count"));
+    }
+    if track
+        .values
+        .iter()
+        .flatten()
+        .any(|value| !value.is_finite())
+    {
+        push(errors, format!("{label} contains non-finite weights"));
+    }
+}
+
+fn morph_target_count(&ModelAsset model, option<usize> mesh) -> usize {
+    mesh.and_then(|mesh| model.meshes.get(mesh))
+        .and_then(|mesh| {
+            mesh.primitives
+                .iter()
+                .map(|primitive| len(primitive.morph_targets))
+                .max()
+        })
+        .unwrap_or(0)
+}
+
+fn resolve_global_matrix(
+    usize node,
+    &ModelAsset model,
+    &ModelPose pose,
+    &mut [Mat4] matrices,
+    &mut [u8] states,
+) -> result<Mat4, ModelAnimationError> {
+    match states[node] {
+        1 => {
+            return err(ModelAnimationError::InvalidHierarchy {
+                node,
+                reason: "parent cycle".to_string(),
+            });
+        }
+        2 => return ok(matrices[node]),
+        _ => {}
+    }
+    states[node] = 1;
+    let local = pose.local_transforms[node].matrix();
+    let global = if let some(parent) = model.nodes[node].parent {
+        if parent >= len(model.nodes) {
+            return err(ModelAnimationError::InvalidHierarchy {
+                node,
+                reason: format!("parent {parent} is out of range"),
+            });
+        }
+        resolve_global_matrix(parent, model, pose, matrices, states)? * local
+    } else {
+        local
+    };
+    matrices[node] = global;
+    states[node] = 2;
+    ok(global)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AnimationChannel, AnimationClip, AnimationInterpolation, AnimationPlayer, ModelPose,
+        MorphWeightAnimationTrack, PlaybackMode, QuatAnimationTrack, Vec3AnimationTrack,
+    };
+    use crate::model::{
+        ModelAsset, ModelMeshAsset, ModelNodeAsset, ModelPrimitiveAsset, MorphTargetAsset,
+        SkinAsset, TransformTrs,
+    };
+    use crate::{Mat4, Quat, Vec3};
+
+    fn model_with_child_first() -> ModelAsset {
+        ModelAsset {
+            nodes: list![
+                ModelNodeAsset {
+                    name: "child".to_string(),
+                    parent: Some(1),
+                    local_transform: TransformTrs {
+                        translation: Vec3::Y,
+                        ..TransformTrs::default()
+                    },
+                    ..ModelNodeAsset::default()
+                },
+                ModelNodeAsset {
+                    name: "root".to_string(),
+                    local_transform: TransformTrs {
+                        translation: Vec3::X,
+                        ..TransformTrs::default()
+                    },
+                    ..ModelNodeAsset::default()
+                },
+            ],
+            meshes: list![ModelMeshAsset {
+                primitives: vec![ModelPrimitiveAsset {
+                    morph_targets: vec![MorphTargetAsset {
+                        position_deltas: vec![Vec3::ZERO],
+                        ..MorphTargetAsset::default()
+                    }],
+                    ..ModelPrimitiveAsset::default()
+                }],
+                ..ModelMeshAsset::default()
+            }],
+            ..ModelAsset::default()
+        }
+    }
+
+    #[test]
+    fn clip_samples_linear_translation_quaternion_rotation_and_morphs() {
+        let mut model = model_with_child_first();
+        model.nodes[0].mesh = some(0);
+        let clip = AnimationClip {
+            name: "reach".to_string(),
+            duration: 1.0,
+            channels: list![
+                AnimationChannel::Translation {
+                    node: 0,
+                    track: Vec3AnimationTrack::linear(
+                        vec![0.0, 1.0],
+                        vec![Vec3::Y, Vec3::new(0.0, 3.0, 0.0)],
+                    ),
+                },
+                AnimationChannel::Rotation {
+                    node: 0,
+                    track: QuatAnimationTrack::linear(
+                        vec![0.0, 1.0],
+                        vec![
+                            Quat::IDENTITY,
+                            Quat::from_axis_angle(Vec3::Y, std::f32::consts::FRAC_PI_2),
+                        ],
+                    ),
+                },
+                AnimationChannel::MorphWeights {
+                    node: 0,
+                    track: MorphWeightAnimationTrack::linear(
+                        vec![0.0, 1.0],
+                        vec![vec![0.0], vec![1.0]],
+                    ),
+                },
+            ],
+        };
+        let mut pose = ModelPose::from_bind_pose(&model);
+
+        clip.sample(0.5, &mut pose).unwrap();
+
+        assert!((pose.local(0).unwrap().translation.y - 2.0).abs() < 0.0001);
+        let rotated = pose.local(0).unwrap().rotation.rotate_vector(Vec3::Z);
+        assert!(
+            (rotated
+                - Vec3::new(
+                    std::f32::consts::FRAC_1_SQRT_2,
+                    0.0,
+                    std::f32::consts::FRAC_1_SQRT_2,
+                ))
+            .len()
+                < 0.0001
+        );
+        assert_eq!(pose.morph_weights(0), Some([0.5].as_slice()));
+        assert!(clip.validate_for_model(&model).is_ok());
+    }
+
+    #[test]
+    fn step_tracks_hold_previous_value() {
+        let track = Vec3AnimationTrack {
+            times: list![0.0, 1.0],
+            values: list![Vec3::ZERO, Vec3::X],
+            interpolation: AnimationInterpolation::Step,
+        };
+
+        assert_eq!(track.sample(0.999), Some(Vec3::ZERO));
+        assert_eq!(track.sample(1.0), Some(Vec3::X));
+    }
+
+    #[test]
+    fn global_pose_handles_nodes_not_stored_parent_first() {
+        let model = model_with_child_first();
+        let pose = ModelPose::from_bind_pose(&model);
+
+        let matrices = pose.global_matrices(&model).unwrap();
+        let child = matrices[0].transform_point(Vec3::ZERO);
+
+        assert_eq!(
+            Vec3::new(child[0], child[1], child[2]),
+            Vec3::new(1.0, 1.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn skin_palette_combines_global_pose_with_inverse_bind() {
+        let mut model = model_with_child_first();
+        push(model.skins, SkinAsset {
+            joints: list![0],
+            inverse_bind_matrices: list![Mat4::translation(Vec3::new(0.0, -1.0, 0.0))],
+            ..SkinAsset::default()
+        });
+        let pose = ModelPose::from_bind_pose(&model);
+
+        let palette = pose.skin_palette(&model, 0).unwrap();
+        let joint_origin = palette.matrices[0].transform_point(Vec3::ZERO);
+
+        assert_eq!(
+            Vec3::new(joint_origin[0], joint_origin[1], joint_origin[2]),
+            Vec3::X
+        );
+    }
+
+    #[test]
+    fn player_loops_and_once_mode_stops_at_end() {
+        let mut looping = AnimationPlayer::new(PlaybackMode::Loop);
+        looping.advance(1.25, 1.0);
+        assert!((looping.time() - 0.25).abs() < 0.0001);
+
+        let mut once = AnimationPlayer::new(PlaybackMode::Once);
+        once.advance(1.25, 1.0);
+        assert_eq!(once.time(), 1.0);
+        assert!(!once.is_playing());
+    }
+
+    #[test]
+    fn validation_reports_duplicate_channels_and_mismatched_morph_counts() {
+        let model = model_with_child_first();
+        let clip = AnimationClip {
+            duration: 1.0,
+            channels: list![
+                AnimationChannel::Translation {
+                    node: 0,
+                    track: Vec3AnimationTrack::linear(vec![0.0], vec![Vec3::ZERO]),
+                },
+                AnimationChannel::Translation {
+                    node: 0,
+                    track: Vec3AnimationTrack::linear(vec![0.0], vec![Vec3::ZERO]),
+                },
+                AnimationChannel::MorphWeights {
+                    node: 0,
+                    track: MorphWeightAnimationTrack::linear(
+                        vec![0.0, 1.0],
+                        vec![vec![0.0, 0.0], vec![1.0, 1.0]],
+                    ),
+                },
+            ],
+            ..AnimationClip::default()
+        };
+
+        let diagnostics = clip.validate_for_model(&model);
+
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("duplicates"))
+        );
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("must contain 0 values"))
+        );
+    }
+}

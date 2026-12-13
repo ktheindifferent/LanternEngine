@@ -1,22 +1,34 @@
 # Run Lantern with RustV
 
-Enable Cargo’s `rustv` feature to use the engine code in [src/rustv](../src/rustv). Existing callers keep their `Vec3`, `Mat4`, `Camera3D`, `Aabb` and `Color` types. The regular build uses the original Rust implementation. Both configurations use the same assets and game code.
+Lantern’s default build combines the [native RustV engine](../src/native/lib.rv) with [portable RustV modules](../src/rustv). Applications keep the public Cargo API, including `Frame`, `Vec3`, `Mat4`, `Camera3D`, `Aabb` and `Color`.
 
-## Try it
+## Build and test
 
-Start with the [native prerequisites](../README.md). Run `cargo test --locked` in the LanternEngine checkout to try the default engine. This path needs no RustV installation.
-
-For the optional feature, use a [RustV](https://github.com/ktheindifferent/RustV) development compiler with `emit-sync --slices` and scientific notation. The 0.0.1 compiler predates these features. If you have a compatible source checkout, run `make compiler` there. Select the resulting host executable by absolute path, or put `rustv1` on `PATH`. From the LanternEngine checkout, run
+Install the [native prerequisites](../README.md) and a matching `rustv1` and `rustv-import` pair from [RustV 0.0.2](https://github.com/ktheindifferent/RustV/releases/tag/v0.0.2). Use the SDK for your **build machine** even when targeting another platform. Keep both executables together. Put them on `PATH`, point `RUSTV_SDK` at the SDK directory, or select the compiler directly with `RUSTV_COMPILER`.
 
 ```sh
-export RUSTV_COMPILER=/path/to/RustV/build/rustv1
-cargo test --locked --features rustv
+export RUSTV_COMPILER=/absolute/path/to/rustv1
+"$RUSTV_COMPILER" --version
+"$RUSTV_COMPILER" project verify src/native
+cargo test --locked
+cargo run --locked --example native_scene
+```
+
+For a headless comparison, run
+
+```sh
+cargo test --locked --no-default-features
 scripts/check-rustv.sh
 ```
 
-To opt in from a game that already uses Lantern as a dependency, add `--features lantern_engine/rustv` to the game’s Cargo command. To use a second checkout or package, update `RUSTV_COMPILER`. Use a host executable even when the game targets another platform.
+Both configurations require RustV. The `rustv` feature is enabled by default. Disabling it selects the reference calculations in the native modules. The same native engine still manages scene resources, drivers, window lifetime, input, audio, model loading, graphics submissions and platform callbacks.
 
-Cargo runs the compiler at build time and compiles the generated safe Rust module for the game’s target. The output stays under `OUT_DIR`. No generated source, runtime interpreter, extra Cargo dependency or second graphics loop is needed. A missing compiler or invalid RustV source fails the build.
+## How the build works
+
+* Files in [src/native](../src/native) start with `use rust native;`. This profile preserves ownership, traits, macros, platform bindings and target-specific configuration. It uses the Rust backend and Cargo dependencies. Edit these files for the engine, examples and tests. For example, `"$RUSTV_COMPILER" project lower src/native/engine.rv` displays the generated code for one module.
+* The [build script](../build.rs) uses `project emit --modules-only` to generate the native module tree in Cargo’s `OUT_DIR`. The small Rust entry points include it. Four SDK-facing files retain the actual keyboard, gamepad, clip, font and clipboard declarations inspected by the 0.0.2 binding builder.
+* The `rustv` feature compiles the portable source group with `emit-sync --slices`. The adapter modules in [src/native/rustv](../src/native/rustv) translate records, borrow scratch storage and supply callbacks. The public API stays usable from Cargo games without a second graphics loop or runtime interpreter.
+* The normal Cargo build uses the platform’s configured SDL dependency. A Lantern-enabled RustV SDK can select its own SDL implementation when it builds the binding. Check that choice with `rustv1 --sdl`.
 
 ## Where to change the engine
 
@@ -31,8 +43,9 @@ Cargo runs the compiler at build time and compiles the generated safe Rust modul
 | Stick filtering, camera look, crouch clearance, acceleration and gravity | [controller.rv](../src/rustv/controller.rv) |
 | Pointer motion, pressure, tilt, focus changes and cancellations | [pointer.rv](../src/rustv/pointer.rv) |
 | Framebuffer colors, multiplication, shading and blending | [color.rv](../src/rustv/color.rv) |
+| Fade, grain, vignette, color grading, FXAA and separable Gaussian bloom | [post.rv](../src/rustv/post.rv) |
 
-The Rust files beside those modules adapt public types and callbacks. For example, a grid ray’s next cell and wall distance are computed in RustV. Its caller still supplies the map lookup. Rust owns the window, storage, SDL and graphics resources, scene graph, model loading and other parts of the engine. The feature alone leaves the SDL source selection unchanged. The RustV development SDK can also link the engine with its own SDL build.
+The [frame adapter](../src/native/rustv/frame.rv) borrows ARGB pixels and reusable float arrays. Bloom works in two passes, adjusting its weights at the border. FXAA reads the original neighborhood while writing the next frame. The engine reuses the arrays on subsequent frames.
 
 ## Read a stroke
 
@@ -53,13 +66,15 @@ Read `input.window_focused()` for the current state. Check `input.focus_lost()` 
 
 ## Check a change
 
-The [trace program](../examples/rustv_trace.rs) runs the public engine API over 4,096 deterministic scenes without opening a window. It covers signed zero, tiny and non-finite values, antipodal rotations, collapsed scales, parallel rays, empty viewports, mirrored models, analog movement and the order of game-supplied collision queries. The script compares the ordered output byte for byte and reports the first differing line. Finite floats use round-trippable representations. NaN payloads are ignored.
+The [trace program](../src/native/examples/rustv_trace.rv) runs the public engine API over 4,096 deterministic scenes without opening a window. It covers signed zero, tiny and non-finite values, antipodal rotations, collapsed scales, parallel rays, empty viewports, mirrored models, analog movement and the order of game-supplied collision queries. The script compares the ordered output byte for byte and reports the first differing line. Finite floats use round-trippable representations. NaN payloads are ignored.
+
+The [frame trace](../src/native/examples/rustv_frames.rv) compares every pixel in 2,816 captures across 256 scenes, including empty frames, narrow rows, fractional display scaling, transparent input, clipped sprites and repeated passes.
 
 For a closer look at a difference, save both runs and inspect the named records around the reported line.
 
 ```sh
-cargo run --locked --example rustv_trace -- rust > target/rust.trace
-cargo run --locked --features rustv --example rustv_trace -- rustv > target/rustv.trace
+cargo run --locked --no-default-features --example rustv_trace -- rust > target/rust.trace
+cargo run --locked --example rustv_trace -- rustv > target/rustv.trace
 diff -u target/rust.trace target/rustv.trace
 ```
 

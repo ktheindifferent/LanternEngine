@@ -1,6 +1,6 @@
 # Lantern Engine
 
-Lantern is a dependency-light Rust game engine used by Mr Wane.
+Lantern is a RustV game engine with a Cargo-compatible API, used by Mr Wane.
 
 It includes SDL-backed window/audio/input plumbing, a software framebuffer,
 2D helpers, and a growing 3D renderer with meshes, materials, culling,
@@ -12,9 +12,11 @@ counters for route pressure and repeated-area telemetry.
 
 Lantern uses SDL3 for native window, audio, and input plumbing.
 
-The optional [RustV engine port](docs/rustv.md) runs the same camera,
-transform, collision, visibility and color APIs from RustV source. The
-default build still works with the Rust toolchain alone.
+This branch requires the [RustV 0.0.2 tools](docs/rustv.md) alongside Rust
+and Cargo. Set `RUSTV_COMPILER` to the absolute path of `rustv1` with
+`rustv-import` next to it, or put both on `PATH`. Run `cargo test --locked`
+to build the engine and `scripts/check-rustv.sh` to compare the portable
+implementations against the reference calculations.
 
 Desktop tools can set a minimum resize extent and an RGBA platform icon through
 `Engine::set_minimum_window_extent` and `Engine::set_window_icon_rgba`.

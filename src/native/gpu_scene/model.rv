@@ -1,0 +1,1177 @@
+use rust native;
+//! Native animated-model resources and backend-specific pipelines.
+//!
+//! This is a child of `gpu_scene`, allowing it to reuse the scene fragment
+//! shader and raw upload helpers without exposing SDL GPU objects publicly.
+
+use std::collections::HashMap;
+use std::ptr::{copy_nonoverlapping, null_mut};
+
+use sdl3_sys::everything::*;
+
+use crate::gpu_shader::{
+    GpuMatrix4, GpuModelDeformationUniform, GpuModelMorphDelta, GpuModelVertex,
+    MODEL_COLOR_ATTRIBUTE, MODEL_COLOR_OFFSET, MODEL_FRAGMENT_SPIRV, MODEL_JOINTS_ATTRIBUTE,
+    MODEL_JOINTS_OFFSET, MODEL_METAL_SOURCE, MODEL_NORMAL_OFFSET, MODEL_POSITION_OFFSET,
+    MODEL_SHADOW_FRAGMENT_SPIRV, MODEL_SHADOW_VERTEX_SPIRV, MODEL_TANGENT_ATTRIBUTE,
+    MODEL_TANGENT_OFFSET, MODEL_UV0_ATTRIBUTE, MODEL_UV0_OFFSET, MODEL_UV1_ATTRIBUTE,
+    MODEL_UV1_OFFSET, MODEL_VERTEX_SPIRV, MODEL_VERTEX_STORAGE_BUFFER_COUNT, MODEL_VERTEX_STRIDE,
+    MODEL_VERTEX_UNIFORM_BUFFER_COUNT, MODEL_WEIGHTS_ATTRIBUTE, MODEL_WEIGHTS_OFFSET,
+    SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT, SCENE_METAL_SOURCE, SCENE_NORMAL_ATTRIBUTE,
+    SCENE_POSITION_ATTRIBUTE,
+};
+use crate::{
+    Mat4, ModelHandle, ModelPrimitiveAsset, NativeMultisampling, ResourceRevision, SceneModelDraw,
+};
+
+use super::{
+    NativeShaderBackend, as_bytes, create_shadow_shader, last_error, push_vertex_uniform,
+    sdl_sample_count, upload_gpu_buffer,
+};
+
+const MODEL_FACE_MODE_COUNT: usize = 4;
+
+/// Native face classification for one animated-model draw.
+///
+/// Mirrored instances use clockwise fronts so their authored outward faces
+/// remain visible and continue to reach the fragment shader as front-facing.
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub(super) enum ModelFaceMode {
+    #[default]
+    FrontCcw,
+    FrontCw,
+    DoubleSidedCcw,
+    DoubleSidedCw,
+}
+
+impl ModelFaceMode {
+    const ALL: [Self; MODEL_FACE_MODE_COUNT] = [
+        Self::FrontCcw,
+        Self::FrontCw,
+        Self::DoubleSidedCcw,
+        Self::DoubleSidedCw,
+    ];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::FrontCcw => 0,
+            Self::FrontCw => 1,
+            Self::DoubleSidedCcw => 2,
+            Self::DoubleSidedCw => 3,
+        }
+    }
+}
+
+pub(super) fn model_face_mode(bool double_sided, Mat4 transform) -> ModelFaceMode {
+    let determinant = upper_3x3_determinant(transform);
+    let mirrored = determinant.is_finite() && determinant < -0.000_000_01;
+    match (double_sided, mirrored) {
+        (false, false) => ModelFaceMode::FrontCcw,
+        (false, true) => ModelFaceMode::FrontCw,
+        (true, false) => ModelFaceMode::DoubleSidedCcw,
+        (true, true) => ModelFaceMode::DoubleSidedCw,
+    }
+}
+
+fn upper_3x3_determinant(Mat4 matrix) -> f32 {
+    let [a, b, c] = [matrix.m[0][0], matrix.m[0][1], matrix.m[0][2]];
+    let [d, e, f] = [matrix.m[1][0], matrix.m[1][1], matrix.m[1][2]];
+    let [g, h, i] = [matrix.m[2][0], matrix.m[2][1], matrix.m[2][2]];
+    a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct PrimitiveKey {
+    ModelHandle handle,
+    ResourceRevision revision,
+    u32 mesh,
+    u32 primitive,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(super) struct DeformationIdentity {
+    usize palette,
+    usize palette_len,
+    usize weights,
+    usize weights_len,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct NativeModelPrimitive {
+    pub(super) *mut SDL_GPUBuffer vertex_buffer,
+    pub(super) *mut SDL_GPUBuffer index_buffer,
+    pub(super) *mut SDL_GPUBuffer morph_buffer,
+    pub(super) u32 index_count,
+    pub(super) u32 vertex_count,
+    pub(super) u32 morph_count,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct NativeModelGeometry {
+    pub(super) NativeModelPrimitive primitive,
+    pub(super) *mut SDL_GPUBuffer deformation_buffer,
+    pub(super) GpuModelDeformationUniform deformation_uniform,
+}
+
+impl NativeModelGeometry {
+    pub(super) fn bind(
+        self,
+        *mut SDL_GPUCommandBuffer command_buffer,
+        *mut SDL_GPURenderPass pass,
+    ) {
+        push_vertex_uniform(command_buffer, 2, &self.deformation_uniform);
+        let buffers = [self.deformation_buffer, self.primitive.morph_buffer];
+        unsafe {
+            SDL_BindGPUVertexStorageBuffers(
+                pass,
+                0,
+                buffers.as_ptr(),
+                MODEL_VERTEX_STORAGE_BUFFER_COUNT,
+            );
+        }
+    }
+}
+
+pub(super) struct NativeModelRenderer {
+    ModelPipelines color_pipelines,
+    ModelPipelines shadow_color_pipelines,
+    ModelFacePipelines shadow_depth_pipelines,
+    SDL_GPUTextureFormat color_format,
+    SDL_GPUTextureFormat depth_format,
+    NativeMultisampling multisampling,
+    SDL_GPUTextureFormat shadow_depth_format,
+    HashMap<PrimitiveKey, NativeModelPrimitive> primitives,
+    list<DeformationBufferSlot> deformation_slots,
+    usize deformation_slots_used,
+}
+
+struct DeformationBufferSlot {
+    *mut SDL_GPUBuffer buffer,
+    *mut SDL_GPUTransferBuffer upload,
+    u32 capacity,
+}
+
+impl Default for NativeModelRenderer {
+    fn default() -> Self {
+        Self {
+            color_pipelines: ModelPipelines::default(),
+            shadow_color_pipelines: ModelPipelines::default(),
+            shadow_depth_pipelines: ModelFacePipelines::default(),
+            color_format: SDL_GPUTextureFormat::INVALID,
+            depth_format: SDL_GPUTextureFormat::INVALID,
+            multisampling: NativeMultisampling::Off,
+            shadow_depth_format: SDL_GPUTextureFormat::INVALID,
+            primitives: HashMap::new(),
+            deformation_slots: Vec::new(),
+            deformation_slots_used: 0,
+        }
+    }
+}
+
+impl NativeModelRenderer {
+    pub(super) fn ensure_color_pipelines(
+        &mut self,
+        *mut SDL_GPUDevice device,
+        SDL_GPUTextureFormat color_format,
+        SDL_GPUTextureFormat depth_format,
+        NativeMultisampling multisampling,
+        bool shadows,
+        NativeShaderBackend shader_backend,
+    ) -> result<(), text> {
+        if self.color_format != color_format
+            || self.depth_format != depth_format
+            || self.multisampling != multisampling
+        {
+            let normal = create_model_color_pipelines(
+                device,
+                color_format,
+                depth_format,
+                multisampling,
+                false,
+                shader_backend,
+            )?;
+            self.release_color_pipelines(device);
+            self.color_pipelines = normal;
+            self.color_format = color_format;
+            self.depth_format = depth_format;
+            self.multisampling = multisampling;
+        }
+        if shadows && !self.shadow_color_pipelines.is_complete() {
+            let pipelines = create_model_color_pipelines(
+                device,
+                color_format,
+                depth_format,
+                multisampling,
+                true,
+                shader_backend,
+            )?;
+            self.shadow_color_pipelines.release(device);
+            self.shadow_color_pipelines = pipelines;
+        }
+        ok(())
+    }
+
+    pub(super) fn ensure_shadow_depth_pipeline(
+        &mut self,
+        *mut SDL_GPUDevice device,
+        SDL_GPUTextureFormat depth_format,
+        NativeShaderBackend shader_backend,
+    ) -> result<(), text> {
+        if self.shadow_depth_format == depth_format && self.shadow_depth_pipelines.is_complete() {
+            return ok(());
+        }
+        let pipelines = create_model_shadow_depth_pipelines(device, depth_format, shader_backend)?;
+        self.shadow_depth_pipelines.release(device);
+        self.shadow_depth_pipelines = pipelines;
+        self.shadow_depth_format = depth_format;
+        ok(())
+    }
+
+    pub(super) fn color_pipeline(
+        &self,
+        bool blend,
+        bool shadows,
+        ModelFaceMode face_mode,
+    ) -> *mut SDL_GPUGraphicsPipeline {
+        let pipelines = if shadows {
+            &self.shadow_color_pipelines
+        } else {
+            &self.color_pipelines
+        };
+        pipelines.pipeline(blend, face_mode)
+    }
+
+    pub(super) fn shadow_depth_pipeline(
+        &self,
+        ModelFaceMode face_mode,
+    ) -> *mut SDL_GPUGraphicsPipeline {
+        self.shadow_depth_pipelines.pipeline(face_mode)
+    }
+
+    pub(super) fn begin_frame(&mut self) {
+        // Deformation storage is persistent. Mapping and uploading with `cycle`
+        // below lets SDL select backing memory that is not referenced by an
+        // older in-flight frame, without allocating and destroying Vulkan
+        // buffers on every animation sample.
+        self.deformation_slots_used = 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_geometry(
+        &mut self,
+        *mut SDL_GPUDevice device,
+        *mut SDL_GPUCommandBuffer command_buffer,
+        &SceneModelDraw draw,
+        &ModelPrimitiveAsset primitive,
+        u8 uv_set,
+        &mut HashMap<DeformationIdentity, *mut SDL_GPUBuffer> frame_deformations,
+    ) -> result<NativeModelGeometry, text> {
+        let primitive = self.ensure_primitive(
+            device,
+            draw.model,
+            draw.model_revision,
+            draw.mesh,
+            draw.primitive,
+            primitive,
+        )?;
+        debug_assert_eq!(primitive.morph_count as usize, draw.morph_weights.len());
+        let deformation_buffer =
+            self.ensure_deformation(device, command_buffer, draw, frame_deformations)?;
+        let deformation_uniform = GpuModelDeformationUniform::new(
+            draw.skin_palette.as_deref().map_or(0, <[Mat4]>::len),
+            len(draw.morph_weights),
+            primitive.vertex_count as usize,
+            uv_set,
+        )?;
+        ok(NativeModelGeometry {
+            primitive,
+            deformation_buffer,
+            deformation_uniform,
+        })
+    }
+
+    pub(super) fn prune(
+        &mut self,
+        *mut SDL_GPUDevice device,
+        impl Fn(ModelHandle) -> option<ResourceRevision> current_revision,
+    ) {
+        let stale: list<_> = self
+            .primitives
+            .keys()
+            .copied()
+            .filter(|key| current_revision(key.handle) != some(key.revision))
+            .collect();
+        for key in stale {
+            if let some(primitive) = self.primitives.remove(&key) {
+                release_primitive(device, primitive);
+            }
+        }
+    }
+
+    pub(super) fn release(&mut self, *mut SDL_GPUDevice device) {
+        for slot in self.deformation_slots.drain(..) {
+            release_deformation_slot(device, slot);
+        }
+        self.deformation_slots_used = 0;
+        for (_, primitive) in self.primitives.drain() {
+            release_primitive(device, primitive);
+        }
+        self.release_color_pipelines(device);
+        self.shadow_depth_pipelines.release(device);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_primitive(
+        &mut self,
+        *mut SDL_GPUDevice device,
+        ModelHandle handle,
+        ResourceRevision revision,
+        usize mesh,
+        usize primitive,
+        &ModelPrimitiveAsset asset,
+    ) -> result<NativeModelPrimitive, text> {
+        let key = PrimitiveKey {
+            handle,
+            revision,
+            mesh: u32::try_from(mesh)
+                .map_err(|_| format!("{handle} mesh index exceeds native u32 limits"))?,
+            primitive: u32::try_from(primitive)
+                .map_err(|_| format!("{handle} primitive index exceeds native u32 limits"))?,
+        };
+        if let some(cached) = self.primitives.get(&key).copied() {
+            return ok(cached);
+        }
+
+        let stale: list<_> = self
+            .primitives
+            .keys()
+            .copied()
+            .filter(|key| key.handle == handle && key.revision != revision)
+            .collect();
+        for key in stale {
+            if let some(primitive) = self.primitives.remove(&key) {
+                release_primitive(device, primitive);
+            }
+        }
+
+        let vertices: list<GpuModelVertex> =
+            asset.vertices.iter().copied().map(Into::into).collect();
+        let indices = if is_empty(asset.indices) {
+            (0..len(vertices))
+                .map(|index| {
+                    u32::try_from(index)
+                        .map_err(|_| format!("{handle} vertex index exceeds native u32 limits"))
+                })
+                .collect::<result<list<_>, _>>()?
+        } else {
+            asset.indices.clone()
+        };
+        let mut morph_deltas = Vec::with_capacity(
+            asset
+                .morph_targets
+                .len()
+                .saturating_mul(len(vertices))
+                .max(1),
+        );
+        for target in &asset.morph_targets {
+            for vertex in 0..len(vertices) {
+                push(morph_deltas, GpuModelMorphDelta::from_target_vertex(target, vertex));
+            }
+        }
+        if is_empty(morph_deltas) {
+            push(morph_deltas, GpuModelMorphDelta::default());
+        }
+
+        let vertex_buffer = upload_gpu_buffer(
+            device,
+            as_bytes(&vertices),
+            SDL_GPU_BUFFERUSAGE_VERTEX,
+            "model vertex",
+        )?;
+        let index_buffer = match upload_gpu_buffer(
+            device,
+            as_bytes(&indices),
+            SDL_GPU_BUFFERUSAGE_INDEX,
+            "model index",
+        ) {
+            ok(buffer) => buffer,
+            err(error) => {
+                unsafe { SDL_ReleaseGPUBuffer(device, vertex_buffer) };
+                return err(error);
+            }
+        };
+        let morph_buffer = match upload_gpu_buffer(
+            device,
+            as_bytes(&morph_deltas),
+            SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+            "model morph",
+        ) {
+            ok(buffer) => buffer,
+            err(error) => {
+                unsafe {
+                    SDL_ReleaseGPUBuffer(device, index_buffer);
+                    SDL_ReleaseGPUBuffer(device, vertex_buffer);
+                }
+                return err(error);
+            }
+        };
+        let cached = NativeModelPrimitive {
+            vertex_buffer,
+            index_buffer,
+            morph_buffer,
+            index_count: len(indices) as u32,
+            vertex_count: len(vertices) as u32,
+            morph_count: len(asset.morph_targets) as u32,
+        };
+        self.primitives.insert(key, cached);
+        ok(cached)
+    }
+
+    fn ensure_deformation(
+        &mut self,
+        *mut SDL_GPUDevice device,
+        *mut SDL_GPUCommandBuffer command_buffer,
+        &SceneModelDraw draw,
+        &mut HashMap<DeformationIdentity, *mut SDL_GPUBuffer> frame_cache,
+    ) -> result<*mut SDL_GPUBuffer, text> {
+        let palette = unwrap_or(draw.skin_palette.as_deref(), &[]);
+        let weights = draw.morph_weights.as_ref();
+        let identity = DeformationIdentity {
+            palette: palette.as_ptr() as usize,
+            palette_len: len(palette),
+            weights: weights.as_ptr() as usize,
+            weights_len: len(weights),
+        };
+        if let some(buffer) = frame_cache.get(&identity).copied() {
+            return ok(buffer);
+        }
+        let packed = pack_deformation(palette, weights)?;
+        let bytes = as_bytes(&packed);
+        let required = u32::try_from(len(bytes))
+            .map_err(|_| "model deformation upload exceeds SDL GPU limits".to_string())?;
+        let slot_index = self.ensure_deformation_slot(device, required)?;
+        let slot = &self.deformation_slots[slot_index];
+
+        let mapped = unsafe { SDL_MapGPUTransferBuffer(device, slot.upload, true) };
+        if mapped.is_null() {
+            return err(last_error(
+                "SDL GPU model-deformation upload mapping failed",
+            ));
+        }
+        unsafe {
+            copy_nonoverlapping(bytes.as_ptr(), mapped.cast::<u8>(), len(bytes));
+            SDL_UnmapGPUTransferBuffer(device, slot.upload);
+        }
+
+        let copy_pass = unsafe { SDL_BeginGPUCopyPass(command_buffer) };
+        if copy_pass.is_null() {
+            return err(last_error(
+                "SDL GPU model-deformation upload copy-pass creation failed",
+            ));
+        }
+        let source = SDL_GPUTransferBufferLocation {
+            transfer_buffer: slot.upload,
+            offset: 0,
+        };
+        let destination = SDL_GPUBufferRegion {
+            buffer: slot.buffer,
+            offset: 0,
+            size: required,
+        };
+        unsafe {
+            SDL_UploadToGPUBuffer(copy_pass, &source, &destination, true);
+            SDL_EndGPUCopyPass(copy_pass);
+        }
+
+        let buffer = slot.buffer;
+        frame_cache.insert(identity, buffer);
+        ok(buffer)
+    }
+
+    fn ensure_deformation_slot(
+        &mut self,
+        *mut SDL_GPUDevice device,
+        u32 required,
+    ) -> result<usize, text> {
+        let next = self.deformation_slots_used;
+        if let some(reusable) =
+            reusable_deformation_slot_index(&self.deformation_slots, next, required)
+        {
+            self.deformation_slots.swap(next, reusable);
+            self.deformation_slots_used += 1;
+            return ok(next);
+        }
+
+        let capacity = deformation_slot_capacity(required)?;
+        let replacement = create_deformation_slot(device, capacity)?;
+        if next < len(self.deformation_slots) {
+            let stale = std::mem::replace(&mut self.deformation_slots[next], replacement);
+            release_deformation_slot(device, stale);
+        } else {
+            push(self.deformation_slots, replacement);
+        }
+        self.deformation_slots_used += 1;
+        ok(next)
+    }
+
+    fn release_color_pipelines(&mut self, *mut SDL_GPUDevice device) {
+        self.color_pipelines.release(device);
+        self.shadow_color_pipelines.release(device);
+    }
+}
+
+fn pack_deformation(&[Mat4] palette, &[f32] weights) -> result<list<[f32; 4]>, text> {
+    let matrix_vectors = palette
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| "model deformation palette is too large".to_string())?;
+    let capacity = matrix_vectors
+        .checked_add(len(weights).div_ceil(4))
+        .ok_or_else(|| "model deformation data is too large".to_string())?
+        .max(1);
+    let mut packed = Vec::with_capacity(capacity);
+    for matrix in palette.iter().copied() {
+        packed.extend_from_slice(&GpuMatrix4::from(matrix).columns);
+    }
+    for chunk in weights.chunks(4) {
+        let mut values = [0.0; 4];
+        values[..len(chunk)].copy_from_slice(chunk);
+        push(packed, values);
+    }
+    if is_empty(packed) {
+        push(packed, [0.0; 4]);
+    }
+    ok(packed)
+}
+
+fn reusable_deformation_slot_index(
+    &[DeformationBufferSlot] slots,
+    usize first_unused,
+    u32 required,
+) -> option<usize> {
+    slots
+        .iter()
+        .enumerate()
+        .skip(first_unused)
+        .filter(|(_, slot)| slot.capacity >= required)
+        .min_by_key(|(_, slot)| slot.capacity)
+        .map(|(index, _)| index)
+}
+
+fn deformation_slot_capacity(u32 required) -> result<u32, text> {
+    required
+        .max(256)
+        .checked_next_power_of_two()
+        .ok_or_else(|| "model deformation buffer size exceeds SDL GPU limits".to_string())
+}
+
+fn create_deformation_slot(
+    *mut SDL_GPUDevice device,
+    u32 capacity,
+) -> result<DeformationBufferSlot, text> {
+    let buffer_info = SDL_GPUBufferCreateInfo {
+        usage: SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+        size: capacity,
+        ..Default::default()
+    };
+    let buffer = unsafe { SDL_CreateGPUBuffer(device, &buffer_info) };
+    if buffer.is_null() {
+        return err(last_error(
+            "SDL GPU persistent model-deformation buffer creation failed",
+        ));
+    }
+    let upload_info = SDL_GPUTransferBufferCreateInfo {
+        usage: SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+        size: capacity,
+        ..Default::default()
+    };
+    let upload = unsafe { SDL_CreateGPUTransferBuffer(device, &upload_info) };
+    if upload.is_null() {
+        unsafe { SDL_ReleaseGPUBuffer(device, buffer) };
+        return err(last_error(
+            "SDL GPU persistent model-deformation upload creation failed",
+        ));
+    }
+    ok(DeformationBufferSlot {
+        buffer,
+        upload,
+        capacity,
+    })
+}
+
+fn release_deformation_slot(*mut SDL_GPUDevice device, DeformationBufferSlot slot) {
+    unsafe {
+        SDL_ReleaseGPUTransferBuffer(device, slot.upload);
+        SDL_ReleaseGPUBuffer(device, slot.buffer);
+    }
+}
+
+fn release_primitive(*mut SDL_GPUDevice device, NativeModelPrimitive primitive) {
+    unsafe {
+        SDL_ReleaseGPUBuffer(device, primitive.morph_buffer);
+        SDL_ReleaseGPUBuffer(device, primitive.index_buffer);
+        SDL_ReleaseGPUBuffer(device, primitive.vertex_buffer);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ModelFacePipelines {
+    [*mut SDL_GPUGraphicsPipeline; MODEL_FACE_MODE_COUNT] values,
+}
+
+impl Default for ModelFacePipelines {
+    fn default() -> Self {
+        Self {
+            values: [null_mut(); MODEL_FACE_MODE_COUNT],
+        }
+    }
+}
+
+impl ModelFacePipelines {
+    fn pipeline(&self, ModelFaceMode face_mode) -> *mut SDL_GPUGraphicsPipeline {
+        self.values[face_mode.index()]
+    }
+
+    fn set(&mut self, ModelFaceMode face_mode, *mut SDL_GPUGraphicsPipeline pipeline) {
+        self.values[face_mode.index()] = pipeline;
+    }
+
+    fn is_complete(&self) -> bool {
+        self.values.iter().all(|pipeline| !pipeline.is_null())
+    }
+
+    fn release(&mut self, *mut SDL_GPUDevice device) {
+        for pipeline in &mut self.values {
+            if !pipeline.is_null() {
+                unsafe { SDL_ReleaseGPUGraphicsPipeline(device, *pipeline) };
+                *pipeline = null_mut();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ModelPipelines {
+    ModelFacePipelines opaque,
+    ModelFacePipelines alpha,
+}
+
+impl ModelPipelines {
+    fn pipeline(&self, bool blend, ModelFaceMode face_mode) -> *mut SDL_GPUGraphicsPipeline {
+        if blend {
+            self.alpha.pipeline(face_mode)
+        } else {
+            self.opaque.pipeline(face_mode)
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.opaque.is_complete() && self.alpha.is_complete()
+    }
+
+    fn release(&mut self, *mut SDL_GPUDevice device) {
+        self.alpha.release(device);
+        self.opaque.release(device);
+    }
+}
+
+fn create_model_color_pipelines(
+    *mut SDL_GPUDevice device,
+    SDL_GPUTextureFormat color_format,
+    SDL_GPUTextureFormat depth_format,
+    NativeMultisampling multisampling,
+    bool shadows,
+    NativeShaderBackend shader_backend,
+) -> result<ModelPipelines, text> {
+    let vertex = create_model_shader(
+        device,
+        c"lantern_model_vertex".as_ptr(),
+        MODEL_VERTEX_SPIRV,
+        MODEL_VERTEX_UNIFORM_BUFFER_COUNT,
+        shader_backend,
+    )?;
+    let fragment = match create_model_fragment_shader(device, shadows, shader_backend) {
+        ok(shader) => shader,
+        err(error) => {
+            unsafe { SDL_ReleaseGPUShader(device, vertex) };
+            return err(error);
+        }
+    };
+    let result = (|| {
+        let mut pipelines = ModelPipelines::default();
+        for face_mode in ModelFaceMode::ALL {
+            let opaque = match create_model_pipeline(
+                device,
+                vertex,
+                fragment,
+                color_format,
+                depth_format,
+                multisampling,
+                false,
+                face_mode,
+            ) {
+                ok(pipeline) => pipeline,
+                err(error) => {
+                    pipelines.release(device);
+                    return err(error);
+                }
+            };
+            pipelines.opaque.set(face_mode, opaque);
+            let alpha = match create_model_pipeline(
+                device,
+                vertex,
+                fragment,
+                color_format,
+                depth_format,
+                multisampling,
+                true,
+                face_mode,
+            ) {
+                ok(pipeline) => pipeline,
+                err(error) => {
+                    pipelines.release(device);
+                    return err(error);
+                }
+            };
+            pipelines.alpha.set(face_mode, alpha);
+        }
+        ok(pipelines)
+    })();
+    unsafe {
+        SDL_ReleaseGPUShader(device, fragment);
+        SDL_ReleaseGPUShader(device, vertex);
+    }
+    result
+}
+
+fn create_model_fragment_shader(
+    *mut SDL_GPUDevice device,
+    bool shadows,
+    NativeShaderBackend shader_backend,
+) -> result<*mut SDL_GPUShader, text> {
+    let spirv = if shadows {
+        MODEL_SHADOW_FRAGMENT_SPIRV
+    } else {
+        MODEL_FRAGMENT_SPIRV
+    };
+    let code = shader_backend.code(SCENE_METAL_SOURCE, spirv);
+    let info = SDL_GPUShaderCreateInfo {
+        code_size: len(code),
+        code: code.as_ptr(),
+        entrypoint: shader_backend.entrypoint(if shadows {
+            c"lantern_model_shadow_fragment".as_ptr()
+        } else {
+            c"lantern_model_fragment".as_ptr()
+        }),
+        format: shader_backend.format(),
+        stage: SDL_GPU_SHADERSTAGE_FRAGMENT,
+        num_samplers: if shadows { 6 } else { 5 },
+        num_uniform_buffers: SCENE_FRAGMENT_UNIFORM_BUFFER_COUNT,
+        ..Default::default()
+    };
+    let shader = unsafe { SDL_CreateGPUShader(device, &info) };
+    if shader.is_null() {
+        err(last_error(&format!(
+            "SDL GPU could not load Lantern's {} model PBR shader",
+            shader_backend.label()
+        )))
+    } else {
+        ok(shader)
+    }
+}
+
+fn create_model_shader(
+    *mut SDL_GPUDevice device,
+    *const std::ffi::c_char entrypoint,
+    &[u8] spirv,
+    u32 uniform_buffers,
+    NativeShaderBackend shader_backend,
+) -> result<*mut SDL_GPUShader, text> {
+    let code = shader_backend.code(MODEL_METAL_SOURCE, spirv);
+    let info = SDL_GPUShaderCreateInfo {
+        code_size: len(code),
+        code: code.as_ptr(),
+        entrypoint: shader_backend.entrypoint(entrypoint),
+        format: shader_backend.format(),
+        stage: SDL_GPU_SHADERSTAGE_VERTEX,
+        num_storage_buffers: MODEL_VERTEX_STORAGE_BUFFER_COUNT,
+        num_uniform_buffers: uniform_buffers,
+        ..Default::default()
+    };
+    let shader = unsafe { SDL_CreateGPUShader(device, &info) };
+    if shader.is_null() {
+        err(last_error(&format!(
+            "SDL GPU could not load Lantern's {} animated-model shader",
+            shader_backend.label()
+        )))
+    } else {
+        ok(shader)
+    }
+}
+
+fn model_vertex_input() -> (SDL_GPUVertexBufferDescription, [SDL_GPUVertexAttribute; 8]) {
+    let vertex_buffer = SDL_GPUVertexBufferDescription {
+        slot: 0,
+        pitch: MODEL_VERTEX_STRIDE as u32,
+        input_rate: SDL_GPU_VERTEXINPUTRATE_VERTEX,
+        instance_step_rate: 0,
+    };
+    let attributes = [
+        SDL_GPUVertexAttribute {
+            location: SCENE_POSITION_ATTRIBUTE,
+            buffer_slot: 0,
+            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
+            offset: MODEL_POSITION_OFFSET as u32,
+        },
+        SDL_GPUVertexAttribute {
+            location: SCENE_NORMAL_ATTRIBUTE,
+            buffer_slot: 0,
+            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
+            offset: MODEL_NORMAL_OFFSET as u32,
+        },
+        SDL_GPUVertexAttribute {
+            location: MODEL_TANGENT_ATTRIBUTE,
+            buffer_slot: 0,
+            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
+            offset: MODEL_TANGENT_OFFSET as u32,
+        },
+        SDL_GPUVertexAttribute {
+            location: MODEL_UV0_ATTRIBUTE,
+            buffer_slot: 0,
+            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
+            offset: MODEL_UV0_OFFSET as u32,
+        },
+        SDL_GPUVertexAttribute {
+            location: MODEL_UV1_ATTRIBUTE,
+            buffer_slot: 0,
+            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
+            offset: MODEL_UV1_OFFSET as u32,
+        },
+        SDL_GPUVertexAttribute {
+            location: MODEL_COLOR_ATTRIBUTE,
+            buffer_slot: 0,
+            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
+            offset: MODEL_COLOR_OFFSET as u32,
+        },
+        SDL_GPUVertexAttribute {
+            location: MODEL_JOINTS_ATTRIBUTE,
+            buffer_slot: 0,
+            format: SDL_GPU_VERTEXELEMENTFORMAT_USHORT4,
+            offset: MODEL_JOINTS_OFFSET as u32,
+        },
+        SDL_GPUVertexAttribute {
+            location: MODEL_WEIGHTS_ATTRIBUTE,
+            buffer_slot: 0,
+            format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
+            offset: MODEL_WEIGHTS_OFFSET as u32,
+        },
+    ];
+    (vertex_buffer, attributes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_model_pipeline(
+    *mut SDL_GPUDevice device,
+    *mut SDL_GPUShader vertex_shader,
+    *mut SDL_GPUShader fragment_shader,
+    SDL_GPUTextureFormat color_format,
+    SDL_GPUTextureFormat depth_format,
+    NativeMultisampling multisampling,
+    bool blend,
+    ModelFaceMode face_mode,
+) -> result<*mut SDL_GPUGraphicsPipeline, text> {
+    let (vertex_buffer, attributes) = model_vertex_input();
+    let blend_state = if blend {
+        SDL_GPUColorTargetBlendState {
+            src_color_blendfactor: SDL_GPU_BLENDFACTOR_SRC_ALPHA,
+            dst_color_blendfactor: SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+            color_blend_op: SDL_GPU_BLENDOP_ADD,
+            src_alpha_blendfactor: SDL_GPU_BLENDFACTOR_ONE,
+            dst_alpha_blendfactor: SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+            alpha_blend_op: SDL_GPU_BLENDOP_ADD,
+            enable_blend: true,
+            ..Default::default()
+        }
+    } else {
+        SDL_GPUColorTargetBlendState::default()
+    };
+    let color_target = SDL_GPUColorTargetDescription {
+        format: color_format,
+        blend_state,
+    };
+    let info = SDL_GPUGraphicsPipelineCreateInfo {
+        vertex_shader,
+        fragment_shader,
+        vertex_input_state: SDL_GPUVertexInputState {
+            vertex_buffer_descriptions: &vertex_buffer,
+            num_vertex_buffers: 1,
+            vertex_attributes: attributes.as_ptr(),
+            num_vertex_attributes: len(attributes) as u32,
+        },
+        primitive_type: SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+        rasterizer_state: model_rasterizer_state(face_mode),
+        multisample_state: SDL_GPUMultisampleState {
+            sample_count: sdl_sample_count(multisampling),
+            ..Default::default()
+        },
+        depth_stencil_state: SDL_GPUDepthStencilState {
+            compare_op: SDL_GPU_COMPAREOP_LESS,
+            enable_depth_test: true,
+            enable_depth_write: !blend,
+            ..Default::default()
+        },
+        target_info: SDL_GPUGraphicsPipelineTargetInfo {
+            color_target_descriptions: &color_target,
+            num_color_targets: 1,
+            depth_stencil_format: depth_format,
+            has_depth_stencil_target: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let pipeline = unsafe { SDL_CreateGPUGraphicsPipeline(device, &info) };
+    if pipeline.is_null() {
+        err(last_error(
+            "SDL GPU could not build Lantern's handwritten animated-model pipeline",
+        ))
+    } else {
+        ok(pipeline)
+    }
+}
+
+fn model_rasterizer_state(ModelFaceMode face_mode) -> SDL_GPURasterizerState {
+    SDL_GPURasterizerState {
+        fill_mode: SDL_GPU_FILLMODE_FILL,
+        cull_mode: if matches!(
+            face_mode,
+            ModelFaceMode::DoubleSidedCcw | ModelFaceMode::DoubleSidedCw
+        ) {
+            SDL_GPU_CULLMODE_NONE
+        } else {
+            SDL_GPU_CULLMODE_BACK
+        },
+        front_face: if matches!(
+            face_mode,
+            ModelFaceMode::FrontCw | ModelFaceMode::DoubleSidedCw
+        ) {
+            SDL_GPU_FRONTFACE_CLOCKWISE
+        } else {
+            SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE
+        },
+        enable_depth_clip: true,
+        ..Default::default()
+    }
+}
+
+fn create_model_shadow_depth_pipelines(
+    *mut SDL_GPUDevice device,
+    SDL_GPUTextureFormat depth_format,
+    NativeShaderBackend shader_backend,
+) -> result<ModelFacePipelines, text> {
+    let vertex = create_model_shader(
+        device,
+        c"lantern_model_shadow_vertex".as_ptr(),
+        MODEL_SHADOW_VERTEX_SPIRV,
+        MODEL_VERTEX_UNIFORM_BUFFER_COUNT,
+        shader_backend,
+    )?;
+    let fragment =
+        match create_shadow_shader(device, SDL_GPU_SHADERSTAGE_FRAGMENT, false, shader_backend) {
+            ok(shader) => shader,
+            err(error) => {
+                unsafe { SDL_ReleaseGPUShader(device, vertex) };
+                return err(error);
+            }
+        };
+    let result = (|| {
+        let mut pipelines = ModelFacePipelines::default();
+        for face_mode in ModelFaceMode::ALL {
+            let pipeline = match create_model_shadow_depth_pipeline(
+                device,
+                vertex,
+                fragment,
+                depth_format,
+                face_mode,
+            ) {
+                ok(pipeline) => pipeline,
+                err(error) => {
+                    pipelines.release(device);
+                    return err(error);
+                }
+            };
+            pipelines.set(face_mode, pipeline);
+        }
+        ok(pipelines)
+    })();
+    unsafe {
+        SDL_ReleaseGPUShader(device, fragment);
+        SDL_ReleaseGPUShader(device, vertex);
+    }
+    result
+}
+
+fn create_model_shadow_depth_pipeline(
+    *mut SDL_GPUDevice device,
+    *mut SDL_GPUShader vertex,
+    *mut SDL_GPUShader fragment,
+    SDL_GPUTextureFormat depth_format,
+    ModelFaceMode face_mode,
+) -> result<*mut SDL_GPUGraphicsPipeline, text> {
+    let (vertex_buffer, attributes) = model_vertex_input();
+    let info = SDL_GPUGraphicsPipelineCreateInfo {
+        vertex_shader: vertex,
+        fragment_shader: fragment,
+        vertex_input_state: SDL_GPUVertexInputState {
+            vertex_buffer_descriptions: &vertex_buffer,
+            num_vertex_buffers: 1,
+            vertex_attributes: attributes.as_ptr(),
+            num_vertex_attributes: len(attributes) as u32,
+        },
+        primitive_type: SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+        rasterizer_state: model_rasterizer_state(face_mode),
+        multisample_state: SDL_GPUMultisampleState {
+            sample_count: SDL_GPU_SAMPLECOUNT_1,
+            ..Default::default()
+        },
+        depth_stencil_state: SDL_GPUDepthStencilState {
+            compare_op: SDL_GPU_COMPAREOP_LESS,
+            enable_depth_test: true,
+            enable_depth_write: true,
+            ..Default::default()
+        },
+        target_info: SDL_GPUGraphicsPipelineTargetInfo {
+            color_target_descriptions: std::ptr::null(),
+            num_color_targets: 0,
+            depth_stencil_format: depth_format,
+            has_depth_stencil_target: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let pipeline = unsafe { SDL_CreateGPUGraphicsPipeline(device, &info) };
+    if pipeline.is_null() {
+        err(last_error(
+            "SDL GPU could not build Lantern's animated-model shadow pipeline",
+        ))
+    } else {
+        ok(pipeline)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Mat4, Vec3};
+
+    use super::{
+        DeformationBufferSlot, ModelFaceMode, ModelPipelines, deformation_slot_capacity,
+        model_face_mode, model_rasterizer_state, pack_deformation, reusable_deformation_slot_index,
+    };
+
+    #[test]
+    fn model_face_mode_preserves_authored_fronts_for_mirrored_instances() {
+        assert_eq!(
+            model_face_mode(false, Mat4::translation(Vec3::new(4.0, 2.0, -3.0))),
+            ModelFaceMode::FrontCcw
+        );
+        assert_eq!(
+            model_face_mode(false, Mat4::scale(Vec3::new(-1.0, 1.0, 1.0))),
+            ModelFaceMode::FrontCw
+        );
+        assert_eq!(
+            model_face_mode(false, Mat4::scale(Vec3::new(-1.0, -1.0, 1.0))),
+            ModelFaceMode::FrontCcw
+        );
+        assert_eq!(
+            model_face_mode(true, Mat4::scale(Vec3::new(-1.0, 1.0, 1.0))),
+            ModelFaceMode::DoubleSidedCw
+        );
+        assert_eq!(
+            model_face_mode(true, Mat4::IDENTITY),
+            ModelFaceMode::DoubleSidedCcw
+        );
+        assert_eq!(
+            model_face_mode(false, Mat4::scale(Vec3::new(0.0, -1.0, 1.0))),
+            ModelFaceMode::FrontCcw
+        );
+    }
+
+    #[test]
+    fn model_rasterizer_states_match_material_sidedness_and_winding() {
+        let single = model_rasterizer_state(ModelFaceMode::FrontCcw);
+        assert!(single.cull_mode == super::SDL_GPU_CULLMODE_BACK);
+        assert!(single.front_face == super::SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE);
+
+        let mirrored = model_rasterizer_state(ModelFaceMode::FrontCw);
+        assert!(mirrored.cull_mode == super::SDL_GPU_CULLMODE_BACK);
+        assert!(mirrored.front_face == super::SDL_GPU_FRONTFACE_CLOCKWISE);
+
+        let double_sided = model_rasterizer_state(ModelFaceMode::DoubleSidedCcw);
+        assert!(double_sided.cull_mode == super::SDL_GPU_CULLMODE_NONE);
+        assert!(double_sided.front_face == super::SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE);
+
+        let mirrored_double_sided = model_rasterizer_state(ModelFaceMode::DoubleSidedCw);
+        assert!(mirrored_double_sided.cull_mode == super::SDL_GPU_CULLMODE_NONE);
+        assert!(mirrored_double_sided.front_face == super::SDL_GPU_FRONTFACE_CLOCKWISE);
+    }
+
+    #[test]
+    fn model_pipeline_lookup_distinguishes_alpha_and_every_face_mode() {
+        let mut pipelines = ModelPipelines::default();
+        for (index, face_mode) in ModelFaceMode::ALL.into_iter().enumerate() {
+            pipelines.opaque.set(
+                face_mode,
+                std::ptr::without_provenance_mut::<super::SDL_GPUGraphicsPipeline>(index + 1),
+            );
+            pipelines.alpha.set(
+                face_mode,
+                std::ptr::without_provenance_mut::<super::SDL_GPUGraphicsPipeline>(index + 5),
+            );
+        }
+
+        assert!(pipelines.is_complete());
+        assert_eq!(pipelines.pipeline(false, ModelFaceMode::FrontCcw).addr(), 1);
+        assert_eq!(
+            pipelines
+                .pipeline(false, ModelFaceMode::DoubleSidedCw)
+                .addr(),
+            4
+        );
+        assert_eq!(pipelines.pipeline(true, ModelFaceMode::FrontCw).addr(), 6);
+        assert_eq!(
+            pipelines
+                .pipeline(true, ModelFaceMode::DoubleSidedCw)
+                .addr(),
+            8
+        );
+    }
+
+    #[test]
+    fn deformation_packing_preserves_full_matrices_and_morph_weights() {
+        let translated = Mat4::translation(Vec3::new(3.0, -2.0, 7.0));
+        let packed = pack_deformation(&[Mat4::IDENTITY, translated], &[0.1, 0.2, 0.3, 0.4, 0.5])
+            .expect("valid deformation");
+
+        assert_eq!(packed.len(), 10);
+        assert_eq!(packed[0], [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(packed[7], [3.0, -2.0, 7.0, 1.0]);
+        assert_eq!(packed[8], [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(packed[9], [0.5, 0.0, 0.0, 0.0]);
+        assert_eq!(pack_deformation(&[], &[]).unwrap(), vec![[0.0; 4]]);
+    }
+
+    #[test]
+    fn deformation_slots_reuse_best_fit_after_each_frame() {
+        let slot = |capacity| DeformationBufferSlot {
+            buffer: std::ptr::null_mut(),
+            upload: std::ptr::null_mut(),
+            capacity,
+        };
+        let slots = [slot(4096), slot(512), slot(2048)];
+
+        assert_eq!(reusable_deformation_slot_index(&slots, 0, 500), Some(1));
+        assert_eq!(reusable_deformation_slot_index(&slots, 1, 1500), Some(2));
+        assert_eq!(reusable_deformation_slot_index(&slots, 2, 4097), None);
+        assert_eq!(deformation_slot_capacity(3840).unwrap(), 4096);
+        assert_eq!(deformation_slot_capacity(16).unwrap(), 256);
+    }
+}

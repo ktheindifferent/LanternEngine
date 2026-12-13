@@ -1,0 +1,54 @@
+use rust native;
+use crate::{Color, Frame};
+
+pub fn panel(&mut Frame frame, i32 x, i32 y, i32 w, i32 h, Color fill, Color border) {
+    frame.rect(x, y, w, h, fill);
+    frame.rect_outline(x, y, w, h, border);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn progress_bar(
+    &mut Frame frame,
+    i32 x,
+    i32 y,
+    i32 w,
+    i32 h,
+    f32 amount,
+    Color fill,
+    Color back,
+) {
+    frame.rect(x, y, w, h, back);
+    let inner = ((w - 2).max(0) as f32 * amount.clamp(0.0, 1.0)) as i32;
+    frame.rect(x + 1, y + 1, inner, (h - 2).max(0), fill);
+}
+
+pub fn sprite_batch_argb(&mut Frame frame, &[SpriteRef<'_>] sprites) {
+    for sprite in sprites {
+        if sprite.alpha {
+            frame.blit_argb_alpha(
+                sprite.x,
+                sprite.y,
+                sprite.width,
+                sprite.height,
+                sprite.pixels,
+            );
+        } else {
+            frame.blit_argb(
+                sprite.x,
+                sprite.y,
+                sprite.width,
+                sprite.height,
+                sprite.pixels,
+            );
+        }
+    }
+}
+
+pub struct SpriteRef<'a> {
+    pub i32 x,
+    pub i32 y,
+    pub usize width,
+    pub usize height,
+    pub &'a [u32] pixels,
+    pub bool alpha,
+}

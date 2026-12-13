@@ -38,9 +38,28 @@ jobs:
             pkg-config
       - name: Install Rust quality components
         run: rustup component add clippy rustfmt
+      - name: Install RustV 0.0.2 build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/ktheindifferent/RustV/releases/download/v0.0.2/rustv-linux-x86_64-portable-sdk.tar.gz \
+            --output rustv.tar.gz
+          echo '32f0e3542ca3a868e5a50d68d110993faa9e7c80c16af92e5bc198c37902b177  rustv.tar.gz' | sha256sum -c -
+          mkdir rustv
+          tar -xzf rustv.tar.gz -C rustv --occurrence=1 rustv1 rustv-import
+          echo "RUSTV_COMPILER=$RUNNER_TEMP/rustv/rustv1" >> "$GITHUB_ENV"
       - name: Check formatting
         run: cargo fmt --all --check
-      - name: Test
-        run: cargo test --locked
+      - name: Verify native RustV modules
+        run: '"$RUSTV_COMPILER" project verify src/native'
+      - name: Test both implementations
+        run: |
+          cargo test --locked
+          cargo test --locked --no-default-features
+          scripts/check-rustv.sh
       - name: Lint all targets
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --no-default-features -- -D warnings

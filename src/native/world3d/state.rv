@@ -1,0 +1,100 @@
+use rust native;
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorldStateValue {
+    Bool(bool),
+    Int(i32),
+    Float(f32),
+    Text(text),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorldState {
+    HashMap<text, WorldStateValue> values,
+}
+
+impl WorldState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn values(&self) -> &HashMap<text, WorldStateValue> {
+        &self.values
+    }
+
+    pub fn get(&self, &str key) -> option<&WorldStateValue> {
+        self.values.get(key)
+    }
+
+    pub fn set(&mut self, impl Into<text> key, WorldStateValue value) {
+        self.values.insert(key.into(), value);
+    }
+
+    pub fn remove(&mut self, &str key) -> option<WorldStateValue> {
+        self.values.remove(key)
+    }
+
+    pub fn rename(&mut self, &str old, impl Into<text> new) -> bool {
+        let some(value) = self.values.remove(old) else {
+            return false;
+        };
+        self.values.insert(new.into(), value);
+        true
+    }
+
+    pub fn flag(&self, &str key) -> bool {
+        matches!(self.values.get(key), Some(WorldStateValue::Bool(true)))
+    }
+
+    pub fn set_flag(&mut self, impl Into<text> key, bool value) {
+        self.set(key, WorldStateValue::Bool(value));
+    }
+
+    pub fn toggle_flag(&mut self, impl Into<text> key) -> bool {
+        let key = key.into();
+        let value = !self.flag(&key);
+        self.set_flag(key, value);
+        value
+    }
+
+    pub fn counter(&self, &str key) -> i32 {
+        match self.values.get(key) {
+            some(WorldStateValue::Int(value)) => *value,
+            _ => 0,
+        }
+    }
+
+    pub fn set_counter(&mut self, impl Into<text> key, i32 value) {
+        self.set(key, WorldStateValue::Int(value));
+    }
+
+    pub fn add_counter(&mut self, impl Into<text> key, i32 delta) -> i32 {
+        let key = key.into();
+        let value = self.counter(&key).saturating_add(delta);
+        self.set_counter(key, value);
+        value
+    }
+
+    pub fn float(&self, &str key) -> option<f32> {
+        match self.values.get(key) {
+            some(WorldStateValue::Float(value)) => some(*value),
+            _ => none(),
+        }
+    }
+
+    pub fn set_float(&mut self, impl Into<text> key, f32 value) {
+        self.set(key, WorldStateValue::Float(value));
+    }
+
+    pub fn text(&self, &str key) -> option<&str> {
+        match self.values.get(key) {
+            some(WorldStateValue::Text(value)) => some(value),
+            _ => none(),
+        }
+    }
+
+    pub fn set_text(&mut self, impl Into<text> key, impl Into<text> value) {
+        self.set(key, WorldStateValue::Text(value.into()));
+    }
+}

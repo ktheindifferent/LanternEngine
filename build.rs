@@ -3,7 +3,6 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
-    #[cfg(feature = "rustv")]
     compile_rustv();
 
     // The worker backend doesn't use a platform SDL library.
@@ -45,17 +44,22 @@ fn main() {
     println!("cargo:rustc-link-lib=SDL3");
 }
 
-#[cfg(feature = "rustv")]
 fn compile_rustv() {
     use std::{env, fs, path::PathBuf};
 
     println!("cargo:rerun-if-env-changed=RUSTV_COMPILER");
+    println!("cargo:rerun-if-env-changed=RUSTV_SDK");
     println!("cargo:rerun-if-changed=src/rustv");
     let compiler = env::var_os("RUSTV_COMPILER")
         .map(PathBuf::from)
+        .or_else(|| env::var_os("RUSTV_SDK").map(|sdk| PathBuf::from(sdk).join("rustv1")))
         .unwrap_or_else(|| PathBuf::from("rustv1"));
     if compiler.is_file() {
         println!("cargo:rerun-if-changed={}", compiler.display());
+    }
+    lower_native(&compiler);
+    if env::var_os("CARGO_FEATURE_RUSTV").is_none() {
+        return;
     }
     let mut inputs = fs::read_dir("src/rustv")
         .expect("read Lantern RustV sources")
@@ -95,4 +99,34 @@ fn emit_link_flags(flags: &str) {
             }
         }
     }
+}
+
+// The native profile owns the module tree. Keep Cargo's ordinary entry
+// points and generate the complete implementation inside this build only.
+fn lower_native(compiler: &std::path::Path) {
+    let source = "src/native";
+    println!("cargo:rerun-if-changed={source}");
+    let importer = compiler.with_file_name(format!("rustv-import{}", std::env::consts::EXE_SUFFIX));
+    if importer.is_file() {
+        println!("cargo:rerun-if-changed={}", importer.display());
+    }
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("lowered");
+    if out.exists() {
+        std::fs::remove_dir_all(&out).expect("clear previous native module output");
+    }
+    let status = std::process::Command::new(compiler)
+        .args(["project", "emit", source, "-o"])
+        .arg(out)
+        .arg("--modules-only")
+        .status()
+        .unwrap_or_else(|err| {
+            panic!(
+                "Cannot run {} ({err}). Set RUSTV_COMPILER to the RustV 0.0.2 driver.",
+                compiler.display()
+            )
+        });
+    assert!(
+        status.success(),
+        "RustV native module translation failed ({status})"
+    );
 }
