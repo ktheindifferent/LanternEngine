@@ -33,6 +33,7 @@ jobs:
             libxi-dev \
             libxkbcommon-dev \
             libxrandr-dev \
+            libxss-dev \
             ninja-build \
             pkg-config
       - name: Install Rust quality components
