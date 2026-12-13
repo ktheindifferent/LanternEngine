@@ -9,3 +9,9 @@ cargo run --locked --features rustv --example rustv_trace -- rustv > "$tmp/rustv
 test -s "$tmp/rust"
 cmp "$tmp/rust" "$tmp/rustv"
 echo "Lantern matched $(wc -l < "$tmp/rust") records across 4,096 scenes."
+
+cargo run --locked --example rustv_frames > "$tmp/frames"
+cargo run --locked --features rustv --example rustv_frames > "$tmp/frames-rustv"
+test "$(wc -l < "$tmp/frames")" -eq 2816
+cmp "$tmp/frames" "$tmp/frames-rustv"
+echo "Lantern matched 2,816 framebuffer captures across 256 scenes."

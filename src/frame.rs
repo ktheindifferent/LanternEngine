@@ -3,6 +3,10 @@ use std::io::Write;
 
 use crate::Color;
 
+#[cfg(feature = "rustv")]
+#[path = "rustv/frame.rs"]
+mod port;
+
 /// Configures a soft-threshold bloom pass. Radius is measured in pixels and is
 /// clamped to keep the software blur bounded.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -326,6 +330,7 @@ impl Frame {
         self.pixels.fill(0);
     }
 
+    #[cfg(not(feature = "rustv"))]
     pub fn fade(&mut self, color: Color, amount: f32) {
         let amount = amount.clamp(0.0, 1.0);
         let tint = color.argb();
@@ -355,6 +360,7 @@ impl Frame {
     /// Adds a separable Gaussian glow from a soft bright-pass. Unlike a box
     /// blur, the contribution falls off smoothly and isolated highlights do
     /// not get renormalized into square halos.
+    #[cfg(not(feature = "rustv"))]
     pub fn apply_bloom(&mut self, config: Bloom) {
         let threshold = config.threshold.clamp(0.0, 1.0);
         let soft_knee = config.soft_knee.clamp(0.0, 1.0);
@@ -435,6 +441,7 @@ impl Frame {
 
     /// Applies exposure, contrast, saturation, lift, and normalized tint in a
     /// single traversal. The default grade is pixel-identical to no pass.
+    #[cfg(not(feature = "rustv"))]
     pub fn color_grade(&mut self, grade: ColorGrade) {
         if grade == ColorGrade::default() {
             return;
@@ -479,6 +486,7 @@ impl Frame {
     /// dominant local edge orientation from a 3x3 luminance neighborhood and
     /// blends across that edge. Call it before drawing UI when text and HUD
     /// geometry should remain perfectly sharp.
+    #[cfg(not(feature = "rustv"))]
     pub fn apply_fxaa(&mut self, config: Fxaa) {
         if self.width < 3 || self.height < 3 {
             return;
@@ -555,6 +563,7 @@ impl Frame {
         std::mem::swap(&mut self.pixels, &mut self.antialias_scratch);
     }
 
+    #[cfg(not(feature = "rustv"))]
     pub fn vignette(&mut self, color: Color, intensity: f32) {
         let intensity = intensity.clamp(0.0, 1.0);
         if intensity <= 0.0 || self.width == 0 || self.height == 0 {
@@ -589,6 +598,7 @@ impl Frame {
         }
     }
 
+    #[cfg(not(feature = "rustv"))]
     pub fn grain(&mut self, seed: u32, amount: f32) {
         let amount = amount.max(0.0);
         if amount <= 0.0 {
@@ -1634,6 +1644,7 @@ fn source_over_argb(source: u32, destination: u32) -> u32 {
     (alpha << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
 }
 
+#[cfg(not(feature = "rustv"))]
 fn grain_noise(seed: u32, index: u32) -> u8 {
     let mut v = seed ^ index.wrapping_mul(0x9e37_79b9);
     v ^= v >> 16;
@@ -1642,6 +1653,7 @@ fn grain_noise(seed: u32, index: u32) -> u8 {
     (v >> 24) as u8
 }
 
+#[cfg(not(feature = "rustv"))]
 fn argb_luma(pixel: u32) -> f32 {
     let r = ((pixel >> 16) & 0xff) as f32 / 255.0;
     let g = ((pixel >> 8) & 0xff) as f32 / 255.0;
@@ -1649,6 +1661,7 @@ fn argb_luma(pixel: u32) -> f32 {
     r * 0.2126 + g * 0.7152 + b * 0.0722
 }
 
+#[cfg(not(feature = "rustv"))]
 fn mix_argb(a: u32, b: u32, amount: f32) -> u32 {
     let amount = amount.clamp(0.0, 1.0);
     let ar = ((a >> 16) & 0xff) as f32;
@@ -1674,6 +1687,7 @@ fn rounded_corner_inset(radius: i32, row: i32) -> i32 {
         .max(0.0) as i32
 }
 
+#[cfg(not(feature = "rustv"))]
 fn gaussian_kernel(radius: usize) -> Vec<f32> {
     let sigma = (radius as f32 * 0.5).max(0.5);
     let divisor = 2.0 * sigma * sigma;
