@@ -4,18 +4,19 @@ Enable Cargo’s `rustv` feature to use the engine code in [src/rustv](../src/ru
 
 ## Try it
 
-Start with the [native prerequisites](../README.md) and a checkout of the [private RustV SDK](https://github.com/ktheindifferent/RustV-dev/tree/8a6bb1b7f76bea2c21e5da62700e3cd971502703). Run `make compiler` in RustV or use a matching installed `rustv1`. Select the executable by absolute path, or put `rustv1` on `PATH`. From the LanternEngine checkout, run
+Start with the [native prerequisites](../README.md). Run `cargo test --locked` in the LanternEngine checkout to try the default engine. This path needs no RustV installation.
+
+For the optional feature, use a [RustV](https://github.com/ktheindifferent/RustV) development compiler with `emit-sync --slices` and scientific notation. The 0.0.1 compiler predates these features. If you have a compatible source checkout, run `make compiler` there. Select the resulting host executable by absolute path, or put `rustv1` on `PATH`. From the LanternEngine checkout, run
 
 ```sh
 export RUSTV_COMPILER=/path/to/RustV/build/rustv1
-cargo test --locked
 cargo test --locked --features rustv
 scripts/check-rustv.sh
 ```
 
 To opt in from a game that already uses Lantern as a dependency, add `--features lantern_engine/rustv` to the game’s Cargo command. To use a second checkout or package, update `RUSTV_COMPILER`. Use a host executable even when the game targets another platform.
 
-The feature requires a compiler with `emit-sync --slices` and scientific notation. Cargo runs it at build time and compiles the generated safe Rust module for the game’s target. The output stays under `OUT_DIR`. No generated source, runtime interpreter, extra Cargo dependency or second graphics loop is needed. A missing compiler or invalid RustV source fails the build.
+Cargo runs the compiler at build time and compiles the generated safe Rust module for the game’s target. The output stays under `OUT_DIR`. No generated source, runtime interpreter, extra Cargo dependency or second graphics loop is needed. A missing compiler or invalid RustV source fails the build.
 
 ## Where to change the engine
 
@@ -31,7 +32,7 @@ The feature requires a compiler with `emit-sync --slices` and scientific notatio
 | Pointer motion, pressure, tilt, focus changes and cancellations | [pointer.rv](../src/rustv/pointer.rv) |
 | Framebuffer colors, multiplication, shading and blending | [color.rv](../src/rustv/color.rv) |
 
-The Rust files beside those modules adapt public types and callbacks. For example, a grid ray’s next cell and wall distance are computed in RustV. Its caller still supplies the map lookup. Rust owns the window, storage, SDL and graphics resources, scene graph, model loading and other parts of the engine. The feature alone leaves the SDL source selection unchanged. The RustV SDK can also build against the separate private RustV-SDL fork.
+The Rust files beside those modules adapt public types and callbacks. For example, a grid ray’s next cell and wall distance are computed in RustV. Its caller still supplies the map lookup. Rust owns the window, storage, SDL and graphics resources, scene graph, model loading and other parts of the engine. The feature alone leaves the SDL source selection unchanged. The RustV development SDK can also link the engine with its own SDL build.
 
 ## Read a stroke
 
