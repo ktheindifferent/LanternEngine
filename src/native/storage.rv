@@ -879,7 +879,9 @@ fn storage_key(impl AsRef<Path> key) -> result<PathBuf, text> {
     if is_empty(key.as_os_str()) {
         return err("storage key cannot be empty".to_string());
     }
-    if key.is_absolute() {
+    // On Windows a path can reset the root or select a drive without
+    // qualifying as an absolute path. Neither belongs in a storage key.
+    if key.has_root() || matches!(key.components().next(), Some(Component::Prefix(_))) {
         return err(format!(
             "storage key '{}' must be relative",
             key.to_string_lossy()
@@ -1262,6 +1264,16 @@ mod tests {
                 .unwrap_err()
                 .contains("relative")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn storage_keys_cannot_select_a_windows_root_or_drive() {
+        for key in [r"\bad", r"C:\bad", r"C:bad", r"\\server\share\bad"] {
+            let error = super::storage_key(key).unwrap_err();
+            assert!(error.contains("relative"), "{key} returned {error}");
+        }
+        assert!(super::storage_key(r"saves\slot.txt").is_ok());
     }
 
     #[test]

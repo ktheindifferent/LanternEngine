@@ -1,19 +1,8 @@
 use rust native;
 use lantern_engine::prelude::*;
 
-const WORLD_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/examples/assets/world_demo.txt"
-);
-const VISUALS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/visuals.txt");
-const MATERIALS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/materials.txt");
-const TEXTURES_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/textures.txt");
-const PREFABS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/prefabs.txt");
-const ENVIRONMENT_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/examples/assets/environment.txt"
-);
-const LEVEL_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/assets/level.txt");
+use std::path::PathBuf;
+
 const SAVE_SLOT: &str = "quick";
 const CAMERA_PROFILE: &str = "player_cam";
 const CONTROLLER_PROFILE: &str = "player";
@@ -50,23 +39,24 @@ struct Demo {
 }
 
 impl Demo {
-    fn new(usize width, usize height) -> Self {
-        let bundle = load_bundle().unwrap();
+    fn new(usize width, usize height) -> result<Self, text> {
+        let bundle = load_bundle()?;
         let flow = WorldFlow::with_profiles(CAMERA_PROFILE, CONTROLLER_PROFILE);
-        let camera = flow.camera(&bundle.world).unwrap().unwrap();
+        let camera = flow.camera(&bundle.world)?
+            .ok_or_else(|| "Demo camera profile is missing".to_string())?;
         let controller_config = flow.controller_config(&bundle.world).unwrap_or_default();
         let controller = flow
             .first_person_controller(&bundle.world)
             .unwrap_or_default();
         let mut console = DeveloperConsole::new(12);
         push(console, "asset bundle loaded");
-        let saves = WorldSaveStore::for_app("LanternEngineSdl3Demo").unwrap();
+        let saves = WorldSaveStore::for_app("LanternEngineSdl3Demo")?;
         push(console, format!("save dir {}", saves.root().display()));
         let mut world = WorldRuntime::new(bundle.world.clone());
         let _ = world.sync_entity_colliders(&bundle.visuals);
         let (terrain, static_meshes) = build_level_render_assets(&bundle);
 
-        Self {
+        ok(Self {
             renderer: Renderer3D::new(width, height),
             terrain,
             static_meshes,
@@ -93,7 +83,7 @@ impl Demo {
             validation_errors: Vec::new(),
             last_dt: 0.0,
             time: 0.0,
-        }
+        })
     }
 
     fn reload_world(&mut self, &str reason) {
@@ -594,12 +584,25 @@ impl Demo {
 }
 
 fn load_bundle() -> result<WorldAssetBundle, text> {
+    // Keep files on disk for live reload. A copied demo can ship its own
+    // assets directory, including when the build machine used another OS.
+    let root = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("assets")))
+        .filter(|dir| dir.join("world_demo.txt").is_file())
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/assets"));
     WorldAssetBundle::load(
-        WorldAssetBundlePaths::new(WORLD_PATH, VISUALS_PATH, MATERIALS_PATH, TEXTURES_PATH)
-            .with_prefabs(PREFABS_PATH)
-            .with_environment(ENVIRONMENT_PATH)
-            .with_level(LEVEL_PATH),
+        WorldAssetBundlePaths::new(
+            root.join("world_demo.txt"),
+            root.join("visuals.txt"),
+            root.join("materials.txt"),
+            root.join("textures.txt"),
+        )
+        .with_prefabs(root.join("prefabs.txt"))
+        .with_environment(root.join("environment.txt"))
+        .with_level(root.join("level.txt")),
     )
+    .map_err(|error| format!("Cannot load demo assets at {} ({error})", root.display()))
 }
 
 fn build_level_render_assets(&WorldAssetBundle bundle) -> (option<Mesh>, list<WorldStaticMesh>) {
@@ -659,6 +662,6 @@ fn main() -> result<(), text> {
     config.startup_capture_path = std::env::var("LANTERN_CAPTURE_FRAME").ok();
 
     let mut engine = Engine::from_config(config)?;
-    let mut demo = Demo::new(320, 180);
+    let mut demo = Demo::new(320, 180)?;
     engine.run(&mut demo)
 }

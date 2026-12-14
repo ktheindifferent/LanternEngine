@@ -27,6 +27,24 @@ fn main() {
         return;
     }
 
+    // These targets use an external SDL. In particular a Linux host's
+    // pkg-config output cannot describe a MinGW import library.
+    println!("cargo:rerun-if-env-changed=LANTERN_SDL3_LIB_DIR");
+    if let Some(directory) = std::env::var_os("LANTERN_SDL3_LIB_DIR") {
+        let path = std::path::PathBuf::from(directory);
+        assert!(
+            path.is_absolute() && path.is_dir(),
+            "LANTERN_SDL3_LIB_DIR must name an absolute directory of target SDL3 libraries"
+        );
+        println!("cargo:rustc-link-search=native={}", path.display());
+        println!("cargo:rustc-link-lib=SDL3");
+        return;
+    }
+    if std::env::var_os("HOST") != std::env::var_os("TARGET") {
+        println!("cargo:rustc-link-lib=SDL3");
+        return;
+    }
+
     if let Ok(output) = Command::new("sdl3-config").arg("--libs").output()
         && output.status.success()
     {

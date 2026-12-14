@@ -44,7 +44,7 @@ pub(super) enum NativeShaderBackend {
 
 impl NativeShaderBackend {
     pub(super) const fn platform() -> Self {
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "windows")) {
             Self::SpirV
         } else {
             Self::MetalSource
@@ -1035,8 +1035,15 @@ mod tests {
 
     #[test]
     fn platform_shader_backend_matches_native_target() {
-        #[cfg(target_os = "linux")]
-        assert_eq!(NativeShaderBackend::platform(), NativeShaderBackend::SpirV);
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            let backend = NativeShaderBackend::platform();
+            assert_eq!(backend, NativeShaderBackend::SpirV);
+            assert!(backend.format() == SDL_GPU_SHADERFORMAT_SPIRV);
+            assert_eq!(backend.code(b"metal", PRESENT_VERTEX_SPIRV), PRESENT_VERTEX_SPIRV);
+            let name = backend.entrypoint(c"present_vertex".as_ptr());
+            assert_eq!(unsafe { std::ffi::CStr::from_ptr(name) }, c"main");
+        }
         #[cfg(target_os = "macos")]
         assert_eq!(
             NativeShaderBackend::platform(),

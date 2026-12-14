@@ -44,7 +44,9 @@ headers. See the [Linux CI setup](.github/workflows/ci.yml) for the full list.
 The executable does not load a system `libSDL3.so` at runtime.
 The checked-in Cargo configuration disables SDL's unused XTest input-injection
 extension without disabling its normal X11 input backend. macOS and Windows
-retain the system-SDL link path and require SDL3 development files.
+retain the system-SDL link path and require SDL3 development files. For a
+cross-build or a local SDL build, point `LANTERN_SDL3_LIB_DIR` at the
+absolute path to the target's [link libraries](docs/rustv.md#cross-compiling-with-an-external-sdl).
 
 ## Graphics backends and scene packets
 
@@ -128,19 +130,19 @@ The native backend is deliberately low-level. SDL_GPU supplies the device,
 swapchain, and command submission API, while Lantern owns its shader assets,
 binding layouts, pipelines, uploads, and render passes. It does not depend on
 wgpu or runtime WGSL translation. Lantern selects handwritten MSL source on
-macOS and checked-in SPIR-V binaries on Linux, causing SDL_GPU to select Metal
-or Vulkan respectively. Both packs cover software-frame presentation, static
+macOS and checked-in SPIR-V binaries on Linux and Windows. SDL_GPU uses
+Metal for MSL and Vulkan for SPIR-V. Both packs cover software-frame presentation, static
 and animated PBR scenes, shadow depth, and HDR post-processing. On platforms
 for which Lantern does not yet ship a matching native shader pack, `Auto` falls
 back to the software presenter and an explicit `SdlGpu` request fails with a
 diagnostic.
 
-Native shader sources live under `assets/shaders/`. Linux GLSL and its checked-in
+Native shader sources live under `assets/shaders/`. Vulkan GLSL and its checked-in
 SPIR-V binaries live in `assets/shaders/spirv/`; regenerate and validate the
 binaries with `scripts/compile_spirv.sh` after editing GLSL (the script requires
 `glslc` and `spirv-val`). Keep entry-point names and SDL resource sets/slots
-synchronized with the Rust ABI declarations. Packaged Linux builds load SPIR-V
-directly and do not require a shader compiler.
+synchronized with the Rust ABI declarations. Linux and Windows builds load
+SPIR-V directly and do not require a shader compiler.
 
 The native static-mesh path combines compatible consecutive opaque/cutout
 draws into indexed GPU instances without reordering the scene packet.

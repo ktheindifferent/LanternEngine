@@ -30,6 +30,39 @@ Both configurations require RustV. The `rustv` feature is enabled by default. Di
 * The `rustv` feature compiles the portable source group with `emit-sync --slices`. The adapter modules in [src/native/rustv](../src/native/rustv) translate records, borrow scratch storage and supply callbacks. The public API stays usable from Cargo games without a second graphics loop or runtime interpreter.
 * The normal Cargo build uses the platform’s configured SDL dependency. A Lantern-enabled RustV SDK can select its own SDL implementation when it builds the binding. Check that choice with `rustv1 --sdl`.
 
+## Cross-compiling with an external SDL
+
+For Windows, install the target toolchain and build or obtain SDL 3.4.14
+for the same architecture. Use the directory containing `libSDL3.dll.a`
+for MinGW or `SDL3.lib` for MSVC. For example, from a Linux host with
+MinGW-w64 and the GNU Windows Rust target installed, run
+
+```sh
+export LANTERN_SDL3_LIB_DIR=/absolute/path/to/windows/lib
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+cargo test --locked --target x86_64-pc-windows-gnu --lib --no-run
+```
+
+Place the matching `SDL3.dll` alongside the resulting executable before
+running it on Windows. During cross-compilation the build script skips
+`sdl3-config` and `pkg-config` on the host. Without an explicit directory,
+the target linker searches its normal library paths. The build still uses
+the host RustV compiler to lower the engine. Linux, Android and Emscripten
+build SDL from source through `sdl3-sys` and ignore this setting.
+
+To exercise the Windows presentation backends, use the same environment and build
+
+```sh
+cargo build --locked --target x86_64-pc-windows-gnu --example sdl3_demo --example native_scene
+```
+
+Copy `SDL3.dll` and the [demo assets](../examples/assets) folder beside
+the two executables in `target/x86_64-pc-windows-gnu/debug/examples`.
+Keep the folder name `assets`. The demo watches these files for live reload.
+In a source checkout it can also read `examples/assets` directly. Set
+`LANTERN_CAPTURE_FRAME=frame.ppm` before running either example for a
+single frame. The native scene needs a Vulkan-capable driver on Windows.
+
 ## Where to change the engine
 
 | Engine behavior | RustV implementation |
