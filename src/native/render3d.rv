@@ -490,7 +490,9 @@ impl Renderer3D {
     pub fn new(usize width, usize height) -> Self {
         Self {
             depth: DepthBuffer::new(width, height),
-            surface: SurfaceBuffer::new(width, height),
+            // Games can turn capture off before drawing their first frame.
+            // Allocate the optional planes only when a pass needs them.
+            surface: SurfaceBuffer::new(0, 0),
             stats: RenderStats::default(),
             options: RenderOptions::default(),
             lighting: SoftwareLighting::Fragment,
@@ -513,7 +515,13 @@ impl Renderer3D {
         self.options
     }
 
+    /// Disabling surface capture discards the recorded normals and view
+    /// depths. Enabling it starts a fresh recording on the next draw.
+    /// The depth test still includes earlier draws in the same pass.
     pub fn set_options(&mut self, RenderOptions options) {
+        if self.options.capture_surface && !options.capture_surface {
+            self.surface.resize(0, 0);
+        }
         self.options = options;
     }
 
@@ -732,6 +740,17 @@ impl Renderer3D {
         Mat4 view_projection,
         &Material<'_> material,
     ) {
+        // A direct draw can follow construction or a change of target
+        // without begin(). Reset depth only when the target extent changes.
+        if self.depth.width != frame.width() || self.depth.height != frame.height() {
+            self.depth.resize(frame.width(), frame.height());
+            clear(self.depth);
+            self.surface.resize(0, 0);
+        }
+        if self.options.capture_surface {
+            self.surface.resize(frame.width(), frame.height());
+        }
+
         let texture_mips = if material.texture_filter == TextureFilter::Trilinear {
             material.texture.and_then(|texture| {
                 let mip_mode = TextureMipMode::for_filter(
@@ -1032,6 +1051,16 @@ impl Renderer3D {
         let w2_dy = (a.x - b.x) * inv_area;
         let frame_width = frame.width();
 
+        // The specialized opaque loops bypass general fragment shading.
+        // Use its interpolation for captured geometry, leaving their exact
+        // color sampling and rounding unchanged.
+        let mut record_surface = |index, w0, w1, w2| {
+            if self.options.capture_surface {
+                let attrs = interpolate_attrs(a, b, c, w0, w1, w2, self.options, interpolation);
+                self.surface.write_index(index, attrs.view_depth, attrs.normal);
+            }
+        };
+
         // Emergency software tiers use opaque, untextured flat materials.
         // Keep their inner loop to coverage + depth + one framebuffer store;
         // constructing interpolation bundles and repeatedly multiplying the
@@ -1048,6 +1077,7 @@ impl Renderer3D {
                         let pixel_index = y as usize * frame_width + x as usize;
                         let depth = a.z * w0 + b.z * w1 + c.z * w2;
                         if self.depth.test_and_write_index(pixel_index, depth) {
+                            record_surface(pixel_index, w0, w1, w2);
                             frame.set_physical_index(pixel_index, final_color);
                             self.stats.pixels_drawn += 1;
                         }
@@ -1121,6 +1151,7 @@ impl Renderer3D {
                             let pixel_index = y as usize * frame_width + x as usize;
                             let depth = a.z * w0 + b.z * w1 + c.z * w2;
                             if self.depth.test_and_write_index(pixel_index, depth) {
+                                record_surface(pixel_index, w0, w1, w2);
                                 let reciprocal_w = inverse_w.max(0.000_001).recip();
                                 let texel =
                                     texture.sample_nearest(u * reciprocal_w, v * reciprocal_w);
@@ -1162,6 +1193,7 @@ impl Renderer3D {
                             let pixel_index = y as usize * frame_width + x as usize;
                             let depth = a.z * w0 + b.z * w1 + c.z * w2;
                             if self.depth.test_and_write_index(pixel_index, depth) {
+                                record_surface(pixel_index, w0, w1, w2);
                                 let texel = texture.sample_nearest(u, v);
                                 frame.set_physical_index(pixel_index, shade_texel(texel));
                                 self.stats.pixels_drawn += 1;
@@ -1264,6 +1296,7 @@ impl Renderer3D {
                         let pixel_index = y as usize * frame_width + x as usize;
                         let depth = a.z * w0 + b.z * w1 + c.z * w2;
                         if self.depth.test_and_write_index(pixel_index, depth) {
+                            record_surface(pixel_index, w0, w1, w2);
                             let reciprocal_w = inverse_w.max(0.000_001).recip();
                             let vertex_color = Color::rgb(
                                 (r * reciprocal_w).clamp(0.0, 255.0) as u8,
@@ -2857,6 +2890,146 @@ mod tests {
             0
         );
         assert_eq!(frame.pixels(), before.as_slice());
+    }
+
+    #[test]
+    fn surface_storage_stays_unallocated_for_a_depth_only_pass() {
+        let mut frame = Frame::new(960, 540);
+        let mut renderer = Renderer3D::new(frame.width(), frame.height());
+        renderer.set_options(RenderOptions {
+            capture_surface: false,
+            ..RenderOptions::default()
+        });
+        renderer.begin(&frame);
+        renderer.draw_mesh(
+            &mut frame,
+            &Mesh::cube(1.0, Color::WHITE),
+            Mat4::IDENTITY,
+            Mat4::IDENTITY,
+        );
+        assert!(renderer.stats().pixels_drawn > 0);
+        assert_eq!(renderer.surface.view_depth.capacity(), 0);
+        assert_eq!(renderer.surface.normals.capacity(), 0);
+    }
+
+    #[test]
+    fn surface_capture_can_resume_during_a_pass_without_resetting_depth() {
+        let mut frame = Frame::new(48, 36);
+        let mut renderer = Renderer3D::new(8, 8);
+        let cube = Mesh::cube(0.5, Color::WHITE);
+        renderer.set_options(RenderOptions {
+            capture_surface: false,
+            ..RenderOptions::default()
+        });
+        renderer.begin(&frame);
+        let left = Mat4::translation(Vec3::new(-0.5, 0.0, -0.25));
+        let right = Mat4::translation(Vec3::new(0.5, 0.0, 0.25));
+        renderer.draw_mesh(&mut frame, &cube, left, Mat4::IDENTITY);
+        let first = 18 * 48 + 12;
+        let second = 18 * 48 + 36;
+        let z = renderer.depth.values[first];
+        assert!(z.is_finite());
+        renderer.set_options(RenderOptions::default());
+        renderer.draw_mesh(&mut frame, &cube, right, Mat4::IDENTITY);
+        assert_eq!(renderer.depth.values[first], z);
+        assert!(renderer.surface.view_depth[first].is_infinite());
+        assert!(renderer.surface.view_depth[second].is_finite());
+        assert_ne!(renderer.surface.normals[second], Vec3::ZERO);
+    }
+
+    #[test]
+    fn surface_fast_paths_capture_the_same_depth_and_normals_as_fragment_lighting() {
+        let texture = TextureAsset::checkerboard(4, 4, 1, Color::WHITE, Color::BLACK);
+        let solid = Mesh::cube(1.0, Color::WHITE);
+        let varied = Mesh::new(
+            list![
+                Vertex::with_normal_uv(
+                    Vec3::new(-1.0, -1.0, 0.0),
+                    Vec3::Y,
+                    Vec2::new(0.0, 0.0),
+                    Color::rgb(120, 80, 20),
+                ),
+                Vertex::with_normal_uv(
+                    Vec3::new(1.0, -1.0, -0.5),
+                    Vec3::Z,
+                    Vec2::new(1.0, 0.0),
+                    Color::WHITE,
+                ),
+                Vertex::with_normal_uv(
+                    Vec3::new(0.0, 1.0, 0.5),
+                    Vec3::X,
+                    Vec2::new(0.0, 1.0),
+                    Color::rgb(20, 120, 80),
+                ),
+            ],
+            list![0, 1, 2],
+        );
+        let camera = Camera3D {
+            pos: Vec3::new(0.0, 0.0, 4.0),
+            ..Camera3D::default()
+        };
+        let mut frame = Frame::new(64, 48);
+        let mut renderer = Renderer3D::new(64, 48);
+        for perspective_correct in [true, false] {
+            for (mesh, texture) in [(&solid, none()), (&solid, some(&texture)), (&varied, some(&texture))] {
+                let material = Material {
+                    texture,
+                    texture_filter: TextureFilter::Nearest,
+                    ..Material::default()
+                };
+                renderer.set_options(RenderOptions {
+                    perspective_correct,
+                    ..RenderOptions::default()
+                });
+                let mut draw = |renderer: &mut Renderer3D, lighting| {
+                    renderer.set_software_lighting(lighting);
+                    renderer.begin(&frame);
+                    renderer.draw_mesh_material(
+                        &mut frame,
+                        mesh,
+                        Mat4::IDENTITY,
+                        camera.view_projection(4.0 / 3.0),
+                        &material,
+                    );
+                };
+                draw(&mut renderer, SoftwareLighting::Fragment);
+                assert!(renderer.stats().pixels_drawn > 0);
+                let reference = renderer.surface.clone();
+                for lighting in [SoftwareLighting::Unlit, SoftwareLighting::Flat] {
+                    draw(&mut renderer, lighting);
+                    assert!(renderer.surface.view_depth == reference.view_depth);
+                    assert!(renderer.surface.normals == reference.normals);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn surface_direct_draw_handles_new_targets_and_restarted_capture() {
+        let mut renderer = Renderer3D::new(8, 8);
+        let mut frame = Frame::new(8, 8);
+        let cube = Mesh::cube(0.75, Color::WHITE);
+        renderer.draw_mesh(&mut frame, &cube, Mat4::IDENTITY, Mat4::IDENTITY);
+        assert!(renderer.surface.view_depth[36].is_finite());
+        renderer.set_options(RenderOptions {
+            capture_surface: false,
+            ..RenderOptions::default()
+        });
+        assert!(renderer.surface.view_depth.is_empty());
+        renderer.set_options(RenderOptions::default());
+        renderer.draw_mesh(&mut frame, &cube, Mat4::IDENTITY, Mat4::IDENTITY);
+        // Occluded by the first draw. A restarted capture never reuses it.
+        assert!(renderer.surface.view_depth[36].is_infinite());
+        for (width, height) in [(80, 72), (72, 80), (6, 10)] {
+            frame = Frame::new(width, height);
+            renderer.draw_mesh(&mut frame, &cube, Mat4::IDENTITY, Mat4::IDENTITY);
+            let center = width * (height / 2) + width / 2;
+            assert_eq!(renderer.surface.normals.len(), width * height);
+            assert!(renderer.surface.view_depth[center].is_finite());
+            assert!(renderer.surface.view_depth[0].is_infinite());
+            assert!(renderer.depth.values[center].is_finite());
+            assert!(renderer.depth.values[0].is_infinite());
+        }
     }
 
     #[test]

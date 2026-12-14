@@ -207,6 +207,7 @@ SDL libraries in a separate directory for each architecture.
 | Matrices, perspective, scene transforms and inverse-transpose normals | [matrix.rv](../src/rustv/matrix.rv) |
 | 2D projection and grid traversal, 3D screen rays and mouse look | [camera.rv](../src/rustv/camera.rv) |
 | Orthographic 2D scene projection, picking and tile visibility | [viewport.rv](../src/rustv/viewport.rv) |
+| Software triangle drawing, depth and surface capture | [render3d.rv](../src/native/render3d.rv) |
 | Integer line drawing and clipping | [raster.rv](../src/rustv/raster.rv) |
 | Ray intersections and axis-aligned boxes | [bounds.rv](../src/rustv/bounds.rv) |
 | View planes, culling and transformed bounds | [frustum.rv](../src/rustv/frustum.rv) |
@@ -218,6 +219,42 @@ SDL libraries in a separate directory for each architecture.
 | Fade, grain, vignette, color grading, FXAA and separable Gaussian bloom | [post.rv](../src/rustv/post.rv) |
 
 The [frame adapter](../src/native/rustv/frame.rv) borrows ARGB pixels and reusable float arrays. Bloom works in two passes, adjusting its weights at the border. FXAA reads the original neighborhood while writing the next frame. The engine reuses the arrays on subsequent frames.
+
+## Choose a software 3D pass
+
+Check `engine.graphics_backend()` after constructing the engine. With
+`GraphicsBackendKind::Auto`, Lantern tries SDL GPU first. You can wait for
+that decision before loading meshes, texture maps and framebuffers.
+
+For a software pass without ambient occlusion, turn off `capture_surface`
+before the first draw. Depth testing still works. The renderer skips two
+optional arrays, one `f32` view depth and one `Vec3` normal per pixel. At
+960 × 540 this saves 8,294,400 bytes.
+
+```rustv
+use rust native;
+
+use lantern_engine::{Frame, RenderOptions, Renderer3D};
+
+pub fn make_renderer(&Frame frame) -> Renderer3D {
+    let mut renderer = Renderer3D::new(frame.width(), frame.height());
+    renderer.set_options(RenderOptions {
+        capture_surface: false,
+        ..RenderOptions::default()
+    });
+    renderer
+}
+```
+
+Call `renderer.begin(&frame)` or `begin_view` at the start of each pass.
+For ambient occlusion, keep the default capture setting and run
+`apply_ambient_occlusion` after drawing opaque geometry, before drawing
+the interface. Fragment, flat and unlit shading record the same visible
+surface for this pass.
+
+Turning capture off clears the recording. Turning it back on records
+subsequent visible geometry and preserves the depth test against earlier
+draws. Start a new pass to capture the whole scene again.
 
 ## Pick a world position in a 2D scene
 
