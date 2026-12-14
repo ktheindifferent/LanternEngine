@@ -7,12 +7,16 @@ use rust native;
 //! instanced, immutable meshes and textures are revision cached, and the CPU
 //! overlay is composited only after the 3D pass.
 
+#[path = "webgl/camera.rs"]
+mod camera;
+
 use std::collections::HashMap;
+use camera::CameraTarget;
 
 use glow::HasContext;
 
 use crate::{
-    Color, Frame, FrameCapture, GraphicsMaterial, GraphicsResources, Mat4, MaterialHandle,
+    Color, Frame, FrameCapture, GraphicsMaterial, GraphicsResources, GraphicsSubmission, Mat4, MaterialHandle,
     MeshHandle, ResourceRevision, ScenePacket, TextureAsset, TextureHandle, ToneMapper,
 };
 
@@ -50,10 +54,11 @@ struct SceneUniforms {
     option<glow::UniformLocation> material_params,
     option<glow::UniformLocation> normal_scale,
     option<glow::UniformLocation> occlusion_strength,
-    option<glow::UniformLocation> has_albedo,
+    option<glow::UniformLocation> camera_pass,
+    option<glow::UniformLocation> albedo_source,
     option<glow::UniformLocation> has_normal,
     option<glow::UniformLocation> has_orm,
-    option<glow::UniformLocation> has_emissive,
+    option<glow::UniformLocation> emissive_source,
     option<glow::UniformLocation> directional_direction,
     option<glow::UniformLocation> directional_color,
     option<glow::UniformLocation> ambient_sky,
@@ -113,10 +118,11 @@ impl SceneUniforms {
             material_params: location("u_material_params"),
             normal_scale: location("u_normal_scale"),
             occlusion_strength: location("u_occlusion_strength"),
-            has_albedo: location("u_has_albedo"),
+            camera_pass: location("u_camera_pass"),
+            albedo_source: location("u_albedo_source"),
             has_normal: location("u_has_normal"),
             has_orm: location("u_has_orm"),
-            has_emissive: location("u_has_emissive"),
+            emissive_source: location("u_emissive_source"),
             directional_direction: location("u_directional_direction"),
             directional_color: location("u_directional_color"),
             ambient_sky: location("u_ambient_sky"),
@@ -154,6 +160,7 @@ pub(crate) struct WebGlContext {
     glow::NativeBuffer instance_buffer,
     HashMap<MeshCacheKey, CachedMesh> mesh_cache,
     HashMap<TextureCacheKey, glow::NativeTexture> texture_cache,
+    HashMap<TextureHandle, CameraTarget> camera_targets,
     glow::NativeTexture white_texture,
     glow::NativeTexture flat_normal_texture,
     glow::NativeTexture neutral_orm_texture,
@@ -172,6 +179,7 @@ impl Drop for WebGlContext {
     fn drop(&mut self) {
         // Engine drops WebGlContext before the SDL window and its GL context.
         self.discard_fence();
+        self.retain_cameras(&[]);
     }
 }
 
@@ -193,12 +201,13 @@ impl WebGlContext {
     }
 
     pub(crate) fn finish_submission(&mut self) {
-        if !self.low_power_adapter {
+        // Camera passes rewrite the same textures each frame. Avoid
+        // queuing more writes while the last frame still samples them.
+        // A forced capture or resize can replace a still-pending fence.
+        self.discard_fence();
+        if !self.low_power_adapter && is_empty(self.camera_targets) {
             return;
         }
-        // A forced capture or resize can replace a still-pending fence.
-        // The new fence covers all earlier commands in this context.
-        self.discard_fence();
         unsafe {
             self.pending_frame = self.gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)
                 .ok()
@@ -299,6 +308,7 @@ impl WebGlContext {
                 instance_buffer,
                 mesh_cache: HashMap::new(),
                 texture_cache: HashMap::new(),
+                camera_targets: HashMap::new(),
                 white_texture,
                 flat_normal_texture,
                 neutral_orm_texture,
@@ -317,18 +327,17 @@ impl WebGlContext {
 
     pub(crate) fn present_scene_with_overlay_capture(
         &mut self,
-        &ScenePacket packet,
-        &GraphicsResources resources,
+        &GraphicsSubmission<'_> submission,
         &Frame overlay,
         u32 width,
         u32 height,
         bool overlay_changed,
         bool capture,
     ) -> result<option<FrameCapture>, text> {
-        packet
-            .validate(resources)
-            .map_err(|error| error.to_string())?;
-        if !is_empty(packet.model_draws()) {
+        let resources = submission.resources();
+        let packet = submission.packet();
+        let cameras = submission.render_textures();
+        if !is_empty(packet.model_draws()) || cameras.iter().any(|view| !is_empty(view.packet().model_draws())) {
             return err(
                 "WebGL 2 currently accepts static SceneDraw packets; animated model draws require a preposed mesh"
                     .to_string(),
@@ -340,10 +349,11 @@ impl WebGlContext {
             return ok(none());
         }
 
+        self.draw_cameras(cameras, resources)?;
         unsafe {
             self.gl.viewport(0, 0, width, height);
             self.draw_sky(packet, width, height);
-            self.draw_scene(packet, resources, width, height)?;
+            self.draw_scene(packet, resources, width, height, none())?;
             self.draw_overlay(overlay, overlay_changed)?;
         }
 
@@ -362,6 +372,7 @@ impl WebGlContext {
         u32 height,
         bool capture,
     ) -> result<option<FrameCapture>, text> {
+        self.retain_cameras(&[]);
         let width = i32::try_from(width).map_err(|_| "WebGL width exceeds i32".to_string())?;
         let height = i32::try_from(height).map_err(|_| "WebGL height exceeds i32".to_string())?;
         if width <= 0 || height <= 0 {
@@ -410,6 +421,7 @@ impl WebGlContext {
         &GraphicsResources resources,
         i32 width,
         i32 height,
+        option<glow::NativeFramebuffer> framebuffer,
     ) -> result<(), text> {
         let draws = packet.draws();
         clear(self.instance_bytes);
@@ -434,13 +446,15 @@ impl WebGlContext {
 
         let gl = &self.gl;
         unsafe {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, none());
+            // A shadow pass binds its own depth-only framebuffer.
+            gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer);
             gl.viewport(0, 0, width, height);
             gl.enable(glow::DEPTH_TEST);
             gl.enable(glow::CULL_FACE);
             gl.disable(glow::BLEND);
             gl.depth_mask(true);
             gl.use_program(some(self.scene_program));
+            gl.uniform_1_i32(self.scene_uniforms.camera_pass.as_ref(), i32::from(is_some(framebuffer)));
             let vp = matrix_columns(packet.view_projection());
             gl.uniform_matrix_4_f32_slice(self.scene_uniforms.view_projection.as_ref(), false, &vp);
             let view = packet.view_position().unwrap_or_default();
@@ -971,6 +985,8 @@ impl WebGlContext {
             );
 
             let detail_maps = !self.low_power_adapter;
+            let albedo_camera = material.texture.is_some_and(|id| self.camera_targets.contains_key(&id));
+            let emissive_camera = material.emissive_texture.is_some_and(|id| self.camera_targets.contains_key(&id));
             let bindings = [
                 (material.texture, self.white_texture),
                 (
@@ -981,13 +997,18 @@ impl WebGlContext {
                     detail_maps.then_some(material.orm_texture).flatten(),
                     self.neutral_orm_texture,
                 ),
-                (
-                    detail_maps.then_some(material.emissive_texture).flatten(),
-                    self.black_texture,
-                ),
+                // A display can use its emissive map as the only source
+                // of color, including when a camera returns to its asset.
+                (material.emissive_texture, self.black_texture),
             ];
             for (unit, (handle, fallback)) in bindings.into_iter().enumerate() {
-                let texture = if let some(handle) = handle {
+                // Texture upload binds to the current unit. Select it before
+                // the cache lookup so a new map cannot replace an earlier
+                // binding in this same material.
+                self.gl.active_texture(glow::TEXTURE0 + unit as u32);
+                let texture = if let some(target) = handle.and_then(|id| self.camera_targets.get(&id)) {
+                    target.color
+                } else if let some(handle) = handle {
                     let revision = resources.texture_revision(handle).ok_or_else(|| {
                         format!("WebGL material references missing texture {handle}")
                     })?;
@@ -1000,12 +1021,11 @@ impl WebGlContext {
                 } else {
                     fallback
                 };
-                self.gl.active_texture(glow::TEXTURE0 + unit as u32);
                 self.gl.bind_texture(glow::TEXTURE_2D, some(texture));
             }
             self.gl.uniform_1_i32(
-                self.scene_uniforms.has_albedo.as_ref(),
-                i32::from(is_some(material.texture)),
+                self.scene_uniforms.albedo_source.as_ref(),
+                if albedo_camera { 2 } else { i32::from(is_some(material.texture)) },
             );
             self.gl.uniform_1_i32(
                 self.scene_uniforms.has_normal.as_ref(),
@@ -1016,8 +1036,8 @@ impl WebGlContext {
                 i32::from(detail_maps && is_some(material.orm_texture)),
             );
             self.gl.uniform_1_i32(
-                self.scene_uniforms.has_emissive.as_ref(),
-                i32::from(detail_maps && is_some(material.emissive_texture)),
+                self.scene_uniforms.emissive_source.as_ref(),
+                if emissive_camera { 2 } else { i32::from(is_some(material.emissive_texture)) },
             );
             if material.opacity < 0.999 {
                 self.gl.enable(glow::BLEND);
@@ -1582,10 +1602,13 @@ uniform vec4 u_emissive_factor;
 uniform vec4 u_material_params;
 uniform float u_normal_scale;
 uniform float u_occlusion_strength;
-uniform int u_has_albedo;
+uniform bool u_camera_pass;
+// Texture sources are 0 for the default color, 1 for an uploaded map
+// and 2 for a live linear camera texture.
+uniform int u_albedo_source;
 uniform int u_has_normal;
 uniform int u_has_orm;
-uniform int u_has_emissive;
+uniform int u_emissive_source;
 uniform vec3 u_view_position;
 uniform vec3 u_directional_direction;
 uniform vec4 u_directional_color;
@@ -1667,9 +1690,19 @@ float sun_shadow(vec3 n, vec3 light_direction) {
     return mix(1.0, visibility, clamp(u_shadow_parameters.w, 0.0, 1.0));
 }
 
+// Uploaded assets start at their top row. Framebuffer row zero is the
+// bottom row. Camera samples already contain linear light.
+vec3 emissive_sample() {
+    if (u_emissive_source == 2) return texture(u_emissive_texture, vec2(v_uv.x, 1.0 - v_uv.y)).rgb;
+    if (u_emissive_source == 1) return srgb_to_linear(texture(u_emissive_texture, v_uv).rgb);
+    return vec3(1.0);
+}
+
 void main() {
-    vec4 sampled_albedo = texture(u_albedo_texture, v_uv);
-    bool ground_surface = max(u_material_uv_scale.x, u_material_uv_scale.y) > 64.0;
+    bool camera_albedo = u_albedo_source == 2;
+    vec2 albedo_uv = camera_albedo ? vec2(v_uv.x, 1.0 - v_uv.y) : v_uv;
+    vec4 sampled_albedo = texture(u_albedo_texture, albedo_uv);
+    bool ground_surface = !camera_albedo && max(u_material_uv_scale.x, u_material_uv_scale.y) > 64.0;
     float material_distance = length(u_view_position - v_world_position);
     if (u_low_power == 0 && ground_surface) {
         // A rotated, much larger copy of the same seamless source breaks the
@@ -1704,7 +1737,9 @@ void main() {
                           sampled_albedo.a * u_albedo_factor.a * v_color.a);
     if (base_srgb.a < u_material_params.w) discard;
 
-    vec3 albedo = srgb_to_linear(base_srgb.rgb);
+    vec3 albedo = camera_albedo
+        ? sampled_albedo.rgb * srgb_to_linear(u_albedo_factor.rgb * v_color.rgb)
+        : srgb_to_linear(base_srgb.rgb);
     if (u_low_power != 0) {
         vec3 n = normalize(v_normal);
         float hemi = n.y * 0.5 + 0.5;
@@ -1713,10 +1748,15 @@ void main() {
         vec3 sun_color = srgb_to_linear(u_directional_color.rgb) * u_directional_color.a;
         vec3 color = albedo * (ambient_color * u_ambient_intensity
                     + sun_color * (0.16 + sun * 0.84));
-        color += srgb_to_linear(u_emissive_factor.rgb) * u_emissive_factor.a;
+        color += srgb_to_linear(u_emissive_factor.rgb) * emissive_sample() * u_emissive_factor.a;
         float distance_to_camera = length(u_view_position - v_world_position);
         float fog = smoothstep(u_fog_range.x, u_fog_range.y, distance_to_camera);
-        color = mix(color, srgb_to_linear(u_fog_color), fog) * u_exposure;
+        color = mix(color, srgb_to_linear(u_fog_color), fog);
+        if (u_camera_pass) {
+            out_color = vec4(color, base_srgb.a);
+            return;
+        }
+        color *= u_exposure;
         color = u_tone_mapper == 0 ? aces(color) : color / (1.0 + color);
         out_color = vec4(linear_to_srgb(color), base_srgb.a);
         return;
@@ -1745,7 +1785,7 @@ void main() {
     float metallic = clamp(u_material_params.y * (u_has_orm != 0 ? orm.b : 1.0), 0.0, 1.0);
     float ao = mix(1.0, u_has_orm != 0 ? orm.r : 1.0, u_occlusion_strength);
     vec3 v = normalize(u_view_position - v_world_position);
-    bool water_surface = u_has_albedo == 0 && base_srgb.a > 0.70 && base_srgb.a < 0.94
+    bool water_surface = u_albedo_source == 0 && base_srgb.a > 0.70 && base_srgb.a < 0.94
                       && roughness < 0.40 && u_material_params.z > 0.70;
     if (water_surface) {
         float time = u_grain.y;
@@ -1781,14 +1821,15 @@ void main() {
         color += local_light(n, normalize(delta), radiance, albedo, metallic);
     }
 
-    vec3 emissive_sample = u_has_emissive != 0
-        ? srgb_to_linear(texture(u_emissive_texture, v_uv).rgb)
-        : vec3(1.0);
-    color += srgb_to_linear(u_emissive_factor.rgb) * emissive_sample * u_emissive_factor.a;
+    color += srgb_to_linear(u_emissive_factor.rgb) * emissive_sample() * u_emissive_factor.a;
 
     float distance_to_camera = length(u_view_position - v_world_position);
     float fog = smoothstep(u_fog_range.x, u_fog_range.y, distance_to_camera);
     color = mix(color, srgb_to_linear(u_fog_color), fog);
+    if (u_camera_pass) {
+        out_color = vec4(color, base_srgb.a);
+        return;
+    }
     color *= u_exposure;
     color = u_tone_mapper == 0 ? aces(color) : color / (1.0 + color);
 

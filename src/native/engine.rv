@@ -1742,16 +1742,9 @@ impl Engine {
                 game.render_graphics_overlay(&mut self.graphics_overlay_frame);
             }
             if let some(submission) = game.graphics_submission()? {
-                if !is_empty(submission.render_textures()) {
-                    return err(
-                        "WebGL 2 does not yet support GraphicsRenderTexture submissions"
-                            .to_string(),
-                    );
-                }
                 rendered_native_scene = true;
                 captured_frame = webgl.present_scene_with_overlay_capture(
-                    submission.packet(),
-                    submission.resources(),
+                    &submission,
                     &self.graphics_overlay_frame,
                     self.drawable_extent.width,
                     self.drawable_extent.height,

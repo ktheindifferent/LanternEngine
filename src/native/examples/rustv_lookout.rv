@@ -1,0 +1,202 @@
+use rust native;
+
+// Two independent camera feeds share their texture handles with ordinary
+// checkerboard assets. The asset registry never changes during a frame.
+use lantern_engine::prelude::*;
+
+struct Lookout {
+    GraphicsResources resources,
+    MeshHandle panel,
+    MeshHandle block,
+    MeshHandle disc,
+    MaterialHandle hills,
+    [TextureHandle; 2] feeds,
+    [MaterialHandle; 2] screens,
+    MaterialHandle water,
+    MaterialHandle tower,
+    MaterialHandle sail,
+    bool live,
+    bool compact,
+    bool swap,
+    f32 angle,
+}
+
+fn panel() -> Mesh {
+    let corner = |x: f32, y: f32| Vertex::with_normal_uv(
+        Vec3::new(x, y, 0.0), Vec3::Z, Vec2::new(0.5 + 0.5 * x, 0.5 - 0.5 * y), Color::WHITE,
+    );
+    Mesh::new(
+        [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)],
+        [0, 1, 2, 2, 3, 0],
+    )
+}
+
+fn light(Color color) -> GraphicsMaterial {
+    GraphicsMaterial {
+        albedo: Color::BLACK,
+        emissive: color,
+        emissive_intensity: 1.0,
+        ..GraphicsMaterial::default()
+    }
+}
+
+impl Lookout {
+    fn new() -> result<Self, GraphicsResourceError> {
+        let mut resources = GraphicsResources::new();
+        let panel = resources.insert_mesh(panel())?;
+        let block = resources.insert_mesh(Mesh::cube(1.0, Color::WHITE))?;
+        let disc = resources.insert_mesh(Mesh::disc(48, 1.0, Color::WHITE))?;
+        let hills = resources.insert_material(light(Color::rgb(48, 79, 103)))?;
+        let mut fallback = || resources.insert_texture(TextureAsset::checkerboard(
+            128, 96, 16, Color::rgb(21, 36, 45), Color::rgb(79, 94, 110),
+        ));
+        let feeds = [fallback()?, fallback()?];
+        let matte = resources.insert_texture(TextureAsset::solid(1, 1, Color::rgb(255, 220, 0)))?;
+        let screens = [
+            resources.insert_material(GraphicsMaterial {
+                texture: some(feeds[0]),
+                orm_texture: some(matte),
+                ..GraphicsMaterial::default()
+            })?,
+            resources.insert_material(GraphicsMaterial {
+                emissive_texture: some(feeds[1]),
+                ..light(Color::WHITE)
+            })?,
+        ];
+        let water = resources.insert_material(light(Color::rgb(27, 137, 154)))?;
+        let tower = resources.insert_material(light(Color::rgb(34, 45, 65)))?;
+        let sail = resources.insert_material(light(Color::rgb(255, 234, 162)))?;
+        ok(Self { resources, panel, block, disc, hills, feeds, screens, water, tower, sail,
+            live: true, compact: false, swap: false, angle: 0.0 })
+    }
+
+    fn camera(&self, usize slot) -> result<GraphicsRenderTexture, text> {
+        let dawn = (slot == 0) != self.swap;
+        let sky = if dawn { Color::rgb(249, 116, 72) } else { Color::rgb(51, 107, 213) };
+        let x = if dawn { -0.20 } else { 0.20 };
+        let mut view = SceneEncoder::new(&self.resources);
+        view.set_clear_color(sky)
+            .set_view(Mat4::IDENTITY, some(Vec3::Z))
+            // Exposure is applied once by the main scene. It must not wash
+            // out this camera's output when the feed is used as a texture.
+            .set_post_process(some(ScenePostProcess {
+                exposure_ev: 4.0,
+                ..ScenePostProcess::default()
+            }));
+        // The depth buffer puts the distant hills behind the water and the island in front.
+        let oval = |cx, cy, z, w, h| Mat4::translation(Vec3::new(cx, cy, z))
+            * Mat4::scale(Vec3::new(w, h, 1.0))
+            * Mat4::rotation_x(std::f32::consts::FRAC_PI_2);
+        let sun = -3.0 * x;
+        view.draw(self.disc, self.sail, oval(sun, 0.53, 0.97, 0.12, 0.16));
+        for (cx, cy, w, h) in [(-0.94, -0.55, 0.72, 0.44), (0.55, -0.52, 0.62, 0.31),
+                               (1.0, -0.35, 0.52, 0.47)] {
+            view.draw(self.disc, self.hills, oval(cx + x, cy, 0.88, w, h));
+        }
+        view.draw(self.disc, self.tower, oval(x, -0.57, 0.40, 0.46, 0.20));
+        for i in 0..5 {
+            let depth = i as f32;
+            let dx = (self.angle * 2.0 + depth).sin() * 0.03;
+            view.draw(self.disc, self.sail,
+                oval(sun + dx, -0.54 - depth * 0.085, 0.58, 0.15 - depth * 0.025, 0.010));
+        }
+        // A windmill on the water. The hub is closer than the tower even
+        // when both meshes share the same material.
+        let hub = Mat4::translation(Vec3::new(x, 0.16, 0.22))
+            * Mat4::scale(Vec3::new(0.75, 1.0, 1.0));
+        for i in 0..4 {
+            let angle = self.angle + 0.50 + i as f32 * std::f32::consts::FRAC_PI_2;
+            view.draw(self.block, self.sail, hub * Mat4::rotation_z(angle)
+                * Mat4::translation(Vec3::new(0.0, 0.29, 0.0))
+                * Mat4::scale(Vec3::new(0.09, 0.43, 0.03)));
+        }
+        view.draw(self.block, self.tower, hub * Mat4::scale(Vec3::new(0.17, 0.17, 0.08)));
+        view.draw(self.block, self.tower, Mat4::translation(Vec3::new(x, -0.19, 0.52))
+            * Mat4::scale(Vec3::new(0.12, 0.72, 0.12)));
+        view.draw(self.panel, self.water, Mat4::translation(Vec3::new(0.0, -0.72, 0.71))
+            * Mat4::scale(Vec3::new(1.0, 0.28, 1.0)));
+        let (width, height) = if self.compact { (96, 72) } else { (384, 288) };
+        ok(GraphicsRenderTexture::new(self.feeds[slot], width, height,
+            view.finish().map_err(|error| error.to_string())?))
+    }
+}
+
+impl Game for Lookout {
+    fn update(&mut self, &Input input, &mut Audio _audio, &mut EngineControl control, f32 dt) {
+        self.angle = (self.angle + dt * 0.95) % std::f32::consts::TAU;
+        if input.pressed(Key::Space) || input.mouse_pressed(MouseButton::Left) {
+            self.swap = !self.swap;
+        }
+        if input.pressed(Key::R) { self.compact = !self.compact; }
+        if input.pressed(Key::F) { self.live = !self.live; }
+        if input.pressed(Key::Escape) { control.quit(); }
+    }
+
+    fn render(&mut self, &mut Frame frame) {
+        frame.clear(Color::BLACK);
+    }
+
+    fn render_graphics_overlay(&mut self, &mut Frame frame) {
+        let ink = Color::rgb(214, 236, 239);
+        let dark = Color::rgb(12, 30, 37);
+        frame.rect(0, 0, 640, 72, dark);
+        frame.rect(0, 288, 640, 72, dark);
+        frame.rect(0, 72, 22, 216, dark);
+        frame.rect(310, 72, 20, 216, dark);
+        frame.rect(618, 72, 22, 216, dark);
+        draw_text_scaled(frame, 20, 19, 2, "LOOKOUT", ink);
+        let mode = if !self.live { "FALLBACK" } else if self.compact { "LIVE  96 X 72" } else { "LIVE  384 X 288" };
+        draw_text_scaled(frame, 523, 23, 1, mode, Color::rgb(108, 230, 198));
+        draw_text_scaled(frame, 20, 327, 1, "CLICK OR SPACE   SWAP", ink);
+        draw_text_scaled(frame, 248, 327, 1, "R   RESOLUTION", ink);
+        draw_text_scaled(frame, 470, 327, 1, "F   LIVE / FALLBACK", ink);
+    }
+
+    fn graphics_submission(&mut self) -> result<option<GraphicsSubmission<'_>>, text> {
+        let mut scene = SceneEncoder::new(&self.resources);
+        scene.set_view(Mat4::IDENTITY, some(Vec3::Z))
+            .set_clear_color(Color::rgb(12, 30, 37))
+            .set_ambient_light(some(HemisphereLight {
+                sky_color: Color::WHITE, ground_color: Color::WHITE, intensity: 1.0,
+            }));
+        for (slot, x) in [-0.48, 0.48].into_iter().enumerate() {
+            scene.draw(self.panel, self.screens[slot],
+                Mat4::translation(Vec3::new(x, 0.0, 0.55))
+                    * Mat4::scale(Vec3::new(0.45, 0.60, 1.0)));
+        }
+        let packet = scene.finish().map_err(|error| error.to_string())?;
+        let mut cameras = Vec::new();
+        if self.live {
+            cameras.push(self.camera(0)?);
+            cameras.push(self.camera(1)?);
+        }
+        GraphicsSubmission::with_render_textures(&self.resources, packet, cameras)
+            .map(Some).map_err(|error| error.to_string())
+    }
+}
+
+fn main() -> result<(), text> {
+    let mut config = EngineConfig::new("Lantern Lookout", 640, 360);
+    config.audio_enabled = false;
+    config.capture_mouse = false;
+    config.scale = 1;
+    config.target_fps = some(60);
+    config.graphics_backend = if cfg!(target_os = "emscripten") {
+        GraphicsBackendKind::WebGl
+    } else {
+        GraphicsBackendKind::SdlGpu
+    };
+    config.startup_capture_path = std::env::var("LANTERN_CAPTURE_FRAME").ok();
+    let engine = Engine::from_config(config)?;
+    let demo = Lookout::new().map_err(|error| error.to_string())?;
+    #[cfg(target_os = "emscripten")]
+    {
+        engine.run_browser(demo)
+    }
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        let mut engine = engine;
+        let mut demo = demo;
+        engine.run(&mut demo)
+    }
+}

@@ -129,6 +129,84 @@ In a source checkout it can also read `examples/assets` directly. Set
 `LANTERN_CAPTURE_FRAME=frame.ppm` before running either example for a
 single frame. The native scene needs a Vulkan-capable driver on Windows.
 
+## Show a live camera on a surface
+
+[Lookout](../src/native/examples/rustv_lookout.rv) sends two camera views
+to the same scene. The left panel uses its feed as a base color and the
+right panel uses it for emission. Run the example on a desktop with SDL GPU.
+
+```sh
+cargo run --locked --example rustv_lookout
+```
+
+Click the view or press **Space** to swap the feeds. **R** switches between
+384 × 288 and 96 × 72 per camera. **F** disables the feeds and restores
+the original checkerboards. Press **F** again to bring the cameras back.
+
+1. Register a fallback `TextureAsset` for each panel. Keep the handles
+   when creating the materials. Set `texture` for a surface affected by
+   lighting, or `emissive_texture` and an emissive color and intensity
+   for a glowing panel.
+2. Use a `SceneEncoder` for each viewpoint. Finish the main packet against
+   the same `GraphicsResources` as its camera packets.
+3. Return the complete submission from `Game::graphics_submission`. To
+   turn a camera off, omit its view from the next submission.
+
+```rustv
+use rust native;
+
+use lantern_engine::prelude::*;
+
+pub fn screen<'a>(
+    &'a GraphicsResources assets,
+    ScenePacket main_scene,
+    TextureHandle screen,
+    ScenePacket viewpoint,
+) -> result<GraphicsSubmission<'a>, text> {
+    let view = GraphicsRenderTexture::new(screen, 384, 288, viewpoint);
+    GraphicsSubmission::with_render_textures(assets, main_scene, [view])
+        .map_err(|error| error.to_string())
+}
+```
+
+A camera cannot sample its own output or the output of another active
+camera. Lantern checks all the handles before drawing. Use active textures
+only for base color and emission. The main camera applies exposure and
+tone mapping once. The graphics overlay is drawn after the main scene.
+
+WebGL 2 keeps the color and depth attachments on the GPU and reuses them
+while their handles and sizes stay the same. It stores camera output in
+linear RGBA16F when the browser exposes floating-point color attachments.
+The RGBA8 fallback clamps channels to the 0–1 range. Inactive and resized
+cameras release their old attachments. A pending GPU frame delays the
+next camera draw while the engine continues processing input.
+
+### Run Lookout in a browser
+
+With the [Emscripten setup](#run-ink-in-a-browser) active, build the same
+RustV example and serve the three files from one directory.
+
+```sh
+export EMCC_CFLAGS="-O2 -sALLOW_MEMORY_GROWTH=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sGL_ENABLE_GET_PROC_ADDRESS=1"
+export CARGO_TARGET_DIR="$PWD/target/lookout"
+cargo build --locked --release --target wasm32-unknown-emscripten --example rustv_lookout
+out="$CARGO_TARGET_DIR/page"
+mkdir -p "$out"
+cp examples/rustv_lookout.html "$out/"
+for ext in js wasm; do
+  cp "$CARGO_TARGET_DIR/wasm32-unknown-emscripten/release/examples/rustv_lookout.$ext" "$out/"
+done
+python3 -m http.server 8080 --bind 127.0.0.1 --directory "$out"
+```
+
+Open [Lookout](http://127.0.0.1:8080/rustv_lookout.html) or its
+[low-power mode](http://127.0.0.1:8080/rustv_lookout.html?low=1).
+For a local test without an HTTP server, install Playwright and run
+`node tests/web_lookout.mjs "$out"`. Set `LANTERN_BROWSER=firefox`
+to select Firefox. The test checks both tiers, samples the rendered
+colors and verifies framebuffer reuse and cleanup. You can also
+[open Lookout directly from disk](#open-an-example-offline).
+
 ## Keep WebGL input responsive
 
 For Emscripten builds use `GraphicsBackendKind::WebGl` and export
@@ -368,6 +446,29 @@ direct build or `node tests/web_ink.mjs "$out" --stock` for stock SDL.
 The test serves the files inside the browser and checks the rendered
 strokes. Set `CHROMIUM` for a local browser executable, or use
 `LANTERN_BROWSER=firefox` and optionally `LANTERN_HEADFUL=1`.
+
+## Open an example offline
+
+After building [Ink](#run-ink-in-a-browser) or
+[Lookout](#run-lookout-in-a-browser), use Node.js to put the example,
+its JavaScript and its WebAssembly in one new HTML file. This works
+with the stock SDL and the direct builds. Use files you built yourself.
+The script reads the matching template in `examples/` and refuses to
+overwrite an existing file. For example, to open Lookout from disk, run
+
+```sh
+programs="$CARGO_TARGET_DIR/wasm32-unknown-emscripten/release/examples"
+node scripts/browser-example.mjs "$programs/rustv_lookout.js" "$CARGO_TARGET_DIR/lookout.html"
+```
+
+Open `lookout.html` in a WebGL 2 browser. No server or internet
+connection is needed. To do the same for Ink, use `rustv_ink.js`
+and `ink.html`. Both browser tests accept the HTML path in place
+of a directory. They check for unexpected requests and policy errors.
+
+```sh
+node tests/web_lookout.mjs "$CARGO_TARGET_DIR/lookout.html"
+```
 
 ## Read a stroke
 

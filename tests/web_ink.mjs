@@ -1,22 +1,13 @@
-// Run the browser example on an intercepted origin. No display server,
+// Run the browser example in isolation. No display server,
 // pressure sensor, touch device, network or application debug API required.
+import { openExample } from "./browser-example.mjs";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const stock = process.argv.includes("--stock");
-const [directory, output] = process.argv.slice(2).filter(arg => arg !== "--stock");
-if (!directory) throw new Error("Usage: node tests/web_ink.mjs DIRECTORY [capture.png] [--stock]");
-const origin = "https://ink.test";
-const files = new Map();
-for (const [ext, contentType] of [
-  ["html", "text/html"], ["js", "text/javascript"], ["wasm", "application/wasm"],
-]) {
-  const name = "rustv_ink." + ext;
-  files.set(origin + "/" + name, { contentType, body: await readFile(join(directory, name)) });
-}
+const [source, output] = process.argv.slice(2).filter(arg => arg !== "--stock");
+if (!source) throw new Error("Usage: node tests/web_ink.mjs DIRECTORY_OR_HTML [capture.png] [--stock]");
 const { chromium, firefox } = createRequire(import.meta.url)("playwright");
 const headless = process.env.LANTERN_HEADFUL !== "1";
 const browser = process.env.LANTERN_BROWSER === "firefox"
@@ -30,13 +21,7 @@ try {
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   page.on("console", m => { if (m.type() === "error") console.error(m.text()); });
-  await page.route("**/*", route => {
-    const url = route.request().url();
-    if (files.has(url)) return route.fulfill(files.get(url));
-    errors.push(url);
-    return route.abort();
-  });
-  await page.goto(origin + "/rustv_ink.html");
+  await openExample(page, source, "rustv_ink", errors);
   const canvas = page.locator("#canvas");
   const paper = [249, 246, 235], teal = [0, 132, 120], orange = [227, 85, 53], navy = [23, 35, 53];
 

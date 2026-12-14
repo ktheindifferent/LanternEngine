@@ -282,8 +282,9 @@ packet with its resource registry. The default returns `None`, so existing
 games stay source-compatible. Software/headless runs continue through
 `Game::render`.
 
-Native submissions can render bounded auxiliary camera packets into materials
-without GPU readback. Register a normal `TextureAsset` as the deterministic
+SDL GPU and WebGL 2 can render auxiliary camera views into materials
+without GPU readback. Try [Lookout](docs/rustv.md#show-a-live-camera-on-a-surface)
+to see the two kinds of panel side by side. Register a normal `TextureAsset` as the deterministic
 fallback, reference its `TextureHandle` from a base-color or emissive material,
 then construct the frame with `GraphicsSubmission::with_render_textures` and a
 `GraphicsRenderTexture` for each active camera. Lantern renders those packets
