@@ -25,7 +25,7 @@ def unique(items, label):
     return matches.pop()
 
 
-def build_inputs(metadata, messages, name):
+def build_inputs(metadata, messages, name, direct=None):
     packages = {p["id"]: p for p in metadata["packages"]}
     root = metadata["resolve"]["root"]
     built = {m["package_id"] for m in messages if m["reason"] == "compiler-artifact"}
@@ -38,9 +38,21 @@ def build_inputs(metadata, messages, name):
                   for path in m["filenames"] if Path(path).name == f"lib{name}.so"),
                  "application cdylib")
     binding = package("sdl3-sys")
-    out = unique((Path(m["out_dir"]) for m in messages if m["reason"] == "build-script-executed"
-                  and m["package_id"] == binding["id"]), "sdl3-sys output directory")
-    source = package("sdl3-src")
+    outputs = {Path(m["out_dir"]) for m in messages if m["reason"] == "build-script-executed"
+               and m["package_id"] == binding["id"]}
+    if direct is None:
+        out = unique(outputs, "sdl3-sys output directory")
+        source = package("sdl3-src")
+    else:
+        if outputs:
+            raise SystemExit("Direct SDL was requested but the sdl3-sys build script ran")
+        out = Path(direct)
+        # A Cargo links override skips the binding's build dependencies. Find
+        # the Java template on its exact edge in the resolved lockfile graph.
+        source_id = unique((dep["pkg"] for node in metadata["resolve"]["nodes"]
+                            if node["id"] == binding["id"] for dep in node["deps"]
+                            if packages[dep["pkg"]]["name"] == "sdl3-src"), "sdl3-src")
+        source = packages[source_id]
     if binding["version"].split("+SDL-")[-1] != source["version"]:
         raise SystemExit("The sdl3-sys headers and sdl3-src Android project disagree")
     project = Path(source["manifest_path"]).parent / "SDL/android-project"
@@ -50,12 +62,42 @@ def build_inputs(metadata, messages, name):
         repo = Path(support["manifest_path"]).parent / "maven/rustls/rustls-platform-verifier"
         version = support["version"]
         verifier = repo / version / f"rustls-platform-verifier-{version}.aar"
-    return app, out, project, verifier
+    return app, out, project, verifier, source["version"]
 
 
 def ndk_tool(name, *args):
     directory = Path(os.environ["ANDROID_NDK_HOME"]) / "toolchains/llvm/prebuilt/linux-x86_64/bin"
     return subprocess.check_output([directory / f"llvm-{name}", *args], text=True)
+
+
+def verify_objects(archive):
+    members = Counter(ndk_tool("ar", "t", archive).splitlines())
+    if members != Counter(f"rustv_{name}.o" for name in RUSTV_OBJECTS):
+        raise SystemExit("Expected all six Android RustV-SDL objects and no C/C++ fallback")
+
+
+def verify_direct_runtime(out, port, version):
+    # CMake records the source tree and target. Its Cargo configuration
+    # fingerprints the exact shared library selected by the binding.
+    cache = (out / "CMakeCache.txt").read_text().splitlines()
+    expected = (Path(port) / "port/cmake").resolve()
+    homes = [Path(row.partition("=")[2]).resolve() for row in cache
+             if row.startswith("CMAKE_HOME_DIRECTORY:")]
+    if homes != [expected] or "RUSTV_SDL_TARGET:STRING=android" not in cache:
+        raise SystemExit("Stale RustV-SDL source directory or target")
+    if f"CMAKE_PROJECT_VERSION:STATIC={version}" not in cache:
+        raise SystemExit("Direct SDL version differs from the locked Java project")
+    verify_objects(out / "libSDL3.a")
+    library = out / "libSDL3.so"
+    digest = sha256(library.read_bytes()).hexdigest()
+    config = (out / "rustv-sdl.toml").read_text().splitlines()
+    search = json.dumps(f"native={out.resolve()}", ensure_ascii=False)
+    if ("[target.aarch64-linux-android.SDL3]" not in config or
+            f"rustc-link-search = [{search}]" not in config or
+            'rustc-link-lib = ["dylib=SDL3"]' not in config or
+            f'rustc-env = {{ RUSTV_SDL_LIBRARY_SHA256 = "{digest}" }}' not in config):
+        raise SystemExit("Direct SDL library does not match its Cargo configuration")
+    return library
 
 
 def verify_runtime(out, port):
@@ -65,10 +107,7 @@ def verify_runtime(out, port):
     toolchain = Path(unique(toolchains, "CMake toolchain")).resolve()
     if port:
         expected = Path(port) / "port/cmake/android.toolchain.cmake"
-        archive = out / "build/libSDL3.a"
-        members = Counter(ndk_tool("ar", "t", archive).splitlines())
-        if members != Counter(f"rustv_{name}.o" for name in RUSTV_OBJECTS):
-            raise SystemExit("Expected all six Android RustV-SDL objects and no C/C++ fallback")
+        verify_objects(out / "build/libSDL3.a")
     else:
         expected = TOOLS / "android.toolchain.cmake"
     if toolchain != expected.resolve():
@@ -104,8 +143,10 @@ def verify_elf(binary, entry):
 def stage(work, library_name):
     metadata = json.loads((work / "metadata.json").read_text())
     messages = [json.loads(line) for line in (work / "cargo.jsonl").read_text().splitlines()]
-    app, out, project, verifier = build_inputs(metadata, messages, library_name)
-    sdl = verify_runtime(out, os.getenv("RUSTV_SDL_DIR"))
+    port = os.getenv("RUSTV_SDL_DIR")
+    direct = os.environ["RUSTV_SDL_DIRECT_DIR"] if port and os.getenv("RUSTV_SDL_DIRECT") == "1" else None
+    app, out, project, verifier, version = build_inputs(metadata, messages, library_name, direct)
+    sdl = verify_direct_runtime(out, port, version) if direct else verify_runtime(out, port)
     verify_elf(app, "SDL_main")
     verify_elf(sdl, "JNI_OnLoad")
 

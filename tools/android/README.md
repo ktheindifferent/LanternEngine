@@ -44,6 +44,13 @@ lantern_engine/tools/android/build-apk.sh . demo local.lantern.demo \
   "Demo" 0.1.0 1 sensorLandscape target/android/demo-debug.apk
 ```
 
+For a checkout with direct Android support, add `RUSTV_SDL_DIRECT=1`.
+The SDL library then builds from the RustV modules through Ninja. The
+packager looks up the binding's exact SDL Java project in Cargo metadata
+even when its build script is skipped. It checks the six-object archive,
+the configured source path and target, the SDL version against the Java
+project, and the Cargo search path and digest against the shared library.
+
 The local RustV-SDL build defaults to `target/rustv-sdl`. Give it a fresh
 `RUSTV_SDL_TARGET_DIR` when switching checkouts. The regular build follows
 Cargo's `CARGO_TARGET_DIR`. To iterate faster, set `LANTERN_ANDROID_PROFILE=dev`.
@@ -53,7 +60,7 @@ runs the build without fetching dependencies.
 
 [stage.py](stage.py) reads the Cargo artifact messages and the resolved package
 graph. It selects the active `sdl3-sys` output and that build's `sdl3-src`
-project. With RustV-SDL it verifies the toolchain path and the six-member
+project. With the integrated RustV-SDL build it verifies the toolchain path and the six-member
 archive. It checks the arm64 ELF exports `SDL_main` and `JNI_OnLoad`, the
 dynamic SDL dependency, and the installed `libSDL3.so`. It strips the two
 libraries with the NDK and checks the packaged bytes against both staged files.
@@ -74,6 +81,9 @@ contains a previous SDL build, choose a new target directory and rebuild.
 
 Use `portrait`, `sensorPortrait`, `landscape`, `sensorLandscape` or `unspecified`.
 The builder sets both the initial activity orientation and the SDL window hint.
+Set `config.fullscreen = true` before `Engine::from_config` if your layout
+uses the screen edges. Android can temporarily restore its system bars when
+the user swipes from an edge.
 With the automatic renderer, Lantern tries Vulkan with SPIR-V shaders and
 falls back to the software presenter when the device cannot create an SDL
 GPU context. On Android, `Log::info`, `Log::warn` and entry-point errors go

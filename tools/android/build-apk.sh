@@ -88,6 +88,14 @@ case "${LANTERN_ANDROID_PROFILE:-release}" in
 esac
 
 cd "${APP_ROOT}"
+if test -n "${RUSTV_SDL_DIR:-}" && test "${RUSTV_SDL_DIRECT:-0}" = 1; then
+  if ! test -f "${RUSTV_SDL_DIR}/port/cmake/DirectCargo.cmake"; then
+    echo "The selected RustV-SDL checkout has no direct Cargo build." >&2
+    exit 1
+  fi
+  target_dir="${RUSTV_SDL_TARGET_DIR:-${APP_ROOT}/target/rustv-sdl}"
+  export RUSTV_SDL_DIRECT_DIR="${RUSTV_SDL_DIRECT_DIR:-${target_dir}/direct/android}"
+fi
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lantern-android.XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 export ANDROID_HOME="${SDK_ROOT}" ANDROID_SDK_ROOT="${SDK_ROOT}"

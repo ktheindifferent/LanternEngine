@@ -1,5 +1,6 @@
 """Host checks for the Android packager. No emulator, SDK or app is required."""
 
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -41,13 +42,57 @@ class AndroidBuild(unittest.TestCase):
                               "out_dir": str(self.out)})
 
     def test_only_the_active_binding_is_selected(self):
-        app, out, project, verifier = stage.build_inputs(self.metadata, self.messages, "demo")
+        app, out, project, verifier, version = stage.build_inputs(self.metadata, self.messages, "demo")
+        self.assertEqual(version, "3.4.14")
         self.assertEqual(app, self.application)
         self.assertEqual(out, self.out)
         self.assertEqual(project, self.root / "sdl3-src/SDL/android-project")
         self.assertEqual(verifier.name, "rustls-platform-verifier-0.1.1.aar")
         self.messages.pop(3)
         self.assertIsNone(stage.build_inputs(self.metadata, self.messages, "demo")[3])
+
+    def test_direct_library_uses_the_bindings_resolved_template(self):
+        with self.assertRaisesRegex(SystemExit, "build script ran"):
+            stage.build_inputs(self.metadata, self.messages, "demo", self.out)
+        self.messages.pop()
+        self.messages.pop(2)
+        self.metadata["resolve"]["nodes"] = [
+            {"id": "sdl3-sys", "deps": [{"pkg": "sdl3-src"}]},
+            {"id": "demo", "deps": [{"pkg": "unused"}]},
+        ]
+        self.metadata["packages"].append({"id": "unused", "name": "sdl3-src", "version": "3.4.12"})
+        _, out, project, _, version = stage.build_inputs(self.metadata, self.messages, "demo", self.out)
+        self.assertEqual(version, "3.4.14")
+        self.assertEqual(out, self.out)
+        self.assertEqual(project, self.root / "sdl3-src/SDL/android-project")
+
+    @patch.object(stage, "ndk_tool")
+    def test_direct_build_cannot_stage_a_stale_library(self, tool):
+        tool.return_value = "".join(f"rustv_{name}.o\n" for name in stage.RUSTV_OBJECTS)
+        (self.out / "CMakeCache.txt").write_text(
+            f"CMAKE_HOME_DIRECTORY:INTERNAL={self.port}/port/cmake\nRUSTV_SDL_TARGET:STRING=android\n"
+            "CMAKE_PROJECT_VERSION:STATIC=3.4.14\n")
+        library = self.out / "libSDL3.so"
+        library.write_bytes(b"current")
+        digest = sha256(library.read_bytes()).hexdigest()
+        (self.out / "rustv-sdl.toml").write_text(
+            '[target.aarch64-linux-android.SDL3]\nrustc-link-lib = ["dylib=SDL3"]\n'
+            f'rustc-link-search = ["native={self.out.resolve()}"]\n'
+            f'rustc-env = {{ RUSTV_SDL_LIBRARY_SHA256 = "{digest}" }}\n')
+        self.assertEqual(stage.verify_direct_runtime(self.out, self.port, "3.4.14"), library)
+        with self.assertRaisesRegex(SystemExit, "Stale"):
+            stage.verify_direct_runtime(self.out, self.root / "stale", "3.4.14")
+        with self.assertRaisesRegex(SystemExit, "version"):
+            stage.verify_direct_runtime(self.out, self.port, "3.4.12")
+        config = self.out / "rustv-sdl.toml"
+        current = config.read_text()
+        config.write_text(current.replace(f"native={self.out.resolve()}", "native=/stale"))
+        with self.assertRaisesRegex(SystemExit, "Cargo configuration"):
+            stage.verify_direct_runtime(self.out, self.port, "3.4.14")
+        config.write_text(current)
+        library.write_bytes(b"other")
+        with self.assertRaisesRegex(SystemExit, "Cargo configuration"):
+            stage.verify_direct_runtime(self.out, self.port, "3.4.14")
 
     def test_conflicting_binding_and_header_versions(self):
         self.metadata["packages"][2]["version"] = "3.4.12"

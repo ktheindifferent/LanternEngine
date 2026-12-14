@@ -30,6 +30,41 @@ Both configurations require RustV. The `rustv` feature is enabled by default. Di
 * The `rustv` feature compiles the portable source group with `emit-sync --slices`. The adapter modules in [src/native/rustv](../src/native/rustv) translate records, borrow scratch storage and supply callbacks. The public API stays usable from Cargo games without a second graphics loop or runtime interpreter.
 * The normal Cargo build uses the platform’s configured SDL dependency. A Lantern-enabled RustV SDK can select its own SDL implementation when it builds the binding. Check that choice with `rustv1 --sdl`.
 
+## Build with a local RustV-SDL checkout
+
+The Cargo build works with the SDL version in `Cargo.lock`. If you have
+a matching RustV-SDL checkout, you can also build the SDL implementation
+directly from its RustV modules. Use the regular RustV 0.0.2 driver on a
+Linux x86-64 host with Ninja, CMake 3.20 or later and a matching Rust backend.
+
+```sh
+export RUSTV_COMPILER=/absolute/path/to/rustv1
+export RUSTV_SDL_DIR=/absolute/path/to/RustV-SDL
+export RUSTV_SDL_DIRECT=1
+"$RUSTV_SDL_DIR/tools/cargo.sh" test --locked --lib
+```
+
+The wrapper builds the smaller engine driver set in `target/rustv-sdl`.
+It passes Cargo a target-specific library path and content digest.
+Use `RUSTV_SDL_TARGET_DIR` for a separate cache or `RUSTV_SDL_PROFILE=full`
+for additional SDL devices. Cargo still supplies the application's Rust
+bindings and dependencies. A regular `cargo test` uses the original
+Cargo build independently of this wrapper.
+
+For ARM64 Linux with glibc, use a RustV-SDL checkout supporting the
+`linux-arm64` target. With the ARM64 GNU toolchain installed and the
+`aarch64-unknown-linux-gnu` Rust backend target available, add
+
+```sh
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+"$RUSTV_SDL_DIR/tools/cargo.sh" test --locked --lib --target aarch64-unknown-linux-gnu --no-run
+```
+
+Run the resulting test executable on the target, or set Cargo's target runner
+to an ARM64 emulator with a suitable glibc sysroot and remove `--no-run`.
+
 ## Cross-compiling with an external SDL
 
 For Windows, install the target toolchain and build or obtain SDL 3.4.14
@@ -48,7 +83,8 @@ running it on Windows. During cross-compilation the build script skips
 `sdl3-config` and `pkg-config` on the host. Without an explicit directory,
 the target linker searches its normal library paths. The build still uses
 the host RustV compiler to lower the engine. Linux, Android and Emscripten
-build SDL from source through `sdl3-sys` and ignore this setting.
+use `sdl3-sys` and ignore this setting. Their default build compiles SDL
+from source. The direct build supplies the corresponding library to the binding.
 
 To exercise the Windows presentation backends, use the same environment and build
 
@@ -74,7 +110,9 @@ The [Android builder](../tools/android/README.md) resolves SDL from the
 application's locked Cargo build. If you have an Android-capable RustV-SDL
 checkout, set `RUSTV_SDL_DIR` to its absolute path. The builder then requires
 all six arm64 RustV objects and checks the shared library in the local debug
-APK. Leave the variable unset to use the regular SDL build. The automatic
+APK. Add `RUSTV_SDL_DIRECT=1` with a checkout supporting direct Android
+builds to link the standalone RustV library. Leave `RUSTV_SDL_DIR` unset to
+use the regular SDL build. The automatic
 renderer tries Vulkan with SPIR-V shaders and can fall back to software.
 Use `adb logcat -s LanternEngine SDL` to see the selected renderer, audio
 status and startup errors on a connected emulator.

@@ -18,6 +18,9 @@ and Cargo. Set `RUSTV_COMPILER` to the absolute path of `rustv1` with
 to build the engine and `scripts/check-rustv.sh` to compare the portable
 implementations against the reference calculations.
 
+An optional [direct SDL build](docs/rustv.md#build-with-a-local-rustv-sdl-checkout)
+uses a local RustV-SDL checkout to build the platform library from RustV.
+
 The [Android guide](docs/rustv.md#android-from-linux) covers RustV application
 entry points, the SDLActivity debug APK and renderer diagnostics. See the
 [external SDL guide](docs/rustv.md#cross-compiling-with-an-external-sdl) for
