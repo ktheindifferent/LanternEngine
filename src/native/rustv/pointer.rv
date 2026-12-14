@@ -3,6 +3,15 @@ use rust native;
 use super::*;
 use crate::{Input, Vec2};
 
+mod recorded;
+pub(crate) use recorded::RecordedPointers;
+
+const FOCUSED: rv_Focus = rv_Focus {
+    p_focused: true,
+    p_lost: false,
+    p_gained: false,
+};
+
 const MAX_CONTACTS: usize = 16;
 const NEUTRAL: rv_Axes = rv_Axes {
     p_pressure: 0.0,
@@ -96,6 +105,7 @@ impl Input {
 enum Source {
     Touch(int, int),
     Pen(u32),
+    Recorded,
 }
 
 #[derive(Clone)]
@@ -110,11 +120,7 @@ pub(crate) struct Pointers {
 impl Default for Pointers {
     fn default() -> Self {
         Self {
-            focus: rv_Focus {
-                p_focused: true,
-                p_lost: false,
-                p_gained: false,
-            },
+            focus: FOCUSED,
             next: 0,
             points: Vec::new(),
             pens: Vec::new(),
@@ -397,5 +403,120 @@ mod tests {
         input.consume_transient();
         touch(&mut input, 41, 10.0, Phase::Press);
         assert_eq!(input.contacts().len(), MAX_CONTACTS - 1);
+    }
+
+    #[test]
+    fn contact_recording_keeps_press_order_taps_pen_axes_and_focus_transitions() {
+        use crate::{InputReplay, Key};
+        let mut replay = InputReplay::default();
+        let keys = [Key::A];
+        let mut original = Input::default();
+        let mut expected = Vec::new();
+        let mut record = |input: &Input| {
+            replay.record_input(input, &keys);
+            expected.push(input.clone());
+        };
+
+        record(&original);
+        original.set_key_down(Key::A, true);
+        touch(&mut original, 21, 10.0, Phase::Press);
+        touch(&mut original, 24, 25.0, Phase::Press);
+        original.pointers.pen(pen(Phase::Press, some((0, 0.75))));
+        original.pointers.pen(pen(Phase::Motion, some((1, -43.25))));
+        original.pointers.pen(pen(Phase::Motion, some((2, 82.0))));
+        record(&original);
+
+        original.begin_frame();
+        touch(&mut original, 24, 14.5, Phase::Motion);
+        touch(&mut original, 21, 45.0, Phase::Motion);
+        touch(&mut original, 24, 18.0, Phase::Release);
+        touch(&mut original, 32, 55.0, Phase::Press);
+        touch(&mut original, 32, 55.0, Phase::Release);
+        record(&original);
+        original.begin_frame();
+        original.pointers.set_focus(false);
+        record(&original);
+        original.begin_frame();
+        record(&original);
+        original.begin_frame();
+        original.pointers.set_focus(true);
+        original.pointers.set_focus(false);
+        original.pointers.set_focus(true);
+        record(&original);
+        original.begin_frame();
+        record(&original);
+
+        let data = replay.to_text();
+        assert_eq!(data.lines().count(), 7);
+        assert_eq!(data.matches(" | p1 ").count(), 5);
+        let mut restored = InputReplay::from_text(&data).unwrap();
+        assert_eq!(restored.to_text(), data);
+        let mut actual = Input::default();
+        for _ in 0..2 {
+            restored.rewind();
+            touch(&mut actual, 223, 1.0, Phase::Press);
+            for prior in &expected {
+                assert!(restored.play_next(&mut actual, &keys));
+                assert_eq!(actual.down(Key::A), prior.down(Key::A));
+                assert_eq!(actual.window_focused(), prior.window_focused());
+                assert_eq!(actual.focus_lost(), prior.focus_lost());
+                assert_eq!(actual.focus_gained(), prior.focus_gained());
+                assert!(actual.contacts().eq(prior.contacts()));
+            }
+            actual.mouse_x = 88;
+            assert!(!restored.play_next(&mut actual, &keys));
+            assert_eq!(actual.mouse_x, 88);
+        }
+    }
+
+    #[test]
+    fn synthetic_contacts_validate_the_whole_frame_before_replacing_live_input() {
+        let mut input = Input::default();
+        touch(&mut input, 1, 0.0, Phase::Press);
+        let point = input.contacts().next().unwrap();
+        let mut other = PointerContact { id: 2, x: 10.0, ..point };
+        for invalid in [
+            point,
+            PointerContact { id: 0, ..other },
+            PointerContact { x: f32::INFINITY, ..other },
+            PointerContact { dy: f32::NAN, ..other },
+            PointerContact { pressure: -0.1, ..other },
+            PointerContact { pressure: 1.1, ..other },
+            PointerContact { pen: true, tilt_y: 91.0, ..other },
+            PointerContact { tilt_x: 10.0, ..other },
+            PointerContact { barrel: true, ..other },
+            PointerContact { canceled: true, released: true, ..other },
+            PointerContact { canceled: true, pressure: 0.0, ..other },
+        ] {
+            assert!(input.set_contacts(&[point, invalid]).is_err());
+            assert!(input.contacts().eq([point]));
+        }
+
+        let mut full = Vec::new();
+        for id in 1..=MAX_CONTACTS as u32 + 1 {
+            other.id = id;
+            full.push(other);
+        }
+        assert!(input.set_contacts(&full).is_err());
+        input.set_contacts(&full[..MAX_CONTACTS]).unwrap();
+        assert!(input.contacts().eq(full.iter().take(MAX_CONTACTS).copied()));
+        input.set_contacts(&[]).unwrap();
+        assert_eq!(input.contacts().len(), 0);
+    }
+
+    #[test]
+    fn malformed_contact_extensions_report_the_correct_line() {
+        use crate::InputReplay;
+        let base = "0 0 0 0 0";
+        let point = "9 8 10 20 1 2 0.5 0 0";
+        for invalid in [
+            "p2 1 0", "p1 8 0", "p1 3 0", "p1 1 17", "p1 1 0 extra", "p1 0 1",
+            "p1 1 1 9 64 0 0 0 0 1 0 0", "p1 1 1 9 8 10 20 NaN 2 1 0 0",
+            &format!("p1 0 1 {point}"), &format!("p1 1 2 {point} {point}"),
+        ] {
+            let data = format!("{base}\n{base} | {invalid}\n");
+            let error = InputReplay::from_text(&data).err().expect("accepted invalid contact");
+            assert!(error.contains("line 2"), "{error}");
+        }
     }
 }

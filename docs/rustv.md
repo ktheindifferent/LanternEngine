@@ -288,6 +288,46 @@ for point in input.contacts() {
 
 Read `input.window_focused()` for the current state. Check `input.focus_lost()` and `input.focus_gained()` for changes. Both can be true if focus leaves and returns between ticks. A lost window cancels its active strokes. Lantern accounts for the renderer’s logical viewport before recording a sample. Synthetic touches from a mouse or pen are filtered out.
 
+## Replay a touch session
+
+Use `InputReplay::record_input` once per fixed update. Supply the same
+ordered list of up to 64 keys to `play_next`. A fresh `Input` keeps the
+recording separate from live input. This native RustV example replays one
+update in memory.
+
+```rust
+use rust native;
+use lantern_engine::{Input, InputReplay, Key};
+
+fn check_frame(&Input original) -> result<(), text> {
+    let keys = [Key::W, Key::A, Key::S, Key::D];
+    let mut log = InputReplay::default();
+    log.record_input(original, &keys);
+    let mut replay = InputReplay::from_text(&log.to_text())?;
+    let mut input = Input::default();
+    assert!(replay.play_next(&mut input, &keys));
+    assert!(input.contacts().eq(original.contacts()));
+    assert_eq!(input.focus_lost(), original.focus_lost());
+    assert!(!replay.play_next(&mut input, &keys));
+    replay.rewind();
+    return ok(());
+}
+```
+
+Use `save` and `load` for files. The default RustV feature preserves
+contact order, logical positions and deltas, pressure, pen tilt and
+buttons, press and release edges, cancellations and focus changes. A
+window can lose and regain focus in the same update. Use
+`input.set_contacts(&points)?` to supply a complete logical contact list
+in tests. An invalid sample leaves the old list intact.
+
+The [reader](../src/native/replay.rv) accepts the five earlier frame
+layouts. New lines keep the existing 22 fields. A frame with contact or
+focus data adds a `| p1` suffix. A build without the RustV feature rejects
+that suffix. The original `InputFrame`, `record`, `frames` and `next_frame`
+APIs expose just the keyboard, mouse and gamepad fields. Lantern's SDK
+commands for recording a game use a separate JSON format.
+
 ## Add a thumbstick
 
 With the default RustV feature, build the engine with

@@ -78,3 +78,24 @@ export fn pointer_next(Contact prior) -> Contact {
     c.edges.pressed = false;
     return c;
 }
+
+// Validate a frame from a replay or synthetic input before it replaces
+// the live state. Reject an invalid sample instead of moving it to an edge.
+export fn contact_valid(Contact point, bool focused) -> bool {
+    if point.id == 0 || point.id > 0xffff_ffff || !finite2(point.pos) || !finite2(point.delta) {
+        return false;
+    }
+    let axes = point.axes;
+    if !math.finite(axes.pressure) || axes.pressure < 0.0 || axes.pressure > 1.0 ||
+       !math.finite(axes.tilt_x) || axes.tilt_x < -90.0 || axes.tilt_x > 90.0 ||
+       !math.finite(axes.tilt_y) || axes.tilt_y < -90.0 || axes.tilt_y > 90.0 {
+        return false;
+    }
+    if !point.tip.pen && (point.tip.eraser || point.tip.barrel || axes.tilt_x != 0.0 || axes.tilt_y != 0.0) {
+        return false;
+    }
+    if point.edges.canceled && (!point.edges.released || axes.pressure != 0.0) {
+        return false;
+    }
+    return focused || point.edges.released;
+}

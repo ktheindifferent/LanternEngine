@@ -1,5 +1,8 @@
 use rust native;
+use std::fmt::Write;
 use std::fs::read_to_string;
+#[cfg(feature = "rustv")]
+use crate::rustv::pointer::RecordedPointers;
 
 use crate::{GAMEPAD_AXIS_COUNT, GAMEPAD_BUTTON_COUNT, Input, KEY_COUNT, Key};
 
@@ -114,14 +117,41 @@ impl InputFrame {
 #[derive(Default)]
 pub struct InputReplay {
     list<InputFrame> frames,
+    #[cfg(feature = "rustv")]
+    std::collections::BTreeMap<usize, RecordedPointers> pointers,
     usize cursor,
 }
 
 impl InputReplay {
+    /// Store one simulation update with the logical contacts and focus
+    /// changes visible to the game. Use the same key order for playback.
+    pub fn record_input(&mut self, &Input input, &[Key] keys) {
+        #[cfg(feature = "rustv")]
+        if let some(points) = input.pointers.capture() {
+            self.pointers.insert(self.frames.len(), points);
+        }
+        self.record(InputFrame::capture(input, keys));
+    }
+
+    /// Apply one simulation update, including contacts when enabled.
+    /// Returns false at the end without modifying the destination.
+    pub fn play_next(&mut self, &mut Input input, &[Key] keys) -> bool {
+        let some(frame) = self.frames.get(self.cursor) else {
+            return false;
+        };
+        frame.apply(input, keys);
+        #[cfg(feature = "rustv")]
+        input.pointers.restore(self.pointers.get(&self.cursor));
+        self.cursor += 1;
+        true
+    }
+
+    /// Store only the keyboard, mouse and gamepad frame.
     pub fn record(&mut self, InputFrame frame) {
         push(self.frames, frame);
     }
 
+    /// Return the base frame. Use play_next to restore contacts and focus.
     pub fn next_frame(&mut self) -> option<InputFrame> {
         let frame = self.frames.get(self.cursor).copied();
         if is_some(frame) {
@@ -134,47 +164,73 @@ impl InputReplay {
         self.cursor = 0;
     }
 
+    /// Keyboard, mouse and gamepad frames in recording order.
     pub fn frames(&self) -> &[InputFrame] {
         &self.frames
     }
 
     pub fn save(&self, &str path) -> result<(), text> {
-        let mut text = String::new();
-        for frame in &self.frames {
-            text.push_str(&format!(
-                "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
-                frame.mouse_dx,
-                frame.mouse_dy,
-                frame.mouse_wheel_x,
-                frame.mouse_wheel_y,
-                frame.mouse_wheel_precise_x,
-                frame.mouse_wheel_precise_y,
-                frame.mouse_x,
-                frame.mouse_y,
-                if frame.quit { 1 } else { 0 },
-                frame.keys,
-                frame.pressed,
-                frame.mouse_buttons,
-                frame.mouse_pressed,
-                if frame.gamepad_connected { 1 } else { 0 },
-                frame.gamepad_axes[0],
-                frame.gamepad_axes[1],
-                frame.gamepad_axes[2],
-                frame.gamepad_axes[3],
-                frame.gamepad_axes[4],
-                frame.gamepad_axes[5],
-                frame.gamepad_buttons,
-                frame.gamepad_pressed
-            ));
+        std::fs::write(path, self.to_text()).map_err(|err| err.to_string())
+    }
+
+    /// Encode a recording without filesystem access.
+    pub fn to_text(&self) -> text {
+        let mut output = String::new();
+        for i in 0..self.frames.len() {
+            self.append_frame(i, &mut output);
         }
-        std::fs::write(path, text).map_err(|err| err.to_string())
+        output
+    }
+
+    fn append_frame(&self, usize index, &mut text output) {
+        let frame = &self.frames[index];
+        write!(
+            output,
+            "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            frame.mouse_dx,
+            frame.mouse_dy,
+            frame.mouse_wheel_x,
+            frame.mouse_wheel_y,
+            frame.mouse_wheel_precise_x,
+            frame.mouse_wheel_precise_y,
+            frame.mouse_x,
+            frame.mouse_y,
+            if frame.quit { 1 } else { 0 },
+            frame.keys,
+            frame.pressed,
+            frame.mouse_buttons,
+            frame.mouse_pressed,
+            if frame.gamepad_connected { 1 } else { 0 },
+            frame.gamepad_axes[0],
+            frame.gamepad_axes[1],
+            frame.gamepad_axes[2],
+            frame.gamepad_axes[3],
+            frame.gamepad_axes[4],
+            frame.gamepad_axes[5],
+            frame.gamepad_buttons,
+            frame.gamepad_pressed
+        )
+        .unwrap();
+        #[cfg(feature = "rustv")]
+        if let some(points) = self.pointers.get(&index) {
+            points.append(output);
+        }
+        output.push('\n');
     }
 
     pub fn load(&str path) -> result<Self, text> {
-        let text = read_to_string(path).map_err(|err| err.to_string())?;
+        Self::from_text(&read_to_string(path).map_err(|err| err.to_string())?)
+    }
+
+    /// Decode a recording. The five earlier frame layouts remain supported.
+    pub fn from_text(&str text) -> result<Self, text> {
         let mut replay = Self::default();
         for (line_number, line) in text.lines().enumerate() {
-            let parts: list<_> = line.split_whitespace().collect();
+            let (base, extension) = match line.split_once('|') {
+                some((base, extra)) => (base, some(extra)),
+                none() => (line, none()),
+            };
+            let parts: list<_> = base.split_whitespace().collect();
             if len(parts) != 5
                 && len(parts) != 9
                 && len(parts) != 11
@@ -320,6 +376,16 @@ impl InputReplay {
                         .map_err(|_| "invalid replay gamepad_pressed")?,
                 }
             };
+            if let some(_data) = extension {
+                #[cfg(feature = "rustv")]
+                {
+                    let points = RecordedPointers::parse(_data)
+                        .map_err(|err| format!("replay line {}: {err}", line_number + 1))?;
+                    replay.pointers.insert(replay.frames.len(), points);
+                }
+                #[cfg(not(feature = "rustv"))]
+                return err(format!("replay line {} requires RustV contact support", line_number + 1));
+            }
             replay.record(frame);
         }
         ok(replay)
@@ -442,5 +508,25 @@ mod tests {
         assert_eq!(loaded.frames()[0].pressed, 2);
         assert_eq!(loaded.frames()[0].mouse_buttons, 0);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn neutral_input_keeps_the_existing_layout_and_old_files_advance_normally() {
+        let mut replay = InputReplay::default();
+        replay.record_input(&Input::default(), &[]);
+        let line = "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
+        assert_eq!(replay.to_text(), line);
+        let mut old = InputReplay::from_text("1 2 0 0 0\n").unwrap();
+        let mut input = Input::default();
+        assert!(old.play_next(&mut input, &[]));
+        assert_eq!((input.mouse_dx, input.mouse_dy), (1.0, 2.0));
+        assert!(!old.play_next(&mut input, &[]));
+    }
+
+    #[cfg(not(feature = "rustv"))]
+    #[test]
+    fn a_build_without_contacts_refuses_to_drop_them() {
+        let data = "0 0 0 0 0 | p1 1 1 9 8 10 20 0 0 0.5 0 0\n";
+        assert!(InputReplay::from_text(data).is_err());
     }
 }

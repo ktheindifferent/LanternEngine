@@ -31,6 +31,10 @@ from up to eight faces while keeping the primary baseline and line spacing.
 Use `TrueTypeFont::from_faces` through Cargo or `lantern.font_stack` in a
 Lantern SDK built with this engine.
 
+[Input replay](docs/rustv.md#replay-a-touch-session) preserves multi-touch
+gestures, focus changes and pen strokes across fixed updates. Use
+`InputReplay::record_input` and `play_next` to reproduce a session in memory.
+
 Desktop tools can set a minimum resize extent and an RGBA platform icon through
 `Engine::set_minimum_window_extent` and `Engine::set_window_icon_rgba`.
 Set `EngineConfig::window_decorations` to `false` when the application draws
