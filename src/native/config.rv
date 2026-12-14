@@ -215,8 +215,9 @@ pub struct EngineConfig {
     /// overloaded game from entering a spiral of death. Excess accumulated
     /// time is discarded once this budget is exhausted.
     pub u32 max_fixed_updates_per_frame,
-    /// Writes the first presented frame to this PPM path, then exits the run
-    /// loop. This supports deterministic screenshot and visual-regression
+    /// Writes the first presented frame and exits. A .png extension saves
+    /// RGBA pixels as PNG. Other paths keep the binary PPM format.
+    /// This supports deterministic screenshot and visual-regression
     /// startup flows without coupling Lantern to an application's environment
     /// variable names.
     ///

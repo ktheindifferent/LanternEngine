@@ -169,6 +169,10 @@ impl TextureAsset {
     }
 
     pub fn load_png_with_limits(&str path, TextureLoadLimits limits) -> result<Self, text> {
+        Self::load_png_path(Path::new(path), limits)
+    }
+
+    pub(crate) fn load_png_path(&Path path, TextureLoadLimits limits) -> result<Self, text> {
         let file = File::open(path).map_err(|err| err.to_string())?;
         limits.inspect_file(&file)?;
         Self::decode_png(BufReader::new(file.take(limits.max_source_bytes.saturating_add(1))), limits)

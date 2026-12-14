@@ -1,14 +1,12 @@
 use rust native;
 //! Read a packaged PNG from memory with the linked SDL implementation.
 use super::{Color, TextureAsset, TextureLoadLimits};
-use sdl3_sys::error::SDL_GetError;
 use sdl3_sys::iostream::SDL_IOFromConstMem;
 use sdl3_sys::pixels::{SDL_PIXELFORMAT_RGB24, SDL_PIXELFORMAT_RGBA32};
 use sdl3_sys::surface::{
     SDL_ConvertSurface, SDL_DestroySurface, SDL_LoadPNG_IO, SDL_LockSurface, SDL_Surface,
     SDL_UnlockSurface,
 };
-use std::ffi::CStr;
 
 // SDL owns the allocated pixels. Keep them locked for the duration of
 // the copy and release the surface on every exit, including a bad pitch.
@@ -27,10 +25,7 @@ impl Drop for Surface {
 }
 
 fn failure() -> text {
-    let error = SDL_GetError();
-    if error.is_null() { return "SDL failed to load a PNG".to_string(); }
-    // The thread's SDL error is valid until its next SDL call.
-    format!("SDL PNG: {}", unsafe { CStr::from_ptr(error) }.to_string_lossy())
+    format!("SDL PNG: {}", crate::platform::sdl_error())
 }
 
 pub(super) fn decode(&[u8] bytes, TextureLoadLimits limits) -> result<TextureAsset, text> {

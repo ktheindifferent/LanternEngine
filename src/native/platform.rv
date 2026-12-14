@@ -52,7 +52,7 @@ pub fn android_external_storage_path() -> result<PathBuf, text> {
     ))
 }
 
-fn sdl_error() -> text {
+pub(crate) fn sdl_error() -> text {
     let raw = sdl3_sys::error::SDL_GetError();
     if raw.is_null() {
         "unknown SDL error".to_string()

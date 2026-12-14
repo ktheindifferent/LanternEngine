@@ -1,6 +1,4 @@
 use rust native;
-use std::fs::File;
-use std::io::Write;
 
 use crate::Color;
 
@@ -312,15 +310,12 @@ impl Frame {
     }
 
     pub fn write_ppm(&self, &str path) -> result<(), text> {
-        let mut file = File::create(path).map_err(|err| err.to_string())?;
-        writeln!(file, "P6\n{} {}\n255", self.width, self.height).map_err(|err| err.to_string())?;
-        for pixel in &self.pixels {
-            let r = ((pixel >> 16) & 0xff) as u8;
-            let g = ((pixel >> 8) & 0xff) as u8;
-            let b = (pixel & 0xff) as u8;
-            file.write_all(&[r, g, b]).map_err(|err| err.to_string())?;
-        }
-        ok(())
+        crate::write_frame_ppm(path, self).map_err(|error| error.to_string())
+    }
+
+    /// Save the software frame as a PNG, including pixel alpha.
+    pub fn write_png(&self, &str path) -> result<(), text> {
+        crate::FrameCapture::from_frame(self).write_png(path).map_err(|error| error.to_string())
     }
 
     pub fn clear(&mut self, Color color) {

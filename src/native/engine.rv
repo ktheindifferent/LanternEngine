@@ -831,6 +831,8 @@ impl EngineControl {
         });
     }
 
+    /// Save the next presented frame. Use a .png path for RGBA or any
+    /// other extension for the original binary PPM output.
     pub fn capture_frame(&mut self, impl Into<text> path) {
         self.requested_capture = some(path.into());
     }
@@ -1847,9 +1849,10 @@ impl Engine {
         .flatten()
         {
             if rendered_software {
-                self.frame.write_ppm(path)?;
+                crate::capture::write_frame_image(std::path::Path::new(path), &self.frame)
+                    .map_err(|error| error.to_string())?;
             } else if let some(capture) = captured_frame.as_ref() {
-                capture.write_ppm(path).map_err(|err| err.to_string())?;
+                capture.write_image(path).map_err(|err| err.to_string())?;
             }
         }
         if self.pending_capture.pixels {

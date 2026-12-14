@@ -3,6 +3,13 @@ use std::path::{Path, PathBuf};
 
 use crate::Frame;
 
+#[cfg(all(feature = "rustv", any(not(target_arch = "wasm32"), target_os = "emscripten")))]
+mod png_output;
+
+fn is_png(&Path path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+}
+
 /// One fully rendered frame copied into owned, tightly packed RGBA8 pixels.
 ///
 /// Native GPU captures use the drawable pixel dimensions reported by the
@@ -36,8 +43,12 @@ impl FrameCapture {
     /// Copies a software frame into the same owned RGBA8 representation used
     /// by native GPU readback.
     pub fn from_frame(&Frame frame) -> Self {
-        let mut rgba = Vec::with_capacity(len(frame.pixels()) * 4);
-        for pixel in frame.pixels().iter().copied() {
+        Self::from_argb(frame.width(), frame.height(), frame.pixels())
+    }
+
+    fn from_argb(usize width, usize height, &[u32] pixels) -> Self {
+        let mut rgba = Vec::with_capacity(len(pixels) * 4);
+        for pixel in pixels.iter().copied() {
             rgba.extend_from_slice(&[
                 ((pixel >> 16) & 0xff) as u8,
                 ((pixel >> 8) & 0xff) as u8,
@@ -45,11 +56,7 @@ impl FrameCapture {
                 ((pixel >> 24) & 0xff) as u8,
             ]);
         }
-        Self {
-            width: frame.width(),
-            height: frame.height(),
-            rgba,
-        }
+        Self { width, height, rgba }
     }
 
     pub fn width(&self) -> usize {
@@ -68,15 +75,48 @@ impl FrameCapture {
         self.rgba
     }
 
+    /// Returns a complete PNG in memory. Unlike PPM this keeps the alpha
+    /// channel of every pixel. The capture can be used again after encoding.
+    pub fn encode_png(&self) -> std::io::Result<list<u8>> {
+        use std::io::{Error, ErrorKind};
+        if self.width == 0 || self.height == 0
+            || self.width > i32::MAX as usize || self.height > i32::MAX as usize {
+            return err(Error::new(ErrorKind::InvalidInput, "invalid PNG dimensions"));
+        }
+        // Stock SDL 3.4.14 only writes the low 16 bits of each edge and
+        // uses signed sizes for filtered rows. Use the file encoder beyond
+        // those limits so a client linked to either SDL gets the same image.
+        #[cfg(all(feature = "rustv", any(not(target_arch = "wasm32"), target_os = "emscripten")))]
+        if self.width <= u16::MAX as usize && self.height <= u16::MAX as usize
+            && len(self.rgba) <= i32::MAX as usize - self.height - 57 {
+            return png_output::encode(self);
+        }
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, self.width as u32, self.height as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().map_err(Error::other)?;
+            writer.write_image_data(&self.rgba).map_err(Error::other)?;
+            writer.finish().map_err(Error::other)?;
+        }
+        ok(bytes)
+    }
+
+    /// Writes a PNG, including alpha, without needing a window.
+    pub fn write_png(&self, impl AsRef<Path> path) -> std::io::Result<()> {
+        std::fs::write(path, self.encode_png()?)
+    }
+
+    pub(crate) fn write_image(&self, &str path) -> std::io::Result<()> {
+        if is_png(Path::new(path)) { self.write_png(path) } else { self.write_ppm(path) }
+    }
+
     /// Writes the RGB channels as a binary PPM image. Alpha remains available
     /// through [`Self::rgba`] but is not part of the PPM file format.
     pub fn write_ppm(&self, impl AsRef<Path> path) -> std::io::Result<()> {
-        let mut bytes = format!("P6\n{} {}\n255\n", self.width, self.height).into_bytes();
-        bytes.reserve(self.width.saturating_mul(self.height).saturating_mul(3));
-        for pixel in self.rgba.as_chunks::<4>().0 {
-            bytes.extend_from_slice(&pixel[..3]);
-        }
-        std::fs::write(path, bytes)
+        write_rgb(path, self.width, self.height,
+            self.rgba.as_chunks::<4>().0.iter().map(|&[r, g, b, _]| [r, g, b]))
     }
 
     pub(crate) fn from_strided_rgba(
@@ -171,12 +211,21 @@ pub fn write_frame_ppm(impl AsRef<Path> path, &Frame frame) -> std::io::Result<(
     write_ppm_pixels(path, frame.width(), frame.height(), frame.pixels())
 }
 
+pub(crate) fn write_frame_image(&Path path, &Frame frame) -> std::io::Result<()> {
+    if is_png(path) {
+        FrameCapture::from_frame(frame).write_png(path)
+    } else {
+        write_frame_ppm(path, frame)
+    }
+}
+
+/// Write a PNG for a .png path or a binary PPM for any other path.
 pub fn write_capture_from_env(&str env_var, &Frame frame) -> std::io::Result<option<PathBuf>> {
     let ok(path) = std::env::var(env_var) else {
         return ok(none());
     };
     let path = PathBuf::from(path);
-    write_frame_ppm(&path, frame)?;
+    write_frame_image(&path, frame)?;
     ok(some(path))
 }
 
@@ -210,17 +259,30 @@ pub fn write_contact_sheet_from_env(
     ok(some(output))
 }
 
+fn sheet_edge(usize count, usize thumb, usize gap) -> option<usize> {
+    thumb.checked_add(gap)?.checked_mul(count)?.checked_add(gap)
+}
+
+/// Collect PNG and PPM frames in filename order. A PNG output keeps the
+/// alpha values of the sampled pixels, including fully transparent colors.
 pub fn write_contact_sheet(
     impl AsRef<Path> capture_dir,
     impl AsRef<Path> output,
     ContactSheetConfig config,
 ) -> std::io::Result<()> {
     let output = output.as_ref();
+    // A caller may name the same sheet with a relative path, a different
+    // spelling of the directory or a symlink on the next pass.
+    let previous = output.canonicalize().ok();
     let mut paths = std::fs::read_dir(capture_dir)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == some("ppm"))
-        .filter(|path| path != output)
+        .filter(|path| is_png(path) || path.extension().and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ppm")))
+        .filter(|path| path != output && path.is_file())
+        .filter(|path| previous.as_ref().is_none_or(|sheet| {
+            path.canonicalize().as_ref().ok() != some(sheet)
+        }))
         .collect::<list<_>>();
     paths.sort();
     if is_empty(paths)
@@ -232,14 +294,25 @@ pub fn write_contact_sheet(
     }
 
     let rows = len(paths).div_ceil(config.columns);
-    let sheet_w = config.columns * config.thumb_width + (config.columns + 1) * config.gap;
-    let sheet_h = rows * config.thumb_height + (rows + 1) * config.gap;
-    let mut pixels = list![0xff00_0000 | config.background; sheet_w * sheet_h];
+    let overflow = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "contact sheet too large");
+    let sheet_w = sheet_edge(config.columns, config.thumb_width, config.gap).ok_or_else(overflow)?;
+    let sheet_h = sheet_edge(rows, config.thumb_height, config.gap).ok_or_else(overflow)?;
+    let count = sheet_w.checked_mul(sheet_h).ok_or_else(overflow)?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(count).map_err(|_| overflow())?;
+    pixels.resize(count, 0xff00_0000 | config.background);
 
     for (index, path) in paths.iter().enumerate() {
-        let some((src_w, src_h, src_pixels)) = read_ppm(path)? else {
-            continue;
-        };
+        let source = if is_png(path) {
+            let asset = crate::TextureAsset::load_png_path(path, crate::TextureLoadLimits::default())
+                .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?;
+            let argb = asset.pixels.iter().enumerate().map(|(i, color)| {
+                let alpha = asset.alpha.get(i).copied().unwrap_or(255);
+                (u32::from(alpha) << 24) | (color.argb() & 0x00ff_ffff)
+            }).collect::<list<_>>();
+            some((asset.width, asset.height, argb))
+        } else { read_ppm(path)? };
+        let some((src_w, src_h, src_pixels)) = source else { continue; };
         let ox = config.gap + (index % config.columns) * (config.thumb_width + config.gap);
         let oy = config.gap + (index / config.columns) * (config.thumb_height + config.gap);
         for y in 0..config.thumb_height {
@@ -250,7 +323,11 @@ pub fn write_contact_sheet(
             }
         }
     }
-    write_ppm_pixels(output, sheet_w, sheet_h, &pixels)
+    if is_png(output) {
+        FrameCapture::from_argb(sheet_w, sheet_h, &pixels).write_png(output)
+    } else {
+        write_ppm_pixels(output, sheet_w, sheet_h, &pixels)
+    }
 }
 
 pub fn read_ppm(impl AsRef<Path> path) -> std::io::Result<option<(usize, usize, list<u32>)>> {
@@ -272,7 +349,11 @@ pub fn read_ppm(impl AsRef<Path> path) -> std::io::Result<option<(usize, usize, 
                 .to_string(),
         );
     }
-    if index < len(bytes) && bytes[index].is_ascii_whitespace() {
+    // Consume only the header delimiter. The first color can itself
+    // be a whitespace byte.
+    if bytes[index..].starts_with(b"\r\n") {
+        index += 2;
+    } else if index < len(bytes) && bytes[index].is_ascii_whitespace() {
         index += 1;
     }
     if tokens.first().map(String::as_str) != some("P6") {
@@ -290,14 +371,13 @@ pub fn read_ppm(impl AsRef<Path> path) -> std::io::Result<option<(usize, usize, 
     let some(data) = bytes.get(index..) else {
         return ok(none());
     };
-    if len(data) < width * height * 3 {
-        return ok(none());
-    }
+    let some(count) = usize::checked_mul(width, height) else { return ok(none()); };
+    if count == 0 || count > len(data) / 3 { return ok(none()); }
     let pixels = data
         .as_chunks::<3>()
         .0
         .iter()
-        .take(width * height)
+        .take(count)
         .map(|rgb| 0xff00_0000 | ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | rgb[2] as u32)
         .collect();
     ok(some((width, height, pixels)))
@@ -309,13 +389,29 @@ pub fn write_ppm_pixels(
     usize height,
     &[u32] pixels,
 ) -> std::io::Result<()> {
-    let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
-    for pixel in pixels.iter().take(width * height) {
-        push(bytes, ((pixel >> 16) & 0xff) as u8);
-        push(bytes, ((pixel >> 8) & 0xff) as u8);
-        push(bytes, (pixel & 0xff) as u8);
+    let some(count) = width.checked_mul(height).filter(|n| *n <= len(pixels)) else {
+        return err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing PPM pixels"));
+    };
+    write_rgb(path, width, height, pixels[..count].iter().map(|pixel| {
+        let [_, r, g, b] = pixel.to_be_bytes();
+        [r, g, b]
+    }))
+}
+
+// Flush explicitly so an error in the last block reaches the caller.
+// Keep the write buffer independent of the drawable size.
+fn write_rgb(
+    impl AsRef<Path> path, usize width, usize height,
+    impl Iterator<Item = [u8; 3]> colors,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    if width == 0 || height == 0 {
+        return err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid PPM dimensions"));
     }
-    std::fs::write(path, bytes)
+    let mut file = std::io::BufWriter::with_capacity(64 * 1024, std::fs::File::create(path)?);
+    write!(file, "P6\n{width} {height}\n255\n")?;
+    for rgb in colors { file.write_all(&rgb)?; }
+    file.flush()
 }
 
 #[cfg(test)]
@@ -388,6 +484,87 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    fn decode_png(&[u8] png) -> (u32, u32, list<u8>) {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+        let mut rgba = list![0; decoder.output_buffer_size().unwrap()];
+        let info = decoder.next_frame(&mut rgba).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        assert_eq!(info.bit_depth, png::BitDepth::Eight);
+        rgba.truncate(info.buffer_size());
+        (info.width, info.height, rgba)
+    }
+
+    #[test]
+    fn png_capture_preserves_every_channel_and_skips_row_padding() {
+        let input = [
+            3, 2, 1, 0, 6, 5, 4, 255, 99, 99, 99, 99,
+            9, 8, 7, 127, 12, 11, 10, 128, 88, 88, 88, 88,
+        ];
+        let capture = FrameCapture::from_strided_bgra(2, 2, 12, &input).unwrap();
+        let pixels = list![1, 2, 3, 0, 4, 5, 6, 255, 7, 8, 9, 127, 10, 11, 12, 128];
+        let encoded = capture.encode_png().unwrap();
+        assert_eq!(decode_png(&encoded), (2, 2, pixels.clone()));
+        assert_eq!(capture.rgba(), pixels);
+        assert_eq!(capture.encode_png().unwrap(), encoded);
+        let texture = crate::TextureAsset::from_embedded_png(&encoded).unwrap();
+        assert_eq!(texture.alpha, [0, 255, 127, 128]);
+        assert_eq!(texture.pixels[2], Color::rgb(7, 8, 9));
+        let path = test_path("lantern-bgra.PnG");
+        capture.write_image(path.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), encoded);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn software_capture_uses_png_only_on_request() {
+        let mut frame = Frame::new(3, 2);
+        frame.clear(Color::rgb(12, 34, 56));
+        frame.set(1, 1, Color::rgb(90, 80, 70));
+        let pixels = FrameCapture::from_frame(&frame);
+        let path = test_path("lantern-software.png");
+        write_frame_image(&path, &frame).unwrap();
+        let first = std::fs::read(&path).unwrap();
+        assert_eq!(decode_png(&first), (3, 2, pixels.rgba().to_vec()));
+        frame.write_png(path.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        // Explicit format methods preserve the requested format, even
+        // when an application's filename has an unrelated extension.
+        frame.write_ppm(path.to_str().unwrap()).unwrap();
+        let ppm = std::fs::read(&path).unwrap();
+        assert!(ppm.starts_with(b"P6\n3 2\n255\n"));
+        std::fs::remove_file(path).unwrap();
+        let path = test_path("lantern-software.frame");
+        write_frame_image(&path, &frame).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), ppm);
+        pixels.write_image(path.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), ppm);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn capture_rejects_empty_png_and_propagates_write_errors() {
+        let path = test_path("lantern-existing.png");
+        std::fs::write(&path, b"unchanged").unwrap();
+        for (w, h) in [(0, 2), (3, 0), (0, 0)] {
+            let empty = FrameCapture::from_rgba(w, h, Vec::new()).unwrap();
+            assert_eq!(empty.write_png(&path).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"unchanged");
+        let image = FrameCapture::from_rgba(1, 1, vec![7, 5, 3, 255]).unwrap();
+        assert!(image.write_png(path.join("child.png")).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn extra_wide_and_tall_png_edges_are_not_truncated() {
+        for (width, height) in [(65_537, 1), (1, 65_537)] {
+            let pixels = list![73; width * height * 4];
+            let capture = FrameCapture::from_rgba(width, height, pixels.clone()).unwrap();
+            let png = capture.encode_png().unwrap();
+            assert_eq!(decode_png(&png), (width as u32, height as u32, pixels));
+        }
+    }
+
     #[test]
     fn ppm_roundtrip_preserves_frame_pixels() {
         let path = test_path("lantern-capture-roundtrip.ppm");
@@ -402,7 +579,48 @@ mod tests {
 
         assert_eq!((w, h), (3, 2));
         assert_eq!(pixels[4], 0xff5a_5046);
+        std::fs::write(&path, b"P6\r\n1 1\r\n255\r\n\n\t ").unwrap();
+        assert_eq!(read_ppm(&path).unwrap(), Some((1, 1, vec![0xff0a_0920])));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn contact_sheet_preserves_png_alpha_alongside_ppm_frames() {
+        let dir = test_path("lantern-mixed-frames");
+        let output = dir.join("sheet.png");
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = FrameCapture::from_rgba(1, 1, vec![2, 7, 9, 73]).unwrap();
+        image.write_png(dir.join("b.PNG")).unwrap();
+        write_ppm_pixels(dir.join("a.ppm"), 1, 1, &[0xff0a_2030]).unwrap();
+        let config = ContactSheetConfig {
+            thumb_width: 1, thumb_height: 1, gap: 0, columns: 2, ..Default::default()
+        };
+        // Regenerating a sheet must not include the previous output.
+        let alias = dir.join("subdirectory.png").join("..").join("sheet.png");
+        std::fs::create_dir_all(dir.join("subdirectory.png")).unwrap();
+        for destination in [&output, &alias] {
+            write_contact_sheet(&dir, destination, config).unwrap();
+            assert_eq!(
+                decode_png(&std::fs::read(&output).unwrap()),
+                (2, 1, vec![10, 32, 48, 255, 2, 7, 9, 73])
+            );
+        }
+        let huge = ContactSheetConfig { columns: usize::MAX, gap: 2, ..config };
+        assert!(write_contact_sheet(&dir, &output, huge).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_ppm_dimensions_do_not_create_partial_images() {
+        let path = test_path("lantern-missing-pixels.ppm");
+        for header in [format!("P6\n{} 2\n255\n", usize::MAX), "P6\n0 2\n255\n".to_owned()] {
+            std::fs::write(&path, &header).unwrap();
+            assert!(read_ppm(&path).unwrap().is_none());
+            assert!(write_ppm_pixels(&path, 3, 2, &[1, 2]).is_err());
+            assert!(write_ppm_pixels(&path, usize::MAX, 2, &[]).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), header);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

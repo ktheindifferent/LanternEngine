@@ -192,6 +192,39 @@ files. It keeps the file decoder's source and decoded-size checks. Run
 `cargo test --locked --lib packaged_png` to check color channels, alpha,
 indexed and 16-bit images, truncated inputs and the size limits.
 
+## Save a frame as PNG
+
+On a desktop with a working GPU, try
+`LANTERN_CAPTURE_FRAME=lookout.png cargo run --locked --example rustv_lookout`.
+Lookout saves its first presented frame, including the overlay, then exits.
+In your own game set `EngineConfig::startup_capture_path` before startup or
+call `EngineControl::capture_frame("view.png")` once during an update.
+A `.png` suffix in any letter case keeps alpha. Other paths save RGB as
+binary PPM. Neither path adds a readback to ordinary frames.
+
+To keep the image in memory, call `capture_frame_pixels()` and pass the
+`FrameCapture` received by `Game::frame_captured` to this helper. You can
+also start with `FrameCapture::from_frame(&frame)` on a software canvas.
+
+```rustv
+use rust native;
+use lantern_engine::FrameCapture;
+
+fn screenshot(&FrameCapture frame) -> result<list<u8>, text> {
+    frame.encode_png().map_err(|error| error.to_string())
+}
+```
+
+The [SDL encoder](../src/native/capture/png_output.rv) reads the owned
+RGBA pixels without opening a window. The reference build, targets
+without SDL and images outside SDL 3.4.14's size limits use the PNG crate.
+Both `Frame` and `FrameCapture` also have a `write_png(path)` method.
+
+For a sequence, save frames with zero-padded numbers such as `001.png`
+and `002.ppm`. Call `write_contact_sheet("frames", "sheet.png",
+ContactSheetConfig::default())` to assemble them in filename order.
+A PNG sheet preserves the sampled alpha values.
+
 ## Animate a model in WebGL 2
 
 [Wind Study](../src/native/examples/native_model.rv) uses a two-joint banner

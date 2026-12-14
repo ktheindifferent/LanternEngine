@@ -336,14 +336,17 @@ with their final CPU overlay into a temporary sampleable target and read back,
 while software games retain their existing `Frame` capture path. Games and
 tests that need pixels instead call `EngineControl::capture_frame_pixels` and
 receive an owned `FrameCapture` through `Game::frame_captured`. Its bytes are
-tightly packed, top-left RGBA8 encoded display output; it can also write a PPM
-directly. Native readback resources, texture copies, fences, and CPU waits are
-absent from ordinary frames and created only after a capture is requested.
+tightly packed RGBA8, starting at the top left. Use
+[`FrameCapture::encode_png`](docs/rustv.md#save-a-frame-as-png) to get
+the bytes of a PNG in memory. Use `write_png` or `write_ppm` to save a file.
+Native readback resources, texture copies, fences, and CPU waits are
+created only after a capture is requested.
 
 Automation that needs the first presented frame can set
 `EngineConfig::startup_capture_path` before constructing the engine. Lantern
-writes that frame as a PPM and exits the run loop; applications remain free to
-map their own command-line option or environment variable into the setting:
+writes that frame and exits the run loop. Both startup captures and
+`capture_frame` save RGBA to `.png` paths and binary PPM to all other paths.
+Applications choose their own command-line option or environment variable.
 
 ```rust
 let mut config = EngineConfig::new("My Game", 640, 360);
