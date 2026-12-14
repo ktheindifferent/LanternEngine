@@ -40,10 +40,13 @@ def unique(items, label):
     return matches.pop()
 
 
-def build_inputs(metadata, messages, name, direct=None):
+def build_inputs(metadata, messages, name, direct=None, rustv_bindings=False):
     packages = {p["id"]: p for p in metadata["packages"]}
     root = metadata["resolve"]["root"]
     built = {m["package_id"] for m in messages if m["reason"] == "compiler-artifact"}
+
+    if built - packages.keys():
+        raise SystemExit("Cargo metadata does not describe the built packages. Check the SDL overrides.")
 
     def package(label):
         return packages[unique((i for i in built if packages[i]["name"] == label), label)]
@@ -53,6 +56,12 @@ def build_inputs(metadata, messages, name, direct=None):
                   for path in m["filenames"] if Path(path).name == f"lib{name}.so"),
                  "application cdylib")
     binding = package("sdl3-sys")
+    if rustv_bindings:
+        if direct is None:
+            raise SystemExit("RustV SDL bindings require the direct library")
+        expected = (Path(direct) / "rustv/sdl3-sys/Cargo.toml").resolve()
+        if Path(binding["manifest_path"]).resolve() != expected:
+            raise SystemExit("Cargo did not select the requested RustV SDL bindings")
     outputs = {Path(m["out_dir"]) for m in messages if m["reason"] == "build-script-executed"
                and m["package_id"] == binding["id"]}
     if direct is None:
@@ -162,7 +171,8 @@ def stage(work, library_name):
     messages = [json.loads(line) for line in (work / "cargo.jsonl").read_text().splitlines()]
     port = os.getenv("RUSTV_SDL_DIR")
     direct = os.environ["RUSTV_SDL_DIRECT_DIR"] if port and os.getenv("RUSTV_SDL_DIRECT") == "1" else None
-    app, out, project, verifier, version = build_inputs(metadata, messages, library_name, direct)
+    app, out, project, verifier, version = build_inputs(
+        metadata, messages, library_name, direct, os.getenv("RUSTV_SDL_BINDINGS") == "1")
     sdl = verify_direct_runtime(out, port, version) if direct else verify_runtime(out, port)
     verify_elf(app, "SDL_main")
     verify_elf(sdl, "JNI_OnLoad")

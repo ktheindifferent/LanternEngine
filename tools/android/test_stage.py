@@ -70,6 +70,25 @@ class AndroidBuild(unittest.TestCase):
         self.assertEqual(out, self.out)
         self.assertEqual(project, self.root / "sdl3-src/SDL/android-project")
 
+    def test_rustv_bindings_must_match_the_direct_build(self):
+        with self.assertRaisesRegex(SystemExit, "require the direct library"):
+            stage.build_inputs(self.metadata, self.messages, "demo", rustv_bindings=True)
+        with self.assertRaisesRegex(SystemExit, "did not select"):
+            stage.build_inputs(self.metadata, self.messages, "demo", self.out, True)
+        self.messages.pop()
+        self.messages.pop(2)
+        binding = self.metadata["packages"][1]
+        binding["manifest_path"] = str(self.out / "rustv/sdl3-sys/Cargo.toml")
+        self.messages[1]["package_id"] = "local-binding"
+        with self.assertRaisesRegex(SystemExit, "metadata"):
+            stage.build_inputs(self.metadata, self.messages, "demo", self.out, True)
+        binding["id"] = "local-binding"
+        self.metadata["resolve"]["nodes"] = [
+            {"id": "local-binding", "deps": [{"pkg": "sdl3-src"}]},
+        ]
+        _, _, project, _, _ = stage.build_inputs(self.metadata, self.messages, "demo", self.out, True)
+        self.assertEqual(project, self.root / "sdl3-src/SDL/android-project")
+
     @patch.object(stage, "ndk_tool")
     def test_direct_build_cannot_stage_a_stale_library(self, tool):
         tool.return_value = "".join(f"rustv_{name}.o\n" for name in stage.RUSTV_OBJECTS)

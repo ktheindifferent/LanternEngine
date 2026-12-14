@@ -109,6 +109,16 @@ if test -n "${RUSTV_SDL_DIR:-}" && test "${RUSTV_SDL_DIRECT:-0}" = 1; then
   target_dir="${RUSTV_SDL_TARGET_DIR:-${APP_ROOT}/target/rustv-sdl}"
   export RUSTV_SDL_DIRECT_DIR="${RUSTV_SDL_DIRECT_DIR:-${target_dir}/direct/$SDL_TARGET}"
 fi
+case ${RUSTV_SDL_BINDINGS:-0} in
+  0) ;;
+  1)
+    if test -z "${RUSTV_SDL_DIR:-}" || test "${RUSTV_SDL_DIRECT:-0}" != 1 ||
+       ! test -f "$RUSTV_SDL_DIR/bindings/Direct.cmake"; then
+      echo "RUSTV_SDL_BINDINGS=1 needs the direct build and its RustV bindings." >&2
+      exit 2
+    fi ;;
+  *) echo "RUSTV_SDL_BINDINGS must be 0 or 1." >&2; exit 2 ;;
+esac
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lantern-android.XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT
 export ANDROID_HOME="${SDK_ROOT}" ANDROID_SDK_ROOT="${SDK_ROOT}"
@@ -126,10 +136,16 @@ if test "${LANTERN_ANDROID_OFFLINE:-0}" = 1; then
 fi
 
 echo "Building ${LABEL} for ${ANDROID_ABI}..."
-cargo metadata --locked --filter-platform "${TARGET_TRIPLE}" --format-version 1 > "${WORK_DIR}/metadata.json"
 "${CARGO}" rustc --locked "$@" --lib --target "${TARGET_TRIPLE}" --crate-type cdylib \
   --message-format=json-render-diagnostics -- \
   -C link-arg=-Wl,-z,max-page-size=16384,-z,common-page-size=16384 > "${WORK_DIR}/cargo.jsonl"
+# The direct build emits a paths override for the lowered RustV bindings.
+# Resolve the Java project with the same package IDs Cargo just built.
+set --
+if test "${RUSTV_SDL_BINDINGS:-0}" = 1; then
+  set -- --config "$RUSTV_SDL_DIRECT_DIR/rustv-bindings.toml"
+fi
+cargo "$@" metadata --locked --filter-platform "${TARGET_TRIPLE}" --format-version 1 > "${WORK_DIR}/metadata.json"
 python3 "${SCRIPT_DIR}/stage.py" stage "${WORK_DIR}" "${LIBRARY_NAME}"
 
 set -- --no-daemon --console=plain

@@ -47,9 +47,22 @@ export RUSTV_SDL_DIRECT=1
 The wrapper builds the smaller engine driver set in `target/rustv-sdl`.
 It passes Cargo a target-specific library path and content digest.
 Use `RUSTV_SDL_TARGET_DIR` for a separate cache or `RUSTV_SDL_PROFILE=full`
-for additional SDL devices. Cargo still supplies the application's Rust
-bindings and dependencies. A regular `cargo test` uses the original
+for additional SDL devices. A regular `cargo test` uses the original
 Cargo build independently of this wrapper.
+
+To compile the SDL declarations from RustV too, use a matching checkout
+that contains `bindings/Direct.cmake` and enable the bindings with
+
+```sh
+RUSTV_SDL_BINDINGS=1 "$RUSTV_SDL_DIR/tools/cargo.sh" test --locked --lib
+```
+
+This option uses the RustV port of `sdl3-sys 0.6.8+SDL-3.4.14`.
+Cargo selects the locally lowered package for that invocation. Its features
+and dependencies match the locked package. Other Cargo dependencies are
+unchanged. Set `RUSTV_SDL_BINDINGS=0` to use the registry declarations
+with the same direct library. The option also works with the Win64 and
+Android commands below.
 
 For ARM64 Linux with glibc, use a RustV-SDL checkout supporting the
 `linux-arm64` target. With the ARM64 GNU toolchain installed and the

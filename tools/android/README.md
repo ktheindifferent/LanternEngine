@@ -71,6 +71,12 @@ even when its build script is skipped. It checks the six-object archive,
 the configured source path and target, the SDL version against the Java
 project, and the Cargo search path and digest against the shared library.
 
+To build the binding declarations from RustV as well, set
+`RUSTV_SDL_BINDINGS=1` with `RUSTV_SDL_DIRECT=1` and a checkout containing
+`bindings/Direct.cmake`. The helper applies the same Cargo package override
+to the build and the metadata query. Staging checks that Cargo selected the
+generated manifest before following its dependency on the Android Java project.
+
 The local RustV-SDL build defaults to `target/rustv-sdl`. Give it a fresh
 `RUSTV_SDL_TARGET_DIR` when switching checkouts. The regular build follows
 Cargo's `CARGO_TARGET_DIR`. To iterate faster, set `LANTERN_ANDROID_PROFILE=dev`.
