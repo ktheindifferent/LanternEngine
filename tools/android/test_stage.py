@@ -28,7 +28,8 @@ class AndroidBuild(unittest.TestCase):
         (self.root / "stale/libSDL3.so").write_bytes(b"stale")
         self.port = self.root / "local port"
         toolchain = self.port / "port/cmake/android.toolchain.cmake"
-        (self.out / "build/CMakeCache.txt").write_text(f"CMAKE_TOOLCHAIN_FILE:FILEPATH={toolchain}\n")
+        (self.out / "build/CMakeCache.txt").write_text(
+            f"CMAKE_TOOLCHAIN_FILE:FILEPATH={toolchain}\nANDROID_ABI:UNINITIALIZED=arm64-v8a\n")
         self.metadata = {"packages": [], "resolve": {"root": "demo"}}
         self.messages = []
         for name, version in [("demo", "1"), ("sdl3-sys", "0.6.8+SDL-3.4.14"),
@@ -161,9 +162,14 @@ class AndroidBuild(unittest.TestCase):
         tool.return_value = "".join(f"rustv_{name}.o\n" for name in stage.RUSTV_OBJECTS)
         with self.assertRaisesRegex(SystemExit, "Stale"):
             stage.verify_runtime(self.out, self.port)
-        toolchain = self.port / "port/cmake/x86_64/android.toolchain.cmake"
-        (self.out / "build/CMakeCache.txt").write_text(f"CMAKE_TOOLCHAIN_FILE:FILEPATH={toolchain}\n")
+        cache = self.out / "build/CMakeCache.txt"
+        saved = cache.read_text()
+        cache.write_text(saved.replace("arm64-v8a", "x86_64"))
         self.assertEqual(stage.verify_runtime(self.out, self.port).read_bytes(), b"active")
+        for invalid in (saved.splitlines()[0] + "\n", saved + "ANDROID_ABI:STRING=x86_64\n"):
+            cache.write_text(invalid)
+            with self.assertRaisesRegex(SystemExit, "Android ABI"):
+                stage.verify_runtime(self.out, self.port)
 
     @patch.object(stage, "ABI", "x86_64")
     @patch.object(stage, "ndk_tool")

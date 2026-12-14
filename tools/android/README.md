@@ -54,7 +54,9 @@ lantern_engine/tools/android/build-apk.sh . demo local.lantern.demo \
 ```
 
 To build the same client for an x86-64 emulator with direct SDL, use a
-checkout with `port/cmake/x86_64/android.toolchain.cmake`.
+checkout with the `android-x86_64` target. Both ABIs use the same CMake
+toolchain. For builds through `sdl3-sys`, staging checks the ABI in
+`CMakeCache.txt` before reading the shared library.
 
 ```sh
 LANTERN_ANDROID_ABI=x86_64 RUSTV_SDL_DIRECT=1 \

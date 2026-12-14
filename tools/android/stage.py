@@ -17,13 +17,12 @@ from zipfile import ZipFile
 class AndroidTarget(NamedTuple):
     triple: str
     direct_target: str
-    toolchain: str
     machine: str
 
 
 TARGETS = {
-    "arm64-v8a": AndroidTarget("aarch64-linux-android", "android", "android.toolchain.cmake", "AArch64"),
-    "x86_64": AndroidTarget("x86_64-linux-android", "android-x86_64", "x86_64/android.toolchain.cmake",
+    "arm64-v8a": AndroidTarget("aarch64-linux-android", "android", "AArch64"),
+    "x86_64": AndroidTarget("x86_64-linux-android", "android-x86_64",
                             "Advanced Micro Devices X86-64"),
 }
 ABI = os.getenv("LANTERN_ANDROID_ABI") or "arm64-v8a"
@@ -117,12 +116,14 @@ def verify_direct_runtime(out, port, version):
 
 
 def verify_runtime(out, port):
-    cache = out / "build/CMakeCache.txt"
-    toolchains = [line.split("=", 1)[1] for line in cache.read_text().splitlines()
-                  if line.startswith("CMAKE_TOOLCHAIN_FILE:")]
+    cache = (out / "build/CMakeCache.txt").read_text().splitlines()
+    abis = [line.split("=", 1)[1] for line in cache if line.startswith("ANDROID_ABI:") and "=" in line]
+    if abis != [ABI]:
+        raise SystemExit(f"Stale SDL build. Expected exactly one Android ABI of {ABI}.")
+    toolchains = [line.split("=", 1)[1] for line in cache if line.startswith("CMAKE_TOOLCHAIN_FILE:")]
     toolchain = Path(unique(toolchains, "CMake toolchain")).resolve()
     if port:
-        expected = Path(port) / "port/cmake" / TARGETS[ABI].toolchain
+        expected = Path(port) / "port/cmake/android.toolchain.cmake"
         verify_objects(out / "build/libSDL3.a")
     else:
         expected = TOOLS / "android.toolchain.cmake"

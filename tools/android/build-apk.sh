@@ -24,14 +24,12 @@ case "$ANDROID_ABI" in
     TARGET_TRIPLE=aarch64-linux-android
     TARGET_KEY=aarch64_linux_android
     CARGO_LINKER=CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
-    SDL_TARGET=android
-    PORT_TOOLCHAIN=port/cmake/android.toolchain.cmake ;;
+    SDL_TARGET=android ;;
   x86_64)
     TARGET_TRIPLE=x86_64-linux-android
     TARGET_KEY=x86_64_linux_android
     CARGO_LINKER=CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER
-    SDL_TARGET=android-x86_64
-    PORT_TOOLCHAIN=port/cmake/x86_64/android.toolchain.cmake ;;
+    SDL_TARGET=android-x86_64 ;;
   *) echo "LANTERN_ANDROID_ABI must be arm64-v8a or x86_64" >&2; exit 2 ;;
 esac
 export LANTERN_ANDROID_ABI="$ANDROID_ABI"
@@ -87,7 +85,7 @@ if test -n "${RUSTV_SDL_DIR:-}"; then
   RUSTV_SDL_DIR="$(cd "${RUSTV_SDL_DIR}" && pwd -P)"
   export RUSTV_SDL_DIR
   if ! test -x "${RUSTV_SDL_DIR}/tools/cargo.sh" ||
-     ! test -f "${RUSTV_SDL_DIR}/$PORT_TOOLCHAIN"; then
+     ! test -f "${RUSTV_SDL_DIR}/port/cmake/android.toolchain.cmake"; then
     echo "RUSTV_SDL_DIR must point to a RustV-SDL checkout supporting $ANDROID_ABI" >&2
     exit 1
   fi
