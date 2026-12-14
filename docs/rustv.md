@@ -63,6 +63,30 @@ In a source checkout it can also read `examples/assets` directly. Set
 `LANTERN_CAPTURE_FRAME=frame.ppm` before running either example for a
 single frame. The native scene needs a Vulkan-capable driver on Windows.
 
+## Android from Linux
+
+Put `lantern_engine::android_main!(run, "My app");` in the application's
+native RustV **library** module, beside `run() -> result<(), text>`. SDLActivity
+looks up `SDL_main` in the shared library. A desktop binary can still call the
+same `run` function.
+
+The [Android builder](../tools/android/README.md) resolves SDL from the
+application's locked Cargo build. If you have an Android-capable RustV-SDL
+checkout, set `RUSTV_SDL_DIR` to its absolute path. The builder then requires
+all six arm64 RustV objects and checks the shared library in the local debug
+APK. Leave the variable unset to use the regular SDL build. The automatic
+renderer tries Vulkan with SPIR-V shaders and can fall back to software.
+Use `adb logcat -s LanternEngine SDL` to see the selected renderer, audio
+status and startup errors on a connected emulator.
+
+```sh
+export RUSTV_COMPILER=/absolute/path/to/rustv1
+export RUSTV_SDL_DIR=/absolute/path/to/RustV-SDL
+export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.3.13750724"
+lantern_engine/tools/android/build-apk.sh . demo local.lantern.demo \
+  "Demo" 0.1.0 1 sensorLandscape target/demo-debug.apk
+```
+
 ## Where to change the engine
 
 | Engine behavior | RustV implementation |

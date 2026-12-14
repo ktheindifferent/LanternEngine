@@ -74,7 +74,7 @@ macro_rules! android_main {
             match $run() {
                 Ok(()) => 0,
                 Err(error) => {
-                    eprintln!("{} could not start: {error}", $application);
+                    $crate::Log::new(None).warn(&format!("{} could not start: {error}", $application));
                     1
                 }
             }

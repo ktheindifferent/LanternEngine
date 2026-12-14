@@ -44,7 +44,7 @@ pub(super) enum NativeShaderBackend {
 
 impl NativeShaderBackend {
     pub(super) const fn platform() -> Self {
-        if cfg!(any(target_os = "linux", target_os = "windows")) {
+        if cfg!(any(target_os = "linux", target_os = "windows", target_os = "android")) {
             Self::SpirV
         } else {
             Self::MetalSource
@@ -1035,7 +1035,7 @@ mod tests {
 
     #[test]
     fn platform_shader_backend_matches_native_target() {
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "android"))]
         {
             let backend = NativeShaderBackend::platform();
             assert_eq!(backend, NativeShaderBackend::SpirV);

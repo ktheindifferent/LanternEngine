@@ -3,6 +3,22 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 
+// SDLActivity has no console and the process cwd may be read-only. Keep
+// startup and driver diagnostics visible even without a writable log file.
+#[cfg(target_os = "android")]
+fn logcat(i32 priority, &str message) {
+    use core::ffi::{c_char, c_int};
+    #[link(name = "log")]
+    unsafe extern "C" {
+        fn __android_log_write(c_int priority, *const c_char tag, *const c_char message) -> c_int;
+    }
+    if let ok(line) = std::ffi::CString::new(message) {
+        // Both strings remain NUL-terminated for the duration of the call.
+        unsafe { __android_log_write(priority, c"LanternEngine".as_ptr(), line.as_ptr()); }
+    }
+}
+
+/// File logger. On Android, messages also go to logcat under `LanternEngine`.
 pub struct Log {
     option<File> file,
 }
@@ -19,12 +35,16 @@ impl Log {
     }
 
     pub fn info(&mut self, &str message) {
+        #[cfg(target_os = "android")]
+        logcat(4, message); // ANDROID_LOG_INFO
         if let some(file) = &mut self.file {
             let _ = writeln!(file, "INFO {message}");
         }
     }
 
     pub fn warn(&mut self, &str message) {
+        #[cfg(target_os = "android")]
+        logcat(5, message); // ANDROID_LOG_WARN
         if let some(file) = &mut self.file {
             let _ = writeln!(file, "WARN {message}");
         }

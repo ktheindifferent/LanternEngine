@@ -30,7 +30,7 @@ case "${VERSION_CODE}" in ''|*[!0-9]*) usage ;; esac
 case "${ORIENTATION}" in portrait|landscape|sensorPortrait|sensorLandscape|unspecified) ;; *) usage ;; esac
 case "${LABEL}" in ''|*'<'*|*'>'*|*'&'*) usage ;; esac
 
-for command in awk cargo find java sha256sum unzip; do
+for command in cargo find java python3 sha256sum; do
   command -v "${command}" >/dev/null 2>&1 || {
     echo "required command not found: ${command}" >&2
     exit 1
@@ -43,8 +43,8 @@ test -d "${SDK_ROOT}/platforms/android-35" || {
   exit 1
 }
 
-if test -n "${ANDROID_NDK_HOME:-}"; then
-  NDK_ROOT="${ANDROID_NDK_HOME}"
+if test -n "${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"; then
+  NDK_ROOT="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT}}"
 else
   NDK_ROOT="$(find "${SDK_ROOT}/ndk" -mindepth 1 -maxdepth 1 -type d -print | sort -V | tail -1)"
 fi
@@ -58,95 +58,66 @@ test -x "${BUILD_TOOLS}/apksigner" || {
   echo "Android apksigner is missing below ${SDK_ROOT}" >&2
   exit 1
 }
+test -x "${BUILD_TOOLS}/dexdump" || {
+  echo "Android dexdump is missing below ${SDK_ROOT}" >&2
+  exit 1
+}
 test -x "${BUILD_TOOLS}/aapt" || {
   echo "Android aapt is missing below ${SDK_ROOT}" >&2
   exit 1
 }
 
-cd "${APP_ROOT}"
-cargo fetch --locked
-
-if test -n "${LANTERN_SDL_ANDROID_PROJECT:-}"; then
-  SDL_ANDROID_PROJECT="${LANTERN_SDL_ANDROID_PROJECT}"
-else
-  SDL_SOURCE_VERSION="$(awk '
-    /^name = "sdl3-src"$/ { package_found = 1; next }
-    package_found && /^version = / {
-      gsub(/^version = "|"$/, "")
-      print
-      exit
-    }
-  ' Cargo.lock)"
-  test -n "${SDL_SOURCE_VERSION}" || {
-    echo "sdl3-src is missing from ${APP_ROOT}/Cargo.lock" >&2
+# Resolve relative paths before switching to the application root.
+if test -n "${RUSTV_SDL_DIR:-}"; then
+  RUSTV_SDL_DIR="$(cd "${RUSTV_SDL_DIR}" && pwd -P)"
+  export RUSTV_SDL_DIR
+  if ! test -x "${RUSTV_SDL_DIR}/tools/cargo.sh" ||
+     ! test -f "${RUSTV_SDL_DIR}/port/cmake/android.toolchain.cmake"; then
+    echo "RUSTV_SDL_DIR must point to the RustV-SDL Android port" >&2
     exit 1
-  }
-  CARGO_REGISTRY_ROOT="${CARGO_HOME:-${HOME}/.cargo}/registry/src"
-  SDL_ANDROID_PROJECT="$(find "${CARGO_REGISTRY_ROOT}" \
-    -path "*/sdl3-src-${SDL_SOURCE_VERSION}/SDL/android-project" \
-    -type d -print | head -1)"
+  fi
+  CARGO="${RUSTV_SDL_DIR}/tools/cargo.sh"
+else
+  CARGO=cargo
 fi
-test -f "${SDL_ANDROID_PROJECT}/gradlew" || {
-  echo "SDL3 Android project matching Cargo.lock was not found; set LANTERN_SDL_ANDROID_PROJECT" >&2
-  exit 1
-}
 
-case "${CARGO_TARGET_DIR:-}" in
-  '') TARGET_DIR="${APP_ROOT}/target" ;;
-  /*) TARGET_DIR="${CARGO_TARGET_DIR}" ;;
-  *) TARGET_DIR="${APP_ROOT}/${CARGO_TARGET_DIR}" ;;
+case "${LANTERN_ANDROID_PROFILE:-release}" in
+  release) set -- --release ;;
+  dev) set -- ;;
+  *) echo "LANTERN_ANDROID_PROFILE must be dev or release" >&2; exit 2 ;;
 esac
 
-ANDROID_CLANG="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API}-clang"
-ANDROID_AR="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
-ANDROID_RANLIB="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ranlib"
-ANDROID_TOOLCHAIN="${NDK_ROOT}/build/cmake/android.toolchain.cmake"
-
-echo "Building ${LABEL} Rust cdylib for ${ANDROID_ABI}..."
-ANDROID_HOME="${SDK_ROOT}" \
-ANDROID_SDK_ROOT="${SDK_ROOT}" \
-ANDROID_NDK_HOME="${NDK_ROOT}" \
-ANDROID_NDK_ROOT="${NDK_ROOT}" \
-ANDROID_PLATFORM="android-${ANDROID_API}" \
-ANDROID_ABI="${ANDROID_ABI}" \
-CMAKE_TOOLCHAIN_FILE="${ANDROID_TOOLCHAIN}" \
-CC_aarch64_linux_android="${ANDROID_CLANG}" \
-AR_aarch64_linux_android="${ANDROID_AR}" \
-RANLIB_aarch64_linux_android="${ANDROID_RANLIB}" \
-CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${ANDROID_CLANG}" \
-cargo rustc --locked --release --lib --target "${TARGET_TRIPLE}" --crate-type cdylib
-
-RUST_LIBRARY="${TARGET_DIR}/${TARGET_TRIPLE}/release/lib${LIBRARY_NAME}.so"
-test -s "${RUST_LIBRARY}" || {
-  echo "Rust cdylib was not produced at ${RUST_LIBRARY}" >&2
-  exit 1
-}
-
-SDL_LIBRARY="$(find "${TARGET_DIR}/${TARGET_TRIPLE}/release" -type f -name libSDL3.so -print | head -1)"
-test -s "${SDL_LIBRARY}" || {
-  echo "sdl3-sys did not leave a packageable libSDL3.so" >&2
-  exit 1
-}
-
-READELF="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-"${READELF}" --dyn-syms "${RUST_LIBRARY}" | grep -q ' SDL_main$' || {
-  echo "Rust cdylib does not export SDL_main; invoke lantern_engine::android_main!" >&2
-  exit 1
-}
-
+cd "${APP_ROOT}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lantern-android.XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT
-cp -R "${SDL_ANDROID_PROJECT}/." "${WORK_DIR}/"
-cp "${SCRIPT_DIR}/app-build.gradle" "${WORK_DIR}/app/build.gradle"
-cp "${SCRIPT_DIR}/AndroidManifest.xml" "${WORK_DIR}/app/src/main/AndroidManifest.xml"
-mkdir -p "${WORK_DIR}/app/libs/${ANDROID_ABI}"
-cp "${RUST_LIBRARY}" "${WORK_DIR}/app/libs/${ANDROID_ABI}/libmain.so"
-cp "${SDL_LIBRARY}" "${WORK_DIR}/app/libs/${ANDROID_ABI}/libSDL3.so"
+export ANDROID_HOME="${SDK_ROOT}" ANDROID_SDK_ROOT="${SDK_ROOT}"
+export ANDROID_NDK_HOME="${NDK_ROOT}" ANDROID_NDK_ROOT="${NDK_ROOT}"
+export ANDROID_PLATFORM="android-${ANDROID_API}" ANDROID_ABI
+BIN="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+export CMAKE_TOOLCHAIN_FILE="${SCRIPT_DIR}/android.toolchain.cmake"
+export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android="${CMAKE_TOOLCHAIN_FILE}"
+export CC_aarch64_linux_android="${BIN}/aarch64-linux-android${ANDROID_API}-clang"
+export CXX_aarch64_linux_android="${CC_aarch64_linux_android}++"
+export AR_aarch64_linux_android="${BIN}/llvm-ar"
+export RANLIB_aarch64_linux_android="${BIN}/llvm-ranlib"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${CC_aarch64_linux_android}"
+if test "${LANTERN_ANDROID_OFFLINE:-0}" = 1; then
+  export CARGO_NET_OFFLINE=true
+fi
 
+echo "Building ${LABEL} for ${ANDROID_ABI}..."
+cargo metadata --locked --filter-platform "${TARGET_TRIPLE}" --format-version 1 > "${WORK_DIR}/metadata.json"
+"${CARGO}" rustc --locked "$@" --lib --target "${TARGET_TRIPLE}" --crate-type cdylib \
+  --message-format=json-render-diagnostics -- \
+  -C link-arg=-Wl,-z,max-page-size=16384,-z,common-page-size=16384 > "${WORK_DIR}/cargo.jsonl"
+python3 "${SCRIPT_DIR}/stage.py" stage "${WORK_DIR}" "${LIBRARY_NAME}"
+
+set -- --no-daemon --console=plain
+if test "${LANTERN_ANDROID_OFFLINE:-0}" = 1; then
+  set -- "$@" --offline
+fi
 echo "Packaging debug-signed internal-prealpha APK..."
-ANDROID_HOME="${SDK_ROOT}" ANDROID_SDK_ROOT="${SDK_ROOT}" \
-  "${WORK_DIR}/gradlew" --no-daemon --console=plain \
-    -p "${WORK_DIR}" \
+"${WORK_DIR}/android/gradlew" "$@" -p "${WORK_DIR}/android" \
     -PLANTERN_APPLICATION_ID="${APPLICATION_ID}" \
     -PLANTERN_LABEL="${LABEL}" \
     -PLANTERN_VERSION="${VERSION}" \
@@ -154,19 +125,16 @@ ANDROID_HOME="${SDK_ROOT}" ANDROID_SDK_ROOT="${SDK_ROOT}" \
     -PLANTERN_ORIENTATION="${ORIENTATION}" \
     assembleDebug
 
-PACKAGED_APK="${WORK_DIR}/app/build/outputs/apk/debug/app-debug.apk"
+PACKAGED_APK="${WORK_DIR}/android/app/build/outputs/apk/debug/app-debug.apk"
 test -s "${PACKAGED_APK}" || {
   echo "Gradle did not produce an APK" >&2
   exit 1
 }
 
-OUTPUT_DIR="$(dirname "${OUTPUT_APK}")"
-mkdir -p "${OUTPUT_DIR}"
+python3 "${SCRIPT_DIR}/stage.py" verify "${WORK_DIR}" "${PACKAGED_APK}" "${BUILD_TOOLS}/dexdump"
+"${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "${PACKAGED_APK}" >/dev/null
+"${BUILD_TOOLS}/aapt" dump badging "${PACKAGED_APK}" | grep -Fq "package: name='${APPLICATION_ID}'"
+mkdir -p "$(dirname "${OUTPUT_APK}")"
 cp "${PACKAGED_APK}" "${OUTPUT_APK}"
-
-"${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "${OUTPUT_APK}" >/dev/null
-"${BUILD_TOOLS}/aapt" dump badging "${OUTPUT_APK}" | grep -q "package: name='${APPLICATION_ID}'"
-unzip -l "${OUTPUT_APK}" | grep -q "lib/${ANDROID_ABI}/libmain.so"
-unzip -l "${OUTPUT_APK}" | grep -q "lib/${ANDROID_ABI}/libSDL3.so"
 sha256sum "${OUTPUT_APK}"
 echo "APK verification passed: ${OUTPUT_APK}"

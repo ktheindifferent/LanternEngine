@@ -18,6 +18,11 @@ and Cargo. Set `RUSTV_COMPILER` to the absolute path of `rustv1` with
 to build the engine and `scripts/check-rustv.sh` to compare the portable
 implementations against the reference calculations.
 
+The [Android guide](docs/rustv.md#android-from-linux) covers RustV application
+entry points, the SDLActivity debug APK and renderer diagnostics. See the
+[external SDL guide](docs/rustv.md#cross-compiling-with-an-external-sdl) for
+Windows cross-compilation.
+
 [Fallback fonts](docs/rustv.md#use-a-fallback-font) let a label draw characters
 from up to eight faces while keeping the primary baseline and line spacing.
 Use `TrueTypeFont::from_faces` through Cargo or `lantern.font_stack` in a
@@ -130,7 +135,7 @@ The native backend is deliberately low-level. SDL_GPU supplies the device,
 swapchain, and command submission API, while Lantern owns its shader assets,
 binding layouts, pipelines, uploads, and render passes. It does not depend on
 wgpu or runtime WGSL translation. Lantern selects handwritten MSL source on
-macOS and checked-in SPIR-V binaries on Linux and Windows. SDL_GPU uses
+macOS and checked-in SPIR-V binaries on Linux, Windows and Android. SDL_GPU uses
 Metal for MSL and Vulkan for SPIR-V. Both packs cover software-frame presentation, static
 and animated PBR scenes, shadow depth, and HDR post-processing. On platforms
 for which Lantern does not yet ship a matching native shader pack, `Auto` falls
@@ -141,8 +146,8 @@ Native shader sources live under `assets/shaders/`. Vulkan GLSL and its checked-
 SPIR-V binaries live in `assets/shaders/spirv/`; regenerate and validate the
 binaries with `scripts/compile_spirv.sh` after editing GLSL (the script requires
 `glslc` and `spirv-val`). Keep entry-point names and SDL resource sets/slots
-synchronized with the Rust ABI declarations. Linux and Windows builds load
-SPIR-V directly and do not require a shader compiler.
+synchronized with the RustV ABI declarations. Linux, Windows and Android load
+the precompiled SPIR-V directly.
 
 The native static-mesh path combines compatible consecutive opaque/cutout
 draws into indexed GPU instances without reordering the scene packet.

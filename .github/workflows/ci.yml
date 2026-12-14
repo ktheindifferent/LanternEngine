@@ -52,6 +52,10 @@ jobs:
           echo "RUSTV_COMPILER=$RUNNER_TEMP/rustv/rustv1" >> "$GITHUB_ENV"
       - name: Check formatting
         run: cargo fmt --all --check
+      - name: Check Android package selection
+        run: |
+          sh -n tools/android/build-apk.sh
+          python3 -B tools/android/test_stage.py
       - name: Verify native RustV modules
         run: '"$RUSTV_COMPILER" project verify src/native'
       - name: Test both implementations
