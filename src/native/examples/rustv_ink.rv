@@ -1,0 +1,234 @@
+use rust native;
+use lantern_engine::{
+    Audio, Color, Engine, EngineConfig, EngineControl, Frame, Game, GraphicsBackendKind,
+    Input, InputReplay, Key, MouseButton, draw_text_scaled,
+};
+
+const WIDTH: usize = 640;
+const HEIGHT: usize = 360;
+const TOP: i32 = 54;
+const LIMIT: usize = 1800;
+const PAPER: Color = Color::rgb(249, 246, 235);
+const NAVY: Color = Color::rgb(23, 35, 53);
+const INKS: [Color; 4] = [
+    Color::rgb(0, 132, 120), Color::rgb(227, 85, 53),
+    Color::rgb(77, 84, 194), Color::rgb(174, 49, 119),
+];
+
+fn sheet() -> Frame {
+    let mut frame = Frame::new(WIDTH, HEIGHT);
+    frame.clear(PAPER);
+    frame
+}
+
+// Interpolate between samples, including motion already present at press.
+// Clamp the endpoints so a drag well outside the window stays cheap.
+fn stroke(&mut Frame paper, (f32, f32) from, (f32, f32) to, f32 pressure, Color ink) {
+    let clamp = |(x, y): (f32, f32)| (x.clamp(-16.0, 656.0), y.clamp(-16.0, 376.0));
+    let (x, y) = clamp(from);
+    let (end_x, end_y) = clamp(to);
+    let (dx, dy) = (end_x - x, end_y - y);
+    let count = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+    let radius = 1.5 + pressure * 8.0;
+    for i in 0..=count {
+        let t = i as f32 / count as f32;
+        paper.filled_circle((x + dx * t).round() as i32, (y + dy * t).round() as i32, radius, ink);
+    }
+}
+
+struct Pad {
+    Frame paper,
+    option<(f32, f32)> mouse,
+    InputReplay recording,
+    Input playback,
+    bool playing,
+    bool dirty,
+}
+
+impl Pad {
+    fn new() -> Self {
+        Self {
+            paper: sheet(),
+            mouse: none(),
+            recording: InputReplay::default(),
+            playback: Input::default(),
+            playing: false,
+            dirty: true,
+        }
+    }
+
+    fn tick(&mut self, &Input live) {
+        let left = MouseButton::Left;
+        let button = live.contacts().find(|p| p.pressed && !p.canceled)
+            .map(|p| ((p.x - p.dx) as i32, (p.y - p.dy) as i32))
+            .or_else(|| live.mouse_pressed_position(left));
+        let hit = |start| button.is_some_and(|(x, y)| {
+            (start..start + 108).contains(&x) && (9..45).contains(&y)
+        });
+        if live.pressed(Key::C) || hit(516) {
+            *self = Self::new();
+            return;
+        }
+        if (live.pressed(Key::R) || hit(398)) && !self.recording.frames().is_empty() {
+            self.paper.clear(PAPER);
+            self.mouse = none();
+            self.recording.rewind();
+            self.playing = true;
+        }
+        let input = if self.playing {
+            self.dirty = true;
+            if !self.recording.play_next(&mut self.playback, &[]) {
+                self.playing = false;
+                self.mouse = none();
+                return;
+            }
+            &self.playback
+        } else {
+            // Keep the release frame for a mouse drag, but omit idle time.
+            if !live.has_frame_activity() && self.mouse.is_none() { return; }
+            if self.recording.frames().len() >= LIMIT { return; }
+            if live.contacts().len() == 0 && !live.mouse_down(left)
+                && !live.mouse_pressed(left) && self.mouse.is_none() {
+                return;
+            }
+            self.recording.record_input(live, &[]);
+            live
+        };
+        self.dirty = true;
+        if !input.window_focused() || input.focus_lost() {
+            self.mouse = none();
+            return;
+        }
+        if input.contacts().len() != 0 {
+            self.mouse = none();
+            for p in input.contacts() {
+                if p.canceled || (p.released && !p.pressed && p.dx == 0.0 && p.dy == 0.0) {
+                    continue;
+                }
+                let ink = if p.eraser { PAPER } else { INKS[(p.id as usize - 1) % INKS.len()] };
+                stroke(&mut self.paper, (p.x - p.dx, p.y - p.dy), (p.x, p.y), p.pressure, ink);
+            }
+        } else if input.mouse_down(left) || input.mouse_pressed(left) {
+            let to = (input.mouse_x as f32, input.mouse_y as f32);
+            let from = if input.mouse_pressed(left) { to } else { self.mouse.unwrap_or(to) };
+            stroke(&mut self.paper, from, to, 0.5, NAVY);
+            self.mouse = some(to);
+        } else {
+            self.mouse = none();
+        }
+    }
+}
+
+impl Game for Pad {
+    fn update(&mut self, &Input input, &mut Audio _audio, &mut EngineControl control, f32 _dt) {
+        if input.pressed(Key::Escape) { control.quit(); }
+        self.tick(input);
+    }
+
+    fn redraw_requested(&self) -> bool {
+        self.dirty
+    }
+
+    fn render(&mut self, &mut Frame frame) {
+        self.dirty = false;
+        frame.copy_pixels_from(&self.paper);
+        frame.rect(0, 0, WIDTH as i32, TOP, NAVY);
+        draw_text_scaled(frame, 18, 17, 3, "INK", PAPER);
+        let mode = if self.playing { "REPLAYING" }
+            else if self.recording.frames().len() >= LIMIT { "FULL   CLEAR TO DRAW" }
+            else { "DRAW WITH A PEN, FINGER OR MOUSE" };
+        draw_text_scaled(frame, 92, 24, 1, mode, PAPER);
+        let mint = Color::rgb(115, 233, 196);
+        frame.rounded_rect(398, 9, 108, 36, 9, mint);
+        frame.rounded_rect(516, 9, 108, 36, 9, PAPER);
+        draw_text_scaled(frame, 416, 20, 2, "REPLAY", NAVY);
+        draw_text_scaled(frame, 540, 20, 2, "CLEAR", NAVY);
+        for (i, ink) in INKS.iter().enumerate() {
+            frame.filled_circle(320 + i as i32 * 18, 27, 7.0, *ink);
+        }
+    }
+}
+
+fn main() -> result<(), text> {
+    let mut config = EngineConfig::new("Lantern Ink", WIDTH, HEIGHT);
+    config.scale = 2;
+    config.capture_mouse = false;
+    config.audio_enabled = false;
+    config.fixed_timestep = some(1.0 / 60.0);
+    config.target_fps = some(60);
+    config.graphics_backend = GraphicsBackendKind::Software;
+    let engine = Engine::from_config(config)?.with_touch_mouse_events(false);
+    #[cfg(target_os = "emscripten")]
+    {
+        engine.run_browser(Pad::new())
+    }
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        let mut engine = engine;
+        engine.run(&mut Pad::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lantern_engine::PointerContact;
+
+    fn point(u32 id, f32 x, f32 y, f32 pressure) -> PointerContact {
+        PointerContact {
+            id, x, y, pressure, pressed: true, dx: 0.0, dy: 0.0,
+            pen: false, tilt_x: 0.0, tilt_y: 0.0, eraser: false,
+            barrel: false, released: false, canceled: false,
+        }
+    }
+
+    #[test]
+    fn two_pressure_widths_replay_to_identical_pixels_and_return_to_idle() {
+        let mut pad = Pad::new();
+        let mut frame = sheet();
+        let mut input = Input::default();
+        pad.render(&mut frame);
+        pad.tick(&input);
+        assert!(!pad.redraw_requested());
+        let mut thin = point(1, 196.0, 128.0, 0.125);
+        let mut thick = point(2, 196.0, 212.0, 0.875);
+        for sample in [&mut thin, &mut thick] { sample.dx = 120.0; }
+        input.set_contacts(&[thin, thick]).unwrap();
+        pad.tick(&input);
+        assert!(pad.redraw_requested());
+        pad.render(&mut frame);
+        let pixel = |x: usize, y: usize| frame.pixels()[y * WIDTH + x];
+        assert_eq!(pixel(128, 128), INKS[0].argb());
+        assert_eq!(pixel(128, 134), PAPER.argb());
+        assert_eq!(pixel(128, 212), INKS[1].argb());
+        assert_eq!(pixel(128, 218), INKS[1].argb());
+        let original = frame.pixels().to_vec();
+        thin.canceled = true;
+        for sample in [&mut thin, &mut thick] {
+            sample.pressed = false;
+            sample.released = true;
+            sample.pressure = 0.0;
+            sample.dx = 0.0;
+        }
+        input.set_contacts(&[thin, thick]).unwrap();
+        pad.tick(&input);
+        input.set_contacts(&[]).unwrap();
+        for _ in 0..10 { pad.tick(&input); }
+        assert_eq!(pad.recording.frames().len(), 2);
+        input.set_key_pressed(Key::R, true);
+        pad.tick(&input);
+        input.set_key_pressed(Key::R, false);
+        assert!(pad.playing);
+        pad.tick(&input);
+        pad.tick(&input);
+        assert!(!pad.playing);
+        pad.render(&mut frame);
+        assert_eq!(frame.pixels(), original);
+        pad.tick(&input);
+        assert!(!pad.redraw_requested());
+        input.set_contacts(&[point(3, 572.0, 26.0, 1.0)]).unwrap();
+        pad.tick(&input);
+        assert!(pad.recording.frames().is_empty());
+        assert!(pad.paper.pixels().iter().all(|p| *p == PAPER.argb()));
+    }
+}

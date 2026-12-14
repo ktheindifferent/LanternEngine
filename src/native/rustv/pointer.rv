@@ -147,6 +147,11 @@ pub(crate) struct Pen {
 }
 
 impl Pointers {
+    pub(crate) fn has_activity(&self) -> bool {
+        // The final sample remains observable until advance removes it.
+        !self.points.is_empty() || self.focus.p_lost || self.focus.p_gained
+    }
+
     pub(crate) fn advance(&mut self) {
         self.focus = rv_focus_next(self.focus);
         self.points.retain_mut(|(_, c)| {
@@ -339,6 +344,48 @@ mod tests {
         assert!(!remaining.pressed && !remaining.released);
         assert_eq!((remaining.id, remaining.dx), (2, 0.0));
         assert!(b.contacts().next().unwrap().pressed);
+    }
+
+    #[test]
+    fn frame_activity_includes_contacts_until_their_last_edge_is_consumed() {
+        let mut input = Input::default();
+        assert!(!input.has_frame_activity());
+        touch(&mut input, 3, 1.0, Phase::Press);
+        assert!(input.has_frame_activity());
+        input.consume_transient();
+        assert!(input.has_frame_activity());
+        touch(&mut input, 3, 1.0, Phase::Release);
+        assert!(input.has_frame_activity());
+        input.consume_transient();
+        assert!(!input.has_frame_activity());
+
+        input.pointers.pen(pen(Phase::Motion, some((0, 0.5))));
+        assert!(!input.has_frame_activity(), "a cached axis is not a contact");
+        input.pointers.pen(pen(Phase::Press, none()));
+        input.consume_transient();
+        assert!(input.has_frame_activity());
+        input.pointers.pen_left(4056);
+        assert!(input.has_frame_activity());
+        input.consume_transient();
+        assert!(!input.has_frame_activity());
+    }
+
+    #[test]
+    fn frame_activity_wakes_on_focus_edges_without_continuous_background_work() {
+        let mut input = Input::default();
+        for focused in [false, true] {
+            input.pointers.set_focus(focused);
+            assert!(input.has_frame_activity());
+            input.consume_transient();
+            assert!(!input.has_frame_activity());
+            input.pointers.set_focus(focused);
+            assert!(!input.has_frame_activity());
+        }
+        input.pointers.set_focus(false);
+        input.pointers.set_focus(true);
+        assert!(input.has_frame_activity());
+        input.consume_transient();
+        assert!(!input.has_frame_activity());
     }
 
     #[test]

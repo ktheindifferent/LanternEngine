@@ -1,0 +1,104 @@
+// Run the browser example on an intercepted origin. No display server,
+// pressure sensor, touch device, network or application debug API required.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+
+const stock = process.argv.includes("--stock");
+const [directory, output] = process.argv.slice(2).filter(arg => arg !== "--stock");
+if (!directory) throw new Error("Usage: node tests/web_ink.mjs DIRECTORY [capture.png] [--stock]");
+const origin = "https://ink.test";
+const files = new Map();
+for (const [ext, contentType] of [
+  ["html", "text/html"], ["js", "text/javascript"], ["wasm", "application/wasm"],
+]) {
+  const name = "rustv_ink." + ext;
+  files.set(origin + "/" + name, { contentType, body: await readFile(join(directory, name)) });
+}
+const { chromium, firefox } = createRequire(import.meta.url)("playwright");
+const headless = process.env.LANTERN_HEADFUL !== "1";
+const browser = process.env.LANTERN_BROWSER === "firefox"
+  ? await firefox.launch({ headless })
+  : await chromium.launch({ headless, executablePath: process.env.CHROMIUM || undefined,
+    args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--disable-dev-shm-usage"] });
+try {
+  const page = await browser.newPage({
+    hasTouch: true, viewport: { width: 1000, height: 740 }, serviceWorkers: "block",
+  });
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  page.on("console", m => { if (m.type() === "error") console.error(m.text()); });
+  await page.route("**/*", route => {
+    const url = route.request().url();
+    if (files.has(url)) return route.fulfill(files.get(url));
+    errors.push(url);
+    return route.abort();
+  });
+  await page.goto(origin + "/rustv_ink.html");
+  const canvas = page.locator("#canvas");
+  const paper = [249, 246, 235], teal = [0, 132, 120], orange = [227, 85, 53], navy = [23, 35, 53];
+
+  // WebGL may discard the drawing buffer after presenting it. Sample the
+  // composited screenshot in the same logical coordinates as the example.
+  async function check(samples) {
+    let colors;
+    const end = Date.now() + 30_000;
+    do {
+      assert.deepEqual(errors, []);
+      const image = (await canvas.screenshot()).toString("base64");
+      colors = await page.evaluate(async ({ image, samples }) => {
+        const png = Uint8Array.from(atob(image), c => c.charCodeAt(0));
+        const bmp = await createImageBitmap(new Blob([png], { type: "image/png" }));
+        const ctx = document.createElement("canvas").getContext("2d");
+        const colors = samples.map(([x, y]) => {
+          ctx.drawImage(bmp, Math.floor(x * bmp.width / 640), Math.floor(y * bmp.height / 360),
+            1, 1, 0, 0, 1, 1);
+          return [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3);
+        });
+        bmp.close();
+        return colors;
+      }, { image, samples });
+      if (colors.every((rgb, i) => rgb.every((v, j) => Math.abs(v - samples[i][2][j]) <= 2))) return;
+      await delay(100);
+    } while (Date.now() < end);
+    assert.deepEqual(colors, samples.map(sample => sample[2]));
+  }
+
+  await check([[8, 8, navy], [128, 128, paper]]);
+  const gesture = (type, x) => canvas.evaluate((surface, [type, x]) => {
+    const rect = surface.getBoundingClientRect();
+    for (const [pointerId, y, pressure] of [[11, 128, 0.125], [29, 212, 0.875]]) {
+      const up = type === "pointerup";
+      surface.dispatchEvent(new PointerEvent(type, {
+        pointerId, pointerType: "touch", bubbles: true, cancelable: true,
+        button: type === "pointermove" ? -1 : 0, buttons: up ? 0 : 1, pressure: up ? 0 : pressure,
+        clientX: rect.left + x * rect.width / 640, clientY: rect.top + y * rect.height / 360,
+      }));
+    }
+  }, [type, x]);
+  await gesture("pointerdown", 76);
+  await check([[76, 128, teal], [76, 212, orange]]);
+  await gesture("pointermove", 210);
+  // Stock SDL 3.4.14 reports maximum pressure for both fingers.
+  const strokes = [[128, 128, teal], [128, 134, stock ? teal : paper],
+    [128, 212, orange], [128, 218, orange]];
+  await check(strokes);
+  await gesture("pointerup", 210);
+  await page.keyboard.press("r");
+  await check(strokes);
+  if (output) await page.screenshot({ path: output });
+  const box = await canvas.boundingBox();
+  await page.touchscreen.tap(box.x + 570 * box.width / 640, box.y + 26 * box.height / 360);
+  await check([[128, 128, paper], [128, 212, paper]]);
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await check([[320, 180, navy]]);
+  await page.keyboard.press("c");
+  await check([[320, 180, paper]]);
+  assert.deepEqual(errors, []);
+  console.log("Lantern Ink rendered", stock ? "constant pressure" : "two pressure widths",
+    "and accepted touch, mouse and keyboard controls.");
+} finally {
+  await browser.close();
+}

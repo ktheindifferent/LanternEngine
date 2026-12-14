@@ -273,6 +273,65 @@ A Cargo application can call `TrueTypeFont::from_faces([regular, fallback])` wit
 
 The tests use [two small fixtures](../tests/fonts) with different ascents, advances and glyph coverage. They need no installed fonts. To rebuild those fixtures, use `python3 tests/fonts/generate.py` with fontTools installed.
 
+## Draw and replay with Lantern Ink
+
+[Lantern Ink](../src/native/examples/rustv_ink.rv) is a small native RustV
+program with a software drawing surface. Each finger gets a color.
+Draw with a mouse, several fingers, or a pen. Pressure changes the width
+of the stroke. A pen eraser restores the paper color when the device reports
+an eraser tip. Tap **Replay** or press **R** to redraw the strokes.
+Tap **Clear** or press **C** to reset the paper and recording.
+
+```sh
+cargo run --locked --example rustv_ink
+cargo test --locked --example rustv_ink
+```
+
+The example keeps the last rendered paper in a `Frame` and records up to
+1,800 active updates in memory. Idle gaps are omitted. A full recording
+waits for **Clear**. The test renders two strokes with different pressures
+and compares every pixel after replay.
+
+### Run Ink in a browser
+
+Use the RustV tools above with an active Emscripten SDK and a Rust backend
+with the `wasm32-unknown-emscripten` target installed. From the repository
+root, use the following commands in a shell with Python 3.
+
+```sh
+export EMCC_CFLAGS="-O2 -sALLOW_MEMORY_GROWTH=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sGL_ENABLE_GET_PROC_ADDRESS=1"
+export CARGO_TARGET_DIR="$PWD/target/ink"
+cargo build --locked --release --target wasm32-unknown-emscripten --example rustv_ink
+out="$CARGO_TARGET_DIR/page"
+mkdir -p "$out"
+cp examples/rustv_ink.html "$out/"
+for ext in js wasm; do
+  cp "$CARGO_TARGET_DIR/wasm32-unknown-emscripten/release/examples/rustv_ink.$ext" "$out/"
+done
+python3 -m http.server 8080 --bind 127.0.0.1 --directory "$out"
+```
+
+Open [Lantern Ink on this machine](http://127.0.0.1:8080/rustv_ink.html).
+For a [direct RustV-SDL build](#build-with-a-local-rustv-sdl-checkout),
+use a separate output directory and replace the Cargo invocation above.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target/ink-rustv"
+RUSTV_SDL_TARGET_DIR="$CARGO_TARGET_DIR" RUSTV_SDL_DIRECT=1 RUSTV_SDL_BINDINGS=1 \
+  "$RUSTV_SDL_DIR/tools/cargo.sh" build --locked --release \
+  --target wasm32-unknown-emscripten --example rustv_ink
+```
+
+The RustV-SDL browser driver preserves changes in finger pressure.
+SDL 3.4.14's stock browser driver reports a fixed value for fingers.
+Devices without pressure sensors can also report a single value.
+Run the [screen test](../tests/web_ink.mjs) with Node.js and Playwright
+after copying the three files. Use `node tests/web_ink.mjs "$out"` for a
+direct build or `node tests/web_ink.mjs "$out" --stock` for stock SDL.
+The test serves the files inside the browser and checks the rendered
+strokes. Set `CHROMIUM` for a local browser executable, or use
+`LANTERN_BROWSER=firefox` and optionally `LANTERN_HEADFUL=1`.
+
 ## Read a stroke
 
 Inside an update, `input.contacts()` yields at most 16 finger and pen samples in press order. Use the short-lived `id` to associate a sample with its previous position. The original hardware identifiers stay private to each window. A tap can begin and end during one update. Check both edges before dropping its ID.
@@ -287,6 +346,15 @@ for point in input.contacts() {
 ```
 
 Read `input.window_focused()` for the current state. Check `input.focus_lost()` and `input.focus_gained()` for changes. Both can be true if focus leaves and returns between ticks. A lost window cancels its active strokes. Lantern accounts for the renderer’s logical viewport before recording a sample. Synthetic touches from a mouse or pen are filtered out.
+
+Use `input.has_frame_activity()` when deciding whether to redraw an
+event-driven screen. A finger or pen keeps the screen active while held.
+The last release, a cancellation or a change of focus also counts for one
+update. A window that stays unfocused can return to idle. These checks
+work with `Engine::with_touch_mouse_events(false)` and with replayed input.
+For a prompt such as “press any key”, `input.any_key_pressed()` recognizes
+a fresh keyboard press, including a quick tap. A held key or a repeated
+character alone leaves it false.
 
 ## Replay a touch session
 
