@@ -129,6 +129,11 @@ mod native {
     type SdlWindowId = u32;
     type SdlKeyboardId = u32;
     type SdlMouseId = u32;
+
+    fn accept_mouse(SdlMouseId device, bool touch_mouse_events) -> bool {
+        touch_mouse_events || device != sdl3_sys::touch::SDL_TOUCH_MOUSEID.0
+    }
+
     type SdlMouseButtonFlags = u32;
     type SdlKeycode = u32;
     type SdlKeymod = u16;
@@ -1253,7 +1258,12 @@ mod native {
             self.sample_rate
         }
 
-        pub fn poll(&mut self, &mut Input input) -> PresentationInput {
+        pub fn poll(
+            &mut self,
+            &mut Input input,
+            bool touch_mouse_events,
+            (usize, usize) _overlay_extent,
+        ) -> PresentationInput {
             let mut presentation_input = PresentationInput::default();
             let mut committed_text = String::new();
             let mut key_text_fallback = String::new();
@@ -1271,7 +1281,12 @@ mod native {
                         let _ = SDL_ConvertEventToRenderCoordinates(presenter.renderer, &mut event);
                     }
                     #[cfg(feature = "rustv")]
-                    super::pointer::capture(&mut input.pointers, self.window.cast(), &event.typed);
+                    super::pointer::capture(
+                        &mut input.pointers,
+                        self.window.cast(),
+                        &event.typed,
+                        self.renderer.is_none().then_some(_overlay_extent),
+                    );
                     let kind = event.type_;
                     match kind {
                         SDL_EVENT_QUIT => input.quit = true,
@@ -1311,6 +1326,9 @@ mod native {
                         }
                         SDL_EVENT_MOUSE_MOTION => {
                             let motion = event.motion;
+                            if !accept_mouse(motion.which, touch_mouse_events) {
+                                continue;
+                            }
                             apply_mouse_motion(
                                 input,
                                 &mut presentation_input,
@@ -1322,6 +1340,9 @@ mod native {
                         }
                         SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
                             let button_event = event.button;
+                            if !accept_mouse(button_event.which, touch_mouse_events) {
+                                continue;
+                            }
                             let x = button_event.x as i32;
                             let y = button_event.y as i32;
                             input.mouse_x = x;
@@ -1335,6 +1356,9 @@ mod native {
                         }
                         SDL_EVENT_MOUSE_WHEEL => {
                             let wheel = event.wheel;
+                            if !accept_mouse(wheel.which, touch_mouse_events) {
+                                continue;
+                            }
                             let direction = wheel_direction_multiplier(wheel.direction);
                             input.mouse_wheel_precise_x += wheel.x * direction as f32;
                             input.mouse_wheel_precise_y += wheel.y * direction as f32;
@@ -1918,6 +1942,17 @@ mod native {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn games_can_ignore_only_the_emulated_touch_mouse() {
+            let touch = sdl3_sys::touch::SDL_TOUCH_MOUSEID.0;
+            assert!(super::accept_mouse(touch, true));
+            assert!(!super::accept_mouse(touch, false));
+            for device in [0, 1, 903, sdl3_sys::pen::SDL_PEN_MOUSEID.0] {
+                assert!(super::accept_mouse(device, false));
+                assert!(super::accept_mouse(device, true));
+            }
+        }
+
         use super::{
             SDL_AUDIO_F32, SDL_AudioSpec, SDL_DropEvent, SDL_Event, SDL_GamepadAxisEvent,
             SDL_GamepadButtonEvent, SDL_GamepadDeviceEvent, SDL_KeyboardEvent,

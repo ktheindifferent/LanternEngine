@@ -8,6 +8,18 @@ copy struct Tip(bool pen, bool eraser, bool barrel);
 copy struct Edges(bool pressed, bool released, bool canceled);
 copy struct Contact(int id, Tip tip, V2 pos, V2 delta, Axes axes, Edges edges);
 
+// Clamp by radius before using the controller dead zone. Clamping the
+// axes independently would rotate a long off-axis drag toward a diagonal.
+export fn pointer_stick(V2 point, V2 center, f32 radius, f32 dead_zone) -> V2 {
+    let offset = sub2(point, center);
+    let distance = length2(offset);
+    if !math.finite(radius) || radius <= 0.0 || !math.finite(distance) {
+        return V2(0.0, 0.0);
+    }
+    let axis = div2(offset, math.max(radius, distance));
+    return radial_stick(axis.x, axis.y, dead_zone, 0.0);
+}
+
 export fn focus_change(Focus prior, bool focused) -> Focus {
     let lost = prior.lost || (prior.focused && !focused);
     let gained = prior.gained || (!prior.focused && focused);

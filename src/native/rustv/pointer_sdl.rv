@@ -1,6 +1,7 @@
 use rust native;
-//! Decode SDL unions at the polling boundary. All positions have already
-//! passed through the same presentation transform as mouse coordinates.
+//! Decode SDL unions at the polling boundary. Software rendering uses
+//! SDL's logical presentation. A GPU window has no SDL renderer to perform
+//! that conversion, so map contacts into its overlay here.
 use crate::{
     Vec2,
     rustv::pointer::{Pen, Phase, Pointers},
@@ -9,13 +10,24 @@ use sdl3_sys::{
     events::*,
     pen::*,
     touch::SDL_MOUSE_TOUCHID,
-    video::{SDL_GetWindowID, SDL_Window},
+    video::{SDL_GetWindowID, SDL_GetWindowSize, SDL_Window},
 };
 
-fn pen(SDL_PenID id, f32 x, f32 y, SDL_PenInputFlags state) -> Pen {
+fn position(Vec2 raw, option<(usize, usize)> overlay, (i32, i32) source) -> Vec2 {
+    let some((width, height)) = overlay else { return raw };
+    if source.0 <= 0 || source.1 <= 0 {
+        return raw;
+    }
+    Vec2::new(
+        raw.x * (width as f32 / source.0 as f32),
+        raw.y * (height as f32 / source.1 as f32),
+    )
+}
+
+fn pen(SDL_PenID id, Vec2 position, SDL_PenInputFlags state) -> Pen {
     Pen {
         id: id.0,
-        position: Vec2::new(x, y),
+        position,
         phase: Phase::Motion,
         eraser: state.0 & SDL_PEN_INPUT_ERASER_TIP.0 != 0,
         barrel: state.0 & SDL_PEN_INPUT_BUTTON_1.0 != 0,
@@ -27,10 +39,24 @@ fn pen(SDL_PenID id, f32 x, f32 y, SDL_PenInputFlags state) -> Pen {
 /// The window is live and the event comes from a successful SDL_PollEvent.
 /// Its type discriminates the initialized union member. No borrowed SDL data
 /// or pointers leave this function.
-pub(super) unsafe fn capture(&mut Pointers points, *mut SDL_Window window, &SDL_Event event) {
+pub(super) unsafe fn capture(
+    &mut Pointers points,
+    *mut SDL_Window window,
+    &SDL_Event event,
+    option<(usize, usize)> overlay,
+) {
     let kind = SDL_EventType(unsafe { event.r#type });
     // Avoid asking SDL for a window ID on unrelated events.
     let current = || unsafe { SDL_GetWindowID(window) };
+    let pen_position = |x, y| {
+        let mut width = 0;
+        let mut height = 0;
+        if overlay.is_some() {
+            // Pen positions are window coordinates, even on HiDPI displays.
+            unsafe { SDL_GetWindowSize(window, &mut width, &mut height) };
+        }
+        position(Vec2::new(x, y), overlay, (width, height))
+    };
     match kind {
         SDL_EVENT_FINGER_DOWN
         | SDL_EVENT_FINGER_MOTION
@@ -53,7 +79,7 @@ pub(super) unsafe fn capture(&mut Pointers points, *mut SDL_Window window, &SDL_
                 touch.touchID.0,
                 touch.fingerID.0,
                 phase,
-                Vec2::new(touch.x, touch.y),
+                position(Vec2::new(touch.x, touch.y), overlay, (1, 1)),
                 touch.pressure,
             );
         }
@@ -67,20 +93,20 @@ pub(super) unsafe fn capture(&mut Pointers points, *mut SDL_Window window, &SDL_
                         Phase::Release
                     },
                     eraser: tip.eraser,
-                    ..pen(tip.which, tip.x, tip.y, tip.pen_state)
+                    ..pen(tip.which, pen_position(tip.x, tip.y), tip.pen_state)
                 });
             }
         }
         SDL_EVENT_PEN_MOTION => {
             let motion = unsafe { event.pmotion };
             if motion.windowID == current() {
-                points.pen(pen(motion.which, motion.x, motion.y, motion.pen_state));
+                points.pen(pen(motion.which, pen_position(motion.x, motion.y), motion.pen_state));
             }
         }
         SDL_EVENT_PEN_BUTTON_DOWN | SDL_EVENT_PEN_BUTTON_UP => {
             let b = unsafe { event.pbutton };
             if b.windowID == current() {
-                points.pen(pen(b.which, b.x, b.y, b.pen_state));
+                points.pen(pen(b.which, pen_position(b.x, b.y), b.pen_state));
             }
         }
         SDL_EVENT_PEN_AXIS => {
@@ -94,7 +120,7 @@ pub(super) unsafe fn capture(&mut Pointers points, *mut SDL_Window window, &SDL_
                 };
                 points.pen(Pen {
                     axis: some((axis, a.value)),
-                    ..pen(a.which, a.x, a.y, a.pen_state)
+                    ..pen(a.which, pen_position(a.x, a.y), a.pen_state)
                 });
             }
         }
@@ -111,5 +137,25 @@ pub(super) unsafe fn capture(&mut Pointers points, *mut SDL_Window window, &SDL_
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_fingers_and_pens_share_the_software_overlay_coordinate_system() {
+        let overlay = some((960, 540));
+        let button = Vec2::new(720.0, 135.0);
+        let finger = Vec2::new(0.75, 0.25);
+        let pen = Vec2::new(1080.0, 202.5);
+        assert_eq!(position(finger, overlay, (1, 1)), button);
+        assert_eq!(position(pen, overlay, (1440, 810)), button);
+        assert_eq!(position(button, None, (1, 1)), button);
+        assert_eq!(position(button, None, (1440, 810)), button);
+        assert_eq!(position(pen, overlay, (0, 0)), pen);
+        let resized = some((1920, 1080));
+        assert_eq!(position(finger, resized, (1, 1)), Vec2::new(1440.0, 270.0));
     }
 }

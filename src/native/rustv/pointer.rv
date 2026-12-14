@@ -34,6 +34,22 @@ pub struct PointerContact {
     pub bool canceled,
 }
 
+impl PointerContact {
+    /// Project a held contact onto a circular stick in logical coordinates.
+    /// The vector has length at most one, with positive Y pointing down.
+    /// The dead zone is a fraction of the radius. Releases, cancellations,
+    /// invalid coordinates and nonpositive radii all return zero.
+    pub fn virtual_stick(self, Vec2 center, f32 radius, f32 dead_zone) -> Vec2 {
+        if self.released || self.canceled {
+            return Vec2::new(0.0, 0.0);
+        }
+        let axis = rv_pointer_stick(
+            Vec2::new(self.x, self.y).into(), center.into(), radius, dead_zone,
+        );
+        Vec2::new(axis.p_x, axis.p_y)
+    }
+}
+
 impl From<rv_Contact> for PointerContact {
     fn from(rv_Contact c) -> Self {
         Self {
@@ -257,6 +273,30 @@ mod tests {
         input
             .pointers
             .touch(device, 2026, phase, Vec2::new(x, 2.0 * x), 1.5);
+    }
+
+    #[test]
+    fn virtual_sticks_preserve_drag_direction_and_release_to_neutral() {
+        let mut input = Input::default();
+        touch(&mut input, 1, 30.0, Phase::Press);
+        let point = input.contacts().next().unwrap();
+        let zero = Vec2::new(0.0, 0.0);
+        let origin = Vec2::new(0.0, 20.0);
+        let far = point.virtual_stick(origin, 10.0, 0.2);
+        assert!((far.x - 0.6).abs() < 0.00001);
+        assert!((far.y - 0.8).abs() < 0.00001);
+        let near = point.virtual_stick(origin, 100.0, 0.2);
+        assert!((near.x - 0.225).abs() < 0.00001);
+        assert!((near.y - 0.300).abs() < 0.00001);
+        assert_eq!(point.virtual_stick(origin, 100.0, 0.5), zero);
+        for invalid in [-1.0, 0.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(point.virtual_stick(origin, invalid, 0.0), zero);
+        }
+        assert_eq!(point.virtual_stick(Vec2::new(f32::NAN, 1.0), 10.0, 0.0), zero);
+        touch(&mut input, 1, 30.0, Phase::Release);
+        let up = input.contacts().next().unwrap();
+        assert_eq!(up.virtual_stick(origin, 10.0, 0.0), zero);
+        assert_eq!(PointerContact { canceled: true, ..point }.virtual_stick(origin, 10.0, 0.0), zero);
     }
 
     fn pen(Phase phase, option<(int, f32)> axis) -> Pen {

@@ -890,6 +890,7 @@ pub struct Engine {
     #[cfg(target_os = "emscripten")]
     option<crate::webgl::WebGlContext> webgl,
     sdl::SdlApp sdl,
+    bool touch_mouse_events,
     Input input,
     // `frame` normally keeps the authored logical extent. MatchDrawable
     // software apps resize it to the live drawable before update/render.
@@ -1195,6 +1196,16 @@ impl Engine {
         Self::from_config(config)
     }
 
+    /// Include SDL mouse events synthesized from finger input (the default).
+    /// Disable these before running a game that reads contacts, so one tap
+    /// cannot also trigger a mouse action. Real mice and pens are unaffected.
+    /// This only filters this engine's input. SDL's global hints stay intact.
+    #[must_use]
+    pub fn with_touch_mouse_events(mut self, bool enabled) -> Self {
+        self.touch_mouse_events = enabled;
+        self
+    }
+
     pub fn from_config(EngineConfig config) -> result<Self, text> {
         #[cfg(not(target_os = "emscripten"))]
         if config.graphics_backend == GraphicsBackendKind::WebGl {
@@ -1356,6 +1367,7 @@ impl Engine {
             #[cfg(target_os = "emscripten")]
             webgl,
             sdl,
+            touch_mouse_events: true,
             input: Input::default(),
             frame: Frame::new(software_frame_extent.0, software_frame_extent.1),
             logical_frame_extent,
@@ -1444,7 +1456,11 @@ impl Engine {
         if is_none(self.fixed_timestep) {
             self.input.begin_frame();
         }
-        let mut presentation_input = self.sdl.poll(&mut self.input);
+        let mut presentation_input = self.sdl.poll(
+            &mut self.input,
+            self.touch_mouse_events,
+            self.graphics_overlay_frame.logical_extent(),
+        );
 
         #[cfg(not(target_os = "emscripten"))]
         let frame_start = self.sdl.now_ticks();

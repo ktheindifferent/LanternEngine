@@ -192,6 +192,43 @@ for point in input.contacts() {
 
 Read `input.window_focused()` for the current state. Check `input.focus_lost()` and `input.focus_gained()` for changes. Both can be true if focus leaves and returns between ticks. A lost window cancels its active strokes. Lantern accounts for the renderer’s logical viewport before recording a sample. Synthetic touches from a mouse or pen are filtered out.
 
+## Add a thumbstick
+
+With the default RustV feature, build the engine with
+`Engine::from_config(config)?.with_touch_mouse_events(false)` if the game
+handles fingers directly. This keeps SDL from sending a second click to the
+game for each tap. It leaves mouse, pen and keyboard input available. The
+choice is local to this instance. Keep the default for a mouse-only game.
+
+Store the ID of the finger that pressed the pad. A second finger can then
+control another pad or a button. In the fixed update, use the same logical
+center and radius that you draw in the overlay.
+
+```rust
+let center = Vec2::new(112.0, 345.0);
+let radius = 64.0;
+let mut axis = Vec2::new(0.0, 0.0);
+for point in input.contacts().filter(|point| !point.pen) {
+    let delta = Vec2::new(point.x, point.y) - center;
+    if self.pad_id.is_none() && point.pressed && delta.len() <= radius {
+        self.pad_id = Some(point.id);
+    }
+    if self.pad_id == Some(point.id) {
+        axis = point.virtual_stick(center, radius, 0.12);
+        if point.released { self.pad_id = None; }
+    }
+}
+```
+
+`pad_id` is an `Option<u32>` initialized to `None`. The axis points right
+and down. Its length rises from zero at 12 percent of the radius to one at
+the rim. Dragging beyond the rim preserves direction. A release or focus
+cancellation returns zero. The software renderer uses SDL’s viewport
+conversion. GPU overlays convert normalized finger coordinates and pen
+window positions into the logical frame used by `render_graphics_overlay`.
+
+## Read audio samples
+
 `AudioClip::stereo_frames()` borrows the decoded master as stereo pairs in left/right order. Read a window with `clip.stereo_frames().get(first..end)`. The underlying storage stays with the clip.
 
 ## Check a change
