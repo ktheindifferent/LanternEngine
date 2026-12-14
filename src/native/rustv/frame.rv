@@ -47,6 +47,63 @@ impl Frame {
         rv_frame_glyph(&mut self.pixels, self.width as int, &xs, &ys, rows, color.argb().into());
     }
 
+    pub(super) fn draw_line(
+        &mut self, i32 x0, i32 y0, i32 x1, i32 y1, Color color, FrameClip bounds,
+    ) {
+        let clip = rv_RasterClip {
+            p_left: bounds.left.into(),
+            p_top: bounds.top.into(),
+            p_right: bounds.right.into(),
+            p_bottom: bounds.bottom.into(),
+        };
+        let line = rv_raster_line(x0.into(), y0.into(), x1.into(), y1.into(), clip);
+        if line.p_count == 0 {
+            return;
+        }
+        if self.width == self.logical_width && self.height == self.logical_height {
+            rv_frame_line(&mut self.pixels, self.width as int, line, clip, color.argb().into());
+            return;
+        }
+
+        let (physical, logical, start, step) = if line.p_steep {
+            (self.height, self.logical_height, line.p_y, line.p_sy)
+        } else {
+            (self.width, self.logical_width, line.p_x, line.p_sx)
+        };
+        if physical < logical {
+            let end = start + step * (line.p_count as i64 - 1);
+            let positions = logical_axis_samples(
+                start.min(end) as i32, start.max(end) as i32, physical, logical,
+            );
+            for pos in positions {
+                let point = rv_raster_sample(line, start.abs_diff(i64::from(pos)));
+                self.set(point.p_x as i32, point.p_y as i32, color);
+            }
+            return;
+        }
+
+        // Use the same RustV phase on a density-scaled frame. set() owns
+        // the logical edge cache and physical clip for each covered cell.
+        let (mut x, mut y, mut phase) = (line.p_x, line.p_y, line.p_phase);
+        for _ in 0..line.p_count {
+            self.set(x as i32, y as i32, color);
+            phase += line.p_rise;
+            if line.p_steep {
+                y += line.p_sy;
+            } else {
+                x += line.p_sx;
+            }
+            if phase >= line.p_run {
+                phase -= line.p_run;
+                if line.p_steep {
+                    x += line.p_sx;
+                } else {
+                    y += line.p_sy;
+                }
+            }
+        }
+    }
+
     pub fn fade(&mut self, Color color, f32 amount) {
         rv_frame_fade(&mut self.pixels, color.argb().into(), amount);
     }

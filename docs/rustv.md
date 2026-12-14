@@ -206,6 +206,8 @@ SDL libraries in a separate directory for each architecture.
 | Quaternion rotation and shortest-arc interpolation | [rotation.rv](../src/rustv/rotation.rv) |
 | Matrices, perspective, scene transforms and inverse-transpose normals | [matrix.rv](../src/rustv/matrix.rv) |
 | 2D projection and grid traversal, 3D screen rays and mouse look | [camera.rv](../src/rustv/camera.rv) |
+| Orthographic 2D scene projection, picking and tile visibility | [viewport.rv](../src/rustv/viewport.rv) |
+| Integer line drawing and clipping | [raster.rv](../src/rustv/raster.rv) |
 | Ray intersections and axis-aligned boxes | [bounds.rv](../src/rustv/bounds.rv) |
 | View planes, culling and transformed bounds | [frustum.rv](../src/rustv/frustum.rv) |
 | Stick filtering, camera look, crouch clearance, acceleration and gravity | [controller.rv](../src/rustv/controller.rv) |
@@ -216,6 +218,32 @@ SDL libraries in a separate directory for each architecture.
 | Fade, grain, vignette, color grading, FXAA and separable Gaussian bloom | [post.rv](../src/rustv/post.rv) |
 
 The [frame adapter](../src/native/rustv/frame.rv) borrows ARGB pixels and reusable float arrays. Bloom works in two passes, adjusting its weights at the border. FXAA reads the original neighborhood while writing the next frame. The engine reuses the arrays on subsequent frames.
+
+## Pick a world position in a 2D scene
+
+A `SceneCamera2D` and a `Frame` give you the exact transform used by the scene
+renderer. Pass the pointer in logical frame coordinates. Positive Y runs down.
+
+```rust
+use lantern_engine::{Frame, SceneCamera2D, Vec2};
+
+fn pick(camera: &SceneCamera2D, frame: &Frame, pointer: Vec2) -> Option<Vec2> {
+    let view = camera.viewport(frame)?;
+    view.screen_to_world(pointer)
+}
+```
+
+Use `view.world_to_screen(position)` to place a label on a moving sprite and
+`view.visible_bounds()` to find the visible world edges. Off-screen points
+remain valid for dragging. Invalid dimensions, invalid zoom and non-finite
+coordinates return `None`. For an independent overlay, use
+`Viewport2D::new(center, logical_size, zoom)`. Zoom is measured in logical
+screen units per world unit.
+
+The default renderer searches each tile axis using the same projected centers
+as sprite drawing. It visits only the rows and columns that can touch the
+frame, in their original paint order. `Frame::line` also starts at the visible
+part of a line, keeping the same pixel rounding across nested clip rectangles.
 
 ## Draw a pixel label
 

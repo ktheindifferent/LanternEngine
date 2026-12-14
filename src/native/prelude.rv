@@ -34,7 +34,7 @@ pub use crate::{
     RoundedShadow, STORAGE_NS_APP_STATE, STORAGE_NS_NOTES, STORAGE_NS_SAVES, STORAGE_NS_SETTINGS,
     SaveSlot, ScatterArea, ScatterConfig, Scene, Scene2D, Scene2DAssets, Scene2DMoveReport,
     Scene2DRenderLayers, Scene2DRuntime, Scene2DTriggerEvent, Scene3D, SceneAnimation2D,
-    SceneAtmosphere, SceneCamera2D, SceneCollider2D, SceneDraw, SceneEncoder, SceneEnvironment,
+    SceneAtmosphere, SceneCamera2D, Viewport2D, SceneCollider2D, SceneDraw, SceneEncoder, SceneEnvironment,
     SceneModelDraw, ScenePacket, ScenePostProcess, ScenePrefab2D, ScenePrefabInstance2D,
     SceneShadow, SceneSignal, SceneSprite2D, SceneStack, SceneTexture2D, SceneTilemap2D,
     SceneTrigger2D, SceneValidationError, SceneValidationReport, Settings, ShadowLight,

@@ -1,0 +1,39 @@
+// Orthographic 2D scene coordinates. Positive Y points down. The inverse
+// accepts off-screen positions so dragging across a window still works.
+use std math;
+
+copy struct TileRange(int first, int past);
+
+export fn scene_project(V2 focus, V2 size, f32 zoom, V2 point) -> V2 {
+    return add2(scale2(size, 0.5), scale2(sub2(point, focus), zoom));
+}
+
+export fn scene_unproject(V2 focus, V2 size, f32 zoom, V2 point) -> V2 {
+    return add2(focus, div2(sub2(point, scale2(size, 0.5)), zoom));
+}
+
+// Use the same rounded centers as sprite rendering. Computing floor of
+// an inverse coordinate instead can skip cells far from the world origin.
+fn tile_boundary(f32 origin, f32 tile, int count, f32 focus, f32 extent, f32 zoom,
+    bool upper) -> int {
+    let half = tile * zoom * 0.5;
+    let mut low = 0;
+    let mut high = count;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let world = origin + (math.from_int(middle) + 0.5) * tile;
+        let center = extent * 0.5 + (world - focus) * zoom;
+        let before = if upper { center - half <= extent } else { center + half < 0.0 };
+        if before { low = middle + 1; } else { high = middle; }
+    }
+    return low;
+}
+
+export fn visible_tiles(f32 origin, f32 tile, int count, f32 focus, f32 extent,
+    f32 zoom) -> TileRange {
+    if tile <= 0.0 || !math.finite(origin) || !math.finite(tile * zoom) {
+        return TileRange(0, 0);
+    }
+    return TileRange(tile_boundary(origin, tile, count, focus, extent, zoom, false),
+                     tile_boundary(origin, tile, count, focus, extent, zoom, true));
+}

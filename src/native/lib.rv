@@ -188,7 +188,7 @@ pub use replay::{InputFrame, InputReplay};
 pub use scene::{Scene, SceneSignal, SceneStack};
 pub use scene2d::{
     Aabb2D, SCENE2D_ASSET_VERSION, SCENE2D_V1_HEADER, Scene2D, Scene2DAssets, Scene2DMoveReport,
-    Scene2DRenderLayers, Scene2DRuntime, Scene2DTriggerEvent, SceneAnimation2D, SceneCamera2D,
+    Scene2DRenderLayers, Scene2DRuntime, Scene2DTriggerEvent, SceneAnimation2D, SceneCamera2D, Viewport2D,
     SceneCollider2D, ScenePrefab2D, ScenePrefabInstance2D, SceneSprite2D, SceneTexture2D,
     SceneTilemap2D, SceneTrigger2D, Transform2D, draw_scene2d, draw_scene2d_debug,
     draw_scene2d_debug_layers, draw_scene2d_debug_layers_with_camera,

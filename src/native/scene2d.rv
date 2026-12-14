@@ -9,7 +9,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use crate::frame::logical_axis_samples;
 use crate::{Color, Frame, TextureAsset, TextureLoadLimits, Vec2};
+
+mod viewport;
+pub use viewport::Viewport2D;
 
 pub const SCENE2D_ASSET_VERSION: u32 = 1;
 pub const SCENE2D_V1_HEADER: &str = "lantern_scene2d 1";
@@ -844,6 +848,9 @@ pub fn draw_scene2d_with_camera_and_layers(
 ) -> result<(), text> {
     let scene = runtime.scene();
     frame.clear(camera.clear_color);
+    let some(view) = camera.viewport(frame) else {
+        return ok(());
+    };
 
     let mut draws = Vec::new();
     if layers.sprites {
@@ -895,7 +902,7 @@ pub fn draw_scene2d_with_camera_and_layers(
                     .texture(texture)
                     .ok_or_else(|| format!("2D object '{id}' uses unloaded texture '{texture}'"))?;
                 let atlas = runtime.active_animation_frame(id);
-                draw_texture_quad(frame, texture, camera, transform, size, atlas);
+                draw_texture_quad(frame, texture, view, transform, size, atlas);
             }
             Scene2DDraw::Tilemap(tilemap) => {
                 let texture = assets.texture(&tilemap.texture).ok_or_else(|| {
@@ -904,26 +911,31 @@ pub fn draw_scene2d_with_camera_and_layers(
                         tilemap.id, tilemap.texture
                     )
                 })?;
-                for (index, tile) in tilemap.tiles.iter().enumerate() {
-                    let some(tile) = tile else { continue };
-                    let column = index % tilemap.columns;
-                    let row = index / tilemap.columns;
-                    let transform = Transform2D {
-                        position: tilemap.origin
-                            + Vec2::new(
-                                (column as f32 + 0.5) * tilemap.tile_size.x,
-                                (row as f32 + 0.5) * tilemap.tile_size.y,
-                            ),
-                        ..Transform2D::default()
-                    };
-                    draw_texture_quad(
-                        frame,
-                        texture,
-                        camera,
-                        transform,
-                        tilemap.tile_size,
-                        some((*tile, tilemap.atlas_columns)),
-                    );
+                let (columns, rows) = view.tiles(tilemap);
+                if columns.is_empty() {
+                    continue;
+                }
+                for row in rows {
+                    for column in columns.clone() {
+                        let index = row * tilemap.columns + column;
+                        let some(tile) = tilemap.tiles[index] else { continue };
+                        let transform = Transform2D {
+                            position: tilemap.origin
+                                + Vec2::new(
+                                    (column as f32 + 0.5) * tilemap.tile_size.x,
+                                    (row as f32 + 0.5) * tilemap.tile_size.y,
+                                ),
+                            ..Transform2D::default()
+                        };
+                        draw_texture_quad(
+                            frame,
+                            texture,
+                            view,
+                            transform,
+                            tilemap.tile_size,
+                            some((tile, tilemap.atlas_columns)),
+                        );
+                    }
                 }
             }
         }
@@ -956,14 +968,15 @@ pub fn draw_scene2d_debug_layers_with_camera(
     bool colliders,
     bool triggers,
 ) {
+    let some(view) = camera.viewport(frame) else { return };
     if colliders {
         for collider in scene.colliders() {
-            draw_debug_bounds(frame, camera, collider.bounds, Color::rgb(93, 216, 240));
+            draw_debug_bounds(frame, view, collider.bounds, Color::rgb(93, 216, 240));
         }
     }
     if triggers {
         for trigger in scene.triggers() {
-            draw_debug_bounds(frame, camera, trigger.bounds, Color::rgb(231, 166, 74));
+            draw_debug_bounds(frame, view, trigger.bounds, Color::rgb(231, 166, 74));
         }
     }
 }
@@ -991,41 +1004,44 @@ impl Scene2DDraw<'_> {
 fn draw_texture_quad(
     &mut Frame frame,
     &TextureAsset texture,
-    &SceneCamera2D camera,
+    Viewport2D view,
     Transform2D transform,
     Vec2 size,
     option<(usize, usize)> atlas,
 ) {
-    if texture.width == 0 || texture.height == 0 || camera.zoom <= 0.0 {
+    if texture.width == 0 || texture.height == 0 || !transform.rotation.is_finite() {
         return;
     }
-    let width = size.x * transform.scale.x * camera.zoom;
-    let height = size.y * transform.scale.y * camera.zoom;
+    let width = size.x * transform.scale.x * view.zoom();
+    let height = size.y * transform.scale.y * view.zoom();
     if width <= 0.0 || height <= 0.0 || !width.is_finite() || !height.is_finite() {
         return;
     }
     let (logical_width, logical_height) = frame.logical_extent();
-    let center = Vec2::new(logical_width as f32 * 0.5, logical_height as f32 * 0.5)
-        + (transform.position - camera.position) * camera.zoom;
+    let some(center) = view.world_to_screen(transform.position) else { return };
     let (sin, cos) = transform.rotation.sin_cos();
     let half_width = width * 0.5;
     let half_height = height * 0.5;
     let bound_x = (half_width * cos.abs() + half_height * sin.abs()).ceil() as i32;
     let bound_y = (half_width * sin.abs() + half_height * cos.abs()).ceil() as i32;
-    let minimum_x = (center.x.floor() as i32 - bound_x).max(0);
-    let maximum_x = (center.x.ceil() as i32 + bound_x).min(logical_width as i32 - 1);
-    let minimum_y = (center.y.floor() as i32 - bound_y).max(0);
-    let maximum_y = (center.y.ceil() as i32 + bound_y).min(logical_height as i32 - 1);
+    let minimum_x = (center.x.floor() as i32).saturating_sub(bound_x).max(0);
+    let maximum_x = (center.x.ceil() as i32).saturating_add(bound_x).min(logical_width.min(i32::MAX as usize) as i32 - 1);
+    let minimum_y = (center.y.floor() as i32).saturating_sub(bound_y).max(0);
+    let maximum_y = (center.y.ceil() as i32).saturating_add(bound_y).min(logical_height.min(i32::MAX as usize) as i32 - 1);
     let (frame_index, atlas_columns) = unwrap_or(atlas, (0, 1));
     let atlas_columns = atlas_columns.max(1);
     let source_width = (texture.width / atlas_columns).max(1);
     let atlas_rows = (texture.height / source_width).max(1);
     let source_height = (texture.height / atlas_rows).max(1);
     let source_x = (frame_index % atlas_columns) * source_width;
-    let source_y = (frame_index / atlas_columns) * source_height;
+    let source_y = (frame_index / atlas_columns)
+        .saturating_mul(source_height)
+        .min(texture.height - 1);
 
-    for y in minimum_y..=maximum_y {
-        for x in minimum_x..=maximum_x {
+    let columns = logical_axis_samples(minimum_x, maximum_x, frame.width(), logical_width);
+    let rows = logical_axis_samples(minimum_y, maximum_y, frame.height(), logical_height);
+    for y in rows {
+        for x in columns.clone() {
             let offset = Vec2::new(x as f32 + 0.5 - center.x, y as f32 + 0.5 - center.y);
             let local_x = offset.x * cos + offset.y * sin;
             let local_y = -offset.x * sin + offset.y * cos;
@@ -1035,7 +1051,7 @@ fn draw_texture_quad(
                 continue;
             }
             let sx = source_x + (u * source_width as f32) as usize;
-            let sy = source_y + (v * source_height as f32) as usize;
+            let sy = source_y.saturating_add((v * source_height as f32) as usize);
             let source_index =
                 sy.min(texture.height - 1) * texture.width + sx.min(texture.width - 1);
             let color = texture.pixels[source_index];
@@ -1053,11 +1069,9 @@ fn draw_texture_quad(
     }
 }
 
-fn draw_debug_bounds(&mut Frame frame, &SceneCamera2D camera, Aabb2D bounds, Color color) {
-    let (logical_width, logical_height) = frame.logical_extent();
-    let center = Vec2::new(logical_width as f32 * 0.5, logical_height as f32 * 0.5);
-    let minimum = center + (bounds.min - camera.position) * camera.zoom;
-    let maximum = center + (bounds.max - camera.position) * camera.zoom;
+fn draw_debug_bounds(&mut Frame frame, Viewport2D view, Aabb2D bounds, Color color) {
+    let some(minimum) = view.world_to_screen(bounds.min) else { return };
+    let some(maximum) = view.world_to_screen(bounds.max) else { return };
     frame.rect_outline(
         minimum.x.round() as i32,
         minimum.y.round() as i32,
@@ -1292,6 +1306,146 @@ tilemap floor atlas -8 8 0 8 8 2 2 1 0,1\n\
 collider wall 10 -5 11 5 solid\n\
 trigger exit 4 -4 8 4 leave_room true\n\
 animation idle player 0.1 true 2 0,1\n"
+    }
+
+    #[test]
+    fn camera_picking_uses_logical_coordinates_and_preserves_offscreen_drags() {
+        let mut frame = Frame::new(600, 320);
+        frame.set_logical_extent(240, 128);
+        let mut camera = Scene2D::parse(source()).unwrap().default_camera().unwrap().clone();
+        camera.position = Vec2::new(7.0, -10.0);
+        let view = camera.viewport(&frame).unwrap();
+        assert_eq!(view.focus(), camera.position);
+        assert_eq!(view.zoom(), 2.0);
+        assert_eq!(view.size(), Vec2::new(240.0, 128.0));
+        assert_eq!(view.world_to_screen(camera.position), Some(Vec2::new(120.0, 64.0)));
+        let bounds = view.visible_bounds().unwrap();
+        assert_eq!(bounds.min, Vec2::new(-53.0, -42.0));
+        assert_eq!(bounds.max, Vec2::new(67.0, 22.0));
+        for point in [Vec2::new(-5.5, 78.0), Vec2::new(71.25, 192.5), view.size()] {
+            let world = view.screen_to_world(point).unwrap();
+            assert_eq!(view.world_to_screen(world), Some(point));
+        }
+        assert!(view.world_to_screen(Vec2::new(f32::MAX, 0.0)).is_none());
+        assert!(view.screen_to_world(Vec2::new(0.0, f32::NAN)).is_none());
+        assert!(Viewport2D::new(view.focus(), Vec2::default(), view.zoom()).is_none());
+        for zoom in [f32::NAN, 0.0, -1.0, f32::INFINITY] {
+            camera.zoom = zoom;
+            assert!(camera.viewport(&frame).is_none());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "rustv")]
+    fn visible_tile_range_is_bounded_by_the_view() {
+        let mut scene = Scene2D::parse(source()).unwrap();
+        let map = &mut scene.tilemaps[0];
+        // No allocation is needed to query the largest supported layer.
+        map.columns = 2000;
+        map.rows = 2000;
+        map.origin = Vec2::default();
+        map.tile_size = Vec2::new(8.0, 16.0);
+        let size = Vec2::new(320.0, 192.0);
+        let view = Viewport2D::new(Vec2::new(8000.0, 16000.0), size, 2.0).unwrap();
+        let (columns, rows) = view.tiles(map);
+        assert_eq!(columns, 989..1011);
+        assert_eq!(rows, 996..1004);
+        let outside = Viewport2D::new(Vec2::new(-200.0, 16000.0), size, 2.0).unwrap();
+        assert!(outside.tiles(map).0.is_empty());
+    }
+
+    #[test]
+    fn large_logical_sprite_samples_only_nonempty_cells() {
+        let texture = TextureAsset::with_alpha(
+            2, 2, list![Color::rgb(5, 7, 9); 4], list![255; 4],
+        ).unwrap();
+        let mut frame = Frame::new(4, 2);
+        frame.set_logical_extent(1_000_000_000, 1_000_000_000);
+        let view = Viewport2D::new(Vec2::default(), Vec2::new(1.0e9, 1.0e9), 1.0).unwrap();
+        draw_texture_quad(
+            &mut frame, &texture, view, Transform2D::default(),
+            Vec2::new(2.0e9, 2.0e9), none(),
+        );
+        assert!(frame.pixels().iter().all(|&pixel| pixel == 0xff05_0709));
+    }
+
+    #[test]
+    fn huge_atlas_index_clamps_without_overflow() {
+        let texture = TextureAsset::with_alpha(
+            4, 2, list![Color::rgb(5, 7, 9); 8], list![255; 8],
+        ).unwrap();
+        let mut frame = Frame::new(4, 2);
+        let view = Viewport2D::new(Vec2::default(), Vec2::new(4.0, 2.0), 1.0).unwrap();
+        draw_texture_quad(
+            &mut frame, &texture, view, Transform2D::default(),
+            view.size(), some((usize::MAX, 1)),
+        );
+        assert!(frame.pixels().iter().all(|&pixel| pixel == 0xff05_0709));
+    }
+
+    #[test]
+    fn tile_culling_matches_painting_the_whole_layer() {
+        let mut assets = Scene2DAssets::default();
+        let red = Color::rgb(255, 0, 0);
+        let blue = Color::rgb(0, 64, 255);
+        assets.insert("atlas", TextureAsset::with_alpha(
+            4, 2,
+            list![red, red, blue, red, blue, blue, red, blue],
+            list![255, 167, 0, 255, 0, 80, 230, 90],
+        ).unwrap());
+        let texture = assets.texture("atlas").unwrap();
+        for (origin, step) in [
+            (Vec2::new(-81.25, 33.75), Vec2::new(4.5, 3.25)),
+            (Vec2::new(0.0, -0.5), Vec2::new(1.0, 1.0)),
+            (Vec2::new(1.0e8, -1.0e8), Vec2::new(0.75, 2.0)),
+        ] {
+            let mut scene = Scene2D::parse(source()).unwrap();
+            let map = &mut scene.tilemaps[0];
+            map.origin = origin;
+            map.tile_size = step;
+            map.columns = 37;
+            map.rows = 19;
+            map.tiles = (0..map.columns * map.rows)
+                .map(|i| (i % 5 != 0).then_some(i % 2))
+                .collect();
+            let runtime = Scene2DRuntime::new(scene);
+            let map = &runtime.scene().tilemaps()[0];
+            let mut camera = runtime.scene().default_camera().unwrap().clone();
+            for zoom in [0.375, 1.0, 1.25, 2.0, 8.125] {
+                camera.zoom = zoom;
+                for (x, y) in [
+                    (0.0, 0.0), (-1.5, 1.5), (18.25, 9.75), (37.0, 19.0),
+                    (38.5, 9.5), (18.0, 20.0), (1.0e20, -1.0e20),
+                ] {
+                    camera.position = origin + Vec2::new(x * step.x, y * step.y);
+                    let mut actual = Frame::new(78, 57);
+                    let mut reference = Frame::new(78, 57);
+                    for frame in [&mut actual, &mut reference] {
+                        frame.set_logical_extent(39, 23);
+                        frame.push_clip_rect(1, 0, 38, 22);
+                    }
+                    draw_scene2d_with_camera_and_layers(
+                        &mut actual, &runtime, &assets, &camera,
+                        Scene2DRenderLayers { sprites: false, prefab_instances: false, tilemaps: true },
+                    ).unwrap();
+                    reference.clear(camera.clear_color);
+                    let view = camera.viewport(&reference).unwrap();
+                    for (i, tile) in map.tiles.iter().enumerate() {
+                        let some(tile) = tile else { continue };
+                        let position = origin + Vec2::new(
+                            ((i % map.columns) as f32 + 0.5) * step.x,
+                            ((i / map.columns) as f32 + 0.5) * step.y,
+                        );
+                        draw_texture_quad(
+                            &mut reference, texture, view,
+                            Transform2D { position, ..Transform2D::default() },
+                            step, some((*tile, map.atlas_columns)),
+                        );
+                    }
+                    assert!(actual.pixels() == reference.pixels(), "{view:?} {origin:?} {step:?}");
+                }
+            }
+        }
     }
 
     #[test]

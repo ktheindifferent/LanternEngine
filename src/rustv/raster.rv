@@ -1,0 +1,78 @@
+// Lines use an inclusive start and end. The rectangle has an exclusive
+// right and bottom, like FrameClip. All positions come from signed 32-bit
+// frame coordinates. Widen before subtracting opposite endpoints.
+use std math;
+use native;
+
+copy struct RasterClip(i64 left, i64 top, i64 right, i64 bottom);
+copy struct RasterLine(i64 x, i64 y, i64 sx, i64 sy, bool steep,
+    int run, int rise, int phase, int count);
+
+export fn raster_line(i64 x0, i64 y0, i64 x1, i64 y1, RasterClip clip) -> RasterLine {
+    let empty = RasterLine(0i64, 0i64, 0i64, 0i64, false, 1, 0, 0, 0);
+    if clip.right <= clip.left || clip.bottom <= clip.top { return empty; }
+    if (x0 < clip.left && x1 < clip.left) || (x0 >= clip.right && x1 >= clip.right)
+        || (y0 < clip.top && y1 < clip.top) || (y0 >= clip.bottom && y1 >= clip.bottom) {
+        return empty;
+    }
+    let dx = math.magnitude(x1 - x0);
+    let dy = math.magnitude(y1 - y0);
+    let sx = if x1 < x0 { -1i64 } else { 1i64 };
+    let sy = if y1 < y0 { -1i64 } else { 1i64 };
+    let steep = dy > dx;
+    let start = if steep { y0 } else { x0 };
+    let step = if steep { sy } else { sx };
+    let lo = if steep { clip.top } else { clip.left };
+    let hi = if steep { clip.bottom } else { clip.right };
+    let distance = if steep { dy } else { dx };
+    let rise = if steep { dx } else { dy };
+    let skip = if step > 0i64 { lo - start } else { start - hi + 1i64 };
+    let stop = if step > 0i64 { hi - start - 1i64 } else { start - lo };
+    let first = option_unwrap_or(to_int(skip), 0);
+    let last = option_unwrap_or(to_int(stop), 0);
+    let end = if last < distance { last } else { distance };
+    if first > end { return empty; }
+
+    // Advance the integer error term to the first visible column or row.
+    // Clipping the endpoints geometrically would change rounding on ties.
+    // Even at opposite i32 limits this product and bias fit in an int.
+    let run = if distance == 0 { 1 } else { distance };
+    let progress = first * rise + run / 2;
+    let lateral = option_unwrap_or(to_i64(progress / run), 0i64);
+    let forward = option_unwrap_or(to_i64(first), 0i64);
+    let x = x0 + sx * (if steep { lateral } else { forward });
+    let y = y0 + sy * (if steep { forward } else { lateral });
+    return RasterLine(x, y, sx, sy, steep, run, rise, progress % run, end - first + 1);
+}
+
+copy struct RasterPoint(i64 x, i64 y);
+
+// On a downsampled frame many logical rows or columns may cover no
+// pixels. Evaluate only the samples selected by the physical axis.
+export fn raster_sample(RasterLine line, int offset) -> RasterPoint {
+    let forward = option_unwrap_or(to_i64(offset), 0i64);
+    let lateral = option_unwrap_or(to_i64((line.phase + offset * line.rise) / line.run), 0i64);
+    let x = line.x + line.sx * (if line.steep { lateral } else { forward });
+    let y = line.y + line.sy * (if line.steep { forward } else { lateral });
+    return RasterPoint(x, y);
+}
+
+export fn frame_line(native.U32Buffer pixels, int stride, RasterLine line,
+    RasterClip clip, int color) -> unit {
+    let mut x = line.x;
+    let mut y = line.y;
+    let mut phase = line.phase;
+    for sample in 0..line.count {
+        if x >= clip.left && y >= clip.top && x < clip.right && y < clip.bottom {
+            let column = option_unwrap_or(to_int(x), 0);
+            let row = option_unwrap_or(to_int(y), 0);
+            native.u32_set(pixels, row * stride + column, color);
+        }
+        phase += line.rise;
+        if line.steep { y += line.sy; } else { x += line.sx; }
+        if phase >= line.run {
+            phase -= line.run;
+            if line.steep { x += line.sx; } else { y += line.sy; }
+        }
+    }
+}

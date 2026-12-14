@@ -251,7 +251,13 @@ impl Frame {
 
     /// Restores a clip token previously returned by [`Self::push_clip_rect`].
     pub fn restore_clip(&mut self, option<FrameClip> clip) {
-        self.clip = clip;
+        // A saved token may outlive a resize. Bound it before any fast
+        // path uses its edges to address pixels directly.
+        self.clip = clip.map(|saved| FrameClip {
+            right: saved.right.min(self.width.min(i32::MAX as usize) as i32),
+            bottom: saved.bottom.min(self.height.min(i32::MAX as usize) as i32),
+            ..saved
+        });
     }
 
     pub fn pixels(&self) -> &[u32] {
@@ -1196,10 +1202,12 @@ impl Frame {
     }
 
     pub fn rect_outline(&mut self, i32 x, i32 y, i32 w, i32 h, Color color) {
-        self.line(x, y, x + w - 1, y, color);
-        self.line(x, y + h - 1, x + w - 1, y + h - 1, color);
-        self.line(x, y, x, y + h - 1, color);
-        self.line(x + w - 1, y, x + w - 1, y + h - 1, color);
+        let right = x.saturating_add(w.saturating_sub(1));
+        let bottom = y.saturating_add(h.saturating_sub(1));
+        self.line(x, y, right, y, color);
+        self.line(x, bottom, right, bottom, color);
+        self.line(x, y, x, bottom, color);
+        self.line(right, y, right, bottom, color);
     }
 
     /// Draws an antialiased filled circle in logical coordinates.
@@ -1403,25 +1411,53 @@ impl Frame {
         }
     }
 
-    pub fn line(&mut self, mut i32 x0, mut i32 y0, i32 x1, i32 y1, Color color) {
-        let dx = (x1 - x0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let dy = -(y1 - y0).abs();
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let mut err = dx + dy;
-        loop {
-            self.set(x0, y0, color);
-            if x0 == x1 && y0 == y1 {
-                break;
-            }
-            let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
-                x0 += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                y0 += sy;
+    /// Draw an inclusive line in logical coordinates. The clip skips hidden
+    /// steps without changing Bresenham's tie-breaking at the first pixel.
+    pub fn line(&mut self, i32 x0, i32 y0, i32 x1, i32 y1, Color color) {
+        let direct = self.width == self.logical_width && self.height == self.logical_height;
+        let full = FrameClip {
+            left: 0, top: 0,
+            right: self.logical_width.min(i32::MAX as usize) as i32,
+            bottom: self.logical_height.min(i32::MAX as usize) as i32,
+        };
+        // Clips live in physical coordinates. At fractional density, clip
+        // the logical span here and each mapped pixel in set().
+        let bounds = if direct { self.clip.unwrap_or(full) } else { full };
+        #[cfg(feature = "rustv")]
+        self.draw_line(x0, y0, x1, y1, color, bounds);
+        #[cfg(not(feature = "rustv"))]
+        self.line_reference(x0, y0, x1, y1, color, bounds);
+    }
+
+    #[cfg(not(feature = "rustv"))]
+    fn line_reference(
+        &mut self, i32 x0, i32 y0, i32 x1, i32 y1, Color color, FrameClip bounds,
+    ) {
+        let dx = u64::from(x0.abs_diff(x1));
+        let dy = u64::from(y0.abs_diff(y1));
+        let steep = dy > dx;
+        let run = dx.max(dy).max(1);
+        let rise = dx.min(dy);
+        let (a, b, lo, hi) = if steep {
+            (y0, y1, bounds.top, bounds.bottom)
+        } else {
+            (x0, x1, bounds.left, bounds.right)
+        };
+        let low = a.min(b).max(lo);
+        let high = a.max(b).min(hi - 1);
+        let sign = if (steep && x0 > x1) || (!steep && y0 > y1) { -1 } else { 1 };
+        let (physical, logical) = if steep {
+            (self.height, self.logical_height)
+        } else {
+            (self.width, self.logical_width)
+        };
+        for pos in logical_axis_samples(low, high, physical, logical) {
+            let step = u64::from(pos.abs_diff(a));
+            let delta = ((step * rise + run / 2) / run) as i64 * sign;
+            if steep {
+                self.set((i64::from(x0) + delta) as i32, pos, color);
+            } else {
+                self.set(pos, (i64::from(y0) + delta) as i32, color);
             }
         }
     }
@@ -1523,6 +1559,31 @@ impl Frame {
         }
         (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
     }
+}
+
+// A logical cell i covers [floor(i * physical / logical),
+// floor((i + 1) * physical / logical)). When downsampling, each physical
+// pixel p therefore selects just ceil((p + 1) * logical / physical) - 1.
+// Callers pass an inclusive interval clipped to the logical frame.
+pub(crate) fn logical_axis_samples(
+    i32 lower, i32 upper, usize physical, usize logical,
+) -> impl Iterator<Item = i32> + Clone {
+    let sparse = physical < logical;
+    let after = upper.saturating_add(1);
+    let (first, past) = if sparse {
+        (map_axis(lower, physical, logical), map_axis(after, physical, logical))
+    } else {
+        (lower, after)
+    };
+    (first..past).map(move |p| {
+        if sparse {
+            // Empty drawables yield an empty range. Widen even on 32-bit
+            // targets so large logical extents can never wrap the product.
+            (((p as u128 + 1) * logical as u128 - 1) / physical as u128) as i32
+        } else {
+            p
+        }
+    })
 }
 
 fn map_axis(i32 value, usize physical, usize logical) -> i32 {
@@ -1701,6 +1762,103 @@ fn gaussian_kernel(usize radius) -> list<f32> {
 mod tests {
     use super::{Bloom, ColorGrade, Frame, Fxaa, RoundedShadow};
     use crate::Color;
+
+    // Keep a short, unbounded oracle independent of the clipped span.
+    fn walk(&mut Frame frame, mut i32 x, mut i32 y, i32 x1, i32 y1) {
+        let dx = (x1 - x).abs();
+        let dy = -(y1 - y).abs();
+        let sx = if x < x1 { 1 } else { -1 };
+        let sy = if y < y1 { 1 } else { -1 };
+        let mut error = dx + dy;
+        loop {
+            frame.set(x, y, Color::WHITE);
+            if x == x1 && y == y1 { break; }
+            let twice = 2 * error;
+            if twice >= dy { error += dy; x += sx; }
+            if twice <= dx { error += dx; y += sy; }
+        }
+    }
+
+    #[test]
+    fn visible_line_steps_match_the_full_walk_in_all_octants() {
+        for (width, height, clipped) in [(8, 6, false), (8, 6, true), (13, 11, true), (5, 3, false), (4, 5, true), (13, 2, false)] {
+            let mut actual = Frame::new(width, height);
+            let mut oracle = Frame::new(width, height);
+            for frame in [&mut actual, &mut oracle] {
+                frame.set_logical_extent(8, 6);
+                if clipped {
+                    frame.push_clip_rect(1, 0, 5, 6);
+                    frame.push_clip_rect(0, 1, 8, 4);
+                }
+            }
+            for a in -4..=11 {
+                for b in -3..=9 {
+                    for c in -4..=11 {
+                        for d in -3..=9 {
+                            actual.clear(Color::BLACK);
+                            oracle.clear(Color::BLACK);
+                            actual.line(a, b, c, d, Color::WHITE);
+                            walk(&mut oracle, a, b, c, d);
+                            assert_eq!(actual.pixels(), oracle.pixels(),
+                                       "{a},{b} to {c},{d} in {width} by {height}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn downsampling_selects_only_cells_with_physical_pixels() {
+        let mut frame = Frame::new(3, 3);
+        frame.set_logical_extent(1_000_000_000, 1_000_000_000);
+        frame.line(i32::MAX, i32::MAX, i32::MIN, i32::MIN, Color::WHITE);
+        for (i, &pixel) in frame.pixels().iter().enumerate() {
+            assert_eq!(pixel == Color::WHITE.argb(), i % 4 == 0);
+        }
+        let mut empty = Frame::new(0, 0);
+        empty.set_logical_extent(1_000_000_000, 1_000_000_000);
+        empty.line(i32::MIN, 1, i32::MAX, 1, Color::WHITE);
+        assert!(empty.pixels().is_empty());
+    }
+
+    #[test]
+    fn a_saved_clip_cannot_extend_past_a_smaller_drawable() {
+        let mut frame = Frame::new(16, 8);
+        frame.push_clip_rect(0, 0, 16, 8);
+        let token = frame.push_clip_rect(0, 0, 1, 1);
+        let mut small = Frame::new(3, 3);
+        small.restore_clip(token);
+        small.line(0, 0, 15, 0, Color::WHITE);
+        for (i, &pixel) in small.pixels().iter().enumerate() {
+            assert_eq!(pixel == Color::WHITE.argb(), i < 3);
+        }
+    }
+
+    #[test]
+    fn extreme_line_endpoints_skip_billions_of_invisible_steps() {
+        for (width, height) in [(7, 7), (12, 9)] {
+            let mut frame = Frame::new(width, height);
+            let mut expected = Frame::new(width, height);
+            for f in [&mut frame, &mut expected] {
+                f.set_logical_extent(7, 7);
+                f.clear(Color::BLACK);
+            }
+            frame.line(i32::MIN, i32::MIN, i32::MAX, i32::MAX, Color::WHITE);
+            frame.line(i32::MAX, 5, i32::MIN, 5, Color::WHITE);
+            frame.line(1, i32::MAX, 1, i32::MIN, Color::WHITE);
+            frame.rect_outline(i32::MAX - 2, 5, 20, 10, Color::BLACK);
+            for i in 0..7 {
+                expected.set(i, i, Color::WHITE);
+                expected.set(i, 5, Color::WHITE);
+                expected.set(1, i, Color::WHITE);
+            }
+            assert_eq!(frame.pixels(), expected.pixels());
+            frame.push_clip_rect(0, 0, 0, 0);
+            frame.line(0, 5, 7, 5, Color::BLACK);
+            assert_eq!(frame.pixels(), expected.pixels());
+        }
+    }
 
     #[test]
     fn logical_extent_rasterizes_shapes_at_physical_density() {
