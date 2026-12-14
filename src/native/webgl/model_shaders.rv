@@ -100,8 +100,12 @@ void main() {
 }
 "#;
 
-pub(super) const MODEL_SHADOW_FRAGMENT_SHADER: &str = r#"#version 300 es
+pub(super) const MODEL_SHADOW_FRAGMENT_SHADER: &str = concat!(
+    r#"#version 300 es
 precision highp float;
+"#,
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shaders/material_sample.glsl")),
+    r#"
 in vec2 v_uv;
 in vec2 v_uv1;
 in vec4 v_color;
@@ -115,8 +119,9 @@ void main() {
     if (u_material_params.w > 0.0) {
         vec2 uv = u_model_uv.x == 1 ? v_uv1 : v_uv;
         if (u_albedo_source == 2) uv.y = 1.0 - uv.y;
-        float coverage = texture(u_albedo_texture, uv).a * v_color.a * u_albedo_factor.a;
+        float coverage = lantern_sample(u_albedo_texture, uv).a * v_color.a * u_albedo_factor.a;
         if (coverage < u_material_params.w) discard;
     }
 }
-"#;
+"#,
+);

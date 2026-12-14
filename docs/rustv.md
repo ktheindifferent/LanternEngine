@@ -180,7 +180,8 @@ Tap the banner or press **Space** to cycle through the four poses.
 Press **F** to mirror the model. **T** swaps the red cloth for a blue
 one with a cutout. This replaces the model and its texture under the
 same handles, refreshes the material bindings and switches from indexed
-to non-indexed triangles. The star uses the second UV channel.
+to non-indexed triangles. The blue cloth reads the printed star from UV1
+and a plain swatch for the glow from UV0.
 
 For a browser build, activate the [Emscripten tools](#run-ink-in-a-browser)
 and use Node.js to make one file you can open from disk.
@@ -225,8 +226,52 @@ exact texel reads. These textures need no floating-point color attachment
 extension. The device texture-size limit and signed upload byte limit
 bound each data texture. Low-power mode skips shadows, normal maps,
 metallic-roughness and occlusion textures. Both modes use albedo and
-emission. For compatibility with SDL GPU, pick a single UV channel for
-all textures in each material.
+emission.
+
+### Choose texture coordinates per material slot
+
+A mesh can carry two sets of texture coordinates. Use the first for a
+repeating surface and the second for a unique print or baked occlusion.
+On both SDL GPU and WebGL 2 each slot chooses its own set. UV0 is the
+default. UV1 uses `ModelVertex::tex_coord_1`.
+
+```rust
+let cloth = PbrMaterialAsset {
+    base_color_texture: Some(PbrTextureRef::new("print").with_tex_coord(1)),
+    normal_texture: Some(PbrTextureRef::new("weave")),
+    occlusion_texture: Some(PbrTextureRef::new("folds").with_tex_coord(1)),
+    ..PbrMaterialAsset::default()
+};
+```
+
+Give the resolver a texture handle for each name. Alpha cutouts in the
+shadow pass follow the base color. For this example both the pattern and
+the holes use UV1. Normal maps should have tangents authored for the UVs
+they sample. If every vertex samples one swatch, the Vulkan and WebGL
+shaders use the highest resolution mip for that constant coordinate.
+
+The [material chart](../src/native/examples/model_materials.rv) draws all
+32 combinations of base color, metallic-roughness, normal, occlusion and
+emission. It captures four frames and compares the mixed coordinates to
+the same swatches baked into solid textures with shadows off and on.
+
+```sh
+# Validate packets without opening a display.
+cargo test --locked --example rustv_materials
+# Render and compare pixels on a desktop with SDL GPU.
+cargo run --locked --release --example rustv_materials
+```
+
+With the Emscripten environment from [Wind Study](#animate-a-model-in-webgl-2)
+and Playwright installed, run the same comparison at full detail in a
+browser. The test intercepts the example files locally.
+
+```sh
+cargo build --locked --release --target wasm32-unknown-emscripten --example rustv_materials
+programs="${CARGO_TARGET_DIR:-target}/wasm32-unknown-emscripten/release/examples"
+node tests/web_materials.mjs "$programs"
+LANTERN_BROWSER=firefox node tests/web_materials.mjs "$programs"
+```
 
 ## Show a live camera on a surface
 

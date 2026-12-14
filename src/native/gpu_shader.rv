@@ -432,7 +432,7 @@ pub(crate) fn append_model_pose(
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuModelDeformationUniform {
-    /// Joint count, morph count, vertex count, and selected UV set.
+    /// Joint, morph and vertex counts, then the base-color UV set for shadow coverage.
     pub [u32; 4] counts,
     /// Morph-weight `float4` offset followed by reserved values.
     pub [u32; 4] layout,
@@ -698,7 +698,7 @@ pub struct GpuShadowDrawUniform {
     pub [f32; 4] alpha_parameters,
     /// Composed U/V texture tiling followed by two reserved values.
     pub [f32; 4] uv_scale_parameters,
-    /// Model-material flag and [`PbrAlphaMode`] code followed by reserved values.
+    /// Model-material flag, [`PbrAlphaMode`] code and two reserved values.
     /// Static scene draws leave this block zeroed.
     pub [f32; 4] model_parameters,
 }
@@ -774,7 +774,7 @@ pub struct GpuDrawUniform {
     pub [f32; 4] material_texture_flags,
     /// Normal scale, occlusion strength, and composed U/V texture tiling.
     pub [f32; 4] pbr_factors,
-    /// Model-material flag and [`PbrAlphaMode`] code followed by reserved values.
+    /// Model-material flag, [`PbrAlphaMode`] code, UV1 texture mask and a spare value.
     /// The first flag also tells the shared fragment shader that model color
     /// factors are already linear rather than authored `Color` sRGB values.
     pub [f32; 4] model_parameters,
@@ -920,7 +920,9 @@ impl GpuDrawUniform {
                 1.0,
                 1.0,
             ],
-            model_parameters: [1.0, alpha_mode, 0.0, 0.0],
+            model_parameters: [
+                1.0, alpha_mode, f32::from(draw.material_binding.uv1_mask()), 0.0,
+            ],
         }
     }
 }

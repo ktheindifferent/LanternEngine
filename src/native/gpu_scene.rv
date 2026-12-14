@@ -1713,7 +1713,9 @@ impl SdlSceneRenderer {
                 .get(draw.mesh)
                 .and_then(|mesh| mesh.primitives.get(draw.primitive))
                 .ok_or_else(|| format!("model draw {draw_index} lost its primitive"))?;
-            let uv_set = model_draw_uv_set(draw_index, draw)?;
+            // Only the depth pass needs a single channel. Alpha coverage
+            // always follows the base color. The color pass reads the mask.
+            let uv_set = draw.material_binding.base_color.map_or(0, |t| t.tex_coord);
             let material = draw.material.and_then(|index| model.materials.get(index));
             let base_has_alpha = draw
                 .material_binding
@@ -4119,19 +4121,6 @@ fn draw_prepared_command(
             first_instance,
         );
     }
-}
-
-fn model_draw_uv_set(usize draw_index, &SceneModelDraw draw) -> result<u8, text> {
-    let mut bindings = draw.material_binding.textures();
-    let some((_, first)) = bindings.next() else {
-        return ok(0);
-    };
-    if bindings.any(|(_, binding)| binding.tex_coord != first.tex_coord) {
-        return err(format!(
-            "model draw {draw_index} mixes UV sets within one material; the native PBR pass requires one UV set per primitive"
-        ));
-    }
-    ok(first.tex_coord)
 }
 
 fn base_color_mip_mode(

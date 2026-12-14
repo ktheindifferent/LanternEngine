@@ -29,7 +29,7 @@ async function verify(low) {
     const api = WebGL2RenderingContext.prototype;
     const counts = window.modelLog = {
       color: "", depth: "", poses: 0, textures: 0, deleted: 0,
-      buffers: 0, retired: 0, failures: [],
+      buffers: 0, retired: 0, failures: [], uv: [],
     };
     const report = console.error;
     console.error = (...args) => {
@@ -43,6 +43,16 @@ async function verify(low) {
         return original.apply(this, args);
       };
     };
+    const channels = new WeakSet();
+    const location = api.getUniformLocation;
+    api.getUniformLocation = function (program, name) {
+      const loc = location.call(this, program, name);
+      if (loc && name === "u_model_uv") channels.add(loc);
+      return loc;
+    };
+    observe("uniform4i", (loc, ...values) => {
+      if (channels.has(loc)) counts.uv = values;
+    });
     let pass = "color";
     const draw = letter => { counts[pass] = counts[pass].slice(-14) + letter; };
     observe("bindFramebuffer", (_, target) => { pass = target ? "depth" : "color"; });
@@ -95,7 +105,7 @@ async function verify(low) {
       let left = 640, right = 0, top = 360, bottom = 0, area = 0, gold = 0;
       for (let y = 44; y < 316; y++) for (let x = 170; x < 470; x++) {
         const [r, g, b] = pixel(x, y);
-        if (r > b + 60 && g > b + 45 && r > 130) gold++;
+        if (r > b + 45 && g > b + 30 && r > 130) gold++;
         if (r < g + 45 || r < b + 55) continue;
         left = Math.min(left, x);
         right = Math.max(right, x);
@@ -145,6 +155,9 @@ async function verify(low) {
     order(before, "sis");
     order(changed, "sas");
     order(end, "sis");
+    assert.deepEqual(before.uv, [1, 0, 0, 1]);
+    assert.deepEqual(changed.uv, [1, 0, 0, 0]);
+    assert.deepEqual(end.uv, before.uv);
 
     // A UV1 print over opaque cloth, with a fixed lower hem and a hinged top.
     const gold = ([r, g, b]) => r > b + 45 && g > b + 30 && r > 130;

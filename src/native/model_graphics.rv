@@ -74,6 +74,14 @@ impl PbrMaterialBinding {
         }
     }
 
+    // Bit positions follow PbrTextureSlot, independent of sampler order.
+    // The five-bit result is exactly representable in the draw uniform.
+    pub(crate) fn uv1_mask(self) -> u8 {
+        self.textures().fold(0, |mask, (slot, binding)| {
+            mask | (u8::from(binding.tex_coord == 1) << (slot as u8))
+        })
+    }
+
     pub fn textures(self) -> impl Iterator<Item = (PbrTextureSlot, PbrTextureBinding)> {
         PbrTextureSlot::ALL
             .into_iter()
@@ -526,8 +534,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        ModelGraphicsBindings, ModelGraphicsError, PbrTextureSlot, PreparedModelDraw,
-        prepare_model_draws,
+        ModelGraphicsBindings, ModelGraphicsError, PbrMaterialBinding, PbrTextureBinding,
+        PbrTextureSlot, PreparedModelDraw, prepare_model_draws,
     };
     use crate::{
         Color, GraphicsResources, Mat4, ModelAsset, ModelMeshAsset, ModelNodeAsset, ModelPose,
@@ -570,6 +578,27 @@ mod tests {
             }],
             materials: list![material],
             ..ModelAsset::default()
+        }
+    }
+
+    #[test]
+    fn material_uv_mask_selects_each_of_the_five_textures_independently() {
+        let mut resources = GraphicsResources::new();
+        let texture = resources.insert_texture(TextureAsset::solid(1, 1, Color::WHITE)).unwrap();
+        let revision = resources.texture_revision(texture).unwrap();
+        assert_eq!(PbrMaterialBinding::default().uv1_mask(), 0);
+        for mask in 0..32_u8 {
+            let binding = |bit: u8| some(PbrTextureBinding {
+                texture, revision, tex_coord: u8::from(mask & bit != 0),
+            });
+            let material = PbrMaterialBinding {
+                base_color: binding(1),
+                metallic_roughness: binding(2),
+                normal: binding(4),
+                occlusion: binding(8),
+                emissive: binding(16),
+            };
+            assert_eq!(material.uv1_mask(), mask);
         }
     }
 

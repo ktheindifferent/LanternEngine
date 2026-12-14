@@ -261,9 +261,10 @@ primitive/morph buffers by `ModelHandle` and revision, applies every authored
 morph target, then performs four-influence skinning in the selected native
 shader pack.
 Base-color, normal, metallic-roughness, occlusion, and emissive model textures
-feed the PBR lighting path. On SDL GPU, use the same UV set (0 or 1) for
-all populated textures on one primitive. WebGL 2 selects either UV set
-per slot. Use one set to keep the asset compatible with both renderers.
+feed the PBR lighting path. On SDL GPU and WebGL 2, each slot can use
+UV0 or UV1. Set `PbrTextureRef::with_tex_coord(1)` to use a vertex's
+second set. Alpha cutout shadows use the base color's coordinates.
+See [material slots and the pixel comparison](docs/rustv.md#choose-texture-coordinates-per-material-slot).
 
 Animated-model materials honor `PbrMaterialAsset::double_sided` in both the
 native color and shadow passes. Single-sided materials cull back faces, while

@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../material_sample.glsl"
 
 #define LANTERN_MAX_POINT_LIGHTS 16
 #define LANTERN_MAX_SPOT_LIGHTS 8
@@ -65,6 +67,14 @@ layout(location = 4) in vec2 lantern_uv;
 layout(location = 5) in vec4 lantern_vertex_color;
 layout(location = 6) in float lantern_view_depth;
 layout(location = 7) in vec4 lantern_shadow_position;
+#if defined(LANTERN_MODEL)
+layout(location = 8) in vec2 lantern_second_uv;
+
+// Bit positions are fixed by PbrTextureSlot in model_graphics.rv.
+vec2 lantern_model_uv(uint bit) {
+    return (uint(draw.model_parameters.z) & bit) != 0u ? lantern_second_uv : lantern_uv;
+}
+#endif
 layout(location = 0) out vec4 lantern_color;
 
 layout(set = 2, binding = 0) uniform sampler2D lantern_base_color_texture;
@@ -592,14 +602,20 @@ void main() {
     input_data.view_depth = lantern_view_depth;
     input_data.shadow_position = lantern_shadow_position;
 
-    vec4 base_color_sample = texture(lantern_base_color_texture, lantern_uv);
-    vec3 normal_sample = texture(lantern_normal_texture, lantern_uv).rgb;
-    vec3 orm_sample = texture(lantern_orm_texture, lantern_uv).rgb;
 #if defined(LANTERN_MODEL)
-    float occlusion = texture(lantern_occlusion_texture, lantern_uv).r;
-    orm_sample.r = occlusion;
+    // Derivative-based tangent reconstruction uses the normal map's UVs.
+    input_data.uv = lantern_model_uv(4u);
+    vec4 base_color_sample = lantern_sample(lantern_base_color_texture, lantern_model_uv(1u));
+    vec3 normal_sample = lantern_sample(lantern_normal_texture, input_data.uv).rgb;
+    vec3 orm_sample = lantern_sample(lantern_orm_texture, lantern_model_uv(2u)).rgb;
+    orm_sample.r = lantern_sample(lantern_occlusion_texture, lantern_model_uv(8u)).r;
+    vec3 emissive_sample = lantern_sample(lantern_emissive_texture, lantern_model_uv(16u)).rgb;
+#else
+    vec4 base_color_sample = lantern_sample(lantern_base_color_texture, lantern_uv);
+    vec3 normal_sample = lantern_sample(lantern_normal_texture, lantern_uv).rgb;
+    vec3 orm_sample = lantern_sample(lantern_orm_texture, lantern_uv).rgb;
+    vec3 emissive_sample = lantern_sample(lantern_emissive_texture, lantern_uv).rgb;
 #endif
-    vec3 emissive_sample = texture(lantern_emissive_texture, lantern_uv).rgb;
 #if defined(LANTERN_SHADOWS)
     float visibility = lantern_shadow_visibility(input_data);
 #else

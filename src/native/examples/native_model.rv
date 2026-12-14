@@ -236,9 +236,10 @@ fn animated_banner(bool forked) -> ModelAsset {
     vertices[3].joints = [0, 1, 0, 0];
     vertices[3].weights = [0.15, 0.85, 0.0, 0.0];
     for vertex in &mut vertices {
-        // Deliberately select the second UV channel for this asset.
+        // UV1 covers the print. UV0 samples one swatch of the plain fabric
+        // so the alternate design glows evenly underneath the gold pattern.
         vertex.tex_coord_1 = vertex.tex_coord_0;
-        vertex.tex_coord_0 = Vec2::new(0.0, 0.0);
+        vertex.tex_coord_0 = Vec2::new(0.25, 0.8);
     }
     let mut indices = vec![0, 1, 2, 2, 1, 3];
     let mut deltas = vec![
@@ -290,7 +291,7 @@ fn animated_banner(bool forked) -> ModelAsset {
         materials: list![PbrMaterialAsset {
             name: "woven cloth".to_string(),
             base_color_texture: Some(PbrTextureRef::new("cloth").with_tex_coord(1)),
-            emissive_texture: Some(PbrTextureRef::new("cloth").with_tex_coord(1)),
+            emissive_texture: Some(PbrTextureRef::new("cloth").with_tex_coord(if forked { 0 } else { 1 })),
             emissive_factor: Vec3::new(0.23, 0.23, 0.23),
             emissive_strength: 1.0,
             alpha_mode: if forked { PbrAlphaMode::Mask { cutoff: 0.5 } } else { PbrAlphaMode::Opaque },
@@ -355,6 +356,8 @@ mod tests {
             assert_eq!(draw.morph_weights.len(), 1);
             let asset = game.resources.model(model).expect("banner");
             let primitive = &asset.meshes[0].primitives[0];
+            assert_eq!(draw.material_binding.base_color.unwrap().tex_coord, 1);
+            assert_eq!(draw.material_binding.emissive.unwrap().tex_coord, u8::from(!forked));
             assert_eq!(primitive.indices.is_empty(), forked);
             assert_eq!(primitive.vertices.len(), if forked { 6 } else { 4 });
             assert_eq!(matches!(asset.materials[0].alpha_mode, PbrAlphaMode::Mask { .. }), forked);
