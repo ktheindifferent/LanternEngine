@@ -142,11 +142,25 @@ SDL libraries in a separate directory for each architecture.
 | View planes, culling and transformed bounds | [frustum.rv](../src/rustv/frustum.rv) |
 | Stick filtering, camera look, crouch clearance, acceleration and gravity | [controller.rv](../src/rustv/controller.rv) |
 | Pointer motion, pressure, tilt, focus changes and cancellations | [pointer.rv](../src/rustv/pointer.rv) |
+| Pixel text, scaled bitmap cells and clipped drawing | [pixel.rv](../src/rustv/pixel.rv) and [text.rv](../src/native/text.rv) |
 | Proportional text, ordered fallback fonts, clip bounds and the glyph cache | [typeface.rv](../src/native/typeface.rv) |
 | Framebuffer colors, multiplication, shading and blending | [color.rv](../src/rustv/color.rv) |
 | Fade, grain, vignette, color grading, FXAA and separable Gaussian bloom | [post.rv](../src/rustv/post.rv) |
 
 The [frame adapter](../src/native/rustv/frame.rv) borrows ARGB pixels and reusable float arrays. Bloom works in two passes, adjusting its weights at the border. FXAA reads the original neighborhood while writing the next frame. The engine reuses the arrays on subsequent frames.
+
+## Draw a pixel label
+
+Call `draw_text_scaled(&mut frame, 8, 12, 2, "Fuel · 75%", Color::WHITE)`
+to draw a label at twice the base size. The 5 × 7 font covers printable
+ASCII, middle dots, bullets, dashes and ellipses. Other characters can
+fall back to a question mark. For multilingual text, load a font stack.
+
+The frame adapter maps the edges of each glyph to the drawable grid,
+including nested clip rectangles. The synchronous RustV renderer borrows
+the resulting edges and writes into the existing frame. The reference
+configuration plots individual pixels. Run `cargo test --lib text::tests`
+to compare both paths, including downscaled and fractional displays.
 
 ## Use a fallback font
 

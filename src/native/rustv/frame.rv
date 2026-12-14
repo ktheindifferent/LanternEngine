@@ -11,6 +11,42 @@ impl Frame {
         }
     }
 
+    /// Convert each logical cell boundary once. Mapping the shared edges
+    /// also keeps glyphs contiguous at fractional display scales.
+    pub(crate) fn draw_pixel_glyph(
+        &mut self,
+        i32 x,
+        i32 y,
+        i32 scale,
+        &[u32; 7] rows,
+        Color color,
+    ) {
+        let some((left, top, right, bottom)) = self.logical_rect_bounds(
+            x, y, scale.saturating_mul(5), scale.saturating_mul(7),
+        ) else {
+            return;
+        };
+        let xs: [u32; 6] = std::array::from_fn(|i| {
+            let pos = x.saturating_add((i as i32).saturating_mul(scale));
+            let edge = if self.width == self.logical_width {
+                pos
+            } else {
+                cached_axis_edge(pos, self.width, self.logical_width, &self.logical_x_edges)
+            };
+            edge.clamp(left, right) as u32
+        });
+        let ys: [u32; 8] = std::array::from_fn(|i| {
+            let pos = y.saturating_add((i as i32).saturating_mul(scale));
+            let edge = if self.height == self.logical_height {
+                pos
+            } else {
+                cached_axis_edge(pos, self.height, self.logical_height, &self.logical_y_edges)
+            };
+            edge.clamp(top, bottom) as u32
+        });
+        rv_frame_glyph(&mut self.pixels, self.width as int, &xs, &ys, rows, color.argb().into());
+    }
+
     pub fn fade(&mut self, Color color, f32 amount) {
         rv_frame_fade(&mut self.pixels, color.argb().into(), amount);
     }
