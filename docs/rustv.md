@@ -23,6 +23,36 @@ scripts/check-rustv.sh
 
 Both configurations require RustV. The `rustv` feature is enabled by default. Disabling it selects the reference calculations in the native modules. The same native engine still manages scene resources, drivers, window lifetime, input, audio, model loading, graphics submissions and platform callbacks.
 
+## Start a game on desktop and in a browser
+
+Give [`Engine::play`](../src/native/engine.rv) the game by value.
+This RustV function starts any game that supplies a graphics submission.
+
+```rustv
+use rust native;
+
+use lantern_engine::prelude::*;
+
+pub fn launch<G: Game + 'static>(G game) -> result<(), text> {
+    let mut config = EngineConfig::new("My game", 640, 360);
+    config.graphics_backend = GraphicsBackendKind::gpu();
+    Engine::from_config(config)?.play(game)
+}
+```
+
+The engine owns the game. On desktop and Android, `play` returns when
+the game quits. On Emscripten, it registers an animation callback and
+returns immediately so the browser can paint and dispatch events.
+Use `Engine::run(&mut game)` to borrow a game on native platforms.
+Calling that blocking loop in a browser returns an error.
+
+- `GraphicsBackendKind::gpu()` requests SDL GPU on native platforms
+  and WebGL 2 on Emscripten. Initialization failures reach the caller.
+- Use `GraphicsBackendKind::Software` for a software-only game such as
+  [Ink](#draw-and-replay-with-lantern-ink).
+- Keep `Auto` on desktop for a game that can fall back to `Game::render`.
+  Inspect `engine.graphics_backend()` before loading expensive assets.
+
 ## How the build works
 
 * Files in [src/native](../src/native) start with `use rust native;`. This profile preserves ownership, traits, macros, platform bindings and target-specific configuration. It uses the Rust backend and Cargo dependencies. Edit these files for the engine, examples and tests. For example, `"$RUSTV_COMPILER" project lower src/native/engine.rv` displays the generated code for one module.
@@ -128,6 +158,75 @@ Keep the folder name `assets`. The demo watches these files for live reload.
 In a source checkout it can also read `examples/assets` directly. Set
 `LANTERN_CAPTURE_FRAME=frame.ppm` before running either example for a
 single frame. The native scene needs a Vulkan-capable driver on Windows.
+
+## Animate a model in WebGL 2
+
+[Wind Study](../src/native/examples/native_model.rv) uses a two-joint banner
+to show what changes when a game animates a model. Run it with SDL GPU.
+
+```sh
+cargo run --locked --release --example native_model
+```
+
+Tap the banner or press **Space** to cycle through the four poses.
+
+| Pose | What to look for |
+| --- | --- |
+| Wave | The free edge bends and widens over time. |
+| Rest | The cloth returns to its original rectangle. |
+| Joint | A joint turns the top of the cloth while the bottom stays anchored. |
+| Morph | Vertex offsets widen the top and bring it towards the viewer. |
+
+Press **F** to mirror the model. **T** swaps the red cloth for a blue
+one with a cutout. This replaces the model and its texture under the
+same handles, refreshes the material bindings and switches from indexed
+to non-indexed triangles. The star uses the second UV channel.
+
+For a browser build, activate the [Emscripten tools](#run-ink-in-a-browser)
+and use Node.js to make one file you can open from disk.
+
+```sh
+export EMCC_CFLAGS="-O2 -sALLOW_MEMORY_GROWTH=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sGL_ENABLE_GET_PROC_ADDRESS=1"
+export CARGO_TARGET_DIR="$PWD/target/wind"
+cargo build --locked --release --target wasm32-unknown-emscripten --example native_model
+programs="$CARGO_TARGET_DIR/wasm32-unknown-emscripten/release/examples"
+node scripts/browser-example.mjs "$programs/native_model.js" "$CARGO_TARGET_DIR/wind.html"
+```
+
+Open `wind.html` or append `?low=1` to its file URL for low-power mode.
+With Playwright installed, run
+`node tests/web_model.mjs "$CARGO_TARGET_DIR/wind.html"`.
+The test measures the silhouette and print in each pose, checks the
+shadow and color draw order and verifies that both swaps retire the old
+WebGL buffers and textures. Set `LANTERN_BROWSER=firefox` to repeat it
+in Firefox. Test the packet and asset revisions without a display with
+`cargo test --locked --example native_model`.
+
+### Submit an animated model
+
+1. Insert a `ModelAsset` in `GraphicsResources`. Resolve the texture names
+   with `ModelGraphicsBindings::resolve`. Rebuild these bindings whenever
+   a referenced texture changes.
+2. Start with `ModelPose::from_bind_pose`. Set joint rotations through
+   `pose.local_mut(node)` and shape weights through `pose.morph_weights_mut(node)`.
+3. Call `SceneEncoder::draw_model` with the handle, bindings, pose and
+   world transform. Finish the scene and return its `GraphicsSubmission`.
+   The packet owns the joint matrices and morph weights for that frame.
+
+Both GPU backends apply morph deltas before skinning. WebGL 2 stores
+immutable geometry and target deltas by revision. It uploads the current
+poses once per packet and reuses them for the shadow and color passes.
+Adjacent primitives sharing one pose use the same records. Static draws
+on opposite sides of a model retain their order.
+
+The WebGL vertex shader reads matrix columns, groups of four weights
+and three records per target vertex from RGBA32F data textures. It uses
+exact texel reads. These textures need no floating-point color attachment
+extension. The device texture-size limit and signed upload byte limit
+bound each data texture. Low-power mode skips shadows, normal maps,
+metallic-roughness and occlusion textures. Both modes use albedo and
+emission. For compatibility with SDL GPU, pick a single UV channel for
+all textures in each material.
 
 ## Show a live camera on a surface
 
@@ -449,11 +548,12 @@ strokes. Set `CHROMIUM` for a local browser executable, or use
 
 ## Open an example offline
 
-After building [Ink](#run-ink-in-a-browser) or
-[Lookout](#run-lookout-in-a-browser), use Node.js to put the example,
+After building [Ink](#run-ink-in-a-browser),
+[Lookout](#run-lookout-in-a-browser) or [Wind Study](#animate-a-model-in-webgl-2),
+use Node.js to put the example,
 its JavaScript and its WebAssembly in one new HTML file. This works
 with the stock SDL and the direct builds. Use files you built yourself.
-The script reads the matching template in `examples/` and refuses to
+The [script](../scripts/browser-example.mjs) reads the matching template in `examples/` and refuses to
 overwrite an existing file. For example, to open Lookout from disk, run
 
 ```sh
@@ -463,7 +563,8 @@ node scripts/browser-example.mjs "$programs/rustv_lookout.js" "$CARGO_TARGET_DIR
 
 Open `lookout.html` in a WebGL 2 browser. No server or internet
 connection is needed. To do the same for Ink, use `rustv_ink.js`
-and `ink.html`. Both browser tests accept the HTML path in place
+and `ink.html`. For Wind Study, use `native_model.js` and `wind.html`.
+The browser tests accept the HTML path in place
 of a directory. They check for unexpected requests and policy errors.
 
 ```sh

@@ -386,6 +386,47 @@ impl GpuModelMorphDelta {
     }
 }
 
+pub(crate) fn mirrored_model(Mat4 matrix) -> bool {
+    let [a, b, c] = [matrix.m[0][0], matrix.m[0][1], matrix.m[0][2]];
+    let [d, e, f] = [matrix.m[1][0], matrix.m[1][1], matrix.m[1][2]];
+    let [g, h, i] = [matrix.m[2][0], matrix.m[2][1], matrix.m[2][2]];
+    let determinant = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    determinant.is_finite() && determinant < -0.000_000_01
+}
+
+/// Append one pose in the layout shared by native storage buffers and
+/// browser data textures. Matrix columns come first, followed by groups
+/// of four morph weights. Keep one record for an undeformed primitive.
+pub(crate) fn append_model_pose(
+    &mut list<[f32; 4]> packed,
+    &[Mat4] palette,
+    &[f32] weights,
+) -> result<(), text> {
+    let start = len(packed);
+    let matrix_vectors = palette
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| "model deformation palette is too large".to_string())?;
+    let capacity = matrix_vectors
+        .checked_add(len(weights).div_ceil(4))
+        .ok_or_else(|| "model deformation data is too large".to_string())?
+        .max(1);
+    packed.try_reserve(capacity)
+        .map_err(|_| "model pose data exceeds available memory".to_string())?;
+    for matrix in palette.iter().copied() {
+        packed.extend_from_slice(&GpuMatrix4::from(matrix).columns);
+    }
+    for chunk in weights.chunks(4) {
+        let mut values = [0.0; 4];
+        values[..len(chunk)].copy_from_slice(chunk);
+        push(packed, values);
+    }
+    if len(packed) == start {
+        push(packed, [0.0; 4]);
+    }
+    ok(())
+}
+
 /// Per-primitive deformation metadata. Palette matrices occupy four `float4`
 /// records each in storage buffer zero; packed morph weights follow them.
 #[repr(C, align(16))]

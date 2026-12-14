@@ -327,7 +327,7 @@ impl StorageProvider<NoopLanternApiClient> {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = scope;
-            return ok(Self::LocalStorage(LocalStorageBackend::for_app(app_id)?));
+            ok(Self::LocalStorage(LocalStorageBackend::for_app(app_id)?))
         }
         #[cfg(not(target_arch = "wasm32"))]
         {

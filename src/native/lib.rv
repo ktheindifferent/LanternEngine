@@ -53,6 +53,9 @@ pub mod visit;
 pub mod visual;
 #[cfg(target_os = "emscripten")]
 mod webgl;
+#[cfg(any(target_os = "emscripten", test))]
+#[path = "webgl/stream.rs"]
+mod webgl_stream;
 pub mod world3d;
 
 /// Exports SDL's Android shared-library entry point for an application's

@@ -71,6 +71,11 @@ absolute path to the target's [link libraries](docs/rustv.md#cross-compiling-wit
 Lantern to prefer the SDL GPU renderer while retaining the software path for
 unsupported machines and deterministic headless tests.
 
+Use [`Engine::play`](docs/rustv.md#start-a-game-on-desktop-and-in-a-browser)
+to start an owned game. The same entry point runs the native loop or hands
+the game to the browser. `GraphicsBackendKind::gpu()` explicitly requests
+SDL GPU on native platforms or WebGL 2 on Emscripten.
+
 Emscripten games can explicitly select `WebGl`. Lantern creates a WebGL 2 /
 OpenGL ES 3 context and consumes the same validated `ScenePacket`, revisioned
 meshes, materials, lights, fog, and post-process values used by SDL GPU. Static
@@ -256,9 +261,9 @@ primitive/morph buffers by `ModelHandle` and revision, applies every authored
 morph target, then performs four-influence skinning in the selected native
 shader pack.
 Base-color, normal, metallic-roughness, occlusion, and emissive model textures
-feed the shared PBR lighting path. All populated textures on one primitive must
-currently select the same UV set (0 or 1); mixed per-slot UV sets fail with a
-diagnostic instead of rendering incorrectly.
+feed the PBR lighting path. On SDL GPU, use the same UV set (0 or 1) for
+all populated textures on one primitive. WebGL 2 selects either UV set
+per slot. Use one set to keep the asset compatible with both renderers.
 
 Animated-model materials honor `PbrMaterialAsset::double_sided` in both the
 native color and shadow passes. Single-sided materials cull back faces, while
@@ -275,6 +280,8 @@ cargo run --release --example native_model
 
 The example explicitly requests 4x native multisampling, exercising the same
 resolved color/depth path for its skinned, morphed, shadowed model.
+Run [Wind Study](docs/rustv.md#animate-a-model-in-webgl-2) in a browser
+to inspect the same banner, switch its fabric and step through its poses.
 
 Games opt into direct indexed drawing by implementing
 `Game::graphics_submission` and returning a `GraphicsSubmission` that pairs a

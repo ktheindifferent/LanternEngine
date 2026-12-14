@@ -9,9 +9,17 @@ use rust native;
 
 #[path = "webgl/camera.rs"]
 mod camera;
+#[path = "webgl/model.rs"]
+mod model;
+#[path = "webgl/primitive.rs"]
+mod primitive;
+#[path = "webgl/model_shaders.rs"]
+mod model_shaders;
 
 use std::collections::HashMap;
 use camera::CameraTarget;
+use crate::graphics::GraphicsResourceStamp;
+use crate::webgl_stream::{Batch, batches};
 
 use glow::HasContext;
 
@@ -34,8 +42,8 @@ struct MeshCacheKey {
 
 struct CachedMesh {
     glow::NativeVertexArray vao,
-    glow::NativeBuffer _vertex_buffer,
-    glow::NativeBuffer _index_buffer,
+    glow::NativeBuffer vertex_buffer,
+    glow::NativeBuffer index_buffer,
     i32 index_count,
 }
 
@@ -107,6 +115,26 @@ impl SkyUniforms {
 }
 
 impl SceneUniforms {
+    fn configure(&self, &glow::Context gl, glow::NativeProgram scene_program, bool low_power_adapter) {
+        unsafe {
+            gl.use_program(some(scene_program));
+            for (name, unit) in [
+                ("u_albedo_texture", 0),
+                ("u_normal_texture", 1),
+                ("u_orm_texture", 2),
+                ("u_emissive_texture", 3),
+                ("u_shadow_map", 4),
+            ] {
+                let location = gl.get_uniform_location(scene_program, name);
+                gl.uniform_1_i32(location.as_ref(), unit);
+            }
+            gl.uniform_1_i32(
+                self.low_power.as_ref(),
+                i32::from(low_power_adapter),
+            );
+        }
+    }
+
     unsafe fn new(&glow::Context gl, glow::NativeProgram program) -> Self {
         let location = |name| unsafe { gl.get_uniform_location(program, name) };
         Self {
@@ -161,6 +189,8 @@ pub(crate) struct WebGlContext {
     HashMap<MeshCacheKey, CachedMesh> mesh_cache,
     HashMap<TextureCacheKey, glow::NativeTexture> texture_cache,
     HashMap<TextureHandle, CameraTarget> camera_targets,
+    option<model::Renderer> models,
+    option<GraphicsResourceStamp> cached_resources,
     glow::NativeTexture white_texture,
     glow::NativeTexture flat_normal_texture,
     glow::NativeTexture neutral_orm_texture,
@@ -169,6 +199,7 @@ pub(crate) struct WebGlContext {
     (i32, i32) overlay_extent,
     f32 texture_anisotropy,
     bool low_power_adapter,
+    bool uploaded_poses,
     option<glow::NativeFence> pending_frame,
     list<u8> instance_bytes,
     usize instance_slot_capacity,
@@ -180,6 +211,35 @@ impl Drop for WebGlContext {
         // Engine drops WebGlContext before the SDL window and its GL context.
         self.discard_fence();
         self.retain_cameras(&[]);
+        let gl = &self.gl;
+        if let some(renderer) = self.models.take() { renderer.destroy(gl); }
+        for mesh in self.mesh_cache.values() { mesh.destroy(gl); }
+        unsafe {
+            for texture in self.texture_cache.values().copied() { gl.delete_texture(texture); }
+            for texture in [self.white_texture, self.flat_normal_texture,
+                self.neutral_orm_texture, self.black_texture, self.overlay_texture] {
+                gl.delete_texture(texture);
+            }
+            if let some(target) = self.shadow_target.take() {
+                gl.delete_framebuffer(target.framebuffer);
+                gl.delete_texture(target.depth_texture);
+            }
+            gl.delete_vertex_array(self.fullscreen_vao);
+            gl.delete_buffer(self.instance_buffer);
+            for program in [self.scene_program, self.shadow_program, self.overlay_program, self.sky_program] {
+                gl.delete_program(program);
+            }
+        }
+    }
+}
+
+impl CachedMesh {
+    fn destroy(&self, &glow::Context gl) {
+        unsafe {
+            gl.delete_vertex_array(self.vao);
+            gl.delete_buffer(self.vertex_buffer);
+            gl.delete_buffer(self.index_buffer);
+        }
     }
 }
 
@@ -201,11 +261,13 @@ impl WebGlContext {
     }
 
     pub(crate) fn finish_submission(&mut self) {
-        // Camera passes rewrite the same textures each frame. Avoid
-        // queuing more writes while the last frame still samples them.
+        // Camera and pose textures change between frames. Avoid queuing
+        // more writes while the last frame is still sampling either one.
         // A forced capture or resize can replace a still-pending fence.
         self.discard_fence();
-        if !self.low_power_adapter && is_empty(self.camera_targets) {
+        let streamed = self.uploaded_poses || !is_empty(self.camera_targets);
+        self.uploaded_poses = false;
+        if !self.low_power_adapter && !streamed {
             return;
         }
         unsafe {
@@ -249,21 +311,7 @@ impl WebGlContext {
             let scene_program = compile_program(&gl, SCENE_VERTEX_SHADER, SCENE_FRAGMENT_SHADER)?;
             let scene_uniforms = SceneUniforms::new(&gl, scene_program);
             let low_power_adapter = crate::config::browser_low_power_adapter();
-            gl.use_program(some(scene_program));
-            for (name, unit) in [
-                ("u_albedo_texture", 0),
-                ("u_normal_texture", 1),
-                ("u_orm_texture", 2),
-                ("u_emissive_texture", 3),
-                ("u_shadow_map", 4),
-            ] {
-                let location = gl.get_uniform_location(scene_program, name);
-                gl.uniform_1_i32(location.as_ref(), unit);
-            }
-            gl.uniform_1_i32(
-                scene_uniforms.low_power.as_ref(),
-                i32::from(low_power_adapter),
-            );
+            scene_uniforms.configure(&gl, scene_program, low_power_adapter);
 
             let shadow_program =
                 compile_program(&gl, SHADOW_VERTEX_SHADER, SHADOW_FRAGMENT_SHADER)?;
@@ -309,6 +357,8 @@ impl WebGlContext {
                 mesh_cache: HashMap::new(),
                 texture_cache: HashMap::new(),
                 camera_targets: HashMap::new(),
+                models: none(),
+                cached_resources: none(),
                 white_texture,
                 flat_normal_texture,
                 neutral_orm_texture,
@@ -317,12 +367,33 @@ impl WebGlContext {
                 overlay_extent: (1, 1),
                 texture_anisotropy,
                 low_power_adapter,
+                uploaded_poses: false,
                 pending_frame: none(),
                 instance_bytes: Vec::with_capacity(INSTANCE_FLOATS * 4 * 256),
                 instance_slot_capacity: 0,
                 next_instance_slot: 0,
             })
         }
+    }
+
+    // A mutation changes the registry stamp. Ordinary frames pay one
+    // comparison, and hot reloads drop only resources that are no longer live.
+    pub(super) fn prune_resources(&mut self, &GraphicsResources resources) {
+        let current = resources.validation_stamp();
+        if self.cached_resources == some(current) { return; }
+        let gl = &self.gl;
+        self.mesh_cache.retain(|key, mesh| {
+            let live = resources.mesh_revision(key.handle) == some(key.revision);
+            if !live { mesh.destroy(gl); }
+            live
+        });
+        self.texture_cache.retain(|key, texture| {
+            let live = resources.texture_revision(key.handle) == some(key.revision);
+            if !live { unsafe { gl.delete_texture(*texture); } }
+            live
+        });
+        if let some(renderer) = &mut self.models { renderer.prune(gl, resources); }
+        self.cached_resources = some(current);
     }
 
     pub(crate) fn present_scene_with_overlay_capture(
@@ -337,12 +408,7 @@ impl WebGlContext {
         let resources = submission.resources();
         let packet = submission.packet();
         let cameras = submission.render_textures();
-        if !is_empty(packet.model_draws()) || cameras.iter().any(|view| !is_empty(view.packet().model_draws())) {
-            return err(
-                "WebGL 2 currently accepts static SceneDraw packets; animated model draws require a preposed mesh"
-                    .to_string(),
-            );
-        }
+        self.prune_resources(resources);
         let width = i32::try_from(width).map_err(|_| "WebGL width exceeds i32".to_string())?;
         let height = i32::try_from(height).map_err(|_| "WebGL height exceeds i32".to_string())?;
         if width <= 0 || height <= 0 {
@@ -423,6 +489,7 @@ impl WebGlContext {
         i32 height,
         option<glow::NativeFramebuffer> framebuffer,
     ) -> result<(), text> {
+        self.prepare_models(packet, resources)?;
         let draws = packet.draws();
         clear(self.instance_bytes);
         self.instance_bytes
@@ -453,38 +520,32 @@ impl WebGlContext {
             gl.enable(glow::CULL_FACE);
             gl.disable(glow::BLEND);
             gl.depth_mask(true);
-            gl.use_program(some(self.scene_program));
-            gl.uniform_1_i32(self.scene_uniforms.camera_pass.as_ref(), i32::from(is_some(framebuffer)));
-            let vp = matrix_columns(packet.view_projection());
-            gl.uniform_matrix_4_f32_slice(self.scene_uniforms.view_projection.as_ref(), false, &vp);
-            let view = packet.view_position().unwrap_or_default();
-            gl.uniform_3_f32(
-                self.scene_uniforms.view_position.as_ref(),
-                view.x,
-                view.y,
-                view.z,
+            if !is_empty(packet.model_draws()) {
+                self.set_scene_view(
+                    self.model_color_program(), packet, (width, height), shadow_rendered, is_some(framebuffer),
+                );
+            }
+            self.set_scene_view(
+                (self.scene_program, &self.scene_uniforms),
+                packet, (width, height), shadow_rendered, is_some(framebuffer),
             );
-            gl.uniform_2_f32(
-                self.scene_uniforms.viewport.as_ref(),
-                width as f32,
-                height as f32,
-            );
-            self.apply_environment(packet, shadow_rendered);
         }
 
-        let mut start = 0;
-        while start < len(draws) {
-            let first = draws[start];
-            let mut end = start + 1;
-            while end < len(draws)
-                && draws[end].mesh == first.mesh
-                && draws[end].mesh_revision == first.mesh_revision
-                && draws[end].material == first.material
-                && draws[end].material_revision == first.material_revision
-            {
-                end += 1;
+        let mut using_model = false;
+        for batch in batches(packet) {
+            let (start, end) = match batch {
+                Batch::Model(index) => {
+                    self.draw_model(&packet.model_draws()[index], index, resources, false)?;
+                    using_model = true;
+                    continue;
+                }
+                Batch::Static { start, end } => (start, end),
+            };
+            if using_model {
+                unsafe { self.gl.use_program(some(self.scene_program)); }
+                using_model = false;
             }
-
+            let first = draws[start];
             let mesh_key = MeshCacheKey {
                 handle: first.mesh,
                 revision: first.mesh_revision,
@@ -520,7 +581,6 @@ impl WebGlContext {
                         .map_err(|_| "WebGL instance count exceeds i32".to_string())?,
                 );
             }
-            start = end;
         }
         unsafe {
             self.gl.bind_vertex_array(none());
@@ -562,6 +622,9 @@ impl WebGlContext {
             self.gl.disable(glow::BLEND);
             self.gl.clear_depth_f32(1.0);
             self.gl.clear(glow::DEPTH_BUFFER_BIT);
+            if !is_empty(packet.model_draws()) {
+                self.set_model_shadow_view(shadow.light_view_projection);
+            }
             self.gl.use_program(some(self.shadow_program));
             let light_view_projection = matrix_columns(shadow.light_view_projection);
             self.gl.uniform_matrix_4_f32_slice(
@@ -571,19 +634,21 @@ impl WebGlContext {
             );
         }
 
-        let mut start = 0;
-        while start < len(draws) {
-            let first = draws[start];
-            let mut end = start + 1;
-            while end < len(draws)
-                && draws[end].mesh == first.mesh
-                && draws[end].mesh_revision == first.mesh_revision
-                && draws[end].material == first.material
-                && draws[end].material_revision == first.material_revision
-            {
-                end += 1;
+        let mut using_model = false;
+        for batch in batches(packet) {
+            let (start, end) = match batch {
+                Batch::Model(index) => {
+                    self.draw_model(&packet.model_draws()[index], index, resources, true)?;
+                    using_model = true;
+                    continue;
+                }
+                Batch::Static { start, end } => (start, end),
+            };
+            if using_model {
+                unsafe { self.gl.use_program(some(self.shadow_program)); }
+                using_model = false;
             }
-
+            let first = draws[start];
             let material = resources.material(first.material).ok_or_else(|| {
                 format!(
                     "WebGL shadow pass references missing material {}",
@@ -631,7 +696,6 @@ impl WebGlContext {
                     );
                 }
             }
-            start = end;
         }
 
         unsafe {
@@ -657,7 +721,11 @@ impl WebGlContext {
                 self.gl.delete_texture(previous.depth_texture);
             }
             let framebuffer = self.gl.create_framebuffer()?;
-            let depth_texture = self.gl.create_texture()?;
+            let depth_texture = self.gl.create_texture()
+                .inspect_err(|_| self.gl.delete_framebuffer(framebuffer))?;
+            // A pose upload can leave unit six active. Allocate only on
+            // the unit reserved for the shadow map.
+            self.gl.active_texture(glow::TEXTURE4);
             self.gl.bind_texture(glow::TEXTURE_2D, some(depth_texture));
             self.gl.tex_image_2d(
                 glow::TEXTURE_2D,
@@ -795,28 +863,54 @@ impl WebGlContext {
         ok(())
     }
 
-    unsafe fn apply_environment(&self, &ScenePacket packet, bool shadow_rendered) {
+    fn set_scene_view(
+        &self,
+        (glow::NativeProgram, &SceneUniforms) pipeline,
+        &ScenePacket packet,
+        (i32, i32) extent,
+        bool shadow_rendered,
+        bool camera,
+    ) {
+        let (program, uniforms) = pipeline;
+        let (width, height) = extent;
         let gl = &self.gl;
         let environment = packet.environment();
         unsafe {
+            gl.use_program(some(program));
+            gl.uniform_1_i32(uniforms.camera_pass.as_ref(), i32::from(camera));
+            let vp = matrix_columns(packet.view_projection());
+            gl.uniform_matrix_4_f32_slice(uniforms.view_projection.as_ref(), false, &vp);
+            let view = packet.view_position().unwrap_or_default();
+            gl.uniform_3_f32(
+                uniforms.view_position.as_ref(),
+                view.x,
+                view.y,
+                view.z,
+            );
+            gl.uniform_2_f32(
+                uniforms.viewport.as_ref(),
+                width as f32,
+                height as f32,
+            );
             if let some(light) = environment.directional_light {
                 let color = color_f32(light.color);
                 gl.uniform_3_f32(
-                    self.scene_uniforms.directional_direction.as_ref(),
+                    uniforms.directional_direction.as_ref(),
                     light.direction.x,
                     light.direction.y,
                     light.direction.z,
                 );
                 gl.uniform_4_f32(
-                    self.scene_uniforms.directional_color.as_ref(),
+                    uniforms.directional_color.as_ref(),
                     color[0],
                     color[1],
                     color[2],
                     light.intensity,
                 );
             } else {
+                gl.uniform_3_f32(uniforms.directional_direction.as_ref(), 0.0, -1.0, 0.0);
                 gl.uniform_4_f32(
-                    self.scene_uniforms.directional_color.as_ref(),
+                    uniforms.directional_color.as_ref(),
                     0.0,
                     0.0,
                     0.0,
@@ -826,21 +920,21 @@ impl WebGlContext {
             if let some(ambient) = environment.ambient_light {
                 let sky = color_f32(ambient.sky_color);
                 let ground = color_f32(ambient.ground_color);
-                gl.uniform_3_f32_slice(self.scene_uniforms.ambient_sky.as_ref(), &sky);
-                gl.uniform_3_f32_slice(self.scene_uniforms.ambient_ground.as_ref(), &ground);
+                gl.uniform_3_f32_slice(uniforms.ambient_sky.as_ref(), &sky);
+                gl.uniform_3_f32_slice(uniforms.ambient_ground.as_ref(), &ground);
                 gl.uniform_1_f32(
-                    self.scene_uniforms.ambient_intensity.as_ref(),
+                    uniforms.ambient_intensity.as_ref(),
                     ambient.intensity,
                 );
             } else {
-                gl.uniform_3_f32(self.scene_uniforms.ambient_sky.as_ref(), 1.0, 1.0, 1.0);
+                gl.uniform_3_f32(uniforms.ambient_sky.as_ref(), 1.0, 1.0, 1.0);
                 gl.uniform_3_f32(
-                    self.scene_uniforms.ambient_ground.as_ref(),
+                    uniforms.ambient_ground.as_ref(),
                     0.35,
                     0.35,
                     0.35,
                 );
-                gl.uniform_1_f32(self.scene_uniforms.ambient_intensity.as_ref(), 0.24);
+                gl.uniform_1_f32(uniforms.ambient_intensity.as_ref(), 0.24);
             }
 
             let count = if self.low_power_adapter {
@@ -866,35 +960,35 @@ impl WebGlContext {
                     light.intensity,
                 ]);
             }
-            gl.uniform_1_i32(self.scene_uniforms.point_count.as_ref(), count as i32);
-            gl.uniform_4_f32_slice(self.scene_uniforms.point_geometry.as_ref(), &geometry);
-            gl.uniform_4_f32_slice(self.scene_uniforms.point_radiance.as_ref(), &radiance);
+            gl.uniform_1_i32(uniforms.point_count.as_ref(), count as i32);
+            gl.uniform_4_f32_slice(uniforms.point_geometry.as_ref(), &geometry);
+            gl.uniform_4_f32_slice(uniforms.point_radiance.as_ref(), &radiance);
 
             if let some(fog) = environment.fog {
                 let color = color_f32(fog.color);
-                gl.uniform_3_f32_slice(self.scene_uniforms.fog_color.as_ref(), &color);
-                gl.uniform_2_f32(self.scene_uniforms.fog_range.as_ref(), fog.start, fog.end);
+                gl.uniform_3_f32_slice(uniforms.fog_color.as_ref(), &color);
+                gl.uniform_2_f32(uniforms.fog_range.as_ref(), fog.start, fog.end);
             } else {
-                gl.uniform_3_f32(self.scene_uniforms.fog_color.as_ref(), 0.0, 0.0, 0.0);
-                gl.uniform_2_f32(self.scene_uniforms.fog_range.as_ref(), 1.0e9, 1.0e9 + 1.0);
+                gl.uniform_3_f32(uniforms.fog_color.as_ref(), 0.0, 0.0, 0.0);
+                gl.uniform_2_f32(uniforms.fog_range.as_ref(), 1.0e9, 1.0e9 + 1.0);
             }
 
             let post = packet.post_process().unwrap_or_default();
             gl.uniform_1_f32(
-                self.scene_uniforms.exposure.as_ref(),
+                uniforms.exposure.as_ref(),
                 2.0_f32.powf(post.exposure_ev),
             );
             gl.uniform_1_i32(
-                self.scene_uniforms.tone_mapper.as_ref(),
+                uniforms.tone_mapper.as_ref(),
                 i32::from(post.tone_mapper == ToneMapper::Reinhard),
             );
             gl.uniform_2_f32(
-                self.scene_uniforms.vignette.as_ref(),
+                uniforms.vignette.as_ref(),
                 post.vignette_intensity,
                 post.vignette_roundness,
             );
             gl.uniform_2_f32(
-                self.scene_uniforms.grain.as_ref(),
+                uniforms.grain.as_ref(),
                 post.grain_intensity,
                 post.grain_seed,
             );
@@ -904,24 +998,24 @@ impl WebGlContext {
             {
                 let light_view_projection = matrix_columns(shadow.light_view_projection);
                 gl.uniform_matrix_4_f32_slice(
-                    self.scene_uniforms.shadow_view_projection.as_ref(),
+                    uniforms.shadow_view_projection.as_ref(),
                     false,
                     &light_view_projection,
                 );
                 gl.uniform_4_f32(
-                    self.scene_uniforms.shadow_parameters.as_ref(),
+                    uniforms.shadow_parameters.as_ref(),
                     1.0 / target.resolution as f32,
                     shadow.settings.depth_bias,
                     shadow.settings.normal_bias,
                     shadow.settings.strength,
                 );
-                gl.uniform_1_i32(self.scene_uniforms.has_shadow.as_ref(), 1);
+                gl.uniform_1_i32(uniforms.has_shadow.as_ref(), 1);
                 gl.active_texture(glow::TEXTURE4);
                 gl.bind_texture(glow::TEXTURE_2D, some(target.depth_texture));
             } else {
-                gl.uniform_1_i32(self.scene_uniforms.has_shadow.as_ref(), 0);
+                gl.uniform_1_i32(uniforms.has_shadow.as_ref(), 0);
                 gl.uniform_4_f32(
-                    self.scene_uniforms.shadow_parameters.as_ref(),
+                    uniforms.shadow_parameters.as_ref(),
                     1.0,
                     0.0,
                     0.0,
@@ -985,60 +1079,21 @@ impl WebGlContext {
             );
 
             let detail_maps = !self.low_power_adapter;
-            let albedo_camera = material.texture.is_some_and(|id| self.camera_targets.contains_key(&id));
-            let emissive_camera = material.emissive_texture.is_some_and(|id| self.camera_targets.contains_key(&id));
-            let bindings = [
-                (material.texture, self.white_texture),
-                (
-                    detail_maps.then_some(material.normal_texture).flatten(),
-                    self.flat_normal_texture,
-                ),
-                (
-                    detail_maps.then_some(material.orm_texture).flatten(),
-                    self.neutral_orm_texture,
-                ),
-                // A display can use its emissive map as the only source
-                // of color, including when a camera returns to its asset.
-                (material.emissive_texture, self.black_texture),
-            ];
-            for (unit, (handle, fallback)) in bindings.into_iter().enumerate() {
-                // Texture upload binds to the current unit. Select it before
-                // the cache lookup so a new map cannot replace an earlier
-                // binding in this same material.
-                self.gl.active_texture(glow::TEXTURE0 + unit as u32);
-                let texture = if let some(target) = handle.and_then(|id| self.camera_targets.get(&id)) {
-                    target.color
-                } else if let some(handle) = handle {
-                    let revision = resources.texture_revision(handle).ok_or_else(|| {
-                        format!("WebGL material references missing texture {handle}")
-                    })?;
-                    let key = TextureCacheKey { handle, revision };
-                    self.ensure_texture(key, resources)?;
-                    *self
-                        .texture_cache
-                        .get(&key)
-                        .ok_or_else(|| "WebGL texture cache insertion failed".to_string())?
-                } else {
-                    fallback
-                };
-                self.gl.bind_texture(glow::TEXTURE_2D, some(texture));
-            }
-            self.gl.uniform_1_i32(
-                self.scene_uniforms.albedo_source.as_ref(),
-                if albedo_camera { 2 } else { i32::from(is_some(material.texture)) },
-            );
-            self.gl.uniform_1_i32(
-                self.scene_uniforms.has_normal.as_ref(),
-                i32::from(detail_maps && is_some(material.normal_texture)),
-            );
-            self.gl.uniform_1_i32(
-                self.scene_uniforms.has_orm.as_ref(),
-                i32::from(detail_maps && is_some(material.orm_texture)),
-            );
-            self.gl.uniform_1_i32(
-                self.scene_uniforms.emissive_source.as_ref(),
-                if emissive_camera { 2 } else { i32::from(is_some(material.emissive_texture)) },
-            );
+            let albedo = self.bind_scene_texture(0, material.texture, self.white_texture, resources)?;
+            let normal = self.bind_scene_texture(
+                1, material.normal_texture.filter(|_| detail_maps), self.flat_normal_texture, resources,
+            )?;
+            let orm = self.bind_scene_texture(
+                2, material.orm_texture.filter(|_| detail_maps), self.neutral_orm_texture, resources,
+            )?;
+            // Displays can use their emissive map as the only source of color.
+            let emissive = self.bind_scene_texture(
+                3, material.emissive_texture, self.black_texture, resources,
+            )?;
+            self.gl.uniform_1_i32(self.scene_uniforms.albedo_source.as_ref(), albedo);
+            self.gl.uniform_1_i32(self.scene_uniforms.has_normal.as_ref(), normal);
+            self.gl.uniform_1_i32(self.scene_uniforms.has_orm.as_ref(), orm);
+            self.gl.uniform_1_i32(self.scene_uniforms.emissive_source.as_ref(), emissive);
             if material.opacity < 0.999 {
                 self.gl.enable(glow::BLEND);
                 self.gl
@@ -1050,6 +1105,33 @@ impl WebGlContext {
             }
         }
         ok(())
+    }
+
+    // Uploads bind to the current texture unit. Select it first to avoid
+    // overwriting an earlier binding in the same material.
+    fn bind_scene_texture(
+        &mut self,
+        u32 unit,
+        option<TextureHandle> handle,
+        glow::NativeTexture fallback,
+        &GraphicsResources resources,
+    ) -> result<i32, text> {
+        unsafe { self.gl.active_texture(glow::TEXTURE0 + unit); }
+        let (texture, source) = if let some(target) = handle.and_then(|id| self.camera_targets.get(&id)) {
+            (target.color, 2)
+        } else if let some(handle) = handle {
+            let revision = resources.texture_revision(handle)
+                .ok_or_else(|| format!("WebGL material references missing texture {handle}"))?;
+            let key = TextureCacheKey { handle, revision };
+            self.ensure_texture(key, resources)?;
+            let texture = self.texture_cache.get(&key)
+                .ok_or_else(|| "WebGL texture cache insertion failed".to_string())?;
+            (*texture, 1)
+        } else {
+            (fallback, 0)
+        };
+        unsafe { self.gl.bind_texture(glow::TEXTURE_2D, some(texture)); }
+        ok(source)
     }
 
     fn ensure_mesh(
@@ -1125,8 +1207,8 @@ impl WebGlContext {
                 key,
                 CachedMesh {
                     vao,
-                    _vertex_buffer: vertex_buffer,
-                    _index_buffer: index_buffer,
+                    vertex_buffer,
+                    index_buffer,
                     index_count,
                 },
             );
@@ -1222,7 +1304,7 @@ impl WebGlContext {
                 // that memory directly and swizzle once in the compositor.
                 let overlay_bytes = std::slice::from_raw_parts(
                     overlay.pixels().as_ptr().cast::<u8>(),
-                    len(overlay.pixels()) * std::mem::size_of::<u32>(),
+                    std::mem::size_of_val(overlay.pixels()),
                 );
                 self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
                 if resized {
@@ -1328,8 +1410,12 @@ unsafe fn compile_program(
 ) -> result<glow::NativeProgram, text> {
     unsafe {
         let program = gl.create_program()?;
-        let vertex = compile_shader(gl, glow::VERTEX_SHADER, vertex_source)?;
-        let fragment = compile_shader(gl, glow::FRAGMENT_SHADER, fragment_source)?;
+        let vertex = compile_shader(gl, glow::VERTEX_SHADER, vertex_source)
+            .inspect_err(|_| gl.delete_program(program))?;
+        let fragment = compile_shader(gl, glow::FRAGMENT_SHADER, fragment_source).inspect_err(|_| {
+            gl.delete_shader(vertex);
+            gl.delete_program(program);
+        })?;
         gl.attach_shader(program, vertex);
         gl.attach_shader(program, fragment);
         gl.link_program(program);
@@ -1591,6 +1677,16 @@ in vec2 v_uv;
 in vec4 v_color;
 in vec4 v_shadow_position;
 
+#ifdef LANTERN_MODEL
+in vec2 v_uv1;
+in vec4 v_tangent;
+uniform ivec4 u_model_uv;
+uniform sampler2D u_occlusion_texture;
+uniform int u_occlusion_uv;
+uniform bool u_blend;
+vec2 model_uv(int channel) { return channel == 1 ? v_uv1 : v_uv; }
+#endif
+
 uniform sampler2D u_albedo_texture;
 uniform sampler2D u_normal_texture;
 uniform sampler2D u_orm_texture;
@@ -1693,15 +1789,24 @@ float sun_shadow(vec3 n, vec3 light_direction) {
 // Uploaded assets start at their top row. Framebuffer row zero is the
 // bottom row. Camera samples already contain linear light.
 vec3 emissive_sample() {
-    if (u_emissive_source == 2) return texture(u_emissive_texture, vec2(v_uv.x, 1.0 - v_uv.y)).rgb;
-    if (u_emissive_source == 1) return srgb_to_linear(texture(u_emissive_texture, v_uv).rgb);
+    vec2 uv = v_uv;
+#ifdef LANTERN_MODEL
+    uv = model_uv(u_model_uv.w);
+#endif
+    if (u_emissive_source == 2) return texture(u_emissive_texture, vec2(uv.x, 1.0 - uv.y)).rgb;
+    if (u_emissive_source == 1) return srgb_to_linear(texture(u_emissive_texture, uv).rgb);
     return vec3(1.0);
 }
 
 void main() {
     bool camera_albedo = u_albedo_source == 2;
-    vec2 albedo_uv = camera_albedo ? vec2(v_uv.x, 1.0 - v_uv.y) : v_uv;
+    vec2 albedo_uv = v_uv;
+#ifdef LANTERN_MODEL
+    albedo_uv = model_uv(u_model_uv.x);
+#endif
+    if (camera_albedo) albedo_uv.y = 1.0 - albedo_uv.y;
     vec4 sampled_albedo = texture(u_albedo_texture, albedo_uv);
+#ifndef LANTERN_MODEL
     bool ground_surface = !camera_albedo && max(u_material_uv_scale.x, u_material_uv_scale.y) > 64.0;
     float material_distance = length(u_view_position - v_world_position);
     if (u_low_power == 0 && ground_surface) {
@@ -1740,15 +1845,28 @@ void main() {
     vec3 albedo = camera_albedo
         ? sampled_albedo.rgb * srgb_to_linear(u_albedo_factor.rgb * v_color.rgb)
         : srgb_to_linear(base_srgb.rgb);
+    vec3 n = normalize(v_normal);
+    vec3 emission = srgb_to_linear(u_emissive_factor.rgb);
+#else
+    // Model and vertex factors are linear. Only authored color textures
+    // are sRGB. A render texture already contains linear light.
+    vec4 base_srgb = vec4(1.0);
+    float coverage = sampled_albedo.a * u_albedo_factor.a * v_color.a;
+    if (coverage < u_material_params.w) discard;
+    base_srgb.a = u_blend ? coverage : 1.0;
+    vec3 albedo = (camera_albedo ? sampled_albedo.rgb : srgb_to_linear(sampled_albedo.rgb))
+                * u_albedo_factor.rgb * v_color.rgb;
+    vec3 emission = u_emissive_factor.rgb;
+    vec3 n = normalize(gl_FrontFacing ? v_normal : -v_normal);
+#endif
     if (u_low_power != 0) {
-        vec3 n = normalize(v_normal);
         float hemi = n.y * 0.5 + 0.5;
         vec3 ambient_color = srgb_to_linear(mix(u_ambient_ground, u_ambient_sky, hemi));
         float sun = max(dot(n, normalize(-u_directional_direction)), 0.0);
         vec3 sun_color = srgb_to_linear(u_directional_color.rgb) * u_directional_color.a;
         vec3 color = albedo * (ambient_color * u_ambient_intensity
                     + sun_color * (0.16 + sun * 0.84));
-        color += srgb_to_linear(u_emissive_factor.rgb) * emissive_sample() * u_emissive_factor.a;
+        color += emission * emissive_sample() * u_emissive_factor.a;
         float distance_to_camera = length(u_view_position - v_world_position);
         float fog = smoothstep(u_fog_range.x, u_fog_range.y, distance_to_camera);
         color = mix(color, srgb_to_linear(u_fog_color), fog);
@@ -1762,7 +1880,7 @@ void main() {
         return;
     }
 
-    vec3 n = normalize(v_normal);
+#ifndef LANTERN_MODEL
     if (u_has_normal != 0) {
         vec3 dp1 = dFdx(v_world_position);
         vec3 dp2 = dFdy(v_world_position);
@@ -1781,10 +1899,26 @@ void main() {
     }
 
     vec3 orm = u_has_orm != 0 ? texture(u_orm_texture, v_uv).rgb : vec3(1.0);
+    float ao = mix(1.0, u_has_orm != 0 ? orm.r : 1.0, u_occlusion_strength);
+#else
+    if (u_has_normal != 0) {
+        vec3 t = v_tangent.xyz - n * dot(n, v_tangent.xyz);
+        if (dot(t, t) > 1e-12) {
+            t = normalize(t);
+            vec3 b = cross(n, t) * v_tangent.w;
+            vec3 mapped = texture(u_normal_texture, model_uv(u_model_uv.y)).xyz * 2.0 - 1.0;
+            mapped.xy *= u_normal_scale;
+            n = normalize(mat3(t, b, n) * mapped);
+        }
+    }
+    vec3 orm = u_has_orm != 0 ? texture(u_orm_texture, model_uv(u_model_uv.z)).rgb : vec3(1.0);
+    float ao = u_occlusion_uv < 0 ? 1.0
+        : mix(1.0, texture(u_occlusion_texture, model_uv(u_occlusion_uv)).r, u_occlusion_strength);
+#endif
     float roughness = clamp(u_material_params.x * (u_has_orm != 0 ? orm.g : 1.0), 0.045, 1.0);
     float metallic = clamp(u_material_params.y * (u_has_orm != 0 ? orm.b : 1.0), 0.0, 1.0);
-    float ao = mix(1.0, u_has_orm != 0 ? orm.r : 1.0, u_occlusion_strength);
     vec3 v = normalize(u_view_position - v_world_position);
+#ifndef LANTERN_MODEL
     bool water_surface = u_albedo_source == 0 && base_srgb.a > 0.70 && base_srgb.a < 0.94
                       && roughness < 0.40 && u_material_params.z > 0.70;
     if (water_surface) {
@@ -1800,6 +1934,7 @@ void main() {
         roughness = mix(0.24, 0.09, fresnel);
         ao = 1.0;
     }
+#endif
     float hemi = n.y * 0.5 + 0.5;
     vec3 ambient_color = srgb_to_linear(mix(u_ambient_ground, u_ambient_sky, hemi));
     vec3 color = albedo * ambient_color * u_ambient_intensity * ao;
@@ -1821,7 +1956,7 @@ void main() {
         color += local_light(n, normalize(delta), radiance, albedo, metallic);
     }
 
-    color += srgb_to_linear(u_emissive_factor.rgb) * emissive_sample() * u_emissive_factor.a;
+    color += emission * emissive_sample() * u_emissive_factor.a;
 
     float distance_to_camera = length(u_view_position - v_world_position);
     float fog = smoothstep(u_fog_range.x, u_fog_range.y, distance_to_camera);

@@ -1431,7 +1431,28 @@ impl Engine {
         self.audio.set_volume(volume);
     }
 
+    /// Start an owned game on the current platform. Native builds return
+    /// when the loop exits. In a browser this registers the frame callback
+    /// and returns to the page immediately. The callback owns both values.
+    pub fn play<G: Game + 'static>(self, G game) -> result<(), text> {
+        #[cfg(target_os = "emscripten")]
+        {
+            self.run_browser(game)
+        }
+        #[cfg(not(target_os = "emscripten"))]
+        {
+            let mut engine = self;
+            let mut game = game;
+            engine.run(&mut game)
+        }
+    }
+
+    /// Run a borrowed game until quit on native platforms. A browser needs
+    /// control between frames, so pass an owned game to [`Self::play`] there.
     pub fn run<G: Game>(&mut self, &mut G game) -> result<(), text> {
+        if cfg!(target_os = "emscripten") {
+            return err("Engine::run blocks the browser event loop. Use engine.play(game) to schedule frames.".to_string());
+        }
         let mut clock = RunClock::new(self.startup_capture_path.take());
         let frame_diagnostics = is_some(std::env::var_os("LANTERN_FRAME_DIAGNOSTICS"));
         let mut diagnostic_start = Instant::now();

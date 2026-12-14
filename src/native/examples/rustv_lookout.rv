@@ -181,22 +181,9 @@ fn main() -> result<(), text> {
     config.capture_mouse = false;
     config.scale = 1;
     config.target_fps = some(60);
-    config.graphics_backend = if cfg!(target_os = "emscripten") {
-        GraphicsBackendKind::WebGl
-    } else {
-        GraphicsBackendKind::SdlGpu
-    };
+    config.graphics_backend = GraphicsBackendKind::gpu();
     config.startup_capture_path = std::env::var("LANTERN_CAPTURE_FRAME").ok();
     let engine = Engine::from_config(config)?;
     let demo = Lookout::new().map_err(|error| error.to_string())?;
-    #[cfg(target_os = "emscripten")]
-    {
-        engine.run_browser(demo)
-    }
-    #[cfg(not(target_os = "emscripten"))]
-    {
-        let mut engine = engine;
-        let mut demo = demo;
-        engine.run(&mut demo)
-    }
+    engine.play(demo)
 }

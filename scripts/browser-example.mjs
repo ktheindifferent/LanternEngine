@@ -5,8 +5,8 @@ import { basename, dirname, extname } from "node:path";
 
 const [entry, output] = process.argv.slice(2);
 if (!entry || !output || extname(output).toLowerCase() !== ".html" ||
-    !/^rustv_[a-z0-9_]+\.js$/.test(basename(entry))) {
-  throw new Error("Usage: node scripts/browser-example.mjs path/to/rustv_example.js new-page.html");
+    !/^(?:rustv_[a-z0-9_]+|native_model)\.js$/.test(basename(entry))) {
+  throw new Error("Usage: node scripts/browser-example.mjs path/to/example.js new-page.html");
 }
 const name = basename(entry, ".js");
 const [shell, js, wasm] = await Promise.all([

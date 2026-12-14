@@ -158,15 +158,7 @@ fn main() -> result<(), text> {
     config.target_fps = some(60);
     config.graphics_backend = GraphicsBackendKind::Software;
     let engine = Engine::from_config(config)?.with_touch_mouse_events(false);
-    #[cfg(target_os = "emscripten")]
-    {
-        engine.run_browser(Pad::new())
-    }
-    #[cfg(not(target_os = "emscripten"))]
-    {
-        let mut engine = engine;
-        engine.run(&mut Pad::new())
-    }
+    engine.play(Pad::new())
 }
 
 #[cfg(test)]

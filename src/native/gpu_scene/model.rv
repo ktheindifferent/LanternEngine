@@ -10,7 +10,7 @@ use std::ptr::{copy_nonoverlapping, null_mut};
 use sdl3_sys::everything::*;
 
 use crate::gpu_shader::{
-    GpuMatrix4, GpuModelDeformationUniform, GpuModelMorphDelta, GpuModelVertex,
+    append_model_pose, GpuModelDeformationUniform, GpuModelMorphDelta, GpuModelVertex,
     MODEL_COLOR_ATTRIBUTE, MODEL_COLOR_OFFSET, MODEL_FRAGMENT_SPIRV, MODEL_JOINTS_ATTRIBUTE,
     MODEL_JOINTS_OFFSET, MODEL_METAL_SOURCE, MODEL_NORMAL_OFFSET, MODEL_POSITION_OFFSET,
     MODEL_SHADOW_FRAGMENT_SPIRV, MODEL_SHADOW_VERTEX_SPIRV, MODEL_TANGENT_ATTRIBUTE,
@@ -63,21 +63,13 @@ impl ModelFaceMode {
 }
 
 pub(super) fn model_face_mode(bool double_sided, Mat4 transform) -> ModelFaceMode {
-    let determinant = upper_3x3_determinant(transform);
-    let mirrored = determinant.is_finite() && determinant < -0.000_000_01;
+    let mirrored = crate::gpu_shader::mirrored_model(transform);
     match (double_sided, mirrored) {
         (false, false) => ModelFaceMode::FrontCcw,
         (false, true) => ModelFaceMode::FrontCw,
         (true, false) => ModelFaceMode::DoubleSidedCcw,
         (true, true) => ModelFaceMode::DoubleSidedCw,
     }
-}
-
-fn upper_3x3_determinant(Mat4 matrix) -> f32 {
-    let [a, b, c] = [matrix.m[0][0], matrix.m[0][1], matrix.m[0][2]];
-    let [d, e, f] = [matrix.m[1][0], matrix.m[1][1], matrix.m[1][2]];
-    let [g, h, i] = [matrix.m[2][0], matrix.m[2][1], matrix.m[2][2]];
-    a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -521,26 +513,8 @@ impl NativeModelRenderer {
 }
 
 fn pack_deformation(&[Mat4] palette, &[f32] weights) -> result<list<[f32; 4]>, text> {
-    let matrix_vectors = palette
-        .len()
-        .checked_mul(4)
-        .ok_or_else(|| "model deformation palette is too large".to_string())?;
-    let capacity = matrix_vectors
-        .checked_add(len(weights).div_ceil(4))
-        .ok_or_else(|| "model deformation data is too large".to_string())?
-        .max(1);
-    let mut packed = Vec::with_capacity(capacity);
-    for matrix in palette.iter().copied() {
-        packed.extend_from_slice(&GpuMatrix4::from(matrix).columns);
-    }
-    for chunk in weights.chunks(4) {
-        let mut values = [0.0; 4];
-        values[..len(chunk)].copy_from_slice(chunk);
-        push(packed, values);
-    }
-    if is_empty(packed) {
-        push(packed, [0.0; 4]);
-    }
+    let mut packed = Vec::new();
+    append_model_pose(&mut packed, palette, weights)?;
     ok(packed)
 }
 

@@ -56,6 +56,15 @@ pub enum GraphicsBackendKind {
     Software,
 }
 
+impl GraphicsBackendKind {
+    /// Request the scene renderer for the build target. This selects WebGL 2
+    /// on Emscripten and SDL GPU elsewhere. Initialization errors propagate.
+    /// Use `Auto` when the game also implements a software fallback.
+    pub const fn gpu() -> Self {
+        if cfg!(target_os = "emscripten") { Self::WebGl } else { Self::SdlGpu }
+    }
+}
+
 /// Selects how the software framebuffer fills the SDL window.
 ///
 /// Games normally preserve their authored aspect ratio. Browser-hosted tools
@@ -254,6 +263,14 @@ mod tests {
         EngineConfig, GraphicsBackendKind, GraphicsOverlayResolution, NativeMultisampling,
         SoftwarePresentation,
     };
+
+    #[test]
+    fn explicit_gpu_uses_the_target_scene_renderer() {
+        #[cfg(target_os = "emscripten")]
+        assert_eq!(GraphicsBackendKind::gpu(), GraphicsBackendKind::WebGl);
+        #[cfg(not(target_os = "emscripten"))]
+        assert_eq!(GraphicsBackendKind::gpu(), GraphicsBackendKind::SdlGpu);
+    }
 
     #[test]
     fn engine_config_uses_automatic_graphics_selection_by_default() {

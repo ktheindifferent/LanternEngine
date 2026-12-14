@@ -2207,6 +2207,43 @@ mod tests {
     }
 
     #[test]
+    fn webgl_batches_keep_models_between_matching_static_instances() {
+        use crate::webgl_stream::{Batch, Poses, batches};
+        let (mut resources, mesh, material) = resources();
+        let texture = resources.insert_texture(TextureAsset::solid(1, 1, Color::WHITE)).unwrap();
+        let model = resources.insert_model(animated_model()).unwrap();
+        let bindings = ModelGraphicsBindings::resolve(
+            resources.model(model).unwrap(), &resources, |_| some(texture),
+        ).unwrap();
+        let mut pose = ModelPose::from_bind_pose(resources.model(model).unwrap());
+        let mut encoder = SceneEncoder::new(&resources);
+        encoder.draw_model(model, &bindings, &pose, Mat4::IDENTITY).unwrap();
+        encoder.draw(mesh, material, Mat4::IDENTITY);
+        encoder.draw(mesh, material, Mat4::IDENTITY);
+        pose.morph_weights_mut(0).unwrap()[0] = 0.9;
+        encoder.draw_model(model, &bindings, &pose, Mat4::IDENTITY).unwrap();
+        encoder.draw(mesh, material, Mat4::IDENTITY);
+        let packet = encoder.finish().unwrap();
+        assert_eq!(batches(&packet).collect::<Vec<_>>(), [
+            Batch::Model(0),
+            Batch::Static { start: 0, end: 2 },
+            Batch::Model(1),
+            Batch::Static { start: 2, end: 3 },
+        ]);
+        let mut poses = Poses::default();
+        let draws = packet.model_draws();
+        let siblings = [draws[0].clone(), draws[0].clone(), draws[1].clone()];
+        assert_eq!(poses.prepare(&siblings, 4).unwrap(), (4, 3));
+        assert_eq!(poses.offsets, [0, 0, 5]);
+        assert_eq!(poses.records[4], [0.25, 0.0, 0.0, 0.0]);
+        assert_eq!(poses.records[9], [0.9, 0.0, 0.0, 0.0]);
+        assert_eq!(poses.records[10], [0.0; 4]);
+        assert_eq!(poses.prepare(&draws[1..], 4).unwrap(), (4, 2));
+        assert_eq!(poses.offsets, [0]);
+        assert_eq!(poses.records[4][0], 0.9);
+    }
+
+    #[test]
     fn animated_model_packets_detect_texture_replacement() {
         let mut resources = GraphicsResources::new();
         let texture = resources
