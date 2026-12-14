@@ -22,6 +22,8 @@ use crate::{
 mod scene;
 
 use scene::SdlSceneRenderer;
+mod device;
+pub use device::GpuDeviceInfo;
 
 const PRESENT_METAL: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -189,6 +191,7 @@ pub(crate) struct SdlGpuContext {
     *mut SDL_Window window,
     NativeShaderBackend shader_backend,
     GpuAdapterInfo info,
+    GpuDeviceInfo device_info,
     *mut SDL_GPUGraphicsPipeline present_pipeline,
     *mut SDL_GPUGraphicsPipeline overlay_pipeline,
     *mut SDL_GPUSampler present_sampler,
@@ -272,6 +275,7 @@ impl SdlGpuContext {
             window,
             shader_backend,
             info,
+            device_info: unsafe { GpuDeviceInfo::query(device) },
             present_pipeline: null_mut(),
             overlay_pipeline: null_mut(),
             present_sampler: null_mut(),
@@ -351,6 +355,10 @@ impl SdlGpuContext {
 
     pub(crate) fn adapter_info(&self) -> &GpuAdapterInfo {
         &self.info
+    }
+
+    pub(crate) fn device_info(&self) -> &GpuDeviceInfo {
+        &self.device_info
     }
 
     /// Reconciles native caches without acquiring or presenting a swapchain

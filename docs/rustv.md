@@ -53,6 +53,33 @@ Calling that blocking loop in a browser returns an error.
 - Keep `Auto` on desktop for a game that can fall back to `Game::render`.
   Inspect `engine.graphics_backend()` before loading expensive assets.
 
+## Choose a scene budget at startup
+
+Once `Engine::from_config` succeeds, `engine.graphics_backend()` tells you
+which path Lantern selected. For SDL GPU, `engine.gpu_adapter_info()`
+reports the effective presentation mode, shader formats and multisampling.
+Use `engine.gpu_device_info()` to check the native device before loading
+large meshes and shadow maps.
+
+```rustv
+use rust native;
+use lantern_engine::Engine;
+
+fn smaller_scene(&Engine engine) -> bool {
+    engine.gpu_device_info()
+        .is_some_and(|device| device.is_software_renderer())
+}
+```
+
+The [device information](../src/native/gpu/device.rv) includes optional
+device and driver names and a driver version. Lantern copies them at startup.
+The software hint recognizes SwiftShader, LLVMpipe, Lavapipe, Softpipe
+and the Microsoft Basic Render Driver. A missing or unfamiliar driver
+returns false. Keep a manual quality setting and check feature support
+separately. For the CPU canvas and WebGL the method returns `none()`.
+[Browser games](#keep-webgl-input-responsive) can use
+`browser_low_power_adapter()` after the WebGL context opens.
+
 ## How the build works
 
 * Files in [src/native](../src/native) start with `use rust native;`. This profile preserves ownership, traits, macros, platform bindings and target-specific configuration. It uses the Rust backend and Cargo dependencies. Edit these files for the engine, examples and tests. For example, `"$RUSTV_COMPILER" project lower src/native/engine.rv` displays the generated code for one module.

@@ -1355,6 +1355,16 @@ impl Engine {
                 unreachable!("native WebGl requests are rejected before SDL initialization")
             }
         };
+        if let some(active) = gpu.as_ref() {
+            let device = active.device_info();
+            log.info(&format!(
+                "SDL GPU device={:?} driver={:?} version={:?} software={}",
+                device.name.as_deref().unwrap_or("unknown"),
+                device.driver.as_deref().unwrap_or("unknown"),
+                device.driver_version.as_deref().unwrap_or("unknown"),
+                device.is_software_renderer(),
+            ));
+        }
         let target_frame = config
             .target_fps
             .filter(|fps| *fps > 0)
@@ -1895,6 +1905,12 @@ impl Engine {
     /// Reports the active hardware adapter without exposing SDL GPU handles.
     pub fn gpu_adapter_info(&self) -> option<&GpuAdapterInfo> {
         self.gpu.as_ref().map(gpu::SdlGpuContext::adapter_info)
+    }
+
+    /// Native SDL GPU properties copied at device creation. Returns None
+    /// for software canvas and WebGL rendering. Each field is optional.
+    pub fn gpu_device_info(&self) -> option<&gpu::GpuDeviceInfo> {
+        self.gpu.as_ref().map(gpu::SdlGpuContext::device_info)
     }
 
     /// Queries the native drawable's current physical pixel extent.
