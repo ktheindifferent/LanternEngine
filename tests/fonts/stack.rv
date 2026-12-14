@@ -1,0 +1,27 @@
+use lantern;
+
+// Run this with the Lantern SDK built against this engine revision.
+fn main() -> result<unit> {
+    if !lantern.font_stack_supported() {
+        return err("The selected Lantern SDK has no fallback font binding");
+    }
+    let regular = embed_bytes("Primary.ttf");
+    let alternate = embed_bytes("Fallback.ttf");
+    let face = lantern.font_stack([regular, alternate])?;
+    let label = "AΩA\nΩ";
+    let size = lantern.font_measure(face, 50.0, label)?;
+    if size.x != 60.0 || size.y != 80.0 {
+        return err("The primary font should set line spacing and the fallback should advance 30 pixels");
+    }
+    let frame = lantern.frame(72, 90)?;
+    lantern.clear(frame, 0x000000);
+    lantern.font_draw(frame, face, 2.0, 3.0, 72, 90, 50.0, label, 0xffffff)?;
+    let some(short) = lantern.pixel(frame, 3, 10) else { return err("Missing primary sample"); };
+    let some(tall) = lantern.pixel(frame, 18, 10) else { return err("Missing fallback sample"); };
+    let some(next) = lantern.pixel(frame, 3, 74) else { return err("Missing second line"); };
+    if short != 0x000000ff || tall != 0xffffffff || next != 0xffffffff {
+        return err("Incorrect face selection or baseline");
+    }
+    print("Lantern font stack matched both lines");
+    return ok(());
+}

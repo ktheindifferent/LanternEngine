@@ -446,7 +446,7 @@ fn read_u32(&[u8] bytes, usize offset) -> result<u32, text> {
     ok(u32::from_le_bytes([value[0], value[1], value[2], value[3]]))
 }
 
-include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/audio.rs"));
+include!("sdk/audio.rs");
 
 #[cfg(test)]
 mod tests {

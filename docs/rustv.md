@@ -26,7 +26,7 @@ Both configurations require RustV. The `rustv` feature is enabled by default. Di
 ## How the build works
 
 * Files in [src/native](../src/native) start with `use rust native;`. This profile preserves ownership, traits, macros, platform bindings and target-specific configuration. It uses the Rust backend and Cargo dependencies. Edit these files for the engine, examples and tests. For example, `"$RUSTV_COMPILER" project lower src/native/engine.rv` displays the generated code for one module.
-* The [build script](../build.rs) uses `project emit --modules-only` to generate the native module tree in Cargo’s `OUT_DIR`. The small Rust entry points include it. Four SDK-facing files retain the actual keyboard, gamepad, clip, font and clipboard declarations inspected by the 0.0.2 binding builder.
+* The [build script](../build.rs) uses `project emit --modules-only` to generate the native module tree in Cargo’s `OUT_DIR`. The small Cargo entry points include that output. [The SDK-facing declarations](../src/native/sdk) are RustV too. The 0.0.2 binding builder reads four specific `src/*.rs` files directly from the Git archive. After editing a declaration under `src/native/sdk`, run `scripts/rustv-api.sh --write` to refresh those generated copies. `scripts/check-rustv.sh` checks that the copies match. Cargo executes the code lowered from the RustV modules.
 * The `rustv` feature compiles the portable source group with `emit-sync --slices`. The adapter modules in [src/native/rustv](../src/native/rustv) translate records, borrow scratch storage and supply callbacks. The public API stays usable from Cargo games without a second graphics loop or runtime interpreter.
 * The normal Cargo build uses the platform’s configured SDL dependency. A Lantern-enabled RustV SDK can select its own SDL implementation when it builds the binding. Check that choice with `rustv1 --sdl`.
 
@@ -42,10 +42,26 @@ Both configurations require RustV. The `rustv` feature is enabled by default. Di
 | View planes, culling and transformed bounds | [frustum.rv](../src/rustv/frustum.rv) |
 | Stick filtering, camera look, crouch clearance, acceleration and gravity | [controller.rv](../src/rustv/controller.rv) |
 | Pointer motion, pressure, tilt, focus changes and cancellations | [pointer.rv](../src/rustv/pointer.rv) |
+| Proportional text, ordered fallback fonts, clip bounds and the glyph cache | [typeface.rv](../src/native/typeface.rv) |
 | Framebuffer colors, multiplication, shading and blending | [color.rv](../src/rustv/color.rv) |
 | Fade, grain, vignette, color grading, FXAA and separable Gaussian bloom | [post.rv](../src/rustv/post.rv) |
 
 The [frame adapter](../src/native/rustv/frame.rv) borrows ARGB pixels and reusable float arrays. Bloom works in two passes, adjusting its weights at the border. FXAA reads the original neighborhood while writing the next frame. The engine reuses the arrays on subsequent frames.
+
+## Use a fallback font
+
+The primary face controls the baseline and line spacing. For each missing Unicode scalar Lantern checks the other faces in order. If every face lacks the character, it uses the primary face's replacement character or its missing-glyph box. This is scalar fallback. Scripts requiring contextual shaping need a separate shaping step.
+
+With the Lantern SDK built against this revision, use `lantern.font_stack_supported()` to detect support. See [stack.rv](../tests/fonts/stack.rv) for a runnable example with small geometric test fonts.
+
+```sh
+rustv1 --lantern
+rustv1 run tests/fonts/stack.rv
+```
+
+A Cargo application can call `TrueTypeFont::from_faces([regular, fallback])` with an iterator of font bytes. Supply one to eight nonempty faces, up to 32 MiB each and 64 MiB total. Parse them once and reuse the resulting font for `measure`, `draw` and `draw_clipped`. The draw and measure paths use the same glyph positions.
+
+The tests use [two small fixtures](../tests/fonts) with different ascents, advances and glyph coverage. They need no installed fonts. To rebuild those fixtures, use `python3 tests/fonts/generate.py` with fontTools installed.
 
 ## Read a stroke
 

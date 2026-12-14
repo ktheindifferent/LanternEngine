@@ -18,6 +18,11 @@ and Cargo. Set `RUSTV_COMPILER` to the absolute path of `rustv1` with
 to build the engine and `scripts/check-rustv.sh` to compare the portable
 implementations against the reference calculations.
 
+[Fallback fonts](docs/rustv.md#use-a-fallback-font) let a label draw characters
+from up to eight faces while keeping the primary baseline and line spacing.
+Use `TrueTypeFont::from_faces` through Cargo or `lantern.font_stack` in a
+Lantern SDK built with this engine.
+
 Desktop tools can set a minimum resize extent and an RGBA platform icon through
 `Engine::set_minimum_window_extent` and `Engine::set_window_icon_rgba`.
 Set `EngineConfig::window_decorations` to `false` when the application draws

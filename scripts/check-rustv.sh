@@ -2,6 +2,7 @@
 # Compare the same game-facing API calls across both backends.
 set -eu
 cd "$(dirname "$0")/.."
+scripts/rustv-api.sh --check
 tmp=$(mktemp -d)
 trap 'rm -r -- "$tmp"' EXIT
 cargo run --locked --no-default-features --example rustv_trace -- rust > "$tmp/rust"

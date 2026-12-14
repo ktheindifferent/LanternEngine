@@ -1897,7 +1897,7 @@ fn prepare_native_presentation<G: Game>(
     backend.begin_present_frame()
 }
 
-include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine.rs"));
+include!("sdk/engine.rs");
 
 #[cfg(test)]
 mod tests {

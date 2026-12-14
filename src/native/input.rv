@@ -751,7 +751,7 @@ fn radial_dead_zone(f32 x, f32 y, f32 dead_zone) -> (f32, f32) {
     (x / length * magnitude, y / length * magnitude)
 }
 
-include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/input.rs"));
+include!("sdk/input.rs");
 
 #[cfg(test)]
 mod tests {
