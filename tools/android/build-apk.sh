@@ -18,8 +18,23 @@ VERSION="$5"
 VERSION_CODE="$6"
 ORIENTATION="$7"
 OUTPUT_APK="$8"
-TARGET_TRIPLE="aarch64-linux-android"
-ANDROID_ABI="arm64-v8a"
+ANDROID_ABI="${LANTERN_ANDROID_ABI:-arm64-v8a}"
+case "$ANDROID_ABI" in
+  arm64-v8a)
+    TARGET_TRIPLE=aarch64-linux-android
+    TARGET_KEY=aarch64_linux_android
+    CARGO_LINKER=CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
+    SDL_TARGET=android
+    PORT_TOOLCHAIN=port/cmake/android.toolchain.cmake ;;
+  x86_64)
+    TARGET_TRIPLE=x86_64-linux-android
+    TARGET_KEY=x86_64_linux_android
+    CARGO_LINKER=CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER
+    SDL_TARGET=android-x86_64
+    PORT_TOOLCHAIN=port/cmake/x86_64/android.toolchain.cmake ;;
+  *) echo "LANTERN_ANDROID_ABI must be arm64-v8a or x86_64" >&2; exit 2 ;;
+esac
+export LANTERN_ANDROID_ABI="$ANDROID_ABI"
 ANDROID_API=21
 
 test -f "${APP_ROOT}/Cargo.toml" || usage
@@ -48,8 +63,8 @@ if test -n "${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"; then
 else
   NDK_ROOT="$(find "${SDK_ROOT}/ndk" -mindepth 1 -maxdepth 1 -type d -print | sort -V | tail -1)"
 fi
-test -x "${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API}-clang" || {
-  echo "Android NDK aarch64 clang is missing below ${NDK_ROOT}" >&2
+test -x "${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin/$TARGET_TRIPLE${ANDROID_API}-clang" || {
+  echo "Android NDK $TARGET_TRIPLE clang is missing below ${NDK_ROOT}" >&2
   exit 1
 }
 
@@ -72,8 +87,8 @@ if test -n "${RUSTV_SDL_DIR:-}"; then
   RUSTV_SDL_DIR="$(cd "${RUSTV_SDL_DIR}" && pwd -P)"
   export RUSTV_SDL_DIR
   if ! test -x "${RUSTV_SDL_DIR}/tools/cargo.sh" ||
-     ! test -f "${RUSTV_SDL_DIR}/port/cmake/android.toolchain.cmake"; then
-    echo "RUSTV_SDL_DIR must point to the RustV-SDL Android port" >&2
+     ! test -f "${RUSTV_SDL_DIR}/$PORT_TOOLCHAIN"; then
+    echo "RUSTV_SDL_DIR must point to a RustV-SDL checkout supporting $ANDROID_ABI" >&2
     exit 1
   fi
   CARGO="${RUSTV_SDL_DIR}/tools/cargo.sh"
@@ -94,7 +109,7 @@ if test -n "${RUSTV_SDL_DIR:-}" && test "${RUSTV_SDL_DIRECT:-0}" = 1; then
     exit 1
   fi
   target_dir="${RUSTV_SDL_TARGET_DIR:-${APP_ROOT}/target/rustv-sdl}"
-  export RUSTV_SDL_DIRECT_DIR="${RUSTV_SDL_DIRECT_DIR:-${target_dir}/direct/android}"
+  export RUSTV_SDL_DIRECT_DIR="${RUSTV_SDL_DIRECT_DIR:-${target_dir}/direct/$SDL_TARGET}"
 fi
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/lantern-android.XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT
@@ -103,12 +118,11 @@ export ANDROID_NDK_HOME="${NDK_ROOT}" ANDROID_NDK_ROOT="${NDK_ROOT}"
 export ANDROID_PLATFORM="android-${ANDROID_API}" ANDROID_ABI
 BIN="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
 export CMAKE_TOOLCHAIN_FILE="${SCRIPT_DIR}/android.toolchain.cmake"
-export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android="${CMAKE_TOOLCHAIN_FILE}"
-export CC_aarch64_linux_android="${BIN}/aarch64-linux-android${ANDROID_API}-clang"
-export CXX_aarch64_linux_android="${CC_aarch64_linux_android}++"
-export AR_aarch64_linux_android="${BIN}/llvm-ar"
-export RANLIB_aarch64_linux_android="${BIN}/llvm-ranlib"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${CC_aarch64_linux_android}"
+compiler="$BIN/$TARGET_TRIPLE${ANDROID_API}-clang"
+export "CMAKE_TOOLCHAIN_FILE_$TARGET_KEY=$CMAKE_TOOLCHAIN_FILE"
+export "CC_$TARGET_KEY=$compiler" "CXX_$TARGET_KEY=$compiler++"
+export "AR_$TARGET_KEY=$BIN/llvm-ar" "RANLIB_$TARGET_KEY=$BIN/llvm-ranlib"
+export "$CARGO_LINKER=$compiler"
 if test "${LANTERN_ANDROID_OFFLINE:-0}" = 1; then
   export CARGO_NET_OFFLINE=true
 fi

@@ -1,6 +1,6 @@
 # Lantern Android packaging
 
-Lantern uses SDLActivity with two arm64 shared libraries. The package includes
+Lantern uses SDLActivity with two 64-bit shared libraries. The package includes
 the pinned SDL3 build and an application library exported as `libmain.so`.
 In the native RustV library, define `run() -> result<(), text>` and invoke
 `lantern_engine::android_main!(run, "Application name");` in the same module.
@@ -8,7 +8,7 @@ Cargo includes this module when it builds the application library. The packager
 requests `cdylib` output only for Android, so browser and desktop builds do not
 also link an unused shared-library artifact.
 
-This helper builds one local `arm64-v8a` debug APK with Gradle’s debug key.
+This helper builds one local APK per Android ABI with Gradle’s debug key.
 It compiles against Android SDK 35 and targets API 21 or newer, depending on
 the app's dependencies. Keep debug packages for local testing.
 
@@ -22,7 +22,16 @@ lantern_engine/tools/android/build-apk.sh \
   dist/android/lantern-2048-0.1.1-android-arm64-v8a.apk
 ```
 
-Use Linux x86-64 with RustV 0.0.2, Rust's `aarch64-linux-android` target,
+The default target is `arm64-v8a`. Set `LANTERN_ANDROID_ABI=x86_64` for
+an x86-64 emulator. Install the matching Rust standard library and choose a
+separate output filename when building both packages.
+
+| Android ABI | Rust target | Direct SDL target |
+| --- | --- | --- |
+| `arm64-v8a` | `aarch64-linux-android` | `android` |
+| `x86_64` | `x86_64-linux-android` | `android-x86_64` |
+
+Use Linux x86-64 with RustV 0.0.2, the selected Rust target,
 Android SDK platform 35, Android build tools, NDK 27, CMake, Python 3,
 Java and `sha256sum`. Set `ANDROID_SDK_ROOT` and
 optionally `ANDROID_NDK_HOME`. The script reuses the Android Java/Gradle template
@@ -44,6 +53,15 @@ lantern_engine/tools/android/build-apk.sh . demo local.lantern.demo \
   "Demo" 0.1.0 1 sensorLandscape target/android/demo-debug.apk
 ```
 
+To build the same client for an x86-64 emulator with direct SDL, use a
+checkout with `port/cmake/x86_64/android.toolchain.cmake`.
+
+```sh
+LANTERN_ANDROID_ABI=x86_64 RUSTV_SDL_DIRECT=1 \
+  lantern_engine/tools/android/build-apk.sh . demo local.lantern.demo \
+  "Demo" 0.1.0 1 sensorLandscape target/android/demo-x86_64-debug.apk
+```
+
 For a checkout with direct Android support, add `RUSTV_SDL_DIRECT=1`.
 The SDL library then builds from the RustV modules through Ninja. The
 packager looks up the binding's exact SDL Java project in Cargo metadata
@@ -61,9 +79,10 @@ runs the build without fetching dependencies.
 [stage.py](stage.py) reads the Cargo artifact messages and the resolved package
 graph. It selects the active `sdl3-sys` output and that build's `sdl3-src`
 project. With the integrated RustV-SDL build it verifies the toolchain path and the six-member
-archive. It checks the arm64 ELF exports `SDL_main` and `JNI_OnLoad`, the
+archive. It checks the selected ELF architecture, the exports `SDL_main` and `JNI_OnLoad`, the
 dynamic SDL dependency, and the installed `libSDL3.so`. It strips the two
 libraries with the NDK and checks the packaged bytes against both staged files.
+The package must contain only the two verified libraries for the requested ABI.
 
 If the build includes `rustls-platform-verifier-android`, the builder also
 stages the matching AAR and Kotlin runtime. The SDK’s `dexdump` checks for

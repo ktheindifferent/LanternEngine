@@ -22,7 +22,7 @@ An optional [direct SDL build](docs/rustv.md#build-with-a-local-rustv-sdl-checko
 uses a local RustV-SDL checkout to build the platform library from RustV.
 
 The [Android guide](docs/rustv.md#android-from-linux) covers RustV application
-entry points, the SDLActivity debug APK and renderer diagnostics. See the
+entry points, arm64 and x86-64 SDLActivity builds and renderer diagnostics. See the
 [external SDL guide](docs/rustv.md#cross-compiling-with-an-external-sdl) for
 Windows cross-compilation.
 

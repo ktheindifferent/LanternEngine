@@ -109,7 +109,7 @@ same `run` function.
 The [Android builder](../tools/android/README.md) resolves SDL from the
 application's locked Cargo build. If you have an Android-capable RustV-SDL
 checkout, set `RUSTV_SDL_DIR` to its absolute path. The builder then requires
-all six arm64 RustV objects and checks the shared library in the local debug
+all six RustV objects for the selected ABI and checks the shared library in the local debug
 APK. Add `RUSTV_SDL_DIRECT=1` with a checkout supporting direct Android
 builds to link the standalone RustV library. Leave `RUSTV_SDL_DIR` unset to
 use the regular SDL build. The automatic
@@ -124,6 +124,11 @@ export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/27.3.13750724"
 lantern_engine/tools/android/build-apk.sh . demo local.lantern.demo \
   "Demo" 0.1.0 1 sensorLandscape target/demo-debug.apk
 ```
+
+The default Android target is `arm64-v8a`. For an x86-64 emulator,
+install the Rust target `x86_64-linux-android`, choose a separate APK name
+and set `LANTERN_ANDROID_ABI=x86_64`. The direct build keeps its intermediate
+SDL libraries in a separate directory for each architecture.
 
 ## Where to change the engine
 

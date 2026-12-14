@@ -12,6 +12,9 @@ import stage
 
 class AndroidBuild(unittest.TestCase):
     def setUp(self):
+        default = patch.object(stage, "ABI", "arm64-v8a")
+        default.start()
+        self.addCleanup(default.stop)
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -141,6 +144,49 @@ class AndroidBuild(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "exported SDL_main"):
             stage.verify_elf(self.application, "SDL_main")
 
+    @patch.object(stage, "ABI", "x86_64")
+    @patch.object(stage, "ndk_tool")
+    def test_each_android_abi_requires_its_own_elf_and_cache(self, tool):
+        tool.side_effect = ["Machine: AArch64"]
+        with self.assertRaisesRegex(SystemExit, "x86_64"):
+            stage.verify_elf(self.application, "SDL_main")
+        tool.side_effect = [
+            "  Machine:                           Advanced Micro Devices X86-64\n",
+            " LOAD 0 0 0 16 32 R E 0x4000",
+            "123: 100 4 FUNC GLOBAL DEFAULT 10 SDL_main",
+            "NEEDED  Shared library: [libSDL3.so]",
+        ]
+        stage.verify_elf(self.application, "SDL_main")
+        tool.side_effect = None
+        tool.return_value = "".join(f"rustv_{name}.o\n" for name in stage.RUSTV_OBJECTS)
+        with self.assertRaisesRegex(SystemExit, "Stale"):
+            stage.verify_runtime(self.out, self.port)
+        toolchain = self.port / "port/cmake/x86_64/android.toolchain.cmake"
+        (self.out / "build/CMakeCache.txt").write_text(f"CMAKE_TOOLCHAIN_FILE:FILEPATH={toolchain}\n")
+        self.assertEqual(stage.verify_runtime(self.out, self.port).read_bytes(), b"active")
+
+    @patch.object(stage, "ABI", "x86_64")
+    @patch.object(stage, "ndk_tool")
+    def test_direct_cargo_target_must_match_x86_64(self, tool):
+        tool.return_value = "".join(f"rustv_{name}.o\n" for name in stage.RUSTV_OBJECTS)
+        cache = self.out / "CMakeCache.txt"
+        cache.write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={self.port}/port/cmake\n"
+                         "RUSTV_SDL_TARGET:STRING=android\nCMAKE_PROJECT_VERSION:STATIC=3.4.14\n")
+        with self.assertRaisesRegex(SystemExit, "Stale"):
+            stage.verify_direct_runtime(self.out, self.port, "3.4.14")
+        cache.write_text(cache.read_text().replace("=android\n", "=android-x86_64\n"))
+        lib = self.out / "libSDL3.so"
+        lib.write_bytes(b"current")
+        digest = sha256(lib.read_bytes()).hexdigest()
+        config = self.out / "rustv-sdl.toml"
+        config.write_text('[target.aarch64-linux-android.SDL3]\nrustc-link-lib = ["dylib=SDL3"]\n'
+                          f'rustc-link-search = ["native={self.out.resolve()}"]\n'
+                          f'rustc-env = {{ RUSTV_SDL_LIBRARY_SHA256 = "{digest}" }}\n')
+        with self.assertRaisesRegex(SystemExit, "Cargo configuration"):
+            stage.verify_direct_runtime(self.out, self.port, "3.4.14")
+        config.write_text(config.read_text().replace("aarch64-linux", "x86_64-linux"))
+        self.assertEqual(stage.verify_direct_runtime(self.out, self.port, "3.4.14"), lib)
+
     @patch.object(stage.subprocess, "check_output")
     def test_dex_definitions_are_required(self, dump):
         listing = ("  Class descriptor  : 'Lorg/libsdl/app/SDLActivity;'\n"
@@ -171,6 +217,10 @@ class AndroidBuild(unittest.TestCase):
         (libs.parent / "rustls-platform-verifier.aar").touch()
         stage.verify(self.root, apk, "dexdump")
         classes.assert_called_with(apk, "dexdump", True)
+        with ZipFile(apk, "a") as archive:
+            archive.writestr("lib/x86_64/libmain.so", b"wrong ABI")
+        with self.assertRaisesRegex(SystemExit, "Unexpected native libraries"):
+            stage.verify(self.root, apk, "dexdump")
 
 
 if __name__ == "__main__":

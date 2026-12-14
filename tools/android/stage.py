@@ -10,10 +10,26 @@ import re
 import shutil
 import subprocess
 import sys
+from typing import NamedTuple
 from zipfile import ZipFile
 
 
-ABI = "arm64-v8a"
+class AndroidTarget(NamedTuple):
+    triple: str
+    direct_target: str
+    toolchain: str
+    machine: str
+
+
+TARGETS = {
+    "arm64-v8a": AndroidTarget("aarch64-linux-android", "android", "android.toolchain.cmake", "AArch64"),
+    "x86_64": AndroidTarget("x86_64-linux-android", "android-x86_64", "x86_64/android.toolchain.cmake",
+                            "Advanced Micro Devices X86-64"),
+}
+ABI = os.getenv("LANTERN_ANDROID_ABI") or "arm64-v8a"
+if ABI not in TARGETS:
+    raise SystemExit("LANTERN_ANDROID_ABI must be arm64-v8a or x86_64")
+
 TOOLS = Path(__file__).resolve().parent
 RUSTV_OBJECTS = ("sdl", "native", "software", "math", "android_args", "android_runtime")
 
@@ -83,7 +99,7 @@ def verify_direct_runtime(out, port, version):
     expected = (Path(port) / "port/cmake").resolve()
     homes = [Path(row.partition("=")[2]).resolve() for row in cache
              if row.startswith("CMAKE_HOME_DIRECTORY:")]
-    if homes != [expected] or "RUSTV_SDL_TARGET:STRING=android" not in cache:
+    if homes != [expected] or f"RUSTV_SDL_TARGET:STRING={TARGETS[ABI].direct_target}" not in cache:
         raise SystemExit("Stale RustV-SDL source directory or target")
     if f"CMAKE_PROJECT_VERSION:STATIC={version}" not in cache:
         raise SystemExit("Direct SDL version differs from the locked Java project")
@@ -92,7 +108,7 @@ def verify_direct_runtime(out, port, version):
     digest = sha256(library.read_bytes()).hexdigest()
     config = (out / "rustv-sdl.toml").read_text().splitlines()
     search = json.dumps(f"native={out.resolve()}", ensure_ascii=False)
-    if ("[target.aarch64-linux-android.SDL3]" not in config or
+    if (f"[target.{TARGETS[ABI].triple}.SDL3]" not in config or
             f"rustc-link-search = [{search}]" not in config or
             'rustc-link-lib = ["dylib=SDL3"]' not in config or
             f'rustc-env = {{ RUSTV_SDL_LIBRARY_SHA256 = "{digest}" }}' not in config):
@@ -106,7 +122,7 @@ def verify_runtime(out, port):
                   if line.startswith("CMAKE_TOOLCHAIN_FILE:")]
     toolchain = Path(unique(toolchains, "CMake toolchain")).resolve()
     if port:
-        expected = Path(port) / "port/cmake/android.toolchain.cmake"
+        expected = Path(port) / "port/cmake" / TARGETS[ABI].toolchain
         verify_objects(out / "build/libSDL3.a")
     else:
         expected = TOOLS / "android.toolchain.cmake"
@@ -120,8 +136,8 @@ def verify_runtime(out, port):
 
 def verify_elf(binary, entry):
     header = ndk_tool("readelf", "--file-header", binary)
-    if not re.search(r"Machine:\s+AArch64\b", header):
-        raise SystemExit(f"Expected an AArch64 library at {binary}")
+    if not re.search(rf"^\s*Machine:\s+{re.escape(TARGETS[ABI].machine)}\s*$", header, re.M):
+        raise SystemExit(f"Expected a {ABI} library at {binary}")
     segments = ndk_tool("readelf", "--program-headers", "--wide", binary)
     loads = [line.split() for line in segments.splitlines() if line.lstrip().startswith("LOAD ")]
     if not loads or any(int(row[-1], 0) < 16384 or
@@ -185,6 +201,10 @@ def verify_classes(apk, dexdump, verifier):
 def verify(work, apk, dexdump):
     libs = work / "android/app/libs"
     with ZipFile(apk) as archive:
+        native = {name for name in archive.namelist() if name.startswith("lib/") and name.endswith(".so")}
+        extra = native - {f"lib/{ABI}/libmain.so", f"lib/{ABI}/libSDL3.so"}
+        if extra:
+            raise SystemExit(f"Unexpected native libraries in APK: {sorted(extra)}")
         for filename in ("libmain.so", "libSDL3.so"):
             name = f"lib/{ABI}/{filename}"
             if (archive.namelist().count(name) != 1 or
