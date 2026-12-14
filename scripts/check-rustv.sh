@@ -5,6 +5,17 @@ cd "$(dirname "$0")/.."
 scripts/rustv-api.sh --check
 tmp=$(mktemp -d)
 trap 'rm -r -- "$tmp"' EXIT
+# Match the file selection in RustV 0.0.2 tools/build_lantern.py. A manifest
+# that relies on Cargo finding files in examples/ breaks SDK installation.
+mkdir -p "$tmp/sdk/.cargo" "$tmp/sdk/build-support"
+cp Cargo.toml Cargo.lock build.rs "$tmp/sdk/"
+cp .cargo/config.toml "$tmp/sdk/.cargo/"
+cp build-support/linux-sdl.cmake "$tmp/sdk/build-support/"
+cp -R src assets "$tmp/sdk/"
+# Cargo metadata can silently omit a missing target. Exercise the same
+# library build as the SDK and reuse this checkout's dependency cache.
+cargo check --locked --offline --lib --manifest-path "$tmp/sdk/Cargo.toml" \
+    --target-dir "${CARGO_TARGET_DIR:-target}"
 cargo run --locked --no-default-features --example rustv_trace -- rust > "$tmp/rust"
 cargo run --locked --example rustv_trace -- rustv > "$tmp/rustv"
 test -s "$tmp/rust"

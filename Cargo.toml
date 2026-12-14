@@ -20,8 +20,11 @@ default = ["rustv"]
 rustv = []
 gltf-import = ["dep:gltf", "dep:image-webp", "dep:jpeg-decoder", "dep:serde_json"]
 
+# RustV 0.0.2 exports src/ and assets/ for the Lantern SDK. Cargo resolves
+# explicit example declarations even when building just the library.
 [[example]]
 name = "rustv_ink"
+path = "src/examples/rustv_ink.rs"
 required-features = ["rustv"]
 test = true
 
