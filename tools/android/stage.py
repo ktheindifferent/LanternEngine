@@ -166,6 +166,65 @@ def verify_elf(binary, entry):
         raise SystemExit("This app requires an additional libc++_shared.so")
 
 
+def guard_activity_exit(code):
+    """Connect the SDL 3.4.14 template to the Android activity handoff."""
+    def once(source, old, new):
+        if source.count(old) != 1:
+            raise ValueError("Check SDLActivity's lifecycle against SDL 3.4.14")
+        return source.replace(old, new)
+
+    code = once(code, "super.onCreate(savedInstanceState);", """super.onCreate(savedInstanceState);
+        if (ActivityHandoff.defer(this)) {
+            waitingForWorker = true;
+            return;
+        }""")
+    code = once(code, "super.onWindowFocusChanged(hasFocus);",
+                "super.onWindowFocusChanged(hasFocus);\n        if (waitingForWorker) return;")
+    code = once(code, "protected void onDestroy() {", """protected void onDestroy() {
+        if (waitingForWorker) {
+            ActivityHandoff.discard(this);
+            super.onDestroy();
+            return;
+        }""")
+    code = once(code, "protected static Thread mSDLThread;",
+                "private boolean waitingForWorker;\n    protected static Thread mSDLThread;")
+    start = code.index("        if (SDLActivity.mSDLThread != null) {", code.index("protected void onDestroy()"))
+    end = code.index("        SDLActivity.nativeQuit();", start) + len("        SDLActivity.nativeQuit();")
+    if "SDLActivity.mSDLThread.join(1000);" not in code[start:end]:
+        raise ValueError("Check the SDLActivity shutdown timeout against SDL 3.4.14")
+    code = code[:start] + "        ActivityHandoff.shutdown();" + code[end:]
+    code = once(code, "class SDLMain implements Runnable {", """class SDLMain implements Runnable {
+    private final SDLActivity owner = SDLActivity.mSingleton;""")
+    start = code.index("        SDLActivity.nativeInitMainThread();", code.index("class SDLMain implements"))
+    marker = "}  // else: Activity is already being destroyed"
+    end = code.index(marker, start) + len(marker)
+    if "SDLActivity.mSingleton.finish();" not in code[start:end]:
+        raise ValueError("Unexpected SDLActivity completion handler")
+    return code[:start] + """        SDLActivity.nativeInitMainThread();
+        try {
+            if (ActivityHandoff.shouldRun()) owner.main();
+        } finally {
+            SDLActivity.nativeCleanupMainThread();
+            ActivityHandoff.completed(owner);
+        }""" + code[end:]
+
+
+def stage_project(project, dest, version):
+    custom = os.getenv("LANTERN_SDL_ANDROID_PROJECT")
+    project = Path(custom or project)
+    if not (project / "gradlew").is_file():
+        raise SystemExit(f"Missing SDL Android project at {project}")
+    shutil.copytree(project, dest, ignore=shutil.ignore_patterns(
+        ".gradle", "build", "*.so", "local.properties"))
+    if not custom and version == "3.4.14":
+        activity = dest / "app/src/main/java/org/libsdl/app/SDLActivity.java"
+        code = guard_activity_exit(activity.read_text(encoding="utf-8"))
+        # A registry template may have been installed read-only.
+        activity.unlink()
+        activity.write_text(code, encoding="utf-8")
+        shutil.copyfile(TOOLS / "ActivityHandoff.java", activity.with_name("ActivityHandoff.java"))
+
+
 def stage(work, library_name):
     metadata = json.loads((work / "metadata.json").read_text())
     messages = [json.loads(line) for line in (work / "cargo.jsonl").read_text().splitlines()]
@@ -177,12 +236,8 @@ def stage(work, library_name):
     verify_elf(app, "SDL_main")
     verify_elf(sdl, "JNI_OnLoad")
 
-    project = Path(os.getenv("LANTERN_SDL_ANDROID_PROJECT") or project)
-    if not (project / "gradlew").is_file():
-        raise SystemExit(f"Missing SDL Android project at {project}")
     dest = work / "android"
-    shutil.copytree(project, dest, ignore=shutil.ignore_patterns(
-        ".gradle", "build", "*.so", "local.properties"))
+    stage_project(project, dest, version)
     shutil.copyfile(TOOLS / "app-build.gradle", dest / "app/build.gradle")
     shutil.copyfile(TOOLS / "AndroidManifest.xml", dest / "app/src/main/AndroidManifest.xml")
     libs = dest / "app/libs"

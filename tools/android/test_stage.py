@@ -3,6 +3,8 @@
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import shutil
+import subprocess
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -44,6 +46,72 @@ class AndroidBuild(unittest.TestCase):
             })
         self.messages.append({"reason": "build-script-executed", "package_id": "sdl3-sys",
                               "out_dir": str(self.out)})
+
+    @patch.dict("os.environ", {"LANTERN_SDL_ANDROID_PROJECT": ""})
+    def test_activity_exit_targets_the_original_owner_on_the_ui_thread(self):
+        project = self.root / "template"
+        rel = Path("app/src/main/java/org/libsdl/app/SDLActivity.java")
+        (project / rel).parent.mkdir(parents=True)
+        (project / "gradlew").touch()
+        source = """class SDLActivity {
+    protected static Thread mSDLThread;
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+    }
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+    }
+    protected void onDestroy() {
+        if (SDLActivity.mSDLThread != null) {
+            SDLActivity.mSDLThread.join(1000);
+        }
+        SDLActivity.nativeQuit();
+        super.onDestroy();
+    }
+}
+class SDLMain implements Runnable {
+    public void run() {
+        SDLActivity.nativeInitMainThread();
+        SDLActivity.mSingleton.main();
+        SDLActivity.nativeCleanupMainThread();
+        if (SDLActivity.mSingleton != null) {
+            SDLActivity.mSingleton.finish();
+        }  // else: Activity is already being destroyed
+    }
+}
+"""
+        (project / rel).write_text(source)
+        (project / rel).chmod(0o444)
+        dest = self.root / "dest"
+        stage.stage_project(project, dest, "3.4.14")
+        self.assertEqual((project / rel).read_text(), source)
+        guarded = (dest / rel).read_text()
+        self.assertIn("owner.main()", guarded)
+        self.assertIn("ActivityHandoff.defer(this)", guarded)
+        self.assertIn("ActivityHandoff.shutdown()", guarded)
+        self.assertIn("ActivityHandoff.completed(owner)", guarded)
+        self.assertNotIn(".join(1000)", guarded)
+        self.assertTrue((dest / rel).with_name("ActivityHandoff.java").is_file())
+        self.assertNotIn("SDLActivity.mSingleton.finish()", guarded)
+        with self.assertRaises(ValueError):
+            stage.guard_activity_exit(guarded)
+        with self.assertRaises(ValueError):
+            stage.guard_activity_exit(source.replace("finish();", "stop();"))
+        with patch.dict("os.environ", {"LANTERN_SDL_ANDROID_PROJECT": str(project)}):
+            custom = self.root / "custom"
+            stage.stage_project(self.root / "unused", custom, "3.4.14")
+            self.assertEqual((custom / rel).read_text(), source)
+        other = self.root / "other"
+        stage.stage_project(project, other, "different")
+        self.assertEqual((other / rel).read_text(), source)
+
+    @unittest.skipUnless(shutil.which("javac") and shutil.which("java"), "requires a JDK")
+    def test_worker_handoff(self):
+        subprocess.run(["javac", "-d", self.root,
+                        stage.TOOLS / "ActivityHandoff.java",
+                        stage.TOOLS / "tests/ActivityHandoffTest.java"], check=True)
+        subprocess.run(["java", "-ea", "-cp", self.root, "org.libsdl.app.ActivityHandoffTest"],
+                       timeout=30, check=True)
 
     def test_only_the_active_binding_is_selected(self):
         app, out, project, verifier, version = stage.build_inputs(self.metadata, self.messages, "demo")

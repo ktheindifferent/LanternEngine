@@ -61,9 +61,18 @@ pub mod world3d;
 ///
 /// Android packages load the Rust `cdylib` as `libmain.so` through SDLActivity.
 /// Keep ordinary desktop `main` functions as thin callers of the same runner.
+/// Use `android_main!(run, "My app", recreate)` when the runner can start
+/// again in the same process after Android replaces the activity. Each call
+/// creates a new engine. Save any state you want to restore on restart.
 #[macro_export]
 macro_rules! android_main {
     ($run:path, $application:expr) => {
+        $crate::android_main!(@entry $run, $application, false);
+    };
+    ($run:path, $application:expr, recreate) => {
+        $crate::android_main!(@entry $run, $application, true);
+    };
+    (@entry $run:path, $application:expr, $recreate:expr) => {
         #[cfg(target_os = "android")]
         #[allow(non_snake_case)]
         #[unsafe(no_mangle)]
@@ -71,7 +80,7 @@ macro_rules! android_main {
             _argument_count: core::ffi::c_int,
             _arguments: *mut *mut core::ffi::c_char,
         ) -> core::ffi::c_int {
-            match $run() {
+            match $crate::platform::run_android($run, $recreate) {
                 Ok(()) => 0,
                 Err(error) => {
                     $crate::Log::new(None).warn(&format!("{} could not start: {error}", $application));

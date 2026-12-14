@@ -161,6 +161,19 @@ native RustV **library** module, beside `run() -> result<(), text>`. SDLActivity
 looks up `SDL_main` in the shared library. A desktop binary can still call the
 same `run` function.
 
+If your runner can start more than once in a process, opt into Android
+activity recreation by using this form instead.
+
+```rustv
+lantern_engine::android_main!(run, "My app", recreate);
+```
+
+A display density change can replace the activity. Each invocation of
+`run` needs a fresh engine, window and graphics resources. Save the state
+your next invocation should load. Ordinary backgrounding and resuming
+with the same activity keep the current engine. See [activity lifetime](../tools/android/README.md#activity-lifetime)
+for the packaging and Android context details.
+
 The [Android builder](../tools/android/README.md) resolves SDL from the
 application's locked Cargo build. If you have an Android-capable RustV-SDL
 checkout, set `RUSTV_SDL_DIR` to its absolute path. The builder then requires

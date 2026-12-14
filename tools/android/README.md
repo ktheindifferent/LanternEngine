@@ -39,6 +39,35 @@ from the exact SDL source crate resolved by the application's lockfile, verifies
 the exported `SDL_main`, APK signature, package ID, and both native libraries,
 then prints the final SHA-256.
 
+## Activity lifetime
+
+The usual `lantern_engine::android_main!(run, "My app");` keeps the SDL
+default policy. Use `lantern_engine::android_main!(run, "My app", recreate);`
+to let Android run the entry point again in the same process. The macro
+sets `SDL_HINT_ANDROID_ALLOW_RECREATE_ACTIVITY` before calling your runner.
+Create one engine per call. Stop workers owned by the old session and
+release its resources on return. Save any game state needed on a restart.
+Use persistent storage for anything that should survive process death.
+
+Lantern registers a process-wide application context with `ndk-context`
+before entering the runner. The context is suitable for application services
+and certificate verification. Get the current activity from SDL when you
+need a live window. Release the JNI local reference after use.
+
+For the stock SDL 3.4.14 template, staging adds a Java
+[handoff](ActivityHandoff.java) in the build directory. When Android
+destroys an activity, it asks the worker to quit. The UI stays responsive
+while the worker finishes any pending GPU work and runs native cleanup.
+If a replacement arrives early, the UI starts the latest one after the
+old worker has finished. Normal completion can close only the worker's own
+activity. The dependency cache stays unchanged. A custom
+`LANTERN_SDL_ANDROID_PROJECT` supplies its own handler.
+
+To try both paths on a test emulator, press Home and return to the app.
+Next change the display size setting, then restore it. Check logcat for a
+fresh `SDL_main` and engine startup after each activity replacement and
+confirm that the new window responds to input.
+
 ## Build with RustV-SDL
 
 Set `RUSTV_COMPILER` to the RustV driver. Put `rustv-import` next to it.
