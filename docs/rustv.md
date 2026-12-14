@@ -86,6 +86,23 @@ the host RustV compiler to lower the engine. Linux, Android and Emscripten
 use `sdl3-sys` and ignore this setting. Their default build compiles SDL
 from source. The direct build supplies the corresponding library to the binding.
 
+A RustV-SDL checkout with Win64 Cargo support can supply the library
+and select it for this invocation. Set `RUSTV_SDL_DIR` to that checkout
+and keep the Windows application linker configured as above. The Windows
+binding selects `assert-level-release` explicitly because the Cargo
+override bypasses the default selection in the SDL build script.
+
+```sh
+export RUSTV_SDL_DIRECT=1
+export RUSTV_SDL_DIRECT_DIR="$PWD/target/sdl-win64"
+"$RUSTV_SDL_DIR/tools/cargo.sh" test --locked --lib --no-run --target x86_64-pc-windows-gnu
+```
+
+Run the test executable with `$RUSTV_SDL_DIRECT_DIR/SDL3.dll` beside it.
+For an MSVC application use `--target x86_64-pc-windows-msvc` with the
+matching SDK and linker. The SDL build needs MinGW-w64 for the DLL and
+`llvm-dlltool` for the MSVC import library.
+
 To exercise the Windows presentation backends, use the same environment and build
 
 ```sh
