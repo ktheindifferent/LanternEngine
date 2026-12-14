@@ -1,0 +1,93 @@
+use rust native;
+//! Read a packaged PNG from memory with the linked SDL implementation.
+use super::{Color, TextureAsset, TextureLoadLimits};
+use sdl3_sys::error::SDL_GetError;
+use sdl3_sys::iostream::SDL_IOFromConstMem;
+use sdl3_sys::pixels::{SDL_PIXELFORMAT_RGB24, SDL_PIXELFORMAT_RGBA32};
+use sdl3_sys::surface::{
+    SDL_ConvertSurface, SDL_DestroySurface, SDL_LoadPNG_IO, SDL_LockSurface, SDL_Surface,
+    SDL_UnlockSurface,
+};
+use std::ffi::CStr;
+
+// SDL owns the allocated pixels. Keep them locked for the duration of
+// the copy and release the surface on every exit, including a bad pitch.
+struct Surface {
+    *mut SDL_Surface raw,
+    bool locked,
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            if self.locked { SDL_UnlockSurface(self.raw); }
+            SDL_DestroySurface(self.raw);
+        }
+    }
+}
+
+fn failure() -> text {
+    let error = SDL_GetError();
+    if error.is_null() { return "SDL failed to load a PNG".to_string(); }
+    // The thread's SDL error is valid until its next SDL call.
+    format!("SDL PNG: {}", unsafe { CStr::from_ptr(error) }.to_string_lossy())
+}
+
+pub(super) fn decode(&[u8] bytes, TextureLoadLimits limits) -> result<TextureAsset, text> {
+    // IHDR always precedes the first pixel. Check dimensions before SDL
+    // can allocate the image, then verify them against the actual surface.
+    if len(bytes) < 33 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR") {
+        return err("expected a PNG with an IHDR chunk".to_string());
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap()) as usize;
+    let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap()) as usize;
+    let count = limits.validate_dimensions(width, height)?;
+    if width > i32::MAX as usize / 4 || height > i32::MAX as usize || count > isize::MAX as usize / 4 {
+        return err("png output buffer is too large".to_string());
+    }
+    // The read-only stream borrows bytes synchronously. SDL closes it on
+    // success or failure and owns the pixels separately from those bytes.
+    let stream = unsafe { SDL_IOFromConstMem(bytes.as_ptr().cast(), len(bytes)) };
+    if stream.is_null() { return err(failure()); }
+    let raw = unsafe { SDL_LoadPNG_IO(stream, true) };
+    if raw.is_null() { return err(failure()); }
+    let mut surface = Surface { raw, locked: false };
+    let format = unsafe { (*raw).format };
+    let rgb = format == SDL_PIXELFORMAT_RGB24;
+    if !rgb && format != SDL_PIXELFORMAT_RGBA32 {
+        // SDL represents grayscale and indexed PNGs as palette surfaces.
+        let converted = unsafe { SDL_ConvertSurface(raw, SDL_PIXELFORMAT_RGBA32) };
+        if converted.is_null() { return err(failure()); }
+        surface = Surface { raw: converted, locked: false };
+    }
+    let raw = surface.raw;
+    if !unsafe { SDL_LockSurface(raw) } { return err(failure()); }
+    surface.locked = true;
+    let step = if rgb { 3 } else { 4 };
+    let row = width * step;
+    let (w, h, pitch, data) = unsafe { ((*raw).w, (*raw).h, (*raw).pitch, (*raw).pixels.cast::<u8>()) };
+    if w as usize != width || h as usize != height || pitch < row as i32 || data.is_null() {
+        return err("unexpected PNG surface layout".to_string());
+    }
+    let pitch = pitch as usize;
+    if pitch > isize::MAX as usize / height { return err("png surface is too large".to_string()); }
+    let mut pixels = Vec::with_capacity(count);
+    let mut alpha = Vec::new();
+    for y in 0..height {
+        // Only the pixel bytes are initialized. Never read the padding.
+        let scan = unsafe { std::slice::from_raw_parts(data.add(y * pitch), row) };
+        if rgb {
+            pixels.extend(scan.as_chunks::<3>().0.iter().map(|&[r, g, b]| Color::rgb(r, g, b)));
+        } else {
+            for &[r, g, b, a] in scan.as_chunks::<4>().0 {
+                if a != 255 && is_empty(alpha) {
+                    alpha.reserve_exact(count);
+                    alpha.resize(len(pixels), 255);
+                }
+                if a != 255 || !is_empty(alpha) { push(alpha, a); }
+                push(pixels, Color::rgb(r, g, b));
+            }
+        }
+    }
+    ok(TextureAsset { width, height, pixels, alpha })
+}

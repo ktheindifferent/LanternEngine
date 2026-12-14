@@ -5,6 +5,9 @@ use std::path::Path;
 
 use crate::Color;
 
+#[cfg(all(feature = "rustv", any(not(target_arch = "wasm32"), target_os = "emscripten")))]
+mod embedded;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextureLoadLimits {
     pub int max_source_bytes,
@@ -168,9 +171,29 @@ impl TextureAsset {
     pub fn load_png_with_limits(&str path, TextureLoadLimits limits) -> result<Self, text> {
         let file = File::open(path).map_err(|err| err.to_string())?;
         limits.inspect_file(&file)?;
-        let mut decoder = png::Decoder::new(BufReader::new(
-            file.take(limits.max_source_bytes.saturating_add(1)),
-        ));
+        Self::decode_png(BufReader::new(file.take(limits.max_source_bytes.saturating_add(1))), limits)
+    }
+
+    /// Decode a trusted PNG packaged with the application, such as
+    /// `include_bytes!("tile.png")`. No filesystem or window is required.
+    pub fn from_embedded_png(&[u8] bytes) -> result<Self, text> {
+        Self::from_embedded_png_with_limits(bytes, TextureLoadLimits::default())
+    }
+
+    /// Apply source and image size limits to a packaged PNG before decoding.
+    /// Use `load_png_with_limits` for user-supplied files.
+    pub fn from_embedded_png_with_limits(&[u8] bytes, TextureLoadLimits limits) -> result<Self, text> {
+        if len(bytes) as int > limits.max_source_bytes {
+            return err(format!("texture source exceeds the configured {}-byte limit", limits.max_source_bytes));
+        }
+        #[cfg(all(feature = "rustv", any(not(target_arch = "wasm32"), target_os = "emscripten")))]
+        { embedded::decode(bytes, limits) }
+        #[cfg(not(all(feature = "rustv", any(not(target_arch = "wasm32"), target_os = "emscripten"))))]
+        { Self::decode_png(std::io::Cursor::new(bytes), limits) }
+    }
+
+    fn decode_png(impl std::io::BufRead + std::io::Seek input, TextureLoadLimits limits) -> result<Self, text> {
+        let mut decoder = png::Decoder::new(input);
         decoder.set_transformations(png::Transformations::normalize_to_color8());
         let mut reader = decoder.read_info().map_err(|err| err.to_string())?;
         let header = reader.info();
@@ -1038,6 +1061,64 @@ mod tests {
             [160, 130, 100, 80],
             "a destructive low-cutoff remap should retain area-filtered alpha instead of banding"
         );
+    }
+
+    fn png_pair(png::ColorType format, png::BitDepth depth, &[u8] raster) -> list<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+        encoder.set_color(format);
+        encoder.set_depth(depth);
+        if format == png::ColorType::Indexed {
+            encoder.set_palette([10, 40, 20, 12, 33, 81].as_slice());
+            encoder.set_trns([0, 75].as_slice());
+        }
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(raster).unwrap();
+        writer.finish().unwrap();
+        bytes
+    }
+
+    #[test]
+    fn packaged_png_matches_the_file_decoder_without_a_window() {
+        use png::BitDepth::{Eight, Four, Sixteen};
+        use png::ColorType::{Grayscale, GrayscaleAlpha, Indexed, Rgb, Rgba};
+        for (format, depth, raster) in [
+            (Rgb, Eight, &[1, 2, 3, 4, 5, 6][..]),
+            (Rgba, Eight, &[0, 127, 64, 0, 255, 32, 41, 255]),
+            (Rgba, Eight, &[1, 2, 3, 255, 4, 5, 6, 127]),
+            (Rgba, Eight, &[1, 2, 3, 255, 4, 5, 6, 255]),
+            (Grayscale, Eight, &[64, 128]),
+            (GrayscaleAlpha, Eight, &[21, 255, 50, 0]),
+            (Indexed, Four, &[0x10]),
+            (Rgb, Sixteen, &[0, 255, 1, 254, 2, 253, 3, 252, 4, 251, 5, 250]),
+        ] {
+            let bytes = png_pair(format, depth, raster);
+            let asset = TextureAsset::from_embedded_png(&bytes).unwrap();
+            let file = TextureAsset::decode_png(
+                std::io::Cursor::new(bytes), TextureLoadLimits::default(),
+            ).unwrap();
+            assert_eq!((asset.width, asset.height), (2, 1));
+            assert_eq!(asset.pixels, file.pixels, "{format:?} {depth:?}");
+            assert_eq!(asset.alpha, file.alpha, "{format:?} {depth:?}");
+        }
+    }
+
+    #[test]
+    fn packaged_png_checks_size_before_decoding_pixels() {
+        let bytes = png_pair(png::ColorType::Rgb, png::BitDepth::Eight, &[1, 2, 3, 4, 5, 6]);
+        let limits = TextureLoadLimits { max_source_bytes: len(bytes) as int, max_edge: 2, max_pixels: 2 };
+        assert!(TextureAsset::from_embedded_png_with_limits(&bytes, limits).is_ok());
+        for too_small in [
+            TextureLoadLimits { max_source_bytes: limits.max_source_bytes - 1, ..limits },
+            TextureLoadLimits { max_edge: 1, ..limits },
+            TextureLoadLimits { max_pixels: 1, ..limits },
+        ] {
+            let error = TextureAsset::from_embedded_png_with_limits(&bytes, too_small).err().unwrap();
+            assert!(error.contains("limit"), "{error}");
+        }
+        for invalid in [&[][..], b"hello", &bytes[..32], &bytes[..33]] {
+            assert!(TextureAsset::from_embedded_png(invalid).is_err());
+        }
     }
 
     #[test]

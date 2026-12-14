@@ -159,6 +159,39 @@ In a source checkout it can also read `examples/assets` directly. Set
 `LANTERN_CAPTURE_FRAME=frame.ppm` before running either example for a
 single frame. The native scene needs a Vulkan-capable driver on Windows.
 
+## Embed a PNG in a game
+
+Use `TextureAsset::from_embedded_png(include_bytes!("tile.png"))` to
+ship a trusted texture beside your code. It works before the first window
+opens and needs no file at runtime. To apply a smaller budget, pass the
+source byte length, longest edge and total pixel limits together.
+
+```rustv
+use rust native;
+use lantern_engine::{TextureAsset, TextureLoadLimits};
+
+fn decode_tile(&[u8] bytes) -> result<TextureAsset, text> {
+    TextureAsset::from_embedded_png_with_limits(bytes, TextureLoadLimits {
+        max_source_bytes: 4 * 1024 * 1024,
+        max_edge: 2048,
+        max_pixels: 2048 * 2048,
+    })
+}
+```
+
+The [packaged image loader](../src/native/assets/embedded.rv) passes a
+read-only memory stream to SDL 3.4.14. With the direct build, RustV-SDL
+decodes the image. Lantern reads RGB rows at their actual stride, expands
+palettes and keeps an alpha plane only for textures that need one. The
+temporary surface and stream are released before the function returns.
+The reference build and WebAssembly targets without SDL use the file
+decoder on an in-memory buffer.
+
+Use `TextureAsset::load_png_with_limits(path, limits)` for user-supplied
+files. It keeps the file decoder's source and decoded-size checks. Run
+`cargo test --locked --lib packaged_png` to check color channels, alpha,
+indexed and 16-bit images, truncated inputs and the size limits.
+
 ## Animate a model in WebGL 2
 
 [Wind Study](../src/native/examples/native_model.rv) uses a two-joint banner

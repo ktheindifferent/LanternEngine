@@ -465,7 +465,9 @@ Run the one-frame SDL3 smoke test with:
 scripts/sdl3_smoke.sh
 ```
 
-Texture manifests can reference `.ppm` or `.png` files.
+Texture manifests can reference `.ppm` or `.png` files. For a single
+executable or browser page, [embed a PNG](docs/rustv.md#embed-a-png-in-a-game)
+and pass its bytes to `TextureAsset::from_embedded_png`.
 
 Lantern includes reusable renderer-neutral model and animation assets.
 `ModelAsset` owns indexed PBR primitives, node hierarchies, morph targets,
