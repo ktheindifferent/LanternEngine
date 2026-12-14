@@ -683,3 +683,8 @@ their own mesh batching or effect renderer.
 
 The prioritized engine, Studio, hosted API, marketplace, and consumer migration
 backlog lives in [`LANTERN-TODO.md`](LANTERN-TODO.md).
+
+## License
+
+Lantern Engine is licensed under the [GNU General Public License, version 3 only](LICENSE)
+(`GPL-3.0-only`). Third-party components retain their own licenses.
