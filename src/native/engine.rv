@@ -889,6 +889,8 @@ pub struct Engine {
     option<gpu::SdlGpuContext> gpu,
     #[cfg(target_os = "emscripten")]
     option<crate::webgl::WebGlContext> webgl,
+    #[cfg(target_os = "emscripten")]
+    BrowserPresentation browser_presentation,
     sdl::SdlApp sdl,
     bool touch_mouse_events,
     Input input,
@@ -1045,6 +1047,29 @@ fn graphics_overlay_extent(
 fn resize_frame_if_needed(&mut Frame frame, (usize, usize) extent) {
     if (frame.width(), frame.height()) != extent {
         *frame = Frame::new(extent.0, extent.1);
+    }
+}
+
+// A redraw can be requested for just one update. While the browser GPU
+// catches up, remember that request and draw the newest state once.
+#[cfg(any(target_os = "emscripten", test))]
+#[derive(Default)]
+struct BrowserPresentation {
+    bool deferred,
+}
+
+#[cfg(any(target_os = "emscripten", test))]
+impl BrowserPresentation {
+    fn ready(&mut self, bool requested, bool force, impl FnOnce() -> bool available) -> bool {
+        if force {
+            self.deferred = false;
+            return true;
+        }
+        if !requested && !self.deferred {
+            return false;
+        }
+        self.deferred = !available();
+        !self.deferred
     }
 }
 
@@ -1366,6 +1391,8 @@ impl Engine {
             gpu,
             #[cfg(target_os = "emscripten")]
             webgl,
+            #[cfg(target_os = "emscripten")]
+            browser_presentation: BrowserPresentation::default(),
             sdl,
             touch_mouse_events: true,
             input: Input::default(),
@@ -1469,6 +1496,8 @@ impl Engine {
         #[cfg(target_os = "emscripten")]
         let dt = clock.tick();
         presentation_input.frame_seconds = dt;
+        #[cfg(target_os = "emscripten")]
+        let previous_drawable = self.drawable_extent;
         if let ok((drawable_width, drawable_height)) = self.sdl.drawable_extent() {
             #[cfg(target_os = "emscripten")]
             let (mut width, mut height) = (drawable_width, drawable_height);
@@ -1662,6 +1691,19 @@ impl Engine {
             graphics_overlay_resized,
             capture_requested,
         );
+        // Poll after input, fixed updates and audio. Skipping a busy WebGL
+        // frame must not skip those updates or advance the overlay cadence.
+        #[cfg(target_os = "emscripten")]
+        let should_present = if let some(webgl) = &self.webgl {
+            self.browser_presentation.ready(
+                should_present,
+                capture_requested || software_frame_resized || graphics_overlay_resized
+                    || previous_drawable != self.drawable_extent,
+                || webgl.frame_ready(),
+            )
+        } else {
+            should_present
+        };
         if !should_present {
             return ok(());
         }
@@ -1726,6 +1768,7 @@ impl Engine {
                     capture_requested,
                 )?;
             }
+            webgl.finish_submission();
             self.sdl.swap_webgl()?;
             true
         } else {
@@ -2329,6 +2372,28 @@ mod tests {
         assert!(presentation_required(false, true, false, false));
         assert!(presentation_required(false, false, true, false));
         assert!(presentation_required(false, false, false, true));
+    }
+
+    #[test]
+    fn busy_webgl_coalesces_draws_and_retries_a_single_update() {
+        let mut frame = super::BrowserPresentation::default();
+        assert!(!frame.ready(false, false, || panic!("idle GPU poll")));
+        assert!(frame.ready(true, false, || true));
+        for _ in 0..120 {
+            assert!(!frame.ready(true, false, || false));
+        }
+        assert!(!frame.ready(false, false, || false));
+        assert!(frame.ready(false, false, || true));
+        assert!(!frame.ready(false, false, || panic!("duplicate draw")));
+    }
+
+    #[test]
+    fn webgl_resize_and_capture_present_without_waiting_for_a_fence() {
+        let mut frame = super::BrowserPresentation::default();
+        assert!(!frame.ready(true, false, || false));
+        assert!(frame.ready(false, true, || panic!("forced frame polled GPU")));
+        assert!(!frame.ready(false, false, || panic!("resize did not flush redraw")));
+        assert!(frame.ready(true, true, || false));
     }
 
     #[test]

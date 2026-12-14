@@ -129,6 +129,31 @@ In a source checkout it can also read `examples/assets` directly. Set
 `LANTERN_CAPTURE_FRAME=frame.ppm` before running either example for a
 single frame. The native scene needs a Vulkan-capable driver on Windows.
 
+## Keep WebGL input responsive
+
+For Emscripten builds use `GraphicsBackendKind::WebGl` and export
+`_lantern_browser_configure` along with your other entry points. In the
+page's existing `Module.onRuntimeInitialized` callback, select a tier
+before the application constructs its engine.
+
+```js
+// Use 1 for software WebGL or a low-power adapter, 0 for full detail.
+if (Module._lantern_browser_configure(1) !== 1) {
+  throw new Error("Lantern rejected the browser graphics tier");
+}
+```
+
+Read `lantern_engine::browser_low_power_adapter()` while choosing your
+scene assets. The low-power tier skips the shadow pass and limits detail
+textures. After submitting a frame, Lantern reads the WebGL fence
+status on later animation ticks without waiting. While the GPU is busy, input,
+simulation and audio continue. Lantern keeps a redraw request until it
+can draw the latest state. A resize or capture can force an immediate
+draw. Full-detail WebGL retains the normal frame cadence.
+
+Keep game state changes in `update` or `update_frame`. A render callback
+can run less often than either update hook.
+
 ## Android from Linux
 
 Put `lantern_engine::android_main!(run, "My app");` in the application's

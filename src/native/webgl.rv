@@ -162,12 +162,51 @@ pub(crate) struct WebGlContext {
     (i32, i32) overlay_extent,
     f32 texture_anisotropy,
     bool low_power_adapter,
+    option<glow::NativeFence> pending_frame,
     list<u8> instance_bytes,
     usize instance_slot_capacity,
     usize next_instance_slot,
 }
 
+impl Drop for WebGlContext {
+    fn drop(&mut self) {
+        // Engine drops WebGlContext before the SDL window and its GL context.
+        self.discard_fence();
+    }
+}
+
 impl WebGlContext {
+    // Browser animation callbacks can run far ahead of software WebGL.
+    // Query GL_SYNC_STATUS without blocking the event loop. The status
+    // query avoids the 64-bit timeout in glClientWaitSync, which is not
+    // ABI-compatible with every Emscripten GL procedure table.
+    pub(crate) fn frame_ready(&self) -> bool {
+        self.pending_frame.is_none_or(|fence| unsafe {
+            self.gl.get_sync_status(fence) != glow::UNSIGNALED
+        })
+    }
+
+    fn discard_fence(&mut self) {
+        if let some(fence) = self.pending_frame.take() {
+            unsafe { self.gl.delete_sync(fence); }
+        }
+    }
+
+    pub(crate) fn finish_submission(&mut self) {
+        if !self.low_power_adapter {
+            return;
+        }
+        // A forced capture or resize can replace a still-pending fence.
+        // The new fence covers all earlier commands in this context.
+        self.discard_fence();
+        unsafe {
+            self.pending_frame = self.gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)
+                .ok()
+                .filter(|fence| !fence.0.is_null());
+            self.gl.flush();
+        }
+    }
+
     pub(crate) fn new(
         &crate::sdl::SdlApp sdl,
         f32 requested_texture_anisotropy,
@@ -268,6 +307,7 @@ impl WebGlContext {
                 overlay_extent: (1, 1),
                 texture_anisotropy,
                 low_power_adapter,
+                pending_frame: none(),
                 instance_bytes: Vec::with_capacity(INSTANCE_FLOATS * 4 * 256),
                 instance_slot_capacity: 0,
                 next_instance_slot: 0,
