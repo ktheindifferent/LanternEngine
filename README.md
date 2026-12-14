@@ -87,6 +87,8 @@ fallback. `texture_anisotropy` is clamped to the browser extension limit, and
 `native_multisampling` controls the WebGL default framebuffer request as well as
 the SDL GPU scene target. On [low-power WebGL](docs/rustv.md#keep-webgl-input-responsive),
 Lantern polls the last draw without blocking input or simulation.
+If the browser restores a lost context, Lantern [rebuilds the scene](docs/rustv.md#recover-after-a-graphics-reset)
+on the next frame. The game keeps its state and receives input during the interruption.
 
 Software-authored frames preserve their configured aspect ratio by default. Choose
 `SoftwarePresentation::Stretch` to scale the configured logical framebuffer

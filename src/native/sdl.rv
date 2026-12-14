@@ -97,6 +97,10 @@ mod native {
     const SDL_EVENT_GAMEPAD_BUTTON_UP: u32 = sdl3_sys::events::SDL_EVENT_GAMEPAD_BUTTON_UP.value();
     const SDL_EVENT_GAMEPAD_ADDED: u32 = sdl3_sys::events::SDL_EVENT_GAMEPAD_ADDED.value();
     const SDL_EVENT_GAMEPAD_REMOVED: u32 = sdl3_sys::events::SDL_EVENT_GAMEPAD_REMOVED.value();
+    const SDL_EVENT_RENDER_DEVICE_RESET: u32 =
+        sdl3_sys::events::SDL_EVENT_RENDER_DEVICE_RESET.value();
+    const SDL_EVENT_RENDER_DEVICE_LOST: u32 =
+        sdl3_sys::events::SDL_EVENT_RENDER_DEVICE_LOST.value();
     const SDL_EVENT_DROP_FILE: u32 = 0x1000;
     const SDL_EVENT_DROP_BEGIN: u32 = 0x1002;
     const SDL_EVENT_DROP_COMPLETE: u32 = 0x1003;
@@ -142,7 +146,6 @@ mod native {
 
     #[repr(C)]
     union SDL_Event {
-        #[cfg(feature = "rustv")]
         typed: sdl3_sys::events::SDL_Event,
         type_: u32,
         key: SDL_KeyboardEvent,
@@ -432,6 +435,23 @@ mod native {
         *mut SDL_Texture texture,
         i32 texture_width,
         i32 texture_height,
+        bool reset_pending,
+    }
+
+    impl SoftwarePresenter {
+        fn device_event(&mut self, u32 window, u32 affected, u32 kind) -> result<(), text> {
+            if window != 0 && window == affected {
+                if kind == SDL_EVENT_RENDER_DEVICE_LOST {
+                    return err("SDL lost the software presentation device".to_string());
+                }
+                self.reset_pending = true;
+            }
+            ok(())
+        }
+
+        fn needs_texture(&self, i32 width, i32 height) -> bool {
+            self.reset_pending || (self.texture_width, self.texture_height) != (width, height)
+        }
     }
 
     struct OpenedGamepad {
@@ -574,6 +594,7 @@ mod native {
                     some(SoftwarePresenter {
                         renderer,
                         texture,
+                        reset_pending: false,
                         texture_width: width,
                         texture_height: height,
                     })
@@ -1006,6 +1027,7 @@ mod native {
                 self.renderer = some(SoftwarePresenter {
                     renderer,
                     texture,
+                    reset_pending: false,
                     texture_width: self.width,
                     texture_height: height,
                 });
@@ -1259,7 +1281,7 @@ mod native {
             &mut Input input,
             bool touch_mouse_events,
             (usize, usize) _overlay_extent,
-        ) -> PresentationInput {
+        ) -> result<PresentationInput, text> {
             let mut presentation_input = PresentationInput::default();
             let mut committed_text = String::new();
             let mut key_text_fallback = String::new();
@@ -1286,6 +1308,12 @@ mod native {
                     let kind = event.type_;
                     match kind {
                         SDL_EVENT_QUIT => input.quit = true,
+                        SDL_EVENT_RENDER_DEVICE_RESET | SDL_EVENT_RENDER_DEVICE_LOST => {
+                            if let some(presenter) = &mut self.renderer {
+                                let window = sdl3_sys::video::SDL_GetWindowID(self.window.cast());
+                                presenter.device_event(window.0, event.typed.render.windowID.0, kind)?;
+                            }
+                        }
                         SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => {
                             let key = event.key;
                             if kind == SDL_EVENT_KEY_DOWN
@@ -1420,7 +1448,7 @@ mod native {
                 input.push_text_input(&committed_text);
                 input.push_text_input_fallback(&key_text_fallback);
             }
-            presentation_input
+            ok(presentation_input)
         }
 
         /// Starts an optional whole-controller rumble effect. Unsupported
@@ -1460,6 +1488,11 @@ mod native {
             }
         }
 
+        // Even an idle canvas must upload its CPU frame on a new device.
+        pub(crate) fn software_reset_pending(&self) -> bool {
+            self.renderer.as_ref().is_some_and(|presenter| presenter.reset_pending)
+        }
+
         pub fn present(&mut self, &Frame frame) -> result<(), text> {
             let some(presenter) = self.renderer.as_mut() else {
                 return err("software presentation requested for an SDL GPU window".to_string());
@@ -1469,9 +1502,7 @@ mod native {
             let frame_height = i32::try_from(frame.height())
                 .map_err(|_| "software frame height exceeds SDL limits".to_string())?;
             unsafe {
-                if (presenter.texture_width, presenter.texture_height)
-                    != (frame_width, frame_height)
-                {
+                if presenter.needs_texture(frame_width, frame_height) {
                     let replacement = SDL_CreateTexture(
                         presenter.renderer,
                         SDL_PIXELFORMAT_ARGB8888,
@@ -1484,6 +1515,7 @@ mod native {
                     }
                     SDL_DestroyTexture(presenter.texture);
                     presenter.texture = replacement;
+                    presenter.reset_pending = false;
                     presenter.texture_width = frame_width;
                     presenter.texture_height = frame_height;
                 }
@@ -1938,6 +1970,25 @@ mod native {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn device_reset_replaces_only_the_owner_texture_even_when_the_size_matches() {
+            let mut presenter = super::SoftwarePresenter {
+                renderer: std::ptr::null_mut(), texture: std::ptr::null_mut(),
+                texture_width: 320, texture_height: 180, reset_pending: false,
+            };
+            assert!(presenter.needs_texture(640, 360));
+            let reset = super::SDL_EVENT_RENDER_DEVICE_RESET;
+            let lost = super::SDL_EVENT_RENDER_DEVICE_LOST;
+            presenter.device_event(0, 0, reset).unwrap();
+            presenter.device_event(3, 7, reset).unwrap();
+            presenter.device_event(3, 7, lost).unwrap();
+            assert!(!presenter.needs_texture(320, 180));
+            presenter.device_event(3, 3, reset).unwrap();
+            presenter.device_event(3, 7, reset).unwrap();
+            assert!(presenter.needs_texture(320, 180));
+            assert!(presenter.device_event(3, 3, lost).is_err());
+        }
+
         #[test]
         fn games_can_ignore_only_the_emulated_touch_mouse() {
             let touch = sdl3_sys::touch::SDL_TOUCH_MOUSEID.0;

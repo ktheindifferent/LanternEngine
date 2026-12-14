@@ -1,0 +1,108 @@
+use rust native;
+//! A browser can invalidate every GL name without destroying SDL's window.
+//! Let the browser restore its context and retain the game and its CPU assets.
+use super::WebGlContext;
+use crate::sdl::SdlApp;
+use std::cell::{RefCell, RefMut};
+use std::rc::{Rc, Weak};
+use std::ffi::{c_char, c_void};
+
+// html5_webgl.h. The calling thread owns the one canvas used by SDL.
+const CALLING_THREAD: usize = 2;
+type Callback = option<extern "C" fn(i32, *const c_void, *mut c_void) -> bool>;
+unsafe extern "C" {
+    fn emscripten_set_webglcontextlost_callback_on_thread(
+        *const c_char target, *mut c_void data, bool capture, Callback callback, usize thread,
+    ) -> i32;
+    fn emscripten_webgl_get_current_context() -> usize;
+    fn emscripten_is_webgl_context_lost(usize handle) -> bool;
+    fn emscripten_webgl_enable_extension(usize handle, *const c_char extension) -> bool;
+}
+
+// The event can arrive and the context can recover between two animation
+// callbacks, including while a tab is suspended. Polling alone misses this.
+// The callback holds no pointer into the game loop. A weak reference lets
+// it release the renderer even when animation callbacks have been suspended.
+type Renderer = RefCell<option<WebGlContext>>;
+thread_local! {
+    static ACTIVE: RefCell<Weak<Renderer>> = const { RefCell::new(Weak::new()) };
+}
+
+extern "C" fn lost(i32 _event, *const c_void _reserved, *mut c_void _data) -> bool {
+    // Delete the Emscripten handle table entries during loss. After
+    // restoration those names refer to a different WebGL device.
+    if let some(renderer) = ACTIVE.with(|active| active.borrow().upgrade())
+        && let ok(mut slot) = renderer.try_borrow_mut()
+    {
+        slot.take();
+    }
+    // Tell Emscripten to preventDefault(), allowing the browser to recover.
+    true
+}
+
+fn watch(Callback callback) -> i32 {
+    unsafe {
+        emscripten_set_webglcontextlost_callback_on_thread(
+            c"#canvas".as_ptr(), std::ptr::null_mut(), false, callback, CALLING_THREAD,
+        )
+    }
+}
+
+pub(crate) struct Surface {
+    usize handle,
+    f32 anisotropy,
+    Rc<Renderer> renderer,
+}
+
+pub(crate) enum Status { Ready, Lost, Restored }
+
+impl Surface {
+    pub(crate) fn new(&SdlApp sdl, f32 anisotropy) -> result<Self, text> {
+        let handle = unsafe { emscripten_webgl_get_current_context() };
+        if handle == 0 { return err("SDL did not make a WebGL context current".to_owned()); }
+        let renderer = Rc::new(RefCell::new(some(WebGlContext::new(sdl, anisotropy)?)));
+        let status = watch(some(lost));
+        if status != 0 {
+            return err(format!("could not watch the WebGL canvas ({status})"));
+        }
+        ACTIVE.with(|active| active.replace(Rc::downgrade(&renderer)));
+        ok(Self { handle, anisotropy, renderer })
+    }
+
+    pub(crate) fn renderer(&self) -> option<RefMut<'_, WebGlContext>> {
+        RefMut::filter_map(self.renderer.borrow_mut(), |slot| slot.as_mut()).ok()
+    }
+
+    pub(crate) fn frame_ready(&self) -> bool {
+        self.renderer.borrow().as_ref().is_some_and(WebGlContext::frame_ready)
+    }
+
+    // Called after input, updates and audio, before a fence query or draw.
+    pub(crate) fn prepare(&mut self, &SdlApp sdl) -> result<Status, text> {
+        let unavailable = unsafe { emscripten_is_webgl_context_lost(self.handle) };
+        if unavailable {
+            // The context can be lost before its DOM event is delivered.
+            self.renderer.borrow_mut().take();
+            return ok(Status::Lost);
+        }
+        if self.renderer.borrow().is_some() { return ok(Status::Ready); }
+
+        // Extensions are disabled again after restoration. Request those
+        // used by the renderer before glow probes capabilities and limits.
+        for name in [
+            c"EXT_color_buffer_float", c"EXT_texture_filter_anisotropic",
+            c"WEBKIT_EXT_texture_filter_anisotropic", c"MOZ_EXT_texture_filter_anisotropic",
+        ] {
+            unsafe { emscripten_webgl_enable_extension(self.handle, name.as_ptr()); }
+        }
+        self.renderer.replace(some(WebGlContext::new(sdl, self.anisotropy)?));
+        ok(Status::Restored)
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        watch(none());
+        ACTIVE.with(|active| active.take());
+    }
+}

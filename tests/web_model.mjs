@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
-import { openExample } from "./browser-example.mjs";
+import { openExample, resetGraphics } from "./browser-example.mjs";
 
 const [source, captures] = process.argv.slice(2);
 if (!source) throw new Error("Usage: node tests/web_model.mjs DIRECTORY_OR_HTML [CAPTURES]");
@@ -187,6 +187,21 @@ async function verify(low) {
     assert.ok(end.retired > changed.retired);
     assert.equal(end.textures - end.deleted, initial.textures - initial.deleted);
     assert.equal(end.buffers - end.retired, initial.buffers - initial.retired);
+    // Do not reload. First restore the frozen pose, then change the print
+    // while GL is unavailable. Both paths must rebuild all resources.
+    for (const [key, expected, orderAfter] of [[null, back, "sis"], ["t", blue, "sas"]]) {
+      const poses = (await state()).poses;
+      await resetGraphics(page, key);
+      await page.waitForFunction(n => window.modelLog.poses > n + 2 || window.modelLog.failures.length,
+        poses, { timeout: 60_000 });
+      const resumed = await state();
+      order(resumed, orderAfter);
+      assert.deepEqual(await sample(key ? "reset-input" : "reset"), expected);
+      // The second print uses non-indexed geometry and one fewer buffer.
+      const baseline = key ? changed : end;
+      assert.equal(resumed.textures - resumed.deleted, baseline.textures - baseline.deleted);
+      assert.equal(resumed.buffers - resumed.retired, baseline.buffers - baseline.retired);
+    }
     console.log("Wind Study", low ? "low" : "full", end.poses, "pose updates");
     assert.deepEqual(errors, []);
   } catch (error) {

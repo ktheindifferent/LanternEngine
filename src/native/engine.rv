@@ -888,7 +888,7 @@ pub struct Engine {
     // GPU resources must be released before the SDL window in `sdl`.
     option<gpu::SdlGpuContext> gpu,
     #[cfg(target_os = "emscripten")]
-    option<crate::webgl::WebGlContext> webgl,
+    option<crate::webgl::Surface> webgl,
     #[cfg(target_os = "emscripten")]
     BrowserPresentation browser_presentation,
     sdl::SdlApp sdl,
@@ -1344,7 +1344,7 @@ impl Engine {
             GraphicsBackendKind::WebGl => {
                 #[cfg(target_os = "emscripten")]
                 {
-                    let context = crate::webgl::WebGlContext::new(&sdl, config.texture_anisotropy)?;
+                    let context = crate::webgl::Surface::new(&sdl, config.texture_anisotropy)?;
                     log.info("WebGL 2 initialized with instanced PBR scene rendering");
                     webgl = some(context);
                     (none(), GraphicsBackendKind::WebGl)
@@ -1508,7 +1508,7 @@ impl Engine {
             &mut self.input,
             self.touch_mouse_events,
             self.graphics_overlay_frame.logical_extent(),
-        );
+        )?;
 
         #[cfg(not(target_os = "emscripten"))]
         let frame_start = self.sdl.now_ticks();
@@ -1707,7 +1707,7 @@ impl Engine {
         ) != graphics_overlay_extent;
         resize_frame_if_needed(&mut self.graphics_overlay_frame, graphics_overlay_extent);
         let should_present = presentation_required(
-            game.redraw_requested(),
+            game.redraw_requested() || self.sdl.software_reset_pending(),
             software_frame_resized,
             graphics_overlay_resized,
             capture_requested,
@@ -1715,16 +1715,26 @@ impl Engine {
         // Poll after input, fixed updates and audio. Skipping a busy WebGL
         // frame must not skip those updates or advance the overlay cadence.
         #[cfg(target_os = "emscripten")]
-        let should_present = if let some(webgl) = &self.webgl {
-            self.browser_presentation.ready(
+        let (should_present, restored) = if let some(surface) = &mut self.webgl {
+            use crate::webgl::Status;
+            let restored = match surface.prepare(&self.sdl)? {
+                Status::Lost => return ok(()),
+                Status::Ready => false,
+                Status::Restored => true,
+            };
+            let ready = self.browser_presentation.ready(
                 should_present,
-                capture_requested || software_frame_resized || graphics_overlay_resized
+                restored || capture_requested || software_frame_resized || graphics_overlay_resized
                     || previous_drawable != self.drawable_extent,
-                || webgl.frame_ready(),
-            )
+                || surface.frame_ready(),
+            );
+            (ready, restored)
         } else {
-            should_present
+            (should_present, false)
         };
+        // A restored overlay has no content even when its extent is unchanged.
+        #[cfg(target_os = "emscripten")]
+        let graphics_overlay_resized = graphics_overlay_resized || restored;
         if !should_present {
             return ok(());
         }
@@ -1757,7 +1767,7 @@ impl Engine {
         let mut rendered_native_scene = false;
         let mut captured_frame = none();
         #[cfg(target_os = "emscripten")]
-        let rendered_webgl = if let some(webgl) = &mut self.webgl {
+        let rendered_webgl = if let some(mut webgl) = self.webgl.as_ref().and_then(|s| s.renderer()) {
             if update_graphics_overlay {
                 self.graphics_overlay_frame.clear_transparent();
                 game.render_graphics_overlay(&mut self.graphics_overlay_frame);
@@ -2798,10 +2808,10 @@ extern "C" fn browser_tick<G: Game>(*mut c_void ptr) {
         },
         ok(()) => {}
         err(err) => {
-            state
-                .engine
-                .log
-                .warn(&format!("browser loop failed: {err}"));
+            // A browser generally has no log file. Make terminal errors
+            // visible on the console before dropping the game.
+            eprintln!("Lantern browser loop failed: {err}");
+            state.engine.log.warn(&format!("browser loop failed: {err}"));
             unsafe {
                 drop(Box::from_raw(ptr.cast::<BrowserRunLoop<G>>()));
                 emscripten_cancel_main_loop();

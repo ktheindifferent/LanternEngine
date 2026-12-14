@@ -351,6 +351,35 @@ to select Firefox. The test checks both tiers, samples the rendered
 colors and verifies framebuffer reuse and cleanup. You can also
 [open Lookout directly from disk](#open-an-example-offline).
 
+## Recover after a graphics reset
+
+With `GraphicsBackendKind::WebGl`, keep the SDL canvas at `#canvas` and
+use the usual `engine.play(game)` loop. If the browser takes away the
+graphics context, [Lantern requests restoration](../src/native/webgl/recovery.rv).
+Update and audio callbacks continue on ticks the browser delivers. A
+background tab can still stop receiving ticks.
+
+The first tick after restoration rebuilds the programs and buffers,
+uploads the latest pose and textures from your resources, and draws a
+fresh overlay even when `redraw_requested()` is false. Pending captures
+wait for that frame. Camera targets start empty and render again from the
+next submission. Keep the current scene and assets in game memory. A
+browser can also decline to restore the context.
+
+For a software game, an SDL renderer that reports `SDL_EVENT_RENDER_DEVICE_RESET`
+causes Lantern to replace the affected window's streaming texture and
+repaint the canvas. A permanent `SDL_EVENT_RENDER_DEVICE_LOST` stops
+the loop and reports the error on the browser console or returns it
+from the native call. To test that path with RustV-SDL, run the
+[Ink check](../tests/web_ink.mjs) without `--stock`. The stock SDL 3.4.14
+browser renderer does not request recovery.
+
+The [Wind Study](../tests/web_model.mjs) and [Lookout](../tests/web_lookout.mjs)
+checks use `WEBGL_lose_context` in a real browser. Wind Study switches the
+cloth during a reset and compares it to the same pose before the reset.
+Lookout swaps the two views while the canvas is unavailable and verifies
+their restored pixels, size and format.
+
 ## Keep WebGL input responsive
 
 For Emscripten builds use `GraphicsBackendKind::WebGl` and export

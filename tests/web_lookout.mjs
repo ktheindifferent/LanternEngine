@@ -1,5 +1,5 @@
 // Exercise GraphicsSubmission through WebGL 2 with and without detail maps.
-import { openExample } from "./browser-example.mjs";
+import { openExample, resetGraphics } from "./browser-example.mjs";
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -146,7 +146,13 @@ async function verify(low) {
     await canvas.tap();
     await sample("tap", forward);
     await checkTargets(6, 4);
-    console.log((low ? "Low" : "Full") + " detail camera sampling, replacement and fallback passed");
+    await resetGraphics(page, "Space");
+    await draw();
+    await sample("reset", reverse);
+    await checkTargets(8, 6);
+    const surfaces = (await state()).surfaces;
+    assert.deepEqual(surfaces.slice(-2), surfaces.slice(-4, -2), "sampling format changed on restore");
+    console.log((low ? "Low" : "Full") + " detail camera sampling, replacement and recovery passed");
     assert.deepEqual(errors, []);
   } catch (error) {
     console.error(await state(), errors);

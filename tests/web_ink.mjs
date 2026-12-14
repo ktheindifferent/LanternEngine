@@ -1,6 +1,6 @@
 // Run the browser example in isolation. No display server,
 // pressure sensor, touch device, network or application debug API required.
-import { openExample } from "./browser-example.mjs";
+import { openExample, resetGraphics } from "./browser-example.mjs";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
@@ -71,6 +71,13 @@ try {
     [128, 212, orange], [128, 218, orange]];
   await check(strokes);
   await gesture("pointerup", 210);
+  if (!stock) {
+    // No input or replay requests a new frame here. The renderer reset
+    // alone should bring back the paper and both pressure-sensitive lines.
+    await resetGraphics(page);
+    await check(strokes);
+    console.log("The idle canvas recovered both lines after WebGL restoration.");
+  }
   await page.keyboard.press("r");
   await check(strokes);
   if (output) await page.screenshot({ path: output });
@@ -81,6 +88,26 @@ try {
   await check([[320, 180, navy]]);
   await page.keyboard.press("c");
   await check([[320, 180, paper]]);
+  if (!stock) {
+    // Reject the replacement shaders after a second reset. Verify the
+    // engine reports permanent loss rather than retrying every frame.
+    await page.evaluate(() => {
+      const element = document.getElementById("canvas");
+      const gl = element.getContext("webgl2") || element.getContext("webgl");
+      const get = gl.getShaderParameter;
+      gl.getShaderParameter = function (shader, parameter) {
+        if (parameter === gl.COMPILE_STATUS) return false;
+        return get.call(this, shader, parameter);
+      };
+    });
+    const failed = page.waitForEvent("console", message =>
+      message.text().includes("Lantern browser loop failed: SDL lost the software presentation device"));
+    await Promise.all([resetGraphics(page), failed]);
+    assert.ok(await canvas.evaluate(element =>
+      element.dispatchEvent(new Event("webglcontextlost", { cancelable: true }))),
+    "device loss did not release the SDL renderer");
+    console.log("Permanent device loss stopped the loop and released the renderer.");
+  }
   assert.deepEqual(errors, []);
   console.log("Lantern Ink rendered", stock ? "constant pressure" : "two pressure widths",
     "and accepted touch, mouse and keyboard controls.");

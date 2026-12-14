@@ -7,6 +7,9 @@ use rust native;
 //! instanced, immutable meshes and textures are revision cached, and the CPU
 //! overlay is composited only after the 3D pass.
 
+#[path = "webgl/recovery.rs"]
+mod recovery;
+pub(crate) use recovery::{Status, Surface};
 #[path = "webgl/camera.rs"]
 mod camera;
 #[path = "webgl/model.rs"]
