@@ -14,6 +14,7 @@ fn main() {
         .ok()
         .is_some_and(|target| target.contains("emscripten"))
     {
+        link_web_storage();
         // sdl3-sys builds and links the pinned SDL3 source for Emscripten.
         // Emscripten's USE_SDL port is SDL2 and is ABI-incompatible here.
         return;
@@ -60,6 +61,41 @@ fn main() {
     }
 
     println!("cargo:rustc-link-lib=SDL3");
+}
+
+// Package the fixed browser callback as EM_ASM data. Rust's wasm
+// link_section attribute produces a custom section, but Emscripten looks
+// for an addressable data segment. This object contains no instructions.
+fn link_web_storage() {
+    use std::{env, fs, path::PathBuf};
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed=src/browser_storage.js");
+    let source = fs::read_to_string("src/browser_storage.js").expect("browser storage callback");
+    assert!(source.is_ascii() && !source.contains('\0'));
+    let data = format!(
+        r#"    .type lantern_storage_js,@object
+    .section em_asm,"",@
+    .globl lantern_storage_js
+    .hidden lantern_storage_js
+lantern_storage_js:
+    .asciz {source:?}
+    .size lantern_storage_js, .-lantern_storage_js
+"#
+    );
+    fs::write(out.join("storage.s"), data).expect("write browser storage data");
+    for (tool, args) in [
+        ("emcc", &["-c", "storage.s", "-o", "storage.o"][..]),
+        ("emar", &["crs", "liblantern_storage.a", "storage.o"][..]),
+    ] {
+        let status = Command::new(tool)
+            .current_dir(&out)
+            .args(args)
+            .status()
+            .unwrap_or_else(|e| panic!("could not run {tool} for browser storage: {e}"));
+        assert!(status.success(), "{tool} failed for browser storage");
+    }
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=lantern_storage");
 }
 
 fn compile_rustv() {

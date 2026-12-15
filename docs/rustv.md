@@ -330,6 +330,78 @@ In a source checkout it can also read `examples/assets` directly. Set
 `LANTERN_CAPTURE_FRAME=frame.ppm` before running either example for a
 single frame. The native scene needs a Vulkan-capable driver on Windows.
 
+## Save and reopen a game
+
+Run [storage_demo](../src/native/examples/storage_demo.rv) twice. The
+visit counter increases each time. The example also saves four binary
+bytes under `saves/夜/slot-1`, reads them back and lists both namespaces.
+It deletes a temporary marker after a successful save.
+
+```sh
+cargo run --locked --example storage_demo
+# Or use the engine already installed in your Lantern SDK.
+scripts/rustv-example.sh storage_demo
+target/rustv/storage_demo
+```
+
+Use [`StorageBackend`](../src/native/storage.rv) to share save and load code
+between a game and its tests. A missing key returns `ok(none())`. Use
+`read_bytes` and `write_bytes` for binary data. For a few named settings,
+`StorageDocument` stores one `key=value` pair per line.
+
+```rust
+use rust native;
+use lantern_engine::{MemoryStorage, StorageBackend, StorageDocument, StorageNamespace};
+
+fn visit(&impl StorageBackend store) -> result<u32, text> {
+    let key = StorageNamespace::settings().key("progress.cfg")?;
+    let mut progress = StorageDocument::load(store, &key)?.unwrap_or_default();
+    let count = progress.parse_value("visits", 0u32).saturating_add(1);
+    progress.set("visits", count);
+    progress.save(store, &key)?;
+    ok(count)
+}
+
+fn main() -> result<(), text> {
+    let store = MemoryStorage::new();
+    assert_eq!(visit(&store)?, 1);
+    assert_eq!(visit(&store)?, 2);
+    ok(())
+}
+```
+
+In the game, import `StorageProvider` and `StorageScope` and use
+`StorageProvider::for_app("MyGame", StorageScope::UserData)?`.
+Keep the app ID stable across updates. It accepts ASCII letters, digits,
+periods, underscores and hyphens. The single names `.` and `..` are reserved.
+
+The [portable storage module](../src/rustv/storage.rv) checks logical names.
+Use relative UTF-8 paths. It accepts both slash styles, combines repeated
+separators and rejects roots, drive prefixes, NULs and `.` or `..` components.
+Choose filenames your target filesystem accepts. A key must end with a
+name. For `list_keys`, pass `"saves/"` to find entries in that namespace,
+`"saves/slot"` for a name prefix or `""` for the whole store.
+The lower-level `FileStorage` methods that take a native `Path` still use
+the host filesystem's spelling.
+
+Desktop builds save to the user's data directory. On the web, the browser
+owns the data. Local storage is scoped to the page's origin and Lantern
+prefixes keys with `lantern:MyGame:`. The browser can deny access or run
+out of space, so handle errors when saving. Clearing site data removes
+the saves. Keep secrets out of browser storage.
+
+With the [Emscripten toolchain](#animate-a-model-in-webgl-2) active, build
+the same example and run the [Playwright check](../tests/web_storage.mjs)
+on an isolated test origin. It verifies reloads, Unicode names, malformed
+data and quota errors with dynamic JavaScript evaluation disabled.
+
+```sh
+cargo build --locked --release --target wasm32-unknown-emscripten --example storage_demo
+examples=target/wasm32-unknown-emscripten/release/examples
+node tests/web_storage.mjs "$examples"
+LANTERN_BROWSER=firefox node tests/web_storage.mjs "$examples"
+```
+
 ## Embed a PNG in a game
 
 Use `TextureAsset::from_embedded_png(include_bytes!("tile.png"))` to
@@ -782,6 +854,7 @@ SDL libraries in a separate directory for each architecture.
 
 | Engine behavior | RustV implementation |
 | --- | --- |
+| Save paths, local storage encoding and URL components | [storage.rv](../src/rustv/storage.rv) |
 | Vector arithmetic and normalization thresholds | [vector.rv](../src/rustv/vector.rv) |
 | Quaternion rotation and shortest-arc interpolation | [rotation.rv](../src/rustv/rotation.rv) |
 | Matrices, perspective, scene transforms and inverse-transpose normals | [matrix.rv](../src/rustv/matrix.rv) |

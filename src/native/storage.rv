@@ -139,7 +139,7 @@ impl StorageNamespace {
 
     pub fn custom(impl AsRef<Path> prefix) -> result<Self, text> {
         ok(Self {
-            prefix: storage_key_string(prefix.as_ref().to_string_lossy().as_ref())?,
+            prefix: storage_key_string(prefix.as_ref().to_string_lossy().trim_end_matches(['/', '\\']))?,
         })
     }
 
@@ -373,7 +373,7 @@ impl<C: LanternApiClient> StorageBackend for StorageProvider<C> {
 
     fn delete(&self, &str key) -> result<bool, text> {
         match self {
-            Self::File(storage) => storage.delete(key),
+            Self::File(storage) => StorageBackend::delete(storage, key),
             Self::LocalStorage(storage) => storage.delete(key),
             Self::LanternApi(storage) => storage.delete(key),
         }
@@ -464,19 +464,23 @@ impl FileStorage {
 
 impl StorageBackend for FileStorage {
     fn write_bytes(&self, &str key, &[u8] bytes) -> result<(), text> {
-        self.write(key, bytes)
+        self.write(storage_key_string(key)?, bytes)
     }
 
     fn read_bytes(&self, &str key) -> result<option<list<u8>>, text> {
-        self.read(key)
+        self.read(storage_key_string(key)?)
     }
 
     fn delete(&self, &str key) -> result<bool, text> {
-        self.delete(key)
+        self.delete(storage_key_string(key)?)
     }
 
     fn list_keys(&self, &str prefix) -> result<list<text>, text> {
-        self.list(prefix)
+        let prefix = storage_prefix_string(prefix)?;
+        let parent = prefix.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let mut keys = self.list(parent)?;
+        keys.retain(|key| key.starts_with(&prefix));
+        ok(keys)
     }
 }
 
@@ -601,69 +605,76 @@ impl StorageBackend for LocalStorageBackend {
 }
 
 #[cfg(target_os = "emscripten")]
+#[repr(i32)]
+enum BrowserStorageOp {
+    Write = 0,
+    Read = 1,
+    Delete = 2,
+    List = 3,
+}
+
+#[cfg(target_os = "emscripten")]
+impl LocalStorageBackend {
+    // Keep user input separate from the fixed script in browser_storage.js.
+    // Reads and listings can grow across calls when a second tab writes.
+    fn invoke(&self, BrowserStorageOp op, &str key, &str value) -> result<option<text>, text> {
+        unsafe extern "C" {
+            static lantern_storage_js: u8;
+            fn emscripten_asm_const_int(*const u8 code, *const std::ffi::c_char sig, ...) -> i32;
+        }
+
+        let op = op as i32;
+        let mut output = Vec::<u8>::new();
+        for _ in 0..3 {
+            // The callback runs synchronously. Each wasm32 argument occupies
+            // one i32 slot. It writes at most output.len() bytes and keeps
+            // no pointers after returning.
+            let n = unsafe {
+                emscripten_asm_const_int(
+                    &raw const lantern_storage_js, c"iiiiiiiii".as_ptr(),
+                    op, self.prefix.as_ptr(), len(self.prefix),
+                    key.as_ptr(), len(key), value.as_ptr(), len(value),
+                    output.as_mut_ptr(), len(output),
+                )
+            };
+            if n == -1 { return ok(none()); }
+            if n == -3 { return err("browser storage quota exceeded".to_string()); }
+            if n < 0 { return err("browser localStorage is unavailable".to_string()); }
+            let n = n as usize;
+            if n <= len(output) {
+                output.truncate(n);
+                return String::from_utf8(output).map(Some).map_err(|e| e.to_string());
+            }
+            output.resize(n, 0);
+        }
+        err("browser storage changed during read".to_string())
+    }
+}
+
+#[cfg(target_os = "emscripten")]
 impl StorageBackend for LocalStorageBackend {
     fn write_bytes(&self, &str key, &[u8] bytes) -> result<(), text> {
         let key = storage_key_string(key)?;
-        let key = format!("{}{}", self.prefix, key);
-        let response = emscripten_eval(&format!(
-            "(function(){{try{{window.localStorage.setItem({},{});return 'ok';}}catch(error){{return 'error:'+String(error);}}}})()",
-            js_string_literal(&key),
-            js_string_literal(&encode_hex(bytes))
-        ))?;
-        emscripten_status(response)
+        self.invoke(BrowserStorageOp::Write, &key, &encode_hex(bytes))?;
+        ok(())
     }
 
     fn read_bytes(&self, &str key) -> result<option<list<u8>>, text> {
         let key = storage_key_string(key)?;
-        let key = format!("{}{}", self.prefix, key);
-        let response = emscripten_eval(&format!(
-            "(function(){{try{{var value=window.localStorage.getItem({});return value===null?'none':'value:'+value;}}catch(error){{return 'error:'+String(error);}}}})()",
-            js_string_literal(&key)
-        ))?;
-        if response == "none" {
-            return ok(none());
-        }
-        if let some(value) = response.strip_prefix("value:") {
-            return decode_hex(value).map(Some);
-        }
-        err(emscripten_error(response))
+        self.invoke(BrowserStorageOp::Read, &key, "")?.as_deref().map(decode_hex).transpose()
     }
 
     fn delete(&self, &str key) -> result<bool, text> {
         let key = storage_key_string(key)?;
-        let key = format!("{}{}", self.prefix, key);
-        let response = emscripten_eval(&format!(
-            "(function(){{try{{var storage=window.localStorage;var key={};var existed=storage.getItem(key)!==null;storage.removeItem(key);return existed?'true':'false';}}catch(error){{return 'error:'+String(error);}}}})()",
-            js_string_literal(&key)
-        ))?;
-        match response.as_str() {
-            "true" => ok(true),
-            "false" => ok(false),
-            _ => err(emscripten_error(response)),
-        }
+        ok(self.invoke(BrowserStorageOp::Delete, &key, "")?.is_some())
     }
 
     fn list_keys(&self, &str prefix) -> result<list<text>, text> {
         let prefix = storage_prefix_string(prefix)?;
-        let storage_prefix = format!("{}{}", self.prefix, prefix);
-        let response = emscripten_eval(&format!(
-            "(function(){{try{{var storage=window.localStorage;var root={};var app={};var keys=[];var hex=function(value){{var bytes=new TextEncoder().encode(value);var output='';for(var j=0;j<bytes.length;j++){{output+=bytes[j].toString(16).padStart(2,'0');}}return output;}};for(var i=0;i<storage.length;i++){{var key=storage.key(i);if(key!==null&&key.indexOf(root)===0){{keys.push(hex(key.slice(app.length)));}}}}keys.sort();return 'value:'+keys.join(',');}}catch(error){{return 'error:'+String(error);}}}})()",
-            js_string_literal(&storage_prefix),
-            js_string_literal(&self.prefix)
-        ))?;
-        let some(value) = response.strip_prefix("value:") else {
-            return err(emscripten_error(response));
-        };
-        if is_empty(value) {
-            return ok(Vec::new());
-        }
-        value
-            .split(',')
-            .map(|key| {
-                let bytes = decode_hex(key)?;
-                String::from_utf8(bytes).map_err(|err| err.to_string())
-            })
-            .collect()
+        let entries = self.invoke(BrowserStorageOp::List, &prefix, "")?.unwrap_or_default();
+        let mut keys = entries.split_terminator('\0').map(str::to_string).collect::<list<_>>();
+        keys.sort();
+        ok(keys)
     }
 }
 
@@ -858,19 +869,24 @@ impl LanternApiClient for BlockingHttpLanternApiClient {
     }
 }
 
+#[cfg(any(test, not(feature = "rustv")))]
+fn reference_app_id(&str app_id) -> bool {
+    !is_empty(app_id) && app_id != "." && app_id != ".." &&
+        app_id.bytes().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-' | b'.'))
+}
+
 fn validate_app_id(&str app_id) -> result<(), text> {
     if is_empty(app_id) {
         return err("storage app id cannot be empty".to_string());
     }
-    if app_id
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.')
-    {
+    #[cfg(feature = "rustv")]
+    let valid = crate::rustv::rv_storage_app_id(app_id.as_bytes());
+    #[cfg(not(feature = "rustv"))]
+    let valid = reference_app_id(app_id);
+    if valid {
         ok(())
     } else {
-        err(format!(
-            "storage app id '{app_id}' contains unsupported characters"
-        ))
+        err(format!("storage app id '{app_id}' contains unsupported characters"))
     }
 }
 
@@ -906,16 +922,94 @@ fn storage_prefix(impl AsRef<Path> prefix) -> result<PathBuf, text> {
     storage_key(prefix)
 }
 
+#[cfg(any(test, not(feature = "rustv")))]
+fn reference_key_status(&str key) -> int {
+    let bytes = key.as_bytes();
+    if is_empty(bytes) { return 1; }
+    if matches!(bytes[0], b'/' | b'\\') ||
+        (bytes[0].is_ascii_alphabetic() && bytes.get(1) == some(&b':')) {
+        return 2;
+    }
+    if key.ends_with(['/', '\\']) || key.contains('\0') || key.split(['/', '\\']).any(|component| matches!(component, "." | "..")) {
+        return 3;
+    }
+    0
+}
+
+#[cfg(any(not(feature = "rustv"), test))]
+fn reference_key_copy(&str key) -> text {
+    key.split(['/', '\\']).filter(|part| !is_empty(part)).collect::<list<_>>().join("/")
+}
+
+fn spelling(&str key) -> text {
+    #[cfg(feature = "rustv")]
+    {
+        let mut bytes = vec![0; key.len()];
+        let n = crate::rustv::rv_storage_key_copy(key.as_bytes(), &mut bytes);
+        bytes.truncate(n as usize);
+        String::from_utf8(bytes).expect("changing path separators preserves UTF-8")
+    }
+    #[cfg(not(feature = "rustv"))]
+    { reference_key_copy(key) }
+}
+
+// StorageBackend takes logical names, even when the backend uses files.
+// FileStorage's lower-level Path methods still accept native OS paths.
 fn storage_key_string(&str key) -> result<text, text> {
-    storage_key(key).map(|key| key.to_string_lossy().replace('\\', "/"))
+    #[cfg(feature = "rustv")]
+    let status = crate::rustv::rv_storage_key_status(key.as_bytes());
+    #[cfg(not(feature = "rustv"))]
+    let status = reference_key_status(key);
+    match status {
+        0 => ok(spelling(key)),
+        1 => err("storage key cannot be empty".to_string()),
+        2 => err(format!("storage key '{key}' must be relative")),
+        _ => err(format!("storage key '{key}' contains unsupported path components")),
+    }
 }
 
 fn storage_prefix_string(&str prefix) -> result<text, text> {
-    storage_prefix(prefix).map(|prefix| prefix.to_string_lossy().replace('\\', "/"))
+    if is_empty(prefix) { return ok(String::new()); }
+    let stem = prefix.trim_end_matches(['/', '\\']);
+    let mut normalized = storage_key_string(stem)?;
+    if len(stem) != len(prefix) { push(normalized, '/'); }
+    ok(normalized)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(feature = "rustv", any(test, target_arch = "wasm32")))]
 fn encode_hex(&[u8] bytes) -> text {
+    let mut encoded = vec![0; bytes.len() * 2];
+    assert!(crate::rustv::rv_storage_hex(bytes, &mut encoded));
+    String::from_utf8(encoded).expect("hex digits are ASCII")
+}
+
+#[cfg(all(feature = "rustv", any(test, target_arch = "wasm32")))]
+fn decode_hex(&str value) -> result<list<u8>, text> {
+    if !len(value).is_multiple_of(2) {
+        return err("storage hex payload has odd length".to_string());
+    }
+    let mut decoded = vec![0; value.len() / 2];
+    if !crate::rustv::rv_storage_unhex(value.as_bytes(), &mut decoded) {
+        return err("storage hex payload contains invalid digits".to_string());
+    }
+    ok(decoded)
+}
+
+#[cfg(feature = "rustv")]
+fn url_encode(&str value) -> text {
+    let size = crate::rustv::rv_storage_url_size(value.as_bytes());
+    let mut encoded = vec![0; size as usize];
+    assert!(crate::rustv::rv_storage_url(value.as_bytes(), &mut encoded));
+    String::from_utf8(encoded).expect("escaped URL components are ASCII")
+}
+
+#[cfg(all(not(feature = "rustv"), any(test, target_arch = "wasm32")))]
+use self::{reference_decode_hex as decode_hex, reference_encode_hex as encode_hex};
+#[cfg(not(feature = "rustv"))]
+use self::reference_url_encode as url_encode;
+
+#[cfg(any(all(not(feature = "rustv"), target_arch = "wasm32"), test))]
+fn reference_encode_hex(&[u8] bytes) -> text {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(len(bytes) * 2);
     for byte in bytes {
@@ -925,8 +1019,8 @@ fn encode_hex(&[u8] bytes) -> text {
     encoded
 }
 
-#[cfg(target_arch = "wasm32")]
-fn decode_hex(&str value) -> result<list<u8>, text> {
+#[cfg(any(all(not(feature = "rustv"), target_arch = "wasm32"), test))]
+fn reference_decode_hex(&str value) -> result<list<u8>, text> {
     if !len(value).is_multiple_of(2) {
         return err("storage hex payload has odd length".to_string());
     }
@@ -939,7 +1033,7 @@ fn decode_hex(&str value) -> result<list<u8>, text> {
     ok(bytes)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(all(not(feature = "rustv"), target_arch = "wasm32"), test))]
 fn hex_value(u8 byte) -> result<u8, text> {
     match byte {
         b'0'..=b'9' => ok(byte - b'0'),
@@ -949,7 +1043,8 @@ fn hex_value(u8 byte) -> result<u8, text> {
     }
 }
 
-fn url_encode(&str value) -> text {
+#[cfg(any(not(feature = "rustv"), test))]
+fn reference_url_encode(&str value) -> text {
     let mut encoded = String::new();
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
@@ -1033,68 +1128,6 @@ fn web_local_storage() -> result<web_sys::Storage, text> {
         .local_storage()
         .map_err(|err| format!("{err:?}"))?
         .ok_or_else(|| "web localStorage is unavailable".to_string())
-}
-
-#[cfg(target_os = "emscripten")]
-fn emscripten_eval(&str script) -> result<text, text> {
-    use std::ffi::{CStr, CString, c_char};
-
-    unsafe extern "C" {
-        fn emscripten_run_script_string(*const c_char script) -> *const c_char;
-    }
-
-    let script =
-        CString::new(script).map_err(|_| "browser script contains a NUL byte".to_string())?;
-    // Emscripten owns the returned buffer, so copy it before the next JS call.
-    let result = unsafe { emscripten_run_script_string(script.as_ptr()) };
-    if result.is_null() {
-        return err("browser script returned no result".to_string());
-    }
-    ok(unsafe { CStr::from_ptr(result) }
-        .to_string_lossy()
-        .into_owned())
-}
-
-#[cfg(target_os = "emscripten")]
-fn emscripten_status(text response) -> result<(), text> {
-    if response == "ok" {
-        ok(())
-    } else {
-        err(emscripten_error(response))
-    }
-}
-
-#[cfg(target_os = "emscripten")]
-fn emscripten_error(text response) -> text {
-    response
-        .strip_prefix("error:")
-        .unwrap_or(&response)
-        .to_string()
-}
-
-#[cfg(target_os = "emscripten")]
-fn js_string_literal(&str value) -> text {
-    let mut escaped = String::with_capacity(len(value) + 2);
-    push(escaped, '"');
-    for character in value.chars() {
-        match character {
-            '"' => escaped.push_str("\\\""),
-            '\\' => escaped.push_str("\\\\"),
-            '\n' => escaped.push_str("\\n"),
-            '\r' => escaped.push_str("\\r"),
-            '\t' => escaped.push_str("\\t"),
-            '\u{08}' => escaped.push_str("\\b"),
-            '\u{0c}' => escaped.push_str("\\f"),
-            '\u{2028}' => escaped.push_str("\\u2028"),
-            '\u{2029}' => escaped.push_str("\\u2029"),
-            character if character.is_control() => {
-                escaped.push_str(&format!("\\u{:04x}", character as u32));
-            }
-            character => push(escaped, character),
-        }
-    }
-    push(escaped, '"');
-    escaped
 }
 
 fn collect_keys(&Path root, &Path base, &mut list<text> keys) -> result<(), text> {
@@ -1185,6 +1218,113 @@ fn home_dir() -> result<PathBuf, text> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logical_save_names_match_in_memory_and_on_disk() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("test-data")
+            .join(format!("logical-saves-{}", std::process::id()));
+        let disk = StorageProvider::<NoopLanternApiClient>::file(&root);
+        let memory = MemoryStorage::new();
+        for store in [&memory as &dyn StorageBackend, &disk as &dyn StorageBackend] {
+            store.write_bytes(r"saves\夜\slot-1", b"\x00\x01\xff").unwrap();
+            store.write_string("saves/夜/slot-2", "hello").unwrap();
+            store.write_string("saves/夜/.info", "two").unwrap();
+            store.write_string("saves/old", "old").unwrap();
+            assert_eq!(store.read_bytes("saves/夜/slot-1").unwrap().unwrap(), b"\x00\x01\xff");
+            assert_eq!(store.read_string(r"saves\夜\slot-2").unwrap().as_deref(), Some("hello"));
+            assert_eq!(store.list_keys(r"saves\夜\slot").unwrap(),
+                ["saves/夜/slot-1", "saves/夜/slot-2"]);
+            assert_eq!(store.list_keys("saves/夜/").unwrap(),
+                ["saves/夜/.info", "saves/夜/slot-1", "saves/夜/slot-2"]);
+            assert!(store.delete(r"saves\夜\slot-1").unwrap());
+            assert!(!store.delete("saves/夜/slot-1").unwrap());
+            assert_eq!(store.list_keys("").unwrap(),
+                ["saves/old", "saves/夜/.info", "saves/夜/slot-2"]);
+            for key in ["", ".", "..", "/app", r"\app", r"C:save", "a/../b", r"a\.\x", "a\0b"] {
+                assert!(store.write_bytes(key, b"x").is_err(), "{key}");
+                assert!(store.read_bytes(key).is_err(), "{key}");
+                assert!(store.delete(key).is_err(), "{key}");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn directory_prefixes_and_partial_names_are_distinct() {
+        let memory = MemoryStorage::new();
+        let saves = StorageNamespace::custom(r"player//saves\\").unwrap();
+        let slot = saves.key(r"day//1\\data").unwrap();
+        assert_eq!(slot, "player/saves/day/1/data");
+        memory.write_string(&slot, "first").unwrap();
+        memory.write_string("player/saves2/other", "last").unwrap();
+        memory.write_string(r"player//saves\\day/1/data", "second").unwrap();
+        assert_eq!(memory.list_keys("player/saves///").unwrap(), [slot.as_str()]);
+        assert_eq!(memory.list_keys("player/saves").unwrap().len(), 2);
+        assert_eq!(memory.read_string(&slot).unwrap().as_deref(), Some("second"));
+        assert!(memory.delete(r"player/saves/day/1/data\").is_err());
+        assert!(memory.read_bytes(&slot).unwrap().is_some());
+        assert!(memory.list_keys("/").is_err());
+        assert!(memory.list_keys(r"player\..\").is_err());
+    }
+
+    #[test]
+    fn logical_keys_and_application_names_are_portable() {
+        for name in ["", ".", "..", ".saves", "Save-Beta_1.2", "a/b", "ä", "test ID", r"a\b"] {
+            assert_eq!(validate_app_id(name).is_ok(), reference_app_id(name), "{name}");
+        }
+        for left in ["", "C:", ".", "..", "0:", "a", "é", "🤖", "a\0b", "part.."] {
+            for separator in ["", "/", "\\", "//", "\\/"] {
+                for right in ["", ".slot", "x", ".", "..", "a/b", "a/./b", r"a\..\b"] {
+                    let key = format!("{left}{separator}{right}");
+                    let status = reference_key_status(&key);
+                    assert_eq!(storage_key_string(&key).is_ok(), status == 0, "{key}");
+                    if status == 0 {
+                        assert_eq!(storage_key_string(&key).unwrap(), reference_key_copy(&key));
+                    }
+                    #[cfg(feature = "rustv")]
+                    assert_eq!(crate::rustv::rv_storage_key_status(key.as_bytes()), status, "{key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn browser_save_bytes_and_api_keys_match_the_reference() {
+        let data = (0..=255u8).collect::<list<_>>();
+        for n in 0..=data.len() {
+            let input = &data[..n];
+            let hex = encode_hex(input);
+            assert_eq!(hex, reference_encode_hex(input));
+            assert_eq!(decode_hex(&hex).unwrap(), input);
+            assert_eq!(decode_hex(&hex.to_ascii_uppercase()).unwrap(), input);
+        }
+        for malformed in ["x", "0x", "💿", "not-hex", "Ff01/2", "0\0"] {
+            assert_eq!(decode_hex(malformed), reference_decode_hex(malformed));
+        }
+        for value in ["", "aB-_.~", "a b/c#&?+%", "saves/Ópera/データ", "🌻"] {
+            assert_eq!(url_encode(value), reference_url_encode(value));
+        }
+        let ascii = (0..=127u8).map(char::from).collect::<String>();
+        assert_eq!(url_encode(&ascii), reference_url_encode(&ascii));
+    }
+
+    #[cfg(feature = "rustv")]
+    #[test]
+    fn storage_encoders_respect_output_boundaries() {
+        use crate::rustv::{rv_storage_hex, rv_storage_unhex, rv_storage_url};
+        let mut bytes = [91; 6];
+        assert_eq!(crate::rustv::rv_storage_key_copy(b"abc", &mut bytes[1..3]), 0);
+        assert_eq!(crate::rustv::rv_storage_key_copy(b"a//b", &mut bytes[1..4]), 3);
+        assert_eq!(bytes, *b"[a/b[[");
+        bytes.fill(91);
+        assert!(!rv_storage_hex(b"abc", &mut bytes[1..5]));
+        assert!(!rv_storage_unhex(b"F0AB", &mut bytes[1..2]));
+        assert!(!rv_storage_unhex(b"101", &mut bytes[1..5]));
+        assert!(!rv_storage_url(b"x/", &mut bytes[1..4]));
+        assert!(!rv_storage_url(b"xx", &mut bytes[1..2]));
+        assert!(rv_storage_url(b"x/", &mut bytes[1..5]));
+        assert_eq!(bytes, *b"[x%2F[");
+    }
 
     #[test]
     fn storage_paths_derive_scope_dirs_from_data_dir() {

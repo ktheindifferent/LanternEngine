@@ -1,7 +1,6 @@
 use rust native;
 use lantern_engine::{
-    STORAGE_NS_NOTES, STORAGE_NS_SAVES, StorageBackend, StorageDocument, StorageNamespace,
-    StorageProvider, StorageScope,
+    StorageBackend, StorageDocument, StorageNamespace, StorageProvider, StorageScope,
 };
 
 fn main() -> result<(), text> {
@@ -9,22 +8,34 @@ fn main() -> result<(), text> {
     let saves = StorageNamespace::saves();
     let notes = StorageNamespace::notes();
 
-    storage.write_string(&saves.key("quick.txt")?, "snapshot_version 1\n")?;
-    storage.write_string(&notes.key("journal.txt")?, "check the storage backend\n")?;
-    let mut settings = StorageDocument::default();
+    // Keep the same logical names when moving between native and web.
+    let key = StorageNamespace::settings().key("demo.cfg")?;
+    let mut settings = StorageDocument::load(&storage, &key)?.unwrap_or_default();
+    let visits = settings.parse_value("visits", 0u32).saturating_add(1);
     settings.set("fullscreen", true);
     settings.set("scale", 4);
-    settings.save(&storage, &StorageNamespace::settings().key("demo.cfg")?)?;
+    settings.set("visits", visits);
+    // Leave a marker if the demo stops while saving. An empty value still
+    // represents an existing entry on every backend.
+    let marker = StorageNamespace::app_state().key("saving")?;
+    storage.write_bytes(&marker, &[])?;
+    settings.save(&storage, &key)?;
 
-    println!("{}:", STORAGE_NS_SAVES);
-    for key in storage.list_keys(STORAGE_NS_SAVES)? {
-        println!("  {key}");
+    storage.write_string(&saves.key("quick.txt")?, "snapshot_version 1\n")?;
+    storage.write_string(&notes.key("journal.txt")?, "check the storage backend\n")?;
+    let slot = saves.key("夜/slot-1")?;
+    storage.write_bytes(&slot, &[0, 1, 128, 255])?;
+    let bytes = storage.read_bytes(&slot)?.ok_or_else(|| "missing save".to_string())?;
+    if !storage.delete(&marker)? || storage.read_bytes(&marker)?.is_some() {
+        return err("could not clear the save marker".to_string());
     }
+    println!("Visit {visits}, {} bytes in {slot}", bytes.len());
 
-    println!("{}:", STORAGE_NS_NOTES);
-    for key in storage.list_keys(STORAGE_NS_NOTES)? {
-        println!("  {key}");
+    for namespace in [saves, notes] {
+        println!("{}:", namespace.prefix());
+        for entry in storage.list_keys(&format!("{}/", namespace.prefix()))? {
+            println!("  {entry}");
+        }
     }
-
     ok(())
 }
