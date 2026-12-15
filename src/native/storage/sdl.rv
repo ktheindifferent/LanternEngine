@@ -21,6 +21,18 @@ pub struct SdlStorage {
 }
 
 fn native_path(&Path path) -> result<CString, text> {
+    // A rooted path without a drive can make SDL try to create an empty
+    // parent when writing a nested key. Bind it to the current drive at
+    // open time. Preserve relative paths, UNC names and explicit drives.
+    #[cfg(windows)]
+    let absolute;
+    #[cfg(windows)]
+    let path = if path.has_root() && !path.is_absolute() {
+        absolute = std::path::absolute(path).map_err(|error| error.to_string())?;
+        absolute.as_path()
+    } else {
+        path
+    };
     let value = path.to_str().ok_or_else(|| "storage root must be UTF-8".to_string())?;
     if is_empty(value) { return err("storage root cannot be empty".to_string()); }
     CString::new(value).map_err(|_| "storage root contains a NUL byte".to_string())
@@ -270,6 +282,22 @@ mod tests {
         assert_eq!(tiny.read_string("saves-archive").unwrap().as_deref(), Some("old"));
         drop(tiny);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn storage_roots_preserve_relative_and_qualified_paths() {
+        for name in ["data/夜", "local", r"C:\data\夜", r"\\host\share\assets"] {
+            assert_eq!(native_path(Path::new(name)).unwrap().as_bytes(), name.as_bytes());
+        }
+        #[cfg(windows)]
+        for name in [r"\data\夜", "/data/夜"] {
+            let root = native_path(Path::new(name)).unwrap();
+            let path = Path::new(root.to_str().unwrap());
+            assert!(path.is_absolute());
+            assert!(path.ends_with(r"data\夜"));
+        }
+        #[cfg(not(windows))]
+        assert_eq!(native_path(Path::new("/data/夜")).unwrap().as_bytes(), "/data/夜".as_bytes());
     }
 
     #[test]

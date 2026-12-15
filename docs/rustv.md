@@ -487,6 +487,9 @@ the container also closes it.
 
 * `SdlStorage::directory(&root)?` opens a writable directory. Create it
   first and use a directory your game controls.
+  On Windows, opening a path such as `/Game/Saves` selects the current
+  drive at that point. A drive-qualified path selects a specific drive.
+  Use relative keys such as `profiles/one/state` inside the container.
 * `SdlStorage::title(none())?` opens the default read-only assets.
   Use `SdlStorage::title(some(root.as_path()))?` to supply an asset root.
 * `SdlStorage::user("Studio", "MyGame")?` asks SDL for user storage.
