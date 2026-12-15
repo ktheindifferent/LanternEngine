@@ -37,3 +37,31 @@ export fn visible_tiles(f32 origin, f32 tile, int count, f32 focus, f32 extent,
     return TileRange(tile_boundary(origin, tile, count, focus, extent, zoom, false),
                      tile_boundary(origin, tile, count, focus, extent, zoom, true));
 }
+
+// Perform the fit in CSS pixels before rounding either axis. Retain f64
+// so fractional layout sizes land on the same even pixels as the browser.
+copy struct CanvasSize(int width, int height);
+
+fn canvas_edge(f64 size, f64 scale, int minimum, int maximum) -> int {
+    let pairs = math.saturating_int64(math.round64(size * scale * 0.5f64));
+    if pairs < minimum / 2 { return minimum; }
+    if pairs > maximum / 2 { return maximum; }
+    return pairs * 2;
+}
+
+export fn canvas_size(f64 width, f64 height, f64 density, int min_width, int min_height,
+                      int max_width, int max_height) -> CanvasSize {
+    if !math.finite64(width) || !math.finite64(height) || !math.finite64(density) ||
+        width < 1.0f64 || height < 1.0f64 || density <= 0.0f64 ||
+        min_width < 2 || min_height < 2 || min_width > max_width || min_height > max_height ||
+        (min_width & 1) != 0 || (min_height & 1) != 0 ||
+        (max_width & 1) != 0 || (max_height & 1) != 0 {
+        return CanvasSize(0, 0);
+    }
+    let x = math.real(max_width) / width;
+    let y = math.real(max_height) / height;
+    let limit = if x < y { x } else { y };
+    let scale = if density < limit { density } else { limit };
+    return CanvasSize(canvas_edge(width, scale, min_width, max_width),
+                      canvas_edge(height, scale, min_height, max_height));
+}

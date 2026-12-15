@@ -25,7 +25,7 @@ pub const MAX_GRAPHICS_RENDER_TEXTURES: usize = 32;
 pub const MAX_GRAPHICS_RENDER_TEXTURE_EDGE: u32 = 2_048;
 
 #[cfg(any(target_os = "emscripten", test))]
-const MAX_BROWSER_DRAWABLE_EDGE: u32 = 8_192;
+use crate::canvas::MAX_BROWSER_DRAWABLE_EDGE;
 
 #[cfg(any(target_os = "emscripten", test))]
 const fn browser_drawable_extent_safe(u32 width, u32 height) -> bool {

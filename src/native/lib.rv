@@ -5,6 +5,7 @@ pub mod assets;
 pub mod audio;
 pub mod behavior;
 pub mod camera;
+mod canvas;
 pub mod capture;
 pub mod collision3d;
 pub mod config;
@@ -112,6 +113,7 @@ pub use behavior::{
     serialize_behavior_v2,
 };
 pub use camera::{Camera2D, Camera3D, RayHit, cast_grid_ray};
+pub use canvas::CanvasLimits;
 pub use capture::{
     ContactSheetConfig, FrameCapture, read_ppm, write_capture_from_env, write_contact_sheet,
     write_contact_sheet_from_env, write_frame_ppm, write_labeled_capture_from_env,

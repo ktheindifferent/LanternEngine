@@ -512,6 +512,38 @@ simulation and audio continue. Lantern keeps a redraw request until it
 can draw the latest state. A resize or capture can force an immediate
 draw. Full-detail WebGL retains the normal frame cadence.
 
+### Size a responsive canvas
+
+Measure the parent that sets the canvas's CSS size. Measuring the canvas
+itself can feed changes in the drawing buffer back into layout. Pass the
+CSS width, CSS height and device pixel ratio to
+[`CanvasLimits::fit`](../src/native/canvas.rv).
+
+```rust
+use rust native;
+use lantern_engine::{CanvasLimits, DrawableExtent};
+
+pub fn game_buffer(f64 width, f64 height, f64 density) -> option<DrawableExtent> {
+    let limits = CanvasLimits {
+        minimum: DrawableExtent::new(320, 180),
+        maximum: DrawableExtent::new(1600, 900),
+        max_pixel_ratio: 2.0,
+    };
+    limits.fit(width, height, density)
+}
+```
+
+An 800 × 450 CSS box at device pixel ratio 2 returns 1600 × 900 pixels.
+At 1.5 it returns 1200 × 676. Both axes use the same scale, then round
+to the nearest even size. The lower bound can widen a narrow portrait
+view. Match the camera to the returned dimensions. If the parent is hidden
+or the bounds contain no valid size, keep the previous drawing buffer.
+
+Call the helper on startup and when the host reports a resize or a
+density change. Write `canvas.width` and `canvas.height` only when the
+size changes. The host still owns CSS, the browser event listeners and
+the WebGL context.
+
 Keep game state changes in `update` or `update_frame`. A render callback
 can run less often than either update hook.
 

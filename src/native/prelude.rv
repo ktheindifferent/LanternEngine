@@ -15,7 +15,7 @@ pub use crate::{
     BehaviorSourceVersion, BehaviorStepReport, BehaviorTraceEvent, BehaviorTracePhase,
     BlockingHttpLanternApiClient, Bloom, BobAnimation, ButtonBinding, Camera2D, Camera3D, Color,
     ColorGrade, ContactSheetConfig, DayCycleSample, DayPhase, DepthBuffer, DeveloperConsole,
-    DeveloperConsoleConfig, DeveloperConsoleStats, Diagnostics, DirectionalLight, DrawableExtent,
+    DeveloperConsoleConfig, DeveloperConsoleStats, Diagnostics, DirectionalLight, CanvasLimits, DrawableExtent,
     DroppedFile, Engine, EngineConfig, EngineControl, FileStorage, FileWatcher,
     FirstPersonController, FlickerAnimation, Fog, Frame, FrameBlend, FrameCapture, FrameClip,
     Frustum, Fxaa, Game, GamepadAxis, GamepadButton, GpuAdapterInfo, GraphicsBackendKind,
