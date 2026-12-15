@@ -1748,7 +1748,10 @@ impl Engine {
         #[cfg(target_os = "emscripten")]
         let graphics_overlay_resized = graphics_overlay_resized || restored;
         if !should_present {
-            return ok(());
+            // The game is idle, but a window exposure or browser resize can
+            // erase its last software frame. Reuse that frame without an
+            // extra game render or advancing the graphics overlay cadence.
+            return self.sdl.repaint_if_needed(&self.frame);
         }
         let update_graphics_overlay = graphics_overlay_update_required(
             self.graphics_overlay_present_index,

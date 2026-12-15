@@ -71,6 +71,14 @@ try {
     [128, 212, orange], [128, 218, orange]];
   await check(strokes);
   await gesture("pointerup", 210);
+  // Resize an idle picture. Reapplying its logical resolution clears the
+  // canvas even when the before and after dimensions are the same.
+  await check(strokes);
+  for (const [width, height] of [[390, 844], [780, 360], [1000, 740]]) {
+    await page.setViewportSize({ width, height });
+    await check([[128, 128, teal], [128, 212, orange], [231, 161, paper]]);
+  }
+  console.log("Both strokes survived portrait and landscape without new input.");
   if (!stock) {
     // No input or replay requests a new frame here. The renderer reset
     // alone should bring back the paper and both pressure-sensitive lines.

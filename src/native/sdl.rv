@@ -97,6 +97,10 @@ mod native {
     const SDL_EVENT_GAMEPAD_BUTTON_UP: u32 = sdl3_sys::events::SDL_EVENT_GAMEPAD_BUTTON_UP.value();
     const SDL_EVENT_GAMEPAD_ADDED: u32 = sdl3_sys::events::SDL_EVENT_GAMEPAD_ADDED.value();
     const SDL_EVENT_GAMEPAD_REMOVED: u32 = sdl3_sys::events::SDL_EVENT_GAMEPAD_REMOVED.value();
+    const SDL_EVENT_WINDOW_EXPOSED: u32 = sdl3_sys::events::SDL_EVENT_WINDOW_EXPOSED.value();
+    const SDL_EVENT_WINDOW_RESIZED: u32 = sdl3_sys::events::SDL_EVENT_WINDOW_RESIZED.value();
+    const SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: u32 =
+        sdl3_sys::events::SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED.value();
     const SDL_EVENT_RENDER_DEVICE_RESET: u32 =
         sdl3_sys::events::SDL_EVENT_RENDER_DEVICE_RESET.value();
     const SDL_EVENT_RENDER_DEVICE_LOST: u32 =
@@ -436,9 +440,16 @@ mod native {
         i32 texture_width,
         i32 texture_height,
         bool reset_pending,
+        // Exposure or a new canvas backing store invalidates the displayed
+        // pixels. Only a device reset invalidates the texture itself.
+        bool repaint_pending,
     }
 
     impl SoftwarePresenter {
+        fn window_event(&mut self, u32 window, u32 affected) {
+            self.repaint_pending |= window != 0 && window == affected;
+        }
+
         fn device_event(&mut self, u32 window, u32 affected, u32 kind) -> result<(), text> {
             if window != 0 && window == affected {
                 if kind == SDL_EVENT_RENDER_DEVICE_LOST {
@@ -594,7 +605,7 @@ mod native {
                     some(SoftwarePresenter {
                         renderer,
                         texture,
-                        reset_pending: false,
+                        reset_pending: false, repaint_pending: false,
                         texture_width: width,
                         texture_height: height,
                     })
@@ -949,6 +960,11 @@ mod native {
             unsafe {
                 pin_browser_software_extent(self.window, width, height, software_presentation)?;
             }
+            // Writing canvas.width or canvas.height clears the backing
+            // store, even when the final dimensions match the previous frame.
+            if let some(presenter) = &mut self.renderer {
+                presenter.repaint_pending = true;
+            }
             self.browser_drawable_extent = (width, height);
             ok(())
         }
@@ -1027,7 +1043,7 @@ mod native {
                 self.renderer = some(SoftwarePresenter {
                     renderer,
                     texture,
-                    reset_pending: false,
+                    reset_pending: false, repaint_pending: false,
                     texture_width: self.width,
                     texture_height: height,
                 });
@@ -1308,6 +1324,13 @@ mod native {
                     let kind = event.type_;
                     match kind {
                         SDL_EVENT_QUIT => input.quit = true,
+                        SDL_EVENT_WINDOW_EXPOSED | SDL_EVENT_WINDOW_RESIZED
+                        | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
+                            if let some(presenter) = &mut self.renderer {
+                                let window = sdl3_sys::video::SDL_GetWindowID(self.window.cast());
+                                presenter.window_event(window.0, event.typed.window.windowID.0);
+                            }
+                        }
                         SDL_EVENT_RENDER_DEVICE_RESET | SDL_EVENT_RENDER_DEVICE_LOST => {
                             if let some(presenter) = &mut self.renderer {
                                 let window = sdl3_sys::video::SDL_GetWindowID(self.window.cast());
@@ -1493,6 +1516,13 @@ mod native {
             self.renderer.as_ref().is_some_and(|presenter| presenter.reset_pending)
         }
 
+        pub(crate) fn repaint_if_needed(&mut self, &Frame frame) -> result<(), text> {
+            if self.renderer.as_ref().is_some_and(|presenter| presenter.repaint_pending) {
+                self.present(frame)?;
+            }
+            ok(())
+        }
+
         pub fn present(&mut self, &Frame frame) -> result<(), text> {
             let some(presenter) = self.renderer.as_mut() else {
                 return err("software presentation requested for an SDL GPU window".to_string());
@@ -1536,6 +1566,7 @@ mod native {
                 if !SDL_RenderPresent(presenter.renderer) {
                     return err(last_error());
                 }
+                presenter.repaint_pending = false;
             }
             ok(())
         }
@@ -1974,7 +2005,7 @@ mod native {
         fn device_reset_replaces_only_the_owner_texture_even_when_the_size_matches() {
             let mut presenter = super::SoftwarePresenter {
                 renderer: std::ptr::null_mut(), texture: std::ptr::null_mut(),
-                texture_width: 320, texture_height: 180, reset_pending: false,
+                texture_width: 320, texture_height: 180, reset_pending: false, repaint_pending: false,
             };
             assert!(presenter.needs_texture(640, 360));
             let reset = super::SDL_EVENT_RENDER_DEVICE_RESET;
@@ -1987,6 +2018,23 @@ mod native {
             presenter.device_event(3, 7, reset).unwrap();
             assert!(presenter.needs_texture(320, 180));
             assert!(presenter.device_event(3, 3, lost).is_err());
+        }
+
+        #[test]
+        fn window_damage_repaints_the_owner_without_replacing_its_texture() {
+            let mut presenter = super::SoftwarePresenter {
+                renderer: std::ptr::null_mut(), texture: std::ptr::null_mut(),
+                texture_width: 320, texture_height: 180,
+                reset_pending: false, repaint_pending: false,
+            };
+            presenter.window_event(0, 0);
+            presenter.window_event(3, 7);
+            assert!(!presenter.repaint_pending);
+            presenter.window_event(3, 3);
+            presenter.window_event(3, 7);
+            assert!(presenter.repaint_pending);
+            assert!(!presenter.needs_texture(320, 180));
+            assert!(presenter.needs_texture(640, 360));
         }
 
         #[test]
