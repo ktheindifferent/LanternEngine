@@ -1,3 +1,4 @@
+use native;
 use std math;
 
 // The native scene keeps the rig and pose buffers. Each step works on
@@ -48,4 +49,52 @@ export fn blend_transform(LocalPose start, LocalPose end, f32 t) -> LocalPose {
                       blend_angle(a.z, b.z, amount));
     return LocalPose(blend_vector(start.position, end.position, amount),
                      rotation, blend_vector(start.scale, end.scale, amount));
+}
+
+// Playback and keyframe selection use the caller's original time slice.
+copy struct ClipStep(f32 time, bool playing);
+copy struct KeySpan(bool valid, int left, int right, f32 amount);
+
+export fn clip_seek(f32 current, f32 time, f32 duration) -> f32 {
+    if !math.finite(time) || !math.finite(duration) { return current; }
+    return clamp(time, 0.0, math.max(0.0, duration));
+}
+
+export fn clip_step(ClipStep clock, f32 speed, bool looping, f32 dt, f32 duration) -> ClipStep {
+    if !clock.playing || !math.finite(dt) || !math.finite(duration) || duration <= 0.0 {
+        return clock;
+    }
+    let next = clock.time + dt * speed;
+    if looping { return ClipStep(math.rem_euclid(next, duration), true); }
+    let finished = next <= 0.0 || next >= duration;
+    return ClipStep(clamp(next, 0.0, duration), !finished);
+}
+
+// Find the first key strictly after the requested time. An exact key
+// starts the next interval, which matters for step interpolation.
+export fn key_span(native.F32View keys, f32 time) -> KeySpan {
+    let count = native.f32_length(keys);
+    if count == 0 { return KeySpan(false, 0, 0, 0.0); }
+    if count == 1 || !math.finite(time) || time <= native.f32_get(keys, 0) {
+        return KeySpan(true, 0, 0, 0.0);
+    }
+    let last = count - 1;
+    if time >= native.f32_get(keys, last) {
+        return KeySpan(true, last, last, 0.0);
+    }
+    let mut low = 0;
+    let mut high = count;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if native.f32_get(keys, middle) <= time {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    if low == 0 || low == count { return KeySpan(false, 0, 0, 0.0); }
+    let start = native.f32_get(keys, low - 1);
+    let duration = native.f32_get(keys, low) - start;
+    let amount = if duration > 0.0 { clamp((time - start) / duration, 0.0, 1.0) } else { 0.0 };
+    return KeySpan(true, low - 1, low, amount);
 }

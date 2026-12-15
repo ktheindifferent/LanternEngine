@@ -113,7 +113,13 @@ async function verify(low) {
         bottom = Math.max(bottom, y);
         area++;
       }
-      return { left, right, top, bottom, area, gold, star: pixel(320, 177),
+      const knob = [];
+      for (let x = 165; x <= 500; x++) {
+        const [r, g, b] = pixel(x, 21);
+        if (r > 190 && g > 180 && r > b + 18) knob.push(x);
+      }
+      const cursor = (knob[0] + knob.at(-1)) / 2;
+      return { left, right, top, bottom, area, gold, cursor, star: pixel(320, 177),
         cloth: pixel(358, 210), cut: pixel(320, 111) };
     }, shot.toString("base64"));
     assert.deepEqual(errors, []);
@@ -127,18 +133,63 @@ async function verify(low) {
     assert.equal(initial.error, 0);
     assert.deepEqual(initial.failures, []);
     await sample("motion");
-    await press("Space");
+    // Measure the actual player on the timeline. Exercise the same rendering
+    // and input path with a finger, a mouse drag and the keyboard.
+    const bounds = await canvas.boundingBox();
+    const point = (x, y) => [bounds.x + x * bounds.width / 640, bounds.y + y * bounds.height / 360];
+    async function tap(x, y) {
+      await page.touchscreen.tap(...point(x, y));
+      await advance();
+    }
+    await press("p");
+    const paused = await sample("paused");
+    await advance();
+    assert.deepEqual(await sample("held"), paused, "pause must hold the pose");
+    await tap(178, 21);
+    const start = await sample("start");
+    assert.ok(Math.abs(start.cursor - 178) <= 2, JSON.stringify(start));
+    await press("ArrowRight");
+    const step = await sample("stepped");
+    assert.notDeepEqual([step.area, step.gold], [start.area, start.gold]);
+    await advance();
+    assert.deepEqual(await sample("stepped-held"), step);
+    await press("ArrowLeft");
+    await page.mouse.move(...point(234, 21));
+    await page.mouse.down();
+    await advance();
+    await page.mouse.move(...point(415, 186), { steps: 4 });
+    await advance();
+    await page.mouse.up();
+    await advance();
+    const scrubbed = await sample("scrubbed");
+    assert.ok(Math.abs(scrubbed.cursor - 415) <= 3, JSON.stringify(scrubbed));
+    await advance();
+    assert.deepEqual(await sample("scrubbed-held"), scrubbed, "release must hold the seek");
+    await tap(319, 340); // Reverse.
+    let rewound;
+    for (let i = 0; i < 15; i++) {
+      await advance();
+      rewound = await sample("rewind");
+      if (rewound.cursor < scrubbed.cursor - 1) break;
+    }
+    assert.ok(rewound.cursor < scrubbed.cursor - 1, JSON.stringify(rewound));
+    await tap(190, 340); // Pause.
+    const stopped = await sample("stopped");
+    await advance();
+    assert.deepEqual(await sample("still"), stopped);
+    await press("r");
+    await tap(62, 340); // Cycle to rest.
     const rest = await sample("rest");
     await press("Space");
     const joint = await sample("joint");
-    await press("f");
+    await tap(445, 340);
     const mirror = await sample("mirror");
     await press("f");
     await canvas.tap();
     await advance();
     const morph = await sample("morph");
     const before = await state();
-    await press("t");
+    await tap(580, 340);
     const blue = await sample("cutout");
     const changed = await state();
     await press("t");

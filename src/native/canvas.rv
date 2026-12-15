@@ -1,7 +1,22 @@
 use rust native;
 //! A budget for the drawing buffer of a responsive browser canvas.
 
-use crate::DrawableExtent;
+use crate::{DrawableExtent, WindowExtent};
+
+impl WindowExtent {
+    /// Map an SDL window position to a canvas stretched over the window.
+    /// Pass the authored dimensions of the overlay, independent of display
+    /// density. Outside positions stay outside so drags can leave a control.
+    pub fn map_to_canvas(self, (i32, i32) point, u32 width, u32 height) -> option<(i32, i32)> {
+        if self.is_empty() || width == 0 || height == 0 { return none(); }
+        fn axis(i32 coordinate, u32 source, u32 destination) -> i32 {
+            let scaled = (i64::from(coordinate) * i64::from(destination)).div_euclid(i64::from(source));
+            scaled.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        }
+        some((axis(point.0, self.width, width), axis(point.1, self.height, height)))
+    }
+}
+
 
 pub(crate) const MAX_BROWSER_DRAWABLE_EDGE: u32 = 8_192;
 
@@ -69,6 +84,21 @@ fn reference_size(f64 width, f64 height, f64 density, DrawableExtent minimum,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_positions_follow_the_authored_canvas_at_any_density() {
+        let window = WindowExtent::new(902, 507);
+        assert_eq!(window.map_to_canvas((251, 30), 640, 360), Some((178, 21)));
+        assert_eq!(window.map_to_canvas((451, 254), 640, 360), Some((320, 180)));
+        assert_eq!(window.map_to_canvas((901, 506), 640, 360), Some((639, 359)));
+        assert_eq!(window.map_to_canvas((-1, -1), 640, 360), Some((-1, -1)));
+        assert_eq!(window.map_to_canvas((902, 507), 640, 360), Some((640, 360)));
+        assert_eq!(WindowExtent::new(320, 180).map_to_canvas((160, 90), 640, 360), Some((320, 180)));
+        assert_eq!(WindowExtent::new(1, 1).map_to_canvas((i32::MIN, i32::MAX), u32::MAX, u32::MAX),
+                   Some((i32::MIN, i32::MAX)));
+        assert_eq!(WindowExtent::default().map_to_canvas((0, 0), 640, 360), None);
+        assert_eq!(window.map_to_canvas((0, 0), 640, 0), None);
+    }
 
     const LIMITS: CanvasLimits = CanvasLimits {
         minimum: DrawableExtent::new(320, 180),

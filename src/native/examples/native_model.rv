@@ -1,6 +1,13 @@
 use rust native;
 use lantern_engine::prelude::*;
 
+// Both waves repeat after ten and seventeen complete cycles.
+const LOOP_SECONDS: f32 = std::f32::consts::TAU * 10.0;
+const TRACK_X: i32 = 178;
+const TRACK_WIDTH: i32 = 310;
+const BAR_HEIGHT: i32 = 42;
+const BUTTON_WIDTH: i32 = 128;
+
 #[derive(Clone, Copy)]
 enum Motion {
     Wave,
@@ -21,7 +28,8 @@ struct NativeModelDemo {
     ModelPose pose,
     MeshHandle floor,
     MaterialHandle floor_material,
-    f32 time,
+    AnimationPlayer clock,
+    bool scrubbing,
 }
 
 impl NativeModelDemo {
@@ -38,7 +46,9 @@ impl NativeModelDemo {
         )
         .map_err(|error| error.to_string())?;
         let mut pose = ModelPose::from_bind_pose(resources.model(model).expect("registered model"));
-        let time: f32 = 0.8;
+        let mut clock = AnimationPlayer::new(PlaybackMode::Loop);
+        clock.seek(0.8, LOOP_SECONDS);
+        let time = clock.time();
         pose.local_mut(2).expect("tip joint").rotation =
             Quat::from_axis_angle(Vec3::Z, time.sin() * 0.55);
         pose.morph_weights_mut(0).expect("banner morph")[0] = (time * 1.7).sin() * 0.5 + 0.5;
@@ -64,8 +74,87 @@ impl NativeModelDemo {
             pose,
             floor,
             floor_material,
-            time,
+            clock,
+            scrubbing: false,
         })
+    }
+
+    fn seek_track(&mut self, i32 x) {
+        let tick = (x.clamp(TRACK_X, TRACK_X + TRACK_WIDTH) - TRACK_X) as f32;
+        self.motion = Motion::Wave;
+        self.clock.pause();
+        self.clock.seek(tick / TRACK_WIDTH as f32 * LOOP_SECONDS, LOOP_SECONDS);
+    }
+
+    fn animate(&mut self, &Input input, WindowExtent window, f32 dt) {
+        let canvas = |point| window.map_to_canvas(point, 640, 360);
+        let mut action = none();
+        if let some((x, y)) = input.mouse_pressed_position(MouseButton::Left).and_then(canvas) {
+            self.scrubbing = (0..BAR_HEIGHT).contains(&y)
+                && (TRACK_X - 12..=TRACK_X + TRACK_WIDTH + 12).contains(&x);
+            if self.scrubbing {
+                self.seek_track(x);
+            } else if (0..640).contains(&x) && (360 - BAR_HEIGHT..360).contains(&y) {
+                action = some(x / BUTTON_WIDTH);
+            } else if (0..BAR_HEIGHT).contains(&y) && x > TRACK_X + TRACK_WIDTH {
+                action = some(1);
+            } else {
+                action = some(0);
+            }
+        }
+        // A drag stays on the timeline even if the pointer leaves the bar.
+        if self.scrubbing {
+            let held = input.mouse_down(MouseButton::Left);
+            let pointer = input.mouse_released_position(MouseButton::Left)
+                .or_else(|| held.then_some((input.mouse_x, input.mouse_y)));
+            if let some((x, _)) = pointer.and_then(canvas) {
+                self.seek_track(x);
+            }
+            self.scrubbing = held;
+        }
+        if input.pressed(Key::Space) || action == some(0) {
+            self.motion = match self.motion {
+                Motion::Wave => Motion::Rest,
+                Motion::Rest => Motion::Joint,
+                Motion::Joint => Motion::Morph,
+                Motion::Morph => Motion::Wave,
+            };
+        }
+        if input.pressed(Key::P) || action == some(1) {
+            if matches!(self.motion, Motion::Wave) && self.clock.is_playing() {
+                self.clock.pause();
+            } else {
+                self.motion = Motion::Wave;
+                self.clock.play();
+            }
+        }
+        if input.pressed(Key::R) || action == some(2) {
+            self.motion = Motion::Wave;
+            self.clock.set_speed(-self.clock.speed());
+            self.clock.play();
+        }
+        let step = i32::from(input.pressed_or_repeated(Key::Right))
+            - i32::from(input.pressed_or_repeated(Key::Left));
+        if step != 0 {
+            self.motion = Motion::Wave;
+            self.clock.pause();
+            let time = (self.clock.time() + step as f32 * 0.25).rem_euclid(LOOP_SECONDS);
+            self.clock.seek(time, LOOP_SECONDS);
+        }
+        if input.pressed(Key::F) || action == some(3) { self.mirror = !self.mirror; }
+        if input.pressed(Key::T) || action == some(4) { self.swap_pattern = true; }
+        let (bend, width) = match self.motion {
+            Motion::Wave => {
+                self.clock.advance(dt, LOOP_SECONDS);
+                let t = self.clock.time();
+                (t.sin() * 0.55, (t * 1.7).sin() * 0.5 + 0.5)
+            }
+            Motion::Rest => (0.0, 0.0),
+            Motion::Joint => (0.68, 0.0),
+            Motion::Morph => (0.0, 1.0),
+        };
+        self.pose.local_mut(2).expect("tip joint").rotation = Quat::from_axis_angle(Vec3::Z, bend);
+        self.pose.morph_weights_mut(0).expect("banner morph")[0] = width;
     }
 
     // Replace both assets under their original handles. Refresh the
@@ -134,27 +223,7 @@ impl NativeModelDemo {
 
 impl Game for NativeModelDemo {
     fn update(&mut self, &Input input, &mut Audio _audio, &mut EngineControl control, f32 dt) {
-        if input.pressed(Key::Space) || input.mouse_pressed(MouseButton::Left) {
-            self.motion = match self.motion {
-                Motion::Wave => Motion::Rest,
-                Motion::Rest => Motion::Joint,
-                Motion::Joint => Motion::Morph,
-                Motion::Morph => Motion::Wave,
-            };
-        }
-        if input.pressed(Key::F) { self.mirror = !self.mirror; }
-        if input.pressed(Key::T) { self.swap_pattern = true; }
-        let (bend, width) = match self.motion {
-            Motion::Wave => {
-                self.time = (self.time + dt) % (std::f32::consts::TAU * 10.0);
-                (self.time.sin() * 0.55, (self.time * 1.7).sin() * 0.5 + 0.5)
-            }
-            Motion::Rest => (0.0, 0.0),
-            Motion::Joint => (0.68, 0.0),
-            Motion::Morph => (0.0, 1.0),
-        };
-        self.pose.local_mut(2).expect("tip joint").rotation = Quat::from_axis_angle(Vec3::Z, bend);
-        self.pose.morph_weights_mut(0).expect("banner morph")[0] = width;
+        self.animate(input, control.window_extent(), dt);
         if input.pressed(Key::Escape) {
             control.quit();
         }
@@ -166,6 +235,8 @@ impl Game for NativeModelDemo {
 
     fn render_graphics_overlay(&mut self, &mut Frame frame) {
         let label = match self.motion {
+            Motion::Wave if !self.clock.is_playing() => "PAUSED",
+            Motion::Wave if self.clock.speed() < 0.0 => "REWIND",
             Motion::Wave => "WAVE",
             Motion::Rest => "REST",
             Motion::Joint => "JOINT",
@@ -173,13 +244,30 @@ impl Game for NativeModelDemo {
         };
         let paper = Color::rgb(252, 239, 193);
         let ground = Color::rgb(13, 31, 41);
-        frame.rect(0, 0, 640, 42, ground);
-        frame.rect(0, 318, 640, 42, ground);
+        let mint = Color::rgb(136, 226, 209);
+        let track = Color::rgb(52, 91, 104);
+        frame.rect(0, 0, 640, BAR_HEIGHT, ground);
+        frame.rect(0, 360 - BAR_HEIGHT, 640, BAR_HEIGHT, ground);
         draw_text_scaled(frame, 18, 14, 2, "WIND STUDY", paper);
-        draw_text_scaled(frame, 540, 14, 2, label, Color::rgb(136, 226, 209));
-        draw_text_scaled(frame, 18, 335, 1, "CLICK OR SPACE   POSE", paper);
-        draw_text_scaled(frame, 279, 335, 1, "F   MIRROR", paper);
-        draw_text_scaled(frame, 472, 335, 1, "T   CHANGE CLOTH", paper);
+        draw_text_scaled(frame, 532, 14, 2, label, mint);
+
+        let fill = (self.clock.time() / LOOP_SECONDS * TRACK_WIDTH as f32).round() as i32;
+        frame.rect(TRACK_X, 19, TRACK_WIDTH, 4, track);
+        frame.rect(TRACK_X, 19, fill, 4, mint);
+        for tick in 0..=10 {
+            let x = TRACK_X + tick * TRACK_WIDTH / 10;
+            frame.rect(x, 27, 1, if tick % 5 == 0 { 5 } else { 2 }, track);
+        }
+        frame.filled_circle(TRACK_X + fill, 21, 6.0, paper);
+        let moving = matches!(self.motion, Motion::Wave) && self.clock.is_playing();
+        let play = if moving { "P  PAUSE" } else { "P  PLAY" };
+        let direction = if self.clock.speed() > 0.0 { "R  REVERSE" } else { "R  FORWARD" };
+        for (i, label) in ["SPACE  POSE", play, direction, "F  MIRROR", "T  CLOTH"].into_iter().enumerate() {
+            let x = i as i32 * BUTTON_WIDTH;
+            if i != 0 { frame.rect(x, 330, 1, 18, track); }
+            let left = x + (BUTTON_WIDTH - label.len() as i32 * 6) / 2;
+            draw_text_scaled(frame, left, 335, 1, label, if i == 1 || i == 2 { mint } else { paper });
+        }
     }
 
     fn graphics_submission(&mut self) -> result<option<GraphicsSubmission<'_>>, text> {
@@ -330,6 +418,69 @@ fn main() -> result<(), text> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn press(&mut NativeModelDemo game, Key key, f32 dt) {
+        let mut input = Input::default();
+        input.set_key_pressed(key, true);
+        game.animate(&input, WindowExtent::new(640, 360), dt);
+    }
+
+    #[test]
+    fn playback_controls_hold_the_pose_and_reverse_across_zero() {
+        let mut game = NativeModelDemo::new().expect("demo");
+        press(&mut game, Key::P, 0.25);
+        assert!(!game.clock.is_playing());
+        let paused = game.scene_packet().expect("paused banner");
+        game.animate(&Input::default(), WindowExtent::new(640, 360), 1.0);
+        let later = game.scene_packet().expect("still paused");
+        assert_eq!(game.clock.time(), 0.8);
+        assert_eq!(paused.model_draws()[0].skin_palette, later.model_draws()[0].skin_palette);
+        assert_eq!(paused.model_draws()[0].morph_weights, later.model_draws()[0].morph_weights);
+        press(&mut game, Key::Right, 2.0);
+        let stepped = game.scene_packet().expect("next pose");
+        assert_ne!(paused.model_draws()[0].skin_palette, stepped.model_draws()[0].skin_palette);
+        assert_ne!(paused.model_draws()[0].morph_weights, stepped.model_draws()[0].morph_weights);
+        assert!((game.clock.time() - 1.05).abs() < 0.00001);
+        assert!(!game.clock.is_playing());
+        press(&mut game, Key::Left, 2.0);
+        assert!((game.clock.time() - 0.8).abs() < 0.00001);
+        press(&mut game, Key::R, 1.0);
+        assert!(game.clock.is_playing());
+        assert_eq!(game.clock.speed(), -1.0);
+        assert!((game.clock.time() - (LOOP_SECONDS - 0.2)).abs() < 0.00001);
+        press(&mut game, Key::R, 0.5);
+        assert_eq!(game.clock.speed(), 1.0);
+        assert!((game.clock.time() - 0.3).abs() < 0.00001);
+    }
+
+    #[test]
+    fn scrubbing_leaves_static_poses_and_clamps_at_both_ends() {
+        let mut game = NativeModelDemo::new().expect("demo");
+        press(&mut game, Key::Space, 1.0);
+        assert!(matches!(game.motion, Motion::Rest));
+        assert_eq!(game.clock.time(), 0.8);
+        game.seek_track(TRACK_X + TRACK_WIDTH / 2);
+        game.animate(&Input::default(), WindowExtent::new(640, 360), 1.0);
+        assert!(matches!(game.motion, Motion::Wave));
+        assert_eq!(game.clock.time(), LOOP_SECONDS / 2.0);
+        assert!(!game.clock.is_playing());
+        game.seek_track(-50);
+        assert_eq!(game.clock.time(), 0.0);
+        press(&mut game, Key::Left, 1.0);
+        assert_eq!(game.clock.time(), LOOP_SECONDS - 0.25);
+        game.seek_track(660);
+        assert_eq!(game.clock.time(), LOOP_SECONDS);
+        press(&mut game, Key::P, 0.5);
+        assert_eq!(game.clock.time(), 0.5);
+        press(&mut game, Key::Space, 2.0);
+        press(&mut game, Key::F, 2.0);
+        press(&mut game, Key::T, 2.0);
+        assert!(game.mirror && game.swap_pattern);
+        assert_eq!(game.clock.time(), 0.5);
+        press(&mut game, Key::P, 0.5);
+        assert!(matches!(game.motion, Motion::Wave));
+        assert_eq!(game.clock.time(), 1.0);
+    }
 
     #[test]
     fn banner_packets_follow_model_and_cloth_replacement() {

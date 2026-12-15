@@ -29,8 +29,10 @@
     <header><h1>LanternEngine</h1><span>RUSTV / MODELS</span></header>
     <p id="status" role="status">Loading Wind Study…</p>
     <canvas id="canvas" tabindex="0" width="640" height="360" aria-label="Animated woven banner" aria-describedby="help"></canvas>
-    <footer id="help">Tap or press <strong>Space</strong> to cycle through motion, rest, joint rotation and shape change.
-      Press <strong>F</strong> to mirror the banner or <strong>T</strong> to change cloth.</footer>
+    <footer id="help">Drag the timeline to freeze a wave. Use <strong>←</strong> or <strong>→</strong> to step a quarter second.
+      <strong>P</strong> pauses or plays and <strong>R</strong> reverses the wind.
+      Tap the banner or press <strong>Space</strong> to compare poses.
+      <strong>F</strong> mirrors the banner and <strong>T</strong> swaps the cloth.</footer>
   </main>
   <script>
     const surface = document.getElementById("canvas");

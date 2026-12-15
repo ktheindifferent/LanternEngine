@@ -711,6 +711,41 @@ brightness, blend fraction and shortest rotation on each axis. The
 [native rig](../src/native/animation.rv) keeps the joint names and
 local transforms. Joint indices must be in parent-first order.
 
+### Play a clip forward and backward
+
+An `AnimationPlayer` keeps the playback position for one instance. Many
+players can share a clip, each with a different speed and pose. This
+example uses a two-second loop with three translation keys.
+
+```rustv
+use rust native;
+use lantern_engine::{AnimationPlayer, PlaybackMode, Vec3, Vec3AnimationTrack};
+
+fn main() {
+    let track = Vec3AnimationTrack::linear(
+        list![0.0, 1.0, 2.0],
+        list![Vec3::ZERO, Vec3::X, Vec3::ZERO],
+    );
+    let mut player = AnimationPlayer::new(PlaybackMode::Loop);
+    player.set_speed(-1.0);
+    player.advance(0.25, 2.0);
+    let position = track.sample(player.time()).unwrap();
+    println!("{:.2} seconds, x = {:.2}", player.time(), position.x);
+}
+```
+
+Save this as `loop.rv` and run `scripts/rustv-example.sh loop.rv`.
+The program at `target/rustv/loop` prints `1.75 seconds, x = 0.25`.
+Use `PlaybackMode::Once` to stop at either end. `seek` clamps the time
+even for a loop. It leaves the play or pause state unchanged.
+
+The [keyframe search](../src/rustv/animation.rv) borrows the original
+time slice and finds the first key after the requested time by binary
+search. Vector, quaternion and morph tracks use the same interval.
+Step interpolation switches at the key itself. An empty track returns
+`None`. Validate imported clips with `AnimationClip::validate_for_model`
+before sampling.
+
 ## Animate a model in WebGL 2
 
 [Wind Study](../src/native/examples/native_model.rv) uses a two-joint banner
@@ -720,6 +755,17 @@ to show what changes when a game animates a model. Run it with SDL GPU.
 cargo run --locked --release --example native_model
 ```
 
+Try dragging the timeline to freeze a wave. Use **←** and **→** to
+step a quarter second in either direction. **P** pauses or resumes the
+wave. **R** reverses playback, including from a paused pose. Each action
+in the bottom bar works with a click or tap.
+
+For a fixed overlay stretched to the window, use
+`control.window_extent().map_to_canvas(point, 640, 360)` for presses,
+motion and releases. The returned pair uses overlay pixels, even on a
+high-density screen. Empty windows return `None`. Positions outside the
+window remain outside, so a slider can clamp a drag to its own limits.
+
 Tap the banner or press **Space** to cycle through the four poses.
 
 | Pose | What to look for |
@@ -728,6 +774,11 @@ Tap the banner or press **Space** to cycle through the four poses.
 | Rest | The cloth returns to its original rectangle. |
 | Joint | A joint turns the top of the cloth while the bottom stays anchored. |
 | Morph | Vertex offsets widen the top and bring it towards the viewer. |
+
+The demo uses one looping `AnimationPlayer` to drive both the joint and
+the morph. Their waves finish ten and seventeen cycles respectively in
+the same loop. Static poses leave that clock alone, so you can compare
+a change in shape with a change in rotation and return to the same instant.
 
 Press **F** to mirror the model. **T** swaps the red cloth for a blue
 one with a cutout. This replaces the model and its texture under the

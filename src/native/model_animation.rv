@@ -584,12 +584,36 @@ impl AnimationPlayer {
     }
 
     pub fn seek(&mut self, f32 time, f32 duration) {
+        #[cfg(feature = "rustv")]
+        {
+            self.time = crate::rustv::rv_clip_seek(self.time, time, duration);
+        }
+        #[cfg(not(feature = "rustv"))]
         if time.is_finite() && duration.is_finite() {
             self.time = time.clamp(0.0, duration.max(0.0));
         }
     }
 
     pub fn advance(&mut self, f32 dt, f32 duration) {
+        #[cfg(feature = "rustv")]
+        {
+            use crate::rustv::{rv_ClipStep, rv_clip_step};
+            let clock = rv_clip_step(
+                rv_ClipStep(self.time, self.playing),
+                self.speed,
+                self.mode == PlaybackMode::Loop,
+                dt,
+                duration,
+            );
+            self.time = clock.p_time;
+            self.playing = clock.p_playing;
+        }
+        #[cfg(not(feature = "rustv"))]
+        self.advance_reference(dt, duration);
+    }
+
+    #[cfg(any(test, not(feature = "rustv")))]
+    fn advance_reference(&mut self, f32 dt, f32 duration) {
         if !self.playing || !dt.is_finite() || !duration.is_finite() || duration <= 0.0 {
             return;
         }
@@ -706,6 +730,21 @@ struct SampleSpan {
 }
 
 fn sample_span(&[f32] times, f32 time) -> option<SampleSpan> {
+    #[cfg(feature = "rustv")]
+    {
+        let span = crate::rustv::rv_key_span(times, time);
+        span.p_valid.then_some(SampleSpan {
+            from: span.p_left as usize,
+            to: span.p_right as usize,
+            amount: span.p_amount,
+        })
+    }
+    #[cfg(not(feature = "rustv"))]
+    reference_span(times, time)
+}
+
+#[cfg(any(test, not(feature = "rustv")))]
+fn reference_span(&[f32] times, f32 time) -> option<SampleSpan> {
     let first = *times.first()?;
     if len(times) == 1 || !time.is_finite() || time <= first {
         return some(SampleSpan {
@@ -723,8 +762,8 @@ fn sample_span(&[f32] times, f32 time) -> option<SampleSpan> {
         });
     }
     let to = times.partition_point(|key| *key <= time);
-    let from = to - 1;
-    let duration = times[to] - times[from];
+    let from = to.checked_sub(1)?;
+    let duration = *times.get(to)? - times[from];
     let amount = if duration > 0.0 {
         ((time - times[from]) / duration).clamp(0.0, 1.0)
     } else {
@@ -1060,5 +1099,80 @@ mod tests {
                 .iter()
                 .any(|error| error.contains("must contain 0 values"))
         );
+    }
+
+    #[test]
+    fn playback_clock_matches_the_reference_across_direction_and_boundary_changes() {
+        let times = [
+            f32::NEG_INFINITY, -1.0, -0.0, 0.0, 0.008, 0.25, 0.5,
+            1.0, 2.0, 1000.0, f32::INFINITY, f32::NAN,
+        ];
+        for mode in [PlaybackMode::Once, PlaybackMode::Loop] {
+            for speed in [-4.0, -1.0, 0.0, 0.25, 1.0, 9.0] {
+                for duration in times {
+                    for start in times {
+                        let mut player = AnimationPlayer::new(mode);
+                        player.set_speed(speed);
+                        player.seek(0.125, 1.0);
+                        player.seek(start, duration);
+                        let expected_time = if start.is_finite() && duration.is_finite() {
+                            start.clamp(0.0, duration.max(0.0))
+                        } else {
+                            0.125
+                        };
+                        assert_eq!(player.time(), expected_time);
+                        for dt in times {
+                            let mut actual = player.clone();
+                            let mut expected = player.clone();
+                            for step in 0..4 {
+                                if step == 2 {
+                                    actual.pause();
+                                    expected.pause();
+                                } else if step == 3 {
+                                    actual.play();
+                                    expected.play();
+                                }
+                                actual.advance(dt, duration);
+                                expected.advance_reference(dt, duration);
+                                assert_eq!(actual, expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keyframe_search_matches_native_partitions_at_keys_and_between_them() {
+        for count in [0, 1, 2, 3, 7, 8, 9, 15, 16, 31, 63, 64, 65, 1000] {
+            let keys: list<f32> = (0..count).map(|i| (i * i + 1) as f32 / 101.0).collect();
+            let samples = keys.iter().copied().flat_map(|key| {
+                [f32::from_bits(key.to_bits() - 1), key, f32::from_bits(key.to_bits() + 1)]
+            });
+            for time in samples.chain([0.0, -1.0, 0.25, f32::MAX, f32::NAN, f32::INFINITY]) {
+                let actual = super::sample_span(&keys, time);
+                let expected = super::reference_span(&keys, time);
+                let index = |span: super::SampleSpan| (span.from, span.to, span.amount.to_bits());
+                assert_eq!(actual.map(index), expected.map(index), "{count} keys at {time}");
+            }
+        }
+    }
+
+    #[test]
+    fn unvalidated_tracks_have_checked_neighbors_and_step_at_exact_keys() {
+        let mut track = Vec3AnimationTrack::linear(
+            list![0.0, 1.0, 2.0],
+            list![Vec3::ZERO, Vec3::X, Vec3::Y],
+        );
+        track.interpolation = AnimationInterpolation::Step;
+        assert_eq!(track.sample(0.999), Some(Vec3::ZERO));
+        assert_eq!(track.sample(1.0), Some(Vec3::X));
+        assert_eq!(track.sample(1.999), Some(Vec3::X));
+        assert_eq!(track.sample(2.0), Some(Vec3::Y));
+        track.times = list![f32::NAN, 1.0];
+        assert_eq!(track.sample(0.5), None);
+        track.times.clear();
+        assert_eq!(track.sample(0.5), None);
     }
 }
