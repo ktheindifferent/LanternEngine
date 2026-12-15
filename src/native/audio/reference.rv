@@ -3,6 +3,15 @@ use rust native;
 // this path checks the interleaved indexing in the RustV implementation.
 use super::AudioClipCursor;
 
+pub(super) fn span(i32 rate, f32 seconds, f64 carried) -> (usize, f64) {
+    if !seconds.is_finite() || seconds <= 0.0 || rate <= 0 {
+        return (0, carried);
+    }
+    let exact = rate as f64 * seconds as f64 + carried;
+    let frames = exact.round() as usize;
+    (frames, exact - frames as f64)
+}
+
 pub(super) fn peak(&[f32] samples) -> f32 {
     samples.iter().fold(0.0_f32, |level, sample| level.max(sample.abs()))
 }

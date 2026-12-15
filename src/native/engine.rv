@@ -1699,7 +1699,7 @@ impl Engine {
             self.log.warn(&format!("audio queue failed: {err}"));
             return err(err);
         }
-        self.audio.clear_queue();
+        self.audio.consume();
         let capture_requested = self
             .pending_capture
             .requested(clock.capture_path.as_deref());

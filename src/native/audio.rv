@@ -51,6 +51,7 @@ impl AudioClip {
         let mut audio = Audio::with_queue(sample_rate as i32, 1.0, queue);
         audio.segment_active = true;
         audio.segment_frames = frames;
+        audio.timeline_frames = frames;
         audio.fixed_output = true;
         mix(&mut audio);
         audio.drain();
@@ -232,6 +233,10 @@ pub struct Audio {
     i32 sample_rate,
     f32 volume,
     list<f32> queue,
+    // The queue can hold unplayed voices beyond the current presentation.
+    // Segment offsets are relative to the first unconsumed frame.
+    usize head_frame,
+    f64 frame_remainder,
     usize segment_start_frame,
     usize segment_frames,
     usize timeline_frames,
@@ -249,6 +254,8 @@ impl Audio {
             sample_rate,
             volume: volume.clamp(0.0, 1.0),
             queue,
+            head_frame: 0,
+            frame_remainder: 0.0,
             segment_start_frame: 0,
             segment_frames: 0,
             timeline_frames: 0,
@@ -273,7 +280,14 @@ impl Audio {
     pub(crate) fn begin_update(&mut self, f32 seconds) {
         self.segment_active = true;
         self.segment_start_frame = self.timeline_frames;
-        let frames = self.seconds_to_frames(seconds);
+        #[cfg(feature = "rustv")]
+        let (frames, remainder) = {
+            let span = crate::rustv::rv_audio_span(self.sample_rate.max(0) as int, seconds, self.frame_remainder);
+            (span.p_frames as usize, span.p_remainder)
+        };
+        #[cfg(not(feature = "rustv"))]
+        let (frames, remainder) = reference::span(self.sample_rate, seconds, self.frame_remainder);
+        self.frame_remainder = remainder;
         self.segment_frames = frames;
         self.timeline_frames = self.timeline_frames.saturating_add(frames);
         self.ensure_frames(self.timeline_frames);
@@ -349,7 +363,16 @@ impl Audio {
     }
 
     fn ensure_frames(&mut self, usize frames) {
-        self.queue.resize(len(self.queue).max(frames * 2), 0.0);
+        // Reuse the consumed prefix before allocating more room. Sliding
+        // the head avoids copying the tail on every presentation.
+        if self.head_frame != 0 && self.head_frame + frames > self.queue.capacity() / 2 {
+            let consumed = self.head_frame * 2;
+            self.queue.copy_within(consumed.., 0);
+            self.queue.truncate(len(self.queue) - consumed);
+            self.head_frame = 0;
+        }
+        let needed = (self.head_frame + frames) * 2;
+        self.queue.resize(len(self.queue).max(needed), 0.0);
     }
 
     fn voice_window(&mut self, usize frames) -> &mut [f32] {
@@ -359,22 +382,33 @@ impl Audio {
         let start = if self.segment_active {
             self.segment_start_frame
         } else {
-            len(self.queue) / 2
+            len(self.queue) / 2 - self.head_frame
         };
         let end = start.saturating_add(frames);
+        if !self.segment_active {
+            self.timeline_frames = end;
+        }
         self.ensure_frames(end);
-        &mut self.queue[start * 2..end * 2]
+        &mut self.queue[(self.head_frame + start) * 2..(self.head_frame + end) * 2]
     }
 
     pub(crate) fn drain(&mut self) -> &[f32] {
-        for sample in &mut self.queue {
+        // A later update can still add to the tail. Clamp only the samples
+        // we are about to send to the device.
+        let start = self.head_frame * 2;
+        let ready = &mut self.queue[start..start + self.timeline_frames * 2];
+        for sample in ready.iter_mut() {
             *sample = sample.clamp(-1.0, 1.0);
         }
-        &self.queue
+        ready
     }
 
-    pub(crate) fn clear_queue(&mut self) {
-        clear(self.queue);
+    pub(crate) fn consume(&mut self) {
+        self.head_frame += self.timeline_frames;
+        if self.head_frame * 2 == len(self.queue) {
+            clear(self.queue);
+            self.head_frame = 0;
+        }
         self.segment_start_frame = 0;
         self.segment_frames = 0;
         self.timeline_frames = 0;
@@ -523,6 +557,107 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stream_direct_calls_append_and_empty_updates_keep_the_tail() {
+        let mut audio = Audio::new(8_000, 1.0);
+        audio.noise_burst(0.001, 0.5, 0);
+        audio.tone(220.0, 0.001, 1.0);
+        assert_eq!(audio.drain().len(), 32);
+        audio.consume();
+        audio.begin_update(0.0);
+        audio.noise_burst(0.002, 0.5, 0);
+        assert!(audio.drain().is_empty());
+        audio.consume();
+        audio.begin_update(0.001);
+        assert_eq!(audio.drain().len(), 16);
+        assert_eq!(audio.drain()[0], -0.5);
+        audio.consume();
+        audio.begin_update(0.001);
+        assert_eq!(audio.drain()[0], -0.25);
+        audio.consume();
+        assert!(audio.queue.is_empty());
+    }
+
+    #[test]
+    fn stream_long_tones_cannot_push_back_the_next_update() {
+        let mut audio = Audio::new(44_100, 1.0);
+        let mut frames = 0;
+        for tick in 0..120 {
+            audio.begin_update(1.0 / 60.0);
+            if tick % 6 == 0 {
+                audio.tone(220.0, 0.09, 0.5);
+            }
+            frames += audio.drain().len() / 2;
+            audio.consume();
+        }
+        assert_eq!(frames, 88_200);
+        assert!(audio.drain().is_empty());
+    }
+
+    #[test]
+    fn stream_accounts_for_fractional_samples_and_empty_updates() {
+        for rate in [-1, 0] {
+            let mut audio = Audio::new(rate, 1.0);
+            audio.begin_update(0.01);
+            assert!(audio.drain().is_empty());
+        }
+        for rate in [8_000, 44_100, 48_000] {
+            for hz in [60, 120, 144] {
+                let mut audio = Audio::new(rate, 1.0);
+                let mut frames = 0;
+                for tick in 1..=hz {
+                    audio.begin_update(1.0 / hz as f32);
+                    frames += audio.drain().len() / 2;
+                    audio.consume();
+                    audio.begin_update(0.0);
+                    assert!(audio.drain().is_empty());
+                    audio.consume();
+                    let exact = rate as f64 * tick as f64 / hz as f64;
+                    assert!((frames as f64 - exact).abs() < 0.501);
+                }
+                assert_eq!(frames, rate as usize);
+            }
+        }
+    }
+
+    #[test]
+    fn stream_batches_preserve_tails_until_the_last_voice_is_mixed() {
+        let render = |batch: usize| {
+            let mut audio = Audio::new(8_000, 1.0);
+            let original = audio.queue.as_ptr();
+            let clip = AudioClip::from_stereo_samples(8_000, list![0.75, 0.5]).unwrap();
+            let mut cursor = AudioClipCursor::default();
+            let play = AudioClipPlayback { looping: true, ..AudioClipPlayback::default() };
+            let mut output = Vec::new();
+            for tick in 0..240 {
+                audio.begin_update(0.01);
+                if tick % 2 == 0 {
+                    audio.noise_burst(0.04, 2.0, 0);
+                } else {
+                    audio.mix_clip(&clip, &mut cursor, 0.01, play);
+                }
+                if tick % 5 == 4 {
+                    audio.tone(330.0, 0.035, 0.4);
+                }
+                if (tick + 1) % batch == 0 {
+                    output.extend_from_slice(audio.drain());
+                    audio.consume();
+                    assert!(audio.drain().is_empty());
+                    audio.consume();
+                    assert_eq!(original, audio.queue.as_ptr());
+                }
+            }
+            output
+        };
+        let samples = render(1);
+        assert_eq!(samples.len(), 38_400);
+        // Frame 80 of a -2.0 noise burst with 75% remaining plus the new clip.
+        assert_eq!(samples[160..162], [-0.75, -1.0]);
+        for batch in [2, 3, 8, 15] {
+            assert_eq!(samples, render(batch));
+        }
+    }
+
     fn pcm16_wav(u16 channels, u32 sample_rate, &[[i16; 2]] frames) -> list<u8> {
         let mut data = Vec::new();
         for frame in frames {
@@ -623,7 +758,7 @@ mod tests {
         );
         let capacity = audio.queue.capacity();
         for _ in 0..32 {
-            audio.clear_queue();
+            audio.consume();
             audio.begin_update(0.01);
             audio.mix_clip(
                 &clip,

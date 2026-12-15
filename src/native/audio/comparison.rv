@@ -3,6 +3,30 @@ use rust native;
 use super::{AudioClipCursor, mix_noise, mix_tone, peak, reference, rms};
 use crate::rustv::{rv_AudioVoice, rv_audio_mix};
 
+#[test]
+fn output_clock_preserves_fractional_time_through_variable_updates() {
+    for rate in [0, 8_000, 22_050, 44_100, 48_000, 96_000, 192_000] {
+        let mut carried = 0.0;
+        for tick in 0..16_384 {
+            let seconds = match tick % 89 {
+                0 => 0.0,
+                1 => -0.25,
+                2 => f32::NAN,
+                3 => f32::INFINITY,
+                4 => 1.0 / 120.0,
+                5 => 1.0 / 1024.0,
+                _ => ((tick * 61) % 2500) as f32 / 10000.0,
+            };
+            let expected = reference::span(rate, seconds, carried);
+            let span = crate::rustv::rv_audio_span(rate as int, seconds, carried);
+            assert_eq!(span.p_frames as usize, expected.0);
+            assert_eq!(span.p_remainder.to_bits(), expected.1.to_bits());
+            assert!(span.p_remainder.abs() <= 0.5);
+            carried = span.p_remainder;
+        }
+    }
+}
+
 fn compare(usize case, &[f32] actual, &[f32] expected) {
     assert_eq!(actual.len(), expected.len());
     for (i, (a, b)) in actual.iter().zip(expected).enumerate() {

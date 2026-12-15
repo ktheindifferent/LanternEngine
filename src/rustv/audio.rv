@@ -4,6 +4,20 @@
 use native;
 use std math;
 
+// Convert elapsed time to whole output frames. Keep the rounding error for
+// the next segment, so presenting the same ticks in batches gives equal audio.
+copy struct AudioSpan(int frames, f64 remainder);
+
+export fn audio_span(int rate, f32 seconds, f64 carried) -> AudioSpan {
+    if !math.finite(seconds) || seconds <= 0.0 || rate == 0 {
+        return AudioSpan(0, carried);
+    }
+    let exact = math.real(rate) * math.widen(seconds) + carried;
+    if exact < 0.5f64 { return AudioSpan(0, exact); }
+    let frames = math.saturating_int64(math.round64(exact));
+    return AudioSpan(frames, exact - math.real(frames));
+}
+
 export fn audio_peak(native.F32View samples) -> f32 {
     let mut peak = 0.0;
     for i in 0..native.f32_length(samples) {

@@ -914,6 +914,21 @@ check the sample bits and the cursor against a scalar implementation.
 Run `cargo test --locked --lib audio::` to exercise it without a sound
 device.
 
+## Play a sound across updates
+
+In a game update, call `audio.tone(440.0, 0.09, 0.25)` once when an
+event happens. A 90 ms tone spans more than five updates at 60 Hz.
+Lantern keeps the fade going while the next sound starts on its own
+tick. Calling `tone` again on every update starts overlapping voices.
+The same rule applies to `noise_burst`. For sampled audio, keep the
+cursor and call `mix_clip` each update until it returns `false`.
+
+Lantern sends the device only the elapsed part of the mix. The rest
+can still combine with later voices before the samples are clamped.
+Fractional output frames carry over, so 120 updates per second can
+alternate 368 and 367 stereo frames at 44,100 Hz. The samples are
+the same when the engine runs several fixed updates before drawing.
+
 ## Read audio samples
 
 `AudioClip::stereo_frames()` borrows the decoded master as stereo pairs in left/right order. Read a window with `clip.stereo_frames().get(first..end)`. The underlying storage stays with the clip.
