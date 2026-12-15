@@ -15,7 +15,12 @@ You can [synthesize a clip](docs/rustv.md#make-a-sound-without-an-audio-device)
 and [load or save WAVE bytes](docs/rustv.md#load-and-save-a-wav-file) in RustV
 without a window or speaker.
 
-This branch requires the [RustV 0.0.2 tools](docs/rustv.md) alongside Rust
+With a [Lantern-enabled RustV SDK](docs/rustv.md#build-a-scene-with-the-lantern-sdk),
+run `scripts/rustv-example.sh rustv_ink` and open `target/rustv/rustv_ink`.
+The SDK links its own engine and SDL. You can also pass a single native
+RustV scene to the same command.
+
+Building the engine uses the [RustV 0.0.2 tools](docs/rustv.md) alongside Rust
 and Cargo. Set `RUSTV_COMPILER` to the absolute path of `rustv1` with
 `rustv-import` next to it, or put both on `PATH`. Run `cargo test --locked`
 to build the engine and `scripts/check-rustv.sh` to compare the portable

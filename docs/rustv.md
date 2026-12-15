@@ -23,6 +23,58 @@ scripts/check-rustv.sh
 
 Both configurations require RustV. The `rustv` feature is enabled by default. Disabling it selects the reference calculations in the native modules. The same native engine still manages scene resources, drivers, window lifetime, input, audio, model loading, graphics submissions and platform callbacks.
 
+## Build a scene with the Lantern SDK
+
+If you have a Linux x86-64 RustV SDK with this LanternEngine revision
+built in, use the [scene builder](../scripts/rustv-example.sh). It uses
+the engine, SDL and dependencies installed in the SDK. You can build a
+scene offline without invoking Cargo. This path runs the installed engine.
+When editing engine code, use the Cargo build above to exercise your changes.
+
+```sh
+export RUSTV_SDK=/absolute/path/to/lantern-sdk
+"$RUSTV_SDK/rustv1" --lantern
+"$RUSTV_SDK/rustv1" --sdl
+scripts/rustv-example.sh rustv_ink
+target/rustv/rustv_ink
+```
+
+Check the reported LanternEngine commit against `git rev-parse HEAD`.
+A driver that prints `Lantern core` needs the Cargo build above or a
+[Lantern-enabled SDK](https://github.com/ktheindifferent/RustV/blob/v0.0.2/docs/lantern.md).
+The script tries `RUSTV_SDK/rustv1` first, then `RUSTV_COMPILER` and finally
+`rustv1` on your path.
+
+For a windowless example, export the Chimes demo or compile its tests.
+
+```sh
+scripts/rustv-example.sh rustv_chimes -o target/chimes
+target/chimes --wav target/chimes.wav
+scripts/rustv-example.sh --test rustv_chimes
+target/rustv/rustv_chimes-tests
+```
+
+You can also pass a single file that starts with `use rust native;`.
+For example, save this as `swatch.rv`.
+
+```rustv
+use rust native;
+use lantern_engine::Color;
+
+fn main() {
+    let ink = Color::rgb(19, 41, 83);
+    println!("{} {} {}", ink.r(), ink.g(), ink.b());
+}
+```
+
+Run `scripts/rustv-example.sh swatch.rv` followed by
+`target/rustv/swatch`. It prints `19 41 83`. The scene can return unit
+or a `result<(), E>` with a displayable error. The [startup module](../scripts/sdk/start.rv)
+calls the [native host](../scripts/sdk/host.rv), which starts the scene.
+For a project with local modules or additional dependencies, use the Cargo
+build. [The SDK smoke test](../tests/rustv_example.sh) checks the paths
+above and verifies that a failed rebuild keeps the last working program.
+
 ## Start a game on desktop and in a browser
 
 Give [`Engine::play`](../src/native/engine.rv) the game by value.
