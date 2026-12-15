@@ -28,6 +28,55 @@ SCENE
 "$build" "simple scene.rv" -o "bin/my sample"
 test "$("bin/my sample")" = "19 41 83"
 
+# The directory form keeps local modules, their tests and assets together.
+mkdir -p "color study/palette"
+cat > "color study/main.rv" <<'SCENE'
+use rust native;
+mod palette;
+
+fn main() -> result<(), String> {
+    let ink = palette::swatch();
+    println!("{} {}", palette::label().trim(), ink.g());
+    ok(())
+}
+SCENE
+cat > "color study/palette.rv" <<'SCENE'
+use rust native;
+mod paper;
+pub use self::paper::swatch;
+pub fn label() -> &'static str {
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/name.txt"))
+}
+SCENE
+cat > "color study/palette/paper.rv" <<'SCENE'
+use rust native;
+use lantern_engine::Color;
+pub fn swatch() -> Color {
+    Color::rgb(19, 41, 83)
+}
+
+#[test]
+fn reads_blue() {
+    assert_eq!(swatch().b(), 83);
+}
+SCENE
+echo Midnight > "color study/name.txt"
+(
+    cd "color study"
+    "$build" .
+    test "$("target/rustv/color study")" = "Midnight 41"
+)
+"$build" --test "color study/" -o "bin/palette tests"
+"bin/palette tests" --list | grep -F 'palette::paper::reads_blue: test'
+"bin/palette tests"
+chmod +x "color study/palette.rv"
+if "$build" "color study" -o "color study/palette.rv" 2>dup.log; then exit 1; fi
+grep -q 'Expected a program output path' dup.log
+printf '\nfn broken() { missing_pigment(); }\n' >> "color study/palette/paper.rv"
+if "$build" "color study" -o "bin/palette tests" >broken.log 2>&1; then exit 1; fi
+grep -q missing_pigment broken.log
+"bin/palette tests"
+
 # Keep a successful build intact on compiler failure.
 printf 'use rust native;\nfn main() { missing_function(); }\n' > broken.rv
 if "$build" broken.rv -o "bin/my sample" >broken.log 2>&1; then exit 1; fi
@@ -36,4 +85,4 @@ test "$("bin/my sample")" = "19 41 83"
 if "$build" "simple scene.rv" -o "simple scene.rv" >dup.log 2>&1; then exit 1; fi
 grep -q 'Expected a program output path' dup.log
 test -z "$(find . -type d -name '.lantern.*' -print)"
-echo "SDK scene builds, tests, custom file names and failure cleanup passed"
+echo "SDK scene files and trees, tests, custom file names and failure cleanup passed"

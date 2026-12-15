@@ -71,9 +71,54 @@ Run `scripts/rustv-example.sh swatch.rv` followed by
 `target/rustv/swatch`. It prints `19 41 83`. The scene can return unit
 or a `result<(), E>` with a displayable error. The [startup module](../scripts/sdk/start.rv)
 calls the [native host](../scripts/sdk/host.rv), which starts the scene.
-For a project with local modules or additional dependencies, use the Cargo
-build. [The SDK smoke test](../tests/rustv_example.sh) checks the paths
-above and verifies that a failed rebuild keeps the last working program.
+
+### Keep a scene in several files
+
+Pass a folder containing `main.rv` to the same command. Each native file
+starts with `use rust native;`. Save the following as `study/main.rv`.
+
+```rustv
+use rust native;
+mod paper;
+
+fn main() {
+    let color = paper::swatch();
+    println!("{} {} {}", color.r(), color.g(), color.b());
+}
+```
+
+Define the color and its test in `study/paper.rv`.
+
+```rustv
+use rust native;
+use lantern_engine::Color;
+
+pub fn swatch() -> Color {
+    Color::rgb(19, 41, 83)
+}
+
+#[test]
+fn reads_blue() {
+    assert_eq!(swatch().b(), 83);
+}
+```
+
+```sh
+scripts/rustv-example.sh study
+target/rustv/study
+scripts/rustv-example.sh --test study
+target/rustv/study-tests
+```
+
+This prints `19 41 83` and runs the test from `paper.rv`. For a nested
+module, put `mod ink;` in `paper.rv` and define it in `paper/ink.rv`.
+Use `super::` and `self::` within the scene. The SDK owns the crate root.
+The directory form sets `CARGO_MANIFEST_DIR` to the scene folder. For
+assets, use `include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tile.png"))`.
+The compiler writes generated modules to a temporary directory.
+
+Use the Cargo build for additional dependencies. [The SDK smoke test](../tests/rustv_example.sh)
+checks both forms and verifies that a failed rebuild keeps the last working program.
 
 ## Start a game on desktop and in a browser
 
