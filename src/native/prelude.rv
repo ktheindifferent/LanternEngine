@@ -16,7 +16,7 @@ pub use crate::{
     BlockingHttpLanternApiClient, Bloom, BobAnimation, ButtonBinding, Camera2D, Camera3D, Color,
     ColorGrade, ContactSheetConfig, DayCycleSample, DayPhase, DepthBuffer, DeveloperConsole,
     DeveloperConsoleConfig, DeveloperConsoleStats, Diagnostics, DirectionalLight, CanvasLimits, DrawableExtent,
-    DroppedFile, Engine, EngineConfig, EngineControl, FileStorage, FileWatcher,
+    DropEvent, DroppedFile, DroppedText, Engine, EngineConfig, EngineControl, FileStorage, FileWatcher,
     FirstPersonController, FlickerAnimation, Fog, Frame, FrameBlend, FrameCapture, FrameClip,
     Frustum, Fxaa, Game, GamepadAxis, GamepadButton, GpuAdapterInfo, GraphicsBackendKind,
     GraphicsMaterial, GraphicsOverlayResolution, GraphicsRenderTexture, GraphicsResourceError,

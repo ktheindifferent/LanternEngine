@@ -206,6 +206,34 @@ pub struct DroppedFile {
     pub f32 y,
 }
 
+/// UTF-8 text dragged into the window. Kept separate from keyboard and paste input.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DroppedText {
+    pub text value,
+    pub f32 x,
+    pub f32 y,
+}
+
+/// Events in delivery order, borrowing the current frame's payloads.
+/// Positions use logical window coordinates, like [`Input::mouse_x`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DropEvent<'a> {
+    Begin,
+    Position(f32, f32),
+    File(&'a DroppedFile),
+    Text(&'a DroppedText),
+    Complete,
+}
+
+#[derive(Clone, Copy)]
+enum DropIndex {
+    Begin,
+    Position(f32, f32),
+    File(usize),
+    Text(usize),
+    Complete,
+}
+
 impl PresentationInput {
     pub(crate) fn add_mouse_motion(&mut self, f32 dx, f32 dy) {
         if dx.is_finite() {
@@ -259,6 +287,8 @@ pub struct Input {
     text text_input_fallback,
     list<text> dropped_files,
     list<DroppedFile> dropped_file_events,
+    list<DroppedText> dropped_text_events,
+    list<DropIndex> drop_order,
 }
 
 impl Default for Input {
@@ -294,6 +324,8 @@ impl Default for Input {
             text_input_fallback: String::new(),
             dropped_files: Vec::new(),
             dropped_file_events: Vec::new(),
+            dropped_text_events: Vec::new(),
+            drop_order: Vec::new(),
         }
     }
 }
@@ -500,6 +532,24 @@ impl Input {
         &self.dropped_file_events
     }
 
+    /// Text dropped this frame, independent of [`Self::text_input`].
+    pub fn dropped_text_events(&self) -> &[DroppedText] {
+        &self.dropped_text_events
+    }
+
+    /// Iterate files, text and position updates in their original order.
+    /// An OS can split a drag across frames or omit the completion event.
+    /// Process each payload as it arrives. The iterator allocates nothing.
+    pub fn drop_events(&self) -> impl ExactSizeIterator<Item = DropEvent<'_>> + '_ {
+        self.drop_order.iter().map(|event| match *event {
+            DropIndex::Begin => DropEvent::Begin,
+            DropIndex::Position(x, y) => DropEvent::Position(x, y),
+            DropIndex::File(index) => DropEvent::File(&self.dropped_file_events[index]),
+            DropIndex::Text(index) => DropEvent::Text(&self.dropped_text_events[index]),
+            DropIndex::Complete => DropEvent::Complete,
+        })
+    }
+
     pub fn mouse_down(&self, MouseButton button) -> bool {
         self.mouse_buttons[button as usize]
     }
@@ -585,7 +635,7 @@ impl Input {
             || self.quit
             || !is_empty(self.text_input)
             || !is_empty(self.text_input_fallback)
-            || !is_empty(self.dropped_file_events)
+            || !is_empty(self.drop_order)
     }
 
     pub(crate) fn set_mouse_button(&mut self, u8 button, bool down, i32 x, i32 y) {
@@ -638,12 +688,26 @@ impl Input {
         // drops forever. Applications that want one logical batch can debounce
         // these frame-scoped events without risking data loss.
         push(self.dropped_files, dropped.path.clone());
+        self.drop_order.push(DropIndex::File(self.dropped_file_events.len()));
         push(self.dropped_file_events, dropped);
     }
 
-    pub(crate) fn begin_drop_batch(&mut self) {}
+    pub(crate) fn push_dropped_text(&mut self, &str value, f32 x, f32 y) {
+        self.drop_order.push(DropIndex::Text(self.dropped_text_events.len()));
+        self.dropped_text_events.push(DroppedText { value: value.to_owned(), x, y });
+    }
 
-    pub(crate) fn complete_drop_batch(&mut self) {}
+    pub(crate) fn begin_drop_batch(&mut self) {
+        self.drop_order.push(DropIndex::Begin);
+    }
+
+    pub(crate) fn drop_position(&mut self, f32 x, f32 y) {
+        self.drop_order.push(DropIndex::Position(x, y));
+    }
+
+    pub(crate) fn complete_drop_batch(&mut self) {
+        self.drop_order.push(DropIndex::Complete);
+    }
 
     pub(crate) fn begin_frame(&mut self) {
         self.consume_transient();
@@ -685,6 +749,8 @@ impl Input {
         clear(self.text_input_fallback);
         clear(self.dropped_files);
         clear(self.dropped_file_events);
+        clear(self.dropped_text_events);
+        clear(self.drop_order);
     }
 
     pub(crate) fn consume_mouse_motion(&mut self) {
@@ -1026,6 +1092,43 @@ mod tests {
         assert!(input.text_input().is_empty());
         assert!(input.dropped_files().is_empty());
         assert!(input.dropped_file_events().is_empty());
+    }
+
+    #[test]
+    fn drops_keep_order_and_leave_text_entry_and_the_next_frame_alone() {
+        use super::{DropEvent, DroppedText};
+        let mut input = Input::default();
+        input.begin_drop_batch();
+        assert!(input.has_frame_activity());
+        input.drop_position(2.5, 1.75);
+        let mut phrase = "tea 🌿".to_owned();
+        input.push_dropped_text(&phrase, 4.0, 7.25);
+        phrase.clear();
+        input.push_dropped_file("summer.png", 4.0, 7.25);
+        input.push_dropped_text("second", -1.5, 0.0);
+        input.complete_drop_batch();
+        let texts = input.dropped_text_events();
+        assert_eq!(texts[0], DroppedText { value: "tea 🌿".to_owned(), x: 4.0, y: 7.25 });
+        assert_eq!(texts[1].value, "second");
+        assert_eq!(input.dropped_files(), &["summer.png"]);
+        assert_eq!(input.drop_events().len(), 6);
+        assert!(input.drop_events().eq([
+            DropEvent::Begin, DropEvent::Position(2.5, 1.75),
+            DropEvent::Text(&texts[0]), DropEvent::File(&input.dropped_file_events()[0]),
+            DropEvent::Text(&texts[1]), DropEvent::Complete,
+        ]));
+        let snapshot = input.clone();
+        assert!(input.text_input().is_empty());
+        assert!(input.text_input_fallback().is_empty());
+        input.consume_transient();
+        assert_eq!(snapshot.drop_events().len(), 6);
+        assert_eq!(input.drop_events().len(), 0);
+        assert!(input.dropped_text_events().is_empty());
+        assert!(input.dropped_files().is_empty());
+        assert!(!input.has_frame_activity());
+        input.complete_drop_batch();
+        assert!(input.has_frame_activity());
+        assert!(input.drop_events().eq([DropEvent::Complete]));
     }
 
     #[test]

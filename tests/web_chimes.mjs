@@ -142,30 +142,35 @@ try {
   await page.evaluate(async () => {
     const { audioContext } = window.Module.SDL3;
     await audioContext.suspend();
-    // Wait for more than one second of fixed updates. Count at most a
-    // quarter second per frame, matching the engine's wall-clock limit.
-    let previous = performance.now();
-    let elapsed = 0;
-    while (elapsed < 1200) {
-      await new Promise(resolve => requestAnimationFrame(resolve));
-      const now = performance.now();
-      elapsed += Math.min(250, now - previous);
-      previous = now;
-    }
-  });
-  await strike(async () => {
-    await page.keyboard.press("k");
-    await page.evaluate(async () => {
-      // The highest note lasts just under 300 ms. Let all of it enter
-      // the queue so a surviving tail cannot satisfy the pitch check.
-      const start = performance.now();
-      while (performance.now() - start < 360) {
+    // Count at most a quarter second per frame, as in the mixer. A slow
+    // browser can spend more than one fixed update on a single draw.
+    async function mixFor(milliseconds) {
+      let previous = performance.now();
+      let elapsed = 0;
+      while (elapsed < milliseconds) {
         await new Promise(resolve => requestAnimationFrame(resolve));
+        const now = performance.now();
+        elapsed += Math.min(250, now - previous);
+        previous = now;
       }
-      const { audioContext } = window.Module.SDL3;
+    }
+    await mixFor(1200);
+    // Start the second interval on keydown. Waiting for a driver round
+    // trip after keyup can evict the attack from the one-second queue.
+    window.chimeResumed = new Promise(resolve => {
+      window.addEventListener("keydown", resolve, { once: true, capture: true });
+    }).then(async event => {
+      if (event.code !== "KeyK") throw new Error("unexpected resume key");
+      // The highest note lasts just under 300 ms. Queue all of it so a
+      // surviving tail cannot satisfy the pitch check.
+      await mixFor(360);
       if (audioContext.state !== "suspended") throw new Error("output resumed too soon");
       await audioContext.resume();
     });
+  });
+  await strike(async () => {
+    await page.keyboard.press("k");
+    await page.evaluate(() => window.chimeResumed);
   }, 659.255, "right");
   assert.equal(await page.evaluate(() => window.meter.invalid), 0);
   assert.deepEqual(errors, []);

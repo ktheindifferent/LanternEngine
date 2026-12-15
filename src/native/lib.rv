@@ -146,7 +146,7 @@ pub use graphics::{
     TextureHandle, ToneMapper,
 };
 pub use input::{
-    DEFAULT_GAMEPAD_STICK_DEAD_ZONE, DroppedFile, GAMEPAD_AXIS_COUNT, GAMEPAD_BUTTON_COUNT,
+    DEFAULT_GAMEPAD_STICK_DEAD_ZONE, DropEvent, DroppedFile, DroppedText, GAMEPAD_AXIS_COUNT, GAMEPAD_BUTTON_COUNT,
     GAMEPAD_DIGITAL_STICK_THRESHOLD, GAMEPAD_TRIGGER_BUTTON_THRESHOLD, GamepadAxis, GamepadButton,
     Input, KEY_COUNT, Key, MOUSE_BUTTON_COUNT, MouseButton, PHYSICAL_GAMEPAD_BUTTON_COUNT,
     PresentationInput,

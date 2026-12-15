@@ -67,6 +67,7 @@ mod native {
     use sdl3_sys::events::{
         SDL_Event, SDL_EventType, SDL_KeyboardEvent, SDL_PollEvent,
         SDL_EVENT_DROP_BEGIN, SDL_EVENT_DROP_COMPLETE, SDL_EVENT_DROP_FILE,
+        SDL_EVENT_DROP_POSITION, SDL_EVENT_DROP_TEXT,
         SDL_EVENT_GAMEPAD_ADDED, SDL_EVENT_GAMEPAD_REMOVED, SDL_EVENT_GAMEPAD_AXIS_MOTION,
         SDL_EVENT_GAMEPAD_BUTTON_DOWN, SDL_EVENT_GAMEPAD_BUTTON_UP,
         SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP, SDL_EVENT_TEXT_INPUT,
@@ -1194,12 +1195,16 @@ mod native {
                             }
                         }
                         SDL_EVENT_DROP_BEGIN => input.begin_drop_batch(),
-                        SDL_EVENT_DROP_FILE => {
-                            let drop_event = event.drop;
-                            if !drop_event.data.is_null() {
-                                let path =
-                                    std::ffi::CStr::from_ptr(drop_event.data).to_string_lossy();
-                                input.push_dropped_file(&path, drop_event.x, drop_event.y);
+                        SDL_EVENT_DROP_POSITION => input.drop_position(event.drop.x, event.drop.y),
+                        SDL_EVENT_DROP_FILE | SDL_EVENT_DROP_TEXT => {
+                            let item = event.drop;
+                            if !item.data.is_null() {
+                                let value = std::ffi::CStr::from_ptr(item.data).to_string_lossy();
+                                if kind == SDL_EVENT_DROP_TEXT {
+                                    input.push_dropped_text(&value, item.x, item.y);
+                                } else {
+                                    input.push_dropped_file(&value, item.x, item.y);
+                                }
                             }
                         }
                         SDL_EVENT_DROP_COMPLETE => input.complete_drop_batch(),
@@ -1949,7 +1954,8 @@ mod native {
         #[ignore = "uses a private SDL event queue and the dummy video and audio drivers"]
         fn typed_events_reach_the_next_input_frame() {
             use sdl3_sys::events::{
-                SDL_EVENT_DROP_BEGIN, SDL_EVENT_DROP_FILE, SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP,
+                SDL_EVENT_DROP_BEGIN, SDL_EVENT_DROP_FILE, SDL_EVENT_DROP_POSITION,
+                SDL_EVENT_DROP_TEXT, SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP,
                 SDL_EVENT_MOUSE_WHEEL, SDL_EVENT_TEXT_INPUT, SDL_PushEvent,
             };
             assert_eq!(std::env::var("SDL_VIDEO_DRIVER").as_deref(), std::result::Result::Ok("dummy"));
@@ -1963,7 +1969,7 @@ mod native {
             input.begin_frame();
             let window = unsafe { super::SDL_GetWindowID(app.window) };
             app.set_clipboard_text("café").unwrap();
-            assert!(app.set_clipboard_text("invalid text").is_err());
+            assert!(app.set_clipboard_text("invalid\0text").is_err());
 
             // A paste may also produce a matching text event. A separate
             // input method commit in the same poll must survive deduplication.
@@ -1995,6 +2001,19 @@ mod native {
                     r#type: SDL_EVENT_DROP_BEGIN, windowID: window, ..Default::default()
                 } },
                 SDL_Event { drop: SDL_DropEvent {
+                    r#type: SDL_EVENT_DROP_POSITION, windowID: window,
+                    x: 7.5, y: 6.25, ..Default::default()
+                } },
+                SDL_Event { drop: SDL_DropEvent {
+                    r#type: SDL_EVENT_DROP_TEXT, windowID: window,
+                    data: c"drag 🌙".as_ptr(), x: 7.5, y: 6.25,
+                    ..Default::default()
+                } },
+                SDL_Event { drop: SDL_DropEvent {
+                    r#type: SDL_EVENT_DROP_TEXT, windowID: window,
+                    ..Default::default()
+                } },
+                SDL_Event { drop: SDL_DropEvent {
                     r#type: SDL_EVENT_DROP_FILE, windowID: window,
                     data: c"/art/été.png".as_ptr(), x: 20.25, y: 11.5,
                     ..Default::default()
@@ -2011,12 +2030,22 @@ mod native {
             assert_eq!(input.dropped_files(), &["/art/été.png"]);
             let file = &input.dropped_file_events()[0];
             assert_eq!((file.x, file.y), (20.25, 11.5));
+            let label = &input.dropped_text_events()[0];
+            assert_eq!(label.value, "drag 🌙");
+            assert_eq!((label.x, label.y), (7.5, 6.25));
+            use crate::DropEvent;
+            assert!(input.drop_events().eq([
+                DropEvent::Begin, DropEvent::Position(7.5, 6.25),
+                DropEvent::Text(label), DropEvent::File(file),
+            ]));
 
             input.begin_frame();
             app.poll(&mut input, true, (128, 96)).unwrap();
             assert!(!input.pressed[25]);
             assert!(input.text_input().is_empty());
             assert!(input.dropped_files().is_empty());
+            assert!(input.dropped_text_events().is_empty());
+            assert_eq!(input.drop_events().len(), 0);
             assert_eq!(input.mouse_wheel_precise_y, 0.0);
             app.set_text_input(false).unwrap();
         }

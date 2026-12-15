@@ -96,6 +96,31 @@ try {
   await check([[320, 180, navy]]);
   await page.keyboard.press("c");
   await check([[320, 180, paper]]);
+  const dropColor = async value => {
+    assert.equal(await canvas.evaluate((target, color) => {
+      const dataTransfer = new DataTransfer();
+      dataTransfer.setData("text/plain", color);
+      const event = new Event("drop", { cancelable: true });
+      Object.defineProperty(event, "dataTransfer", { value: dataTransfer });
+      return target.dispatchEvent(event);
+    }, value), false);
+  };
+  const blue = [24, 183, 242], coral = [255, 111, 56];
+  await dropColor("  #18b7F2\n");
+  await check([[346, 26, blue]]);
+  await page.mouse.click(box.x + box.width / 4, box.y + box.height / 2);
+  await check([[160, 180, blue]]);
+  await dropColor("#ff6f38");
+  await check([[346, 26, coral]]);
+  await dropColor("unrelated text");
+  await page.mouse.click(box.x + box.width * 3 / 4, box.y + box.height / 2);
+  const colors = [[160, 180, blue], [480, 180, coral]];
+  await check(colors);
+  await page.keyboard.press("r");
+  await check(colors);
+  await page.keyboard.press("c");
+  await check([[160, 180, paper], [480, 180, paper], [320, 27, teal]]);
+  console.log("Dropped text changed two brush colors and replay preserved both.");
   if (!stock) {
     // Reject the replacement shaders after a second reset. Verify the
     // engine reports permanent loss rather than retrying every frame.

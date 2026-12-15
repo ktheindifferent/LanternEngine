@@ -36,9 +36,20 @@ fn stroke(&mut Frame paper, (f32, f32) from, (f32, f32) to, f32 pressure, Color 
     }
 }
 
+// Store only a parsed color, never the original drag contents.
+fn dropped_color(&str value) -> option<Color> {
+    let hex = value.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return none(); }
+    let rgb = u32::from_str_radix(hex, 16).ok()?;
+    some(Color::rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8))
+}
+
 struct Pad {
     Frame paper,
     option<(f32, f32)> mouse,
+    option<Color> selected,
+    list<option<Color>> colors,
+    usize replayed,
     InputReplay recording,
     Input playback,
     bool playing,
@@ -50,6 +61,9 @@ impl Pad {
         Self {
             paper: sheet(),
             mouse: none(),
+            selected: none(),
+            colors: Vec::new(),
+            replayed: 0,
             recording: InputReplay::default(),
             playback: Input::default(),
             playing: false,
@@ -59,6 +73,12 @@ impl Pad {
 
     fn tick(&mut self, &Input live) {
         let left = MouseButton::Left;
+        for item in live.dropped_text_events() {
+            if let some(color) = dropped_color(&item.value) {
+                self.selected = some(color);
+                self.dirty = true;
+            }
+        }
         let button = live.contacts().find(|p| p.pressed && !p.canceled)
             .map(|p| ((p.x - p.dx) as i32, (p.y - p.dy) as i32))
             .or_else(|| live.mouse_pressed_position(left));
@@ -73,16 +93,19 @@ impl Pad {
             self.paper.clear(PAPER);
             self.mouse = none();
             self.recording.rewind();
+            self.replayed = 0;
             self.playing = true;
         }
-        let input = if self.playing {
+        let (input, selected) = if self.playing {
             self.dirty = true;
             if !self.recording.play_next(&mut self.playback, &[]) {
                 self.playing = false;
                 self.mouse = none();
                 return;
             }
-            &self.playback
+            let ink = self.colors[self.replayed];
+            self.replayed += 1;
+            (&self.playback, ink)
         } else {
             // Keep the release frame for a mouse drag, but omit idle time.
             if !live.has_frame_activity() && self.mouse.is_none() { return; }
@@ -92,7 +115,8 @@ impl Pad {
                 return;
             }
             self.recording.record_input(live, &[]);
-            live
+            self.colors.push(self.selected);
+            (live, self.selected)
         };
         self.dirty = true;
         if !input.window_focused() || input.focus_lost() {
@@ -105,13 +129,15 @@ impl Pad {
                 if p.canceled || (p.released && !p.pressed && p.dx == 0.0 && p.dy == 0.0) {
                     continue;
                 }
-                let ink = if p.eraser { PAPER } else { INKS[(p.id as usize - 1) % INKS.len()] };
+                let ink = if p.eraser { PAPER } else {
+                    selected.unwrap_or(INKS[(p.id as usize - 1) % INKS.len()])
+                };
                 stroke(&mut self.paper, (p.x - p.dx, p.y - p.dy), (p.x, p.y), p.pressure, ink);
             }
         } else if input.mouse_down(left) || input.mouse_pressed(left) {
             let to = (input.mouse_x as f32, input.mouse_y as f32);
             let from = if input.mouse_pressed(left) { to } else { self.mouse.unwrap_or(to) };
-            stroke(&mut self.paper, from, to, 0.5, NAVY);
+            stroke(&mut self.paper, from, to, 0.5, selected.unwrap_or(NAVY));
             self.mouse = some(to);
         } else {
             self.mouse = none();
@@ -136,15 +162,20 @@ impl Game for Pad {
         draw_text_scaled(frame, 18, 17, 3, "INK", PAPER);
         let mode = if self.playing { "REPLAYING" }
             else if self.recording.frames().len() >= LIMIT { "FULL   CLEAR TO DRAW" }
-            else { "DRAW WITH A PEN, FINGER OR MOUSE" };
+            else { "DRAW OR DROP #RRGGBB FOR COLOR" };
         draw_text_scaled(frame, 92, 24, 1, mode, PAPER);
         let mint = Color::rgb(115, 233, 196);
         frame.rounded_rect(398, 9, 108, 36, 9, mint);
         frame.rounded_rect(516, 9, 108, 36, 9, PAPER);
         draw_text_scaled(frame, 416, 20, 2, "REPLAY", NAVY);
         draw_text_scaled(frame, 540, 20, 2, "CLEAR", NAVY);
-        for (i, ink) in INKS.iter().enumerate() {
-            frame.filled_circle(320 + i as i32 * 18, 27, 7.0, *ink);
+        if let some(color) = self.selected {
+            frame.rounded_rect(313, 16, 68, 22, 8, PAPER);
+            frame.rounded_rect(315, 18, 64, 18, 6, color);
+        } else {
+            for (i, ink) in INKS.iter().enumerate() {
+                frame.filled_circle(320 + i as i32 * 18, 27, 7.0, *ink);
+            }
         }
     }
 }
@@ -172,6 +203,32 @@ mod tests {
             pen: false, tilt_x: 0.0, tilt_y: 0.0, eraser: false,
             barrel: false, released: false, canceled: false,
         }
+    }
+
+    #[test]
+    fn replay_keeps_each_color_and_rejects_unrelated_drops() {
+        for invalid in ["", "Azure", "#fff", "ffaa00", "#+cdef1", "#abcdef00", "#🌙ff"] {
+            assert!(dropped_color(invalid).is_none());
+        }
+        let mut pad = Pad::new();
+        let mut input = Input::default();
+        let cyan = Color::rgb(24, 183, 242);
+        for (y, value) in [(100.0, "  #18b7F2\n"), (200.0, "#ffffff")] {
+            pad.selected = dropped_color(value);
+            input.set_contacts(&[point(1, 144.0, y, 0.7)]).unwrap();
+            pad.tick(&input);
+        }
+        let original = pad.paper.pixels().to_vec();
+        assert_eq!(original[WIDTH * 100 + 144], cyan.argb());
+        assert_eq!(original[WIDTH * 200 + 144], Color::WHITE.argb());
+        input.set_contacts(&[]).unwrap();
+        input.set_key_pressed(Key::R, true);
+        pad.tick(&input);
+        input.set_key_pressed(Key::R, false);
+        pad.tick(&input);
+        pad.tick(&input);
+        assert!(!pad.playing);
+        assert_eq!(pad.paper.pixels(), original);
     }
 
     #[test]

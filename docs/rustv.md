@@ -108,6 +108,36 @@ for paths and `Input::dropped_file_events()` for paths with positions.
 Read them during the frame in which they arrive. A file is available
 even when the desktop never sends the end of a drop batch.
 
+### Accept a drop
+
+Use `Input::dropped_text_events()` for text dragged into the window. This
+text stays separate from typed or pasted text. Files and text carry their
+own coordinates, so use those when choosing a target. To handle a mixture
+of files and text, iterate `drop_events()` once in arrival order.
+
+```rust
+use rust native;
+use lantern_engine::{DropEvent, Input};
+
+fn show_drop(&Input input) {
+    for event in input.drop_events() {
+        match event {
+            DropEvent::Begin => println!("Drag started"),
+            DropEvent::Position(x, y) => println!("Over {x}, {y}"),
+            DropEvent::File(file) => println!("File at {}, {}", file.x, file.y),
+            DropEvent::Text(item) => println!("{} bytes of text", item.value.len()),
+            DropEvent::Complete => println!("Drag finished"),
+        }
+    }
+}
+```
+
+The iterator borrows the current frame. Copy a path or text if you need
+it later. A browser can provide a temporary file in its virtual file system.
+Read its contents before closing the window. Process each payload when it
+arrives since a drag may cross several frames. `InputReplay` leaves out
+paths and text. Record only the actions that the game should reproduce.
+
 On Linux, run the event test in its own process with dummy drivers.
 It pastes UTF-8 text, checks that the matching text event is counted
 once, then receives an independent text commit, a wheel movement and
@@ -786,7 +816,11 @@ program with a software drawing surface. Each finger gets a color.
 Draw with a mouse, several fingers, or a pen. Pressure changes the width
 of the stroke. A pen eraser restores the paper color when the device reports
 an eraser tip. Tap **Replay** or press **R** to redraw the strokes.
-Tap **Clear** or press **C** to reset the paper and recording.
+Try dragging the text `#18b7f2` onto the canvas. The swatch shows the new
+brush color. Draw a line, drop `#ff6f38` and draw another. Replay keeps
+both colors. Ink accepts six hexadecimal digits after `#` and ignores
+unrelated text. **Clear** or **C** restores the original palette and
+resets the paper and recording.
 
 ```sh
 cargo run --locked --example rustv_ink
