@@ -969,6 +969,7 @@ SDL libraries in a separate directory for each architecture.
 | Orthographic 2D scene projection, picking and tile visibility | [viewport.rv](../src/rustv/viewport.rv) |
 | Software triangle drawing, depth and surface capture | [render3d.rv](../src/native/render3d.rv) |
 | Integer line drawing and clipping | [raster.rv](../src/rustv/raster.rv) |
+| Gradients, rounded panels, outlines and shadows | [panels.rv](../src/rustv/panels.rv) and [clipping](../src/native/frame/panels.rv) |
 | Antialiased circles, strokes, curves and triangles | [shapes.rv](../src/rustv/shapes.rv) and the [Frame methods](../src/native/frame/shapes.rv) |
 | Ray intersections and axis-aligned boxes | [bounds.rv](../src/rustv/bounds.rv) |
 | View planes, culling and transformed bounds | [frustum.rv](../src/rustv/frustum.rv) |
@@ -984,13 +985,15 @@ The [frame adapter](../src/native/rustv/frame.rv) borrows ARGB pixels and reusab
 
 ## Draw a route marker
 
+![A mint route curves toward a gold beacon beside a rounded progress panel.](route.png)
+
 Use `Frame` to draw straight into an image without opening a window.
 Save this scene as `route.rv`. Run `scripts/rustv-example.sh route.rv`
 with a Lantern-enabled SDK, then `target/rustv/route` to write `route.png`.
 
 ```rust
 use rust native;
-use lantern_engine::{Color, Frame};
+use lantern_engine::{Color, Frame, FrameBlend, RoundedShadow, draw_text_scaled};
 
 fn main() -> result<(), text> {
     let mut frame = Frame::new(720, 360);
@@ -1016,6 +1019,16 @@ fn main() -> result<(), text> {
     frame.filled_circle(544, 114, 10.0, light);
     frame.restore_clip(clip);
     frame.filled_triangle((272, 164), (316, 166), (290, 202), Color::WHITE);
+
+    let shadow = RoundedShadow::new(12, 10, Color::rgb(3, 12, 24), 120);
+    let panel = FrameBlend::new(Color::rgb(8, 24, 40), 218);
+    frame.rounded_rect_shadow(54, 54, 198, 76, shadow);
+    frame.blend_rounded_rect(54, 54, 198, 76, 12, panel);
+    frame.rounded_rect_outline(54, 54, 198, 76, 12, Color::rgb(52, 90, 111));
+    frame.filled_circle(77, 78, 5.0, light);
+    draw_text_scaled(&mut frame, 93, 71, 2, "BEACON 07", Color::WHITE);
+    frame.rounded_rect(72, 101, 162, 9, 4, blue);
+    frame.rounded_rect(72, 101, 98, 9, 4, route);
     frame.write_png("route.png")
 }
 ```
@@ -1030,6 +1043,12 @@ Use `frame.set_logical_extent(720, 360)` to keep the same coordinates on
 a larger or smaller frame. The renderer maps each physical pixel back
 to its logical cell. It skips offscreen rows and cells with no visible
 pixels, even when a stroke starts far outside the frame.
+
+Draw the shadow before filling the panel. Its cutout keeps the interior
+clear, so the translucent fill shows the map underneath. The outline
+is one logical pixel wide. Both bars use the same corner radius and
+share a left edge. Only the length of the bright bar changes as you
+move along the route.
 
 ## Scale an image into a frame
 
@@ -1701,7 +1720,7 @@ after playback resumes. Use `LANTERN_BROWSER=firefox` for Firefox.
 
 The [trace program](../src/native/examples/rustv_trace.rv) runs the public engine API over 4,096 deterministic scenes without opening a window. It covers signed zero, tiny and non-finite values, antipodal rotations, collapsed scales, parallel rays, empty viewports, mirrored models, mixed audio, analog movement and the order of game-supplied collision queries. The script compares the ordered output byte for byte and reports the first differing line. Finite floats use round-trippable representations. NaN payloads are ignored.
 
-The [frame trace](../src/native/examples/rustv_frames.rv) compares every pixel in 4,096 captures across 256 scenes, including empty frames, narrow rows, fractional display scaling, transparent input, clipped sprites, circles, strokes, triangles, curves and repeated passes.
+The [frame trace](../src/native/examples/rustv_frames.rv) compares every pixel in 5,376 captures across 256 scenes, including empty frames, narrow rows, fractional display scaling, transparent input, clipped sprites, circles, strokes, triangles, curves, gradients, rounded panels, shadows and repeated passes.
 
 For a closer look at a difference, save both runs and inspect the named records around the reported line.
 

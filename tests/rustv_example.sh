@@ -12,9 +12,36 @@ cd "$tmp/test project"
 # Compile the program and tests via the SDK. No window or audio device.
 "$build" rustv_frames
 target/rustv/rustv_frames > frames.txt
-test "$(wc -l < frames.txt)" -eq 4096
+test "$(wc -l < frames.txt)" -eq 5376
 "$build" --test rustv_chimes
 target/rustv/rustv_chimes-tests --test-threads=1
+
+# Compile the exact example from the guide and compare the decoded image.
+# PNG encoders can choose different compression for the same pixels.
+awk '
+    /^## Draw a route marker$/ { marker=1; next }
+    marker && /^```rust$/ { code=1; next }
+    code && /^```$/ { exit }
+    code { print }
+' "$root/docs/rustv.md" > route.rv
+grep -q 'frame.write_png' route.rv
+cp "$root/docs/route.png" expected.png
+cat >> route.rv <<'SCENE'
+
+#[test]
+fn matches_the_guide() {
+    use lantern_engine::TextureAsset;
+    main().unwrap();
+    let expected = TextureAsset::load_png("expected.png").unwrap();
+    let actual = TextureAsset::load_png("route.png").unwrap();
+    assert_eq!((actual.width, actual.height), (720, 360));
+    assert_eq!((expected.width, expected.height), (actual.width, actual.height));
+    assert!(actual.pixels == expected.pixels, "route colors changed");
+    assert!(actual.alpha == expected.alpha, "route transparency changed");
+}
+SCENE
+"$build" --test route.rv
+target/rustv/route-tests --test-threads=1
 
 # Single-file scenes can return unit or any displayable error.
 cat > "simple scene.rv" <<'SCENE'

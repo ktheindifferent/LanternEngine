@@ -1,0 +1,87 @@
+// Panel coordinates use logical pixels. Walk the clipped physical rows
+// and recover the logical row at each one, even when most cells vanish.
+use native;
+use std math;
+
+copy struct Panel(i64 x, i64 y, i64 width, i64 height, i64 radius);
+copy struct PanelSpan(i64 left, i64 right);
+
+fn panel_cell(int p, int logical, int physical) -> i64 {
+    let cell = if logical == physical { p } else { ((p + 1) * logical - 1) / physical };
+    return option_unwrap_or(to_i64(cell), 0i64);
+}
+
+fn panel_edge(i64 x, int logical, int physical) -> int {
+    if x <= 0i64 { return 0; }
+    let edge = math.magnitude(x);
+    if edge >= logical { return physical; }
+    return edge * physical / logical;
+}
+
+fn panel_row(Panel panel, i64 y) -> PanelSpan {
+    let top = y - panel.y;
+    let bottom = panel.height - top - 1i64;
+    let row = if top < bottom { top } else { bottom };
+    let mut inset = 0i64;
+    if row < panel.radius {
+        let distance = math.from_i64(panel.radius - row - 1i64) + 0.5;
+        let r = math.from_i64(panel.radius);
+        let arc = sqrt(math.max(0.0, r * r - distance * distance));
+        inset = math.saturating_i64(math.ceil(math.max(0.0, r - arc)));
+    }
+    return PanelSpan(panel.x + inset, panel.x + panel.width - inset);
+}
+
+fn panel_fill(native.U32Buffer dst, ShapeArea area, int py, PanelSpan span,
+              int color, int alpha) -> unit {
+    if span.right <= span.left { return; }
+    let x0 = panel_edge(span.left, area.logical.width, area.physical.width);
+    let x1 = panel_edge(span.right, area.logical.width, area.physical.width);
+    let first = if x0 < area.left { area.left } else { x0 };
+    let end = if x1 > area.right { area.right } else { x1 };
+    let base = py * area.physical.width;
+    if alpha == 255 {
+        for x in first..end { native.u32_set(dst, base + x, color); }
+    } else {
+        for x in first..end { shape_blend(dst, base + x, color, alpha); }
+    }
+}
+
+// A solid panel has an empty cutout. Each shadow layer has the original
+// panel as its cutout, so the translucent edge never darkens its interior.
+export fn frame_panel(native.U32Buffer dst, ShapeArea area, Panel outer,
+                      Panel cutout, int color, int alpha) -> unit {
+    if alpha == 0 || !shape_visible(area, native.u32_length(native.u32_view(dst))) { return; }
+    for py in area.top..area.bottom {
+        let y = panel_cell(py, area.logical.height, area.physical.height);
+        let fill = panel_row(outer, y);
+        if y < cutout.y || y >= cutout.y + cutout.height {
+            panel_fill(dst, area, py, fill, color, alpha);
+        } else {
+            let inner = panel_row(cutout, y);
+            let a = if inner.left < fill.right { inner.left } else { fill.right };
+            let b = if inner.right > fill.left { inner.right } else { fill.left };
+            panel_fill(dst, area, py, PanelSpan(fill.left, a), color, alpha);
+            panel_fill(dst, area, py, PanelSpan(b, fill.right), color, alpha);
+        }
+    }
+}
+
+export fn frame_gradient(native.U32Buffer dst, ShapeArea area, i64 y, i64 height,
+                         int top, int bottom) -> unit {
+    if height <= 0i64 || !shape_visible(area, native.u32_length(native.u32_view(dst))) { return; }
+    let last = if height > 1i64 { math.from_i64(height - 1i64) } else { 1.0 };
+    for py in area.top..area.bottom {
+        let row = panel_cell(py, area.logical.height, area.physical.height) - y;
+        let color = color_mix(top, bottom, math.from_i64(row) / last);
+        let base = py * area.physical.width;
+        for x in area.left..area.right { native.u32_set(dst, base + x, color); }
+    }
+}
+
+// The host limits the offset to [0, radius] and clamps the radius to
+// half the panel extent. Squaring an i32 radius here fits in i64.
+export fn panel_perpendicular(i64 radius, i64 offset) -> i64 {
+    let squared = radius * radius - offset * offset;
+    return math.saturating_i64(math.round(sqrt(math.from_i64(squared))));
+}

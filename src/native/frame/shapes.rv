@@ -21,7 +21,7 @@ impl Frame {
     }
 
     #[cfg(feature = "rustv")]
-    fn shape_area(&self, FrameClip clip) -> rv_ShapeArea {
+    pub(super) fn shape_area(&self, FrameClip clip) -> rv_ShapeArea {
         rv_ShapeArea {
             p_physical: rv_Screen { p_width: self.width as int, p_height: self.height as int },
             p_logical: rv_Screen {

@@ -4,6 +4,7 @@ use crate::Color;
 
 mod blit;
 mod shapes;
+mod panels;
 
 #[cfg(feature = "rustv")]
 #[path = "rustv/frame.rs"]
@@ -805,183 +806,6 @@ impl Frame {
         }
     }
 
-    /// Fills a rectangle with a top-to-bottom color ramp in logical pixels.
-    ///
-    /// This intentionally stays in the backend-neutral framebuffer API so
-    /// desktop tools and game HUDs can share the same visual primitive at any
-    /// drawable density.
-    pub fn vertical_gradient_rect(
-        &mut self,
-        i32 x,
-        i32 y,
-        i32 w,
-        i32 h,
-        Color top,
-        Color bottom,
-    ) {
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        let denominator = (h - 1).max(1) as f32;
-        for row in 0..h {
-            self.rect(x, y + row, w, 1, top.mix(bottom, row as f32 / denominator));
-        }
-    }
-
-    /// Fills a small-radius rectangle in logical coordinates.
-    ///
-    /// The radius is clamped to the available extent. A zero radius is
-    /// pixel-identical to [`Self::rect`].
-    pub fn rounded_rect(&mut self, i32 x, i32 y, i32 w, i32 h, i32 radius, Color color) {
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        let radius = radius.max(0).min(w / 2).min(h / 2);
-        if radius == 0 {
-            self.rect(x, y, w, h, color);
-            return;
-        }
-        self.rect(x, y + radius, w, h - radius * 2, color);
-        for row in 0..radius {
-            let inset = rounded_corner_inset(radius, row);
-            let span = (w - inset * 2).max(0);
-            self.rect(x + inset, y + row, span, 1, color);
-            self.rect(x + inset, y + h - row - 1, span, 1, color);
-        }
-    }
-
-    /// Alpha-blends a small-radius rectangle over the current framebuffer.
-    pub fn blend_rounded_rect(
-        &mut self,
-        i32 x,
-        i32 y,
-        i32 w,
-        i32 h,
-        i32 radius,
-        FrameBlend blend,
-    ) {
-        if w <= 0 || h <= 0 || blend.alpha == 0 {
-            return;
-        }
-        let radius = radius.max(0).min(w / 2).min(h / 2);
-        if radius == 0 {
-            self.blend_rect(x, y, w, h, blend);
-            return;
-        }
-        self.blend_rect(x, y + radius, w, h - radius * 2, blend);
-        for row in 0..radius {
-            let inset = rounded_corner_inset(radius, row);
-            let span = (w - inset * 2).max(0);
-            self.blend_rect(x + inset, y + row, span, 1, blend);
-            self.blend_rect(x + inset, y + h - row - 1, span, 1, blend);
-        }
-    }
-
-    /// Draws a one-logical-pixel outline around a small-radius rectangle.
-    pub fn rounded_rect_outline(
-        &mut self,
-        i32 x,
-        i32 y,
-        i32 w,
-        i32 h,
-        i32 radius,
-        Color color,
-    ) {
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        let radius = radius.max(0).min(w / 2).min(h / 2);
-        if radius == 0 {
-            self.rect_outline(x, y, w, h, color);
-            return;
-        }
-        let left_center = x + radius;
-        let right_center = x + w - radius - 1;
-        let top_center = y + radius;
-        let bottom_center = y + h - radius - 1;
-        self.line(left_center, y, right_center, y, color);
-        self.line(left_center, y + h - 1, right_center, y + h - 1, color);
-        self.line(x, top_center, x, bottom_center, color);
-        self.line(x + w - 1, top_center, x + w - 1, bottom_center, color);
-        for offset in 0..=radius {
-            let perpendicular = ((radius * radius - offset * offset).max(0) as f32)
-                .sqrt()
-                .round() as i32;
-            for (px, py) in [
-                (left_center - offset, top_center - perpendicular),
-                (left_center - perpendicular, top_center - offset),
-                (right_center + offset, top_center - perpendicular),
-                (right_center + perpendicular, top_center - offset),
-                (left_center - offset, bottom_center + perpendicular),
-                (left_center - perpendicular, bottom_center + offset),
-                (right_center + offset, bottom_center + perpendicular),
-                (right_center + perpendicular, bottom_center + offset),
-            ] {
-                self.set(px, py, color);
-            }
-        }
-    }
-
-    /// Paints a compact layered drop shadow around a rounded rectangle.
-    /// Callers normally draw the opaque panel after this method.
-    pub fn rounded_rect_shadow(&mut self, i32 x, i32 y, i32 w, i32 h, RoundedShadow shadow) {
-        let spread = shadow.spread.clamp(0, 16);
-        if spread == 0 || shadow.peak_alpha == 0 || w <= 0 || h <= 0 {
-            return;
-        }
-        for layer in (1..=spread).rev() {
-            let strength = (spread - layer + 1) as f32 / spread as f32;
-            let alpha = (f32::from(shadow.peak_alpha) * strength * strength)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            let outer_x = x - layer;
-            let outer_y = y - layer + 1;
-            let outer_w = w + layer * 2;
-            let outer_h = h + layer * 2;
-            let outer_radius = (shadow.radius + layer)
-                .max(0)
-                .min(outer_w / 2)
-                .min(outer_h / 2);
-            let inner_radius = shadow.radius.max(0).min(w / 2).min(h / 2);
-            let blend = FrameBlend::new(shadow.color, alpha);
-            for outer_row in 0..outer_h {
-                let outer_inset = if outer_row < outer_radius {
-                    rounded_corner_inset(outer_radius, outer_row)
-                } else if outer_row >= outer_h - outer_radius {
-                    rounded_corner_inset(outer_radius, outer_h - outer_row - 1)
-                } else {
-                    0
-                };
-                let row_y = outer_y + outer_row;
-                let outer_left = outer_x + outer_inset;
-                let outer_right = outer_x + outer_w - outer_inset;
-                let inner_row = row_y - y;
-                if inner_row < 0 || inner_row >= h {
-                    self.blend_rect(outer_left, row_y, outer_right - outer_left, 1, blend);
-                    continue;
-                }
-                let inner_inset = if inner_row < inner_radius {
-                    rounded_corner_inset(inner_radius, inner_row)
-                } else if inner_row >= h - inner_radius {
-                    rounded_corner_inset(inner_radius, h - inner_row - 1)
-                } else {
-                    0
-                };
-                let inner_left = x + inner_inset;
-                let inner_right = x + w - inner_inset;
-                self.blend_rect(
-                    outer_left,
-                    row_y,
-                    inner_left.min(outer_right) - outer_left,
-                    1,
-                    blend,
-                );
-                let right_start = inner_right.max(outer_left);
-                self.blend_rect(right_start, row_y, outer_right - right_start, 1, blend);
-            }
-        }
-    }
-
     pub fn rect_outline(&mut self, i32 x, i32 y, i32 w, i32 h, Color color) {
         let right = x.saturating_add(w.saturating_sub(1));
         let bottom = y.saturating_add(h.saturating_sub(1));
@@ -1393,17 +1217,6 @@ fn mix_argb(u32 a, u32 b, f32 amount) -> u32 {
     let g = (ag + (bg - ag) * amount).round().clamp(0.0, 255.0) as u32;
     let b = (ab + (bb - ab) * amount).round().clamp(0.0, 255.0) as u32;
     0xff00_0000 | (r << 16) | (g << 8) | b
-}
-
-fn rounded_corner_inset(i32 radius, i32 row) -> i32 {
-    if radius <= 0 {
-        return 0;
-    }
-    let distance = (radius - row - 1).max(0) as f32 + 0.5;
-    let radius = radius as f32;
-    (radius - (radius * radius - distance * distance).max(0.0).sqrt())
-        .ceil()
-        .max(0.0) as i32
 }
 
 #[cfg(not(feature = "rustv"))]

@@ -24,6 +24,6 @@ echo "Lantern matched $(wc -l < "$tmp/rust") records across 4,096 scenes."
 
 cargo run --locked --no-default-features --example rustv_frames > "$tmp/frames"
 cargo run --locked --example rustv_frames > "$tmp/frames-rustv"
-test "$(wc -l < "$tmp/frames")" -eq 4096
+test "$(wc -l < "$tmp/frames")" -eq 5376
 cmp "$tmp/frames" "$tmp/frames-rustv"
-echo "Lantern matched 4,096 framebuffer captures across 256 scenes."
+echo "Lantern matched 5,376 framebuffer captures across 256 scenes."

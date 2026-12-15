@@ -1,5 +1,5 @@
 use rust native;
-use lantern_engine::{Bloom, Color, ColorGrade, Frame, Fxaa};
+use lantern_engine::{Bloom, Color, ColorGrade, Frame, FrameBlend, Fxaa, RoundedShadow};
 use std::io::{self, Write};
 
 struct Samples(u32);
@@ -133,6 +133,26 @@ fn main() -> io::Result<()> {
             (w as f32, h as f32), thickness, tint,
         );
         record("curve", &frame)?;
+
+        // Keep the original colors and coordinates so old frames remain comparable.
+        let radius = case as i32 % 13 - 1;
+        let pw = w as i32 + (case % 4) as i32 - 1;
+        let ph = h as i32 + (case % 5) as i32 - 1;
+        let outer = frame.push_clip_rect(1, 0, w as i32, h as i32);
+        frame.vertical_gradient_rect(x, y, pw, ph, tint, ink);
+        record("gradient", &frame)?;
+        frame.rounded_rect(x, y, pw, ph, radius, tint);
+        record("panel", &frame)?;
+        let inner = frame.push_clip_rect(0, 1, w as i32 - 1, h as i32 - 2);
+        frame.blend_rounded_rect(x + 1, y + 1, ph, pw, radius, FrameBlend::new(ink, case as u8));
+        record("overlay", &frame)?;
+        frame.restore_clip(inner);
+        frame.rounded_rect_outline(x, y, pw, ph, radius, ink);
+        record("border", &frame)?;
+        frame.restore_clip(outer);
+        let shadow = RoundedShadow::new(radius, (case % 20) as i32, tint, (255 - case) as u8);
+        frame.rounded_rect_shadow(x, y, pw, ph, shadow);
+        record("shadow", &frame)?;
     }
     out.flush()
 }
