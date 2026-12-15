@@ -85,22 +85,51 @@ impl MorphWeightAnimationTrack {
     }
 
     pub fn sample(&self, f32 time) -> option<list<f32>> {
+        let weights = self.weights_at(time)?;
+        if is_none(weights.blend) { return some(weights.from.to_vec()); }
+        let mut output = list![0.0; weights.from.len()];
+        weights.write(&mut output).then_some(output)
+    }
+
+    /// Write the weights at this time into caller-owned storage. A missing
+    /// key or a size mismatch returns false without changing the destination.
+    pub fn sample_into(&self, f32 time, &mut [f32] output) -> bool {
+        self.weights_at(time).is_some_and(|weights| weights.write(output))
+    }
+
+    fn weights_at(&self, f32 time) -> option<MorphSample<'_>> {
         let span = sample_span(&self.times, time)?;
-        let from = self.values.get(span.from)?;
-        if span.from == span.to || self.interpolation == AnimationInterpolation::Step {
-            return some(from.clone());
+        let from = self.values.get(span.from)?.as_slice();
+        let blend = if span.from == span.to || self.interpolation == AnimationInterpolation::Step {
+            none()
+        } else {
+            let to = self.values.get(span.to)?.as_slice();
+            if len(from) != len(to) { return none(); }
+            some((to, span.amount))
+        };
+        some(MorphSample { from, blend })
+    }
+}
+
+struct MorphSample<'a> {
+    &'a [f32] from,
+    option<(&'a [f32], f32)> blend,
+}
+
+impl MorphSample<'_> {
+    fn write(&self, &mut [f32] output) -> bool {
+        if len(self.from) != len(output) { return false; }
+        if let some((to, amount)) = self.blend {
+            #[cfg(feature = "rustv")]
+            return crate::rustv::rv_blend_weights(self.from, to, amount, output);
+            #[cfg(not(feature = "rustv"))]
+            for ((dst, a), b) in output.iter_mut().zip(self.from).zip(to) {
+                *dst = *a + (*b - *a) * amount;
+            }
+        } else {
+            output.copy_from_slice(self.from);
         }
-        let to = self.values.get(span.to)?;
-        if len(from) != len(to) {
-            return none();
-        }
-        some(
-            from.iter()
-                .copied()
-                .zip(to.iter().copied())
-                .map(|(from, to)| from + (to - from) * span.amount)
-                .collect(),
-        )
+        true
     }
 }
 
@@ -292,7 +321,7 @@ impl AnimationClip {
                 AnimationChannel::MorphWeights { track, .. } => {
                     let weights =
                         track
-                            .sample(time)
+                            .weights_at(time)
                             .ok_or_else(|| ModelAnimationError::InvalidTrack {
                                 channel: channel_index,
                                 reason: "morph keys are missing or mismatched".to_string(),
@@ -301,14 +330,13 @@ impl AnimationClip {
                         .morph_weights
                         .get_mut(node)
                         .ok_or(ModelAnimationError::NodeOutOfRange { node })?;
-                    if len(target) != len(weights) {
+                    if !weights.write(target) {
                         return err(ModelAnimationError::MorphWeightCountMismatch {
                             node,
                             expected: len(target),
-                            actual: len(weights),
+                            actual: len(weights.from),
                         });
                     }
-                    *target = weights;
                 }
             }
         }
@@ -431,13 +459,11 @@ impl ModelPose {
                     actual: len(to),
                 });
             }
-            push(morph_weights,
-                from.iter()
-                    .copied()
-                    .zip(to.iter().copied())
-                    .map(|(from, to)| from + (to - from) * amount)
-                    .collect(),
-            );
+            let mut output = list![0.0; from.len()];
+            let weights = MorphSample { from, blend: some((to, amount)) };
+            let written = weights.write(&mut output);
+            debug_assert!(written);
+            push(morph_weights, output);
         }
         ok(Self {
             local_transforms,
@@ -947,6 +973,112 @@ mod tests {
             }],
             ..ModelAsset::default()
         }
+    }
+
+    #[test]
+    fn weights_sample_into_an_existing_row_without_touching_its_neighbors() {
+        let mut track = MorphWeightAnimationTrack::linear(
+            vec![0.0, 1.0, 3.0],
+            vec![vec![0.0, 0.5, -1.0], vec![1.0, 0.25, 0.0], vec![0.5, -0.25, 1.0]],
+        );
+        let mut row = [42.0; 5];
+        for mode in [AnimationInterpolation::Linear, AnimationInterpolation::Step] {
+            track.interpolation = mode;
+            for tick in -16..=96 {
+                let time = tick as f32 / 16.0;
+                let span = super::reference_span(&track.times, time).unwrap();
+                let mut expected = track.values[span.from].clone();
+                if mode == AnimationInterpolation::Linear && span.from != span.to {
+                    for (value, to) in expected.iter_mut().zip(&track.values[span.to]) {
+                        *value += (*to - *value) * span.amount;
+                    }
+                }
+                assert!(track.sample_into(time, &mut row[1..4]));
+                assert_eq!(&row[1..4], expected.as_slice());
+                assert_eq!(track.sample(time).unwrap(), expected);
+                assert_eq!((row[0], row[4]), (42.0, 42.0));
+            }
+        }
+        assert!(track.sample_into(1.0, &mut row[1..4]));
+        assert_eq!(&row[1..4], &[1.0, 0.25, 0.0]);
+        assert!(track.sample_into(f32::NAN, &mut row[1..4]));
+        assert_eq!(&row[1..4], &[0.0, 0.5, -1.0]);
+    }
+
+    #[test]
+    fn invalid_morph_keys_leave_the_destination_unchanged() {
+        let mut row = [44.0, 45.0, 46.0];
+        let mut track = MorphWeightAnimationTrack::default();
+        assert!(!track.sample_into(0.0, &mut row));
+        track.times = vec![0.0, 1.0];
+        track.values = vec![vec![0.0; 3]];
+        assert!(!track.sample_into(0.25, &mut row));
+        push(track.values, vec![1.0; 2]);
+        assert!(!track.sample_into(0.25, &mut row));
+        assert!(track.sample(0.25).is_none());
+        track.values[1] = vec![1.0; 3];
+        assert!(!track.sample_into(0.25, &mut row[..2]));
+        assert!(!track.sample_into(1.0, &mut row[..2]));
+        assert_eq!(row, [44.0, 45.0, 46.0]);
+        track.values = vec![vec![], vec![]];
+        assert!(track.sample_into(0.5, &mut []));
+        assert!(track.sample(0.5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeated_clip_sampling_reuses_the_pose_storage_and_checks_row_width() {
+        let mut model = model_with_child_first();
+        model.nodes[0].mesh = some(0);
+        let mut pose = ModelPose::from_bind_pose(&model);
+        let mut clip = AnimationClip {
+            name: "bend".to_string(),
+            duration: 1.0,
+            channels: vec![AnimationChannel::MorphWeights {
+                node: 0,
+                track: MorphWeightAnimationTrack::linear(
+                    vec![0.0, 1.0], vec![vec![1.0], vec![0.0]],
+                ),
+            }],
+        };
+        let address = pose.morph_weights(0).unwrap().as_ptr();
+        for frame in 0..=1024 {
+            let t = frame as f32 / 1024.0;
+            clip.sample(t, &mut pose).unwrap();
+            assert_eq!(pose.morph_weights(0).unwrap().as_ptr(), address);
+            assert_eq!(pose.morph_weights(0).unwrap(), &[1.0 - t]);
+        }
+        if let AnimationChannel::MorphWeights { track, .. } = &mut clip.channels[0] {
+            track.values = vec![vec![0.5, 0.6], vec![0.1, 0.2]];
+        }
+        assert_eq!(
+            clip.sample(0.25, &mut pose),
+            Err(super::ModelAnimationError::MorphWeightCountMismatch { node: 0, expected: 1, actual: 2 })
+        );
+        assert_eq!(pose.morph_weights(0).unwrap(), &[0.0]);
+        if let AnimationChannel::MorphWeights { track, .. } = &mut clip.channels[0] {
+            track.values.clear();
+        }
+        assert!(matches!(clip.sample(0.25, &mut pose), Err(super::ModelAnimationError::InvalidTrack { channel: 0, .. })));
+        assert_eq!(pose.morph_weights(0).unwrap(), &[0.0]);
+    }
+
+    #[test]
+    fn blended_poses_interpolate_every_weight_and_preserve_the_original() {
+        let mut model = model_with_child_first();
+        model.nodes[0].mesh = some(0);
+        let mut start = ModelPose::from_bind_pose(&model);
+        start.morph_weights[0] = vec![0.0, 0.5, -1.0];
+        let mut end = start.clone();
+        end.morph_weights[0] = vec![1.0, -0.5, 1.0];
+        for (amount, expected) in [
+            (0.25, [0.25, 0.25, -0.5]),
+            (f32::NAN, [0.0, 0.5, -1.0]),
+            (1.5, [1.0, -0.5, 1.0]),
+        ] {
+            let pose = start.blended(&end, amount).unwrap();
+            assert_eq!(pose.morph_weights(0).unwrap(), &expected);
+        }
+        assert_eq!(start.morph_weights(0).unwrap(), &[0.0, 0.5, -1.0]);
     }
 
     #[test]

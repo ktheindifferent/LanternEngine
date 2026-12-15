@@ -746,6 +746,37 @@ Step interpolation switches at the key itself. An empty track returns
 `None`. Validate imported clips with `AnimationClip::validate_for_model`
 before sampling.
 
+### Sample shape weights without allocating each frame
+
+`AnimationClip::sample` updates the rows already owned by a `ModelPose`.
+For an individual `MorphWeightAnimationTrack`, pass a mutable slice to
+`sample_into`. Each column describes the influence of one shape. Here
+the first shape relaxes as the second takes over.
+
+```rustv
+use rust native;
+use lantern_engine::prelude::*;
+
+fn main() {
+    let start = list![1.0, 0.0];
+    let end = list![0.0, 1.0];
+    let track = MorphWeightAnimationTrack::linear(list![0.0, 2.0], list![start, end]);
+    let mut weights = [0.0; 2];
+    for frame in 0..=4 {
+        let t = frame as f32 * 0.5;
+        if track.sample_into(t, &mut weights) {
+            println!("{:.2} {:.2}", weights[0], weights[1]);
+        }
+    }
+}
+```
+
+Save the program as `weights.rv` and run `scripts/rustv-example.sh weights.rv`.
+The middle line prints `0.50 0.50`. To update a model directly, pass
+the slice returned by `pose.morph_weights_mut(node)`. If a required key is missing or the
+row widths disagree, `sample_into` returns `false` and leaves the slice
+unchanged. Use `sample` when you want an owned copy.
+
 ## Animate a model in WebGL 2
 
 [Wind Study](../src/native/examples/native_model.rv) uses a two-joint banner

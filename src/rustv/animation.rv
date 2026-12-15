@@ -98,3 +98,18 @@ export fn key_span(native.F32View keys, f32 time) -> KeySpan {
     let amount = if duration > 0.0 { clamp((time - start) / duration, 0.0, 1.0) } else { 0.0 };
     return KeySpan(true, low - 1, low, amount);
 }
+
+// Check all three shapes before writing. The destination may be a live pose.
+export fn blend_weights(native.F32View start, native.F32View end, f32 amount,
+                        native.F32Buffer output) -> bool {
+    let count = native.f32_length(start);
+    if native.f32_length(end) != count || native.f32_length(native.f32_view(output)) != count {
+        return false;
+    }
+    for i in 0..count {
+        let a = native.f32_get(start, i);
+        let b = native.f32_get(end, i);
+        native.f32_set(output, i, a + (b - a) * amount);
+    }
+    return true;
+}
