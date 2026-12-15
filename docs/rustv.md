@@ -1126,6 +1126,46 @@ computes bounds from the edited positions and recalculates smooth normals
 once. This avoids copying a finished mesh to add color or repeat a texture.
 Keep the mesh between frames and draw it with `Renderer3D::draw_mesh`.
 
+### Explore Lantern Relief
+
+![Lantern Relief with a forested island, a lighthouse and tide controls](relief.png)
+
+[Lantern Relief](../src/native/examples/rustv_relief.rv) samples an 88 by 88
+grid. Try changing the height function in `altitude` or the shoreline
+colors in `island`. Moving the camera reuses the mesh. A new island or
+a change in water level rebuilds the land and places the trees again.
+
+```sh
+cargo run --locked --example rustv_relief
+cargo run --locked --example rustv_relief -- --png relief.png
+```
+
+Drag across the island to turn and tilt the view. The left and right
+arrows turn it. Use the up and down arrows, scroll or press the plus
+and minus buttons to change the tide. Space or **Next island** cycles
+through eight islands. Press R to restore the camera and tide on the
+current island. Escape closes the desktop window.
+
+The `--png` command renders the first view at 800 × 450 without a
+display. With a [Lantern SDK](#build-a-scene-with-the-lantern-sdk)
+that includes `Mesh::grid_with`, run `scripts/rustv-example.sh rustv_relief`
+and then `target/rustv/rustv_relief --png relief.png`.
+
+With [Emscripten set up](#run-ink-in-a-browser), build a single HTML file
+that opens offline.
+
+```sh
+export EMCC_CFLAGS="-O2 -sALLOW_MEMORY_GROWTH=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sGL_ENABLE_GET_PROC_ADDRESS=1"
+export CARGO_TARGET_DIR="$PWD/target/relief"
+cargo build --locked --release --target wasm32-unknown-emscripten --example rustv_relief
+programs="$CARGO_TARGET_DIR/wasm32-unknown-emscripten/release/examples"
+node scripts/browser-example.mjs "$programs/rustv_relief.js" "$CARGO_TARGET_DIR/relief.html"
+```
+
+Open `target/relief/relief.html`. With Playwright installed, run
+`node tests/web_relief.mjs target/relief/relief.html` to try the controls
+and check the rendered scene in portrait and landscape.
+
 ## Choose a software 3D pass
 
 Check `engine.graphics_backend()` after constructing the engine. With

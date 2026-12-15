@@ -5,7 +5,7 @@ set -eu
 usage() {
     echo "usage: scripts/rustv-example.sh [--test] NAME|FILE.rv|DIRECTORY [-o PROGRAM]"
     echo "A scene directory must contain main.rv."
-    echo "Examples: rustv_ink, rustv_chimes, rustv_frames, rustv_lookout"
+    echo "Examples: rustv_ink, rustv_chimes, rustv_frames, rustv_lookout, rustv_relief"
     echo "Set RUSTV_SDK to the installed SDK directory or RUSTV_COMPILER to rustv1."
 }
 

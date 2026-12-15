@@ -15,6 +15,12 @@ target/rustv/rustv_frames > frames.txt
 test "$(wc -l < frames.txt)" -eq 5376
 "$build" --test rustv_chimes
 target/rustv/rustv_chimes-tests --test-threads=1
+"$build" --test rustv_relief
+target/rustv/rustv_relief-tests --test-threads=1
+"$build" rustv_relief
+target/rustv/rustv_relief --png "first island.png"
+test -s "first island.png"
+cp "$root/docs/relief.png" island.png
 
 # Compile the exact example from the guide and compare the decoded image.
 # PNG encoders can choose different compression for the same pixels.
@@ -38,6 +44,17 @@ fn matches_the_guide() {
     assert_eq!((expected.width, expected.height), (actual.width, actual.height));
     assert!(actual.pixels == expected.pixels, "route colors changed");
     assert!(actual.alpha == expected.alpha, "route transparency changed");
+}
+
+#[test]
+fn island_matches_the_guide() {
+    use lantern_engine::TextureAsset;
+    let expected = TextureAsset::load_png("island.png").unwrap();
+    let actual = TextureAsset::load_png("first island.png").unwrap();
+    assert_eq!((actual.width, actual.height), (800, 450));
+    assert_eq!((expected.width, expected.height), (actual.width, actual.height));
+    assert!(actual.pixels == expected.pixels, "island colors changed");
+    assert!(actual.alpha == expected.alpha, "island transparency changed");
 }
 SCENE
 "$build" --test route.rv
