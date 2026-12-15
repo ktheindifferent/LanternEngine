@@ -512,6 +512,45 @@ simulation and audio continue. Lantern keeps a redraw request until it
 can draw the latest state. A resize or capture can force an immediate
 draw. Full-detail WebGL retains the normal frame cadence.
 
+### Choose WebGL context options
+
+Use `Engine::from_config_with_webgl` when creating a WebGL game with
+RustV-SDL. Pass the same config on desktop. The options apply only to the
+WebGL window, before the first frame. The usual `Engine::from_config`
+keeps the browser defaults.
+
+```rustv
+use rust native;
+use lantern_engine::prelude::*;
+
+pub fn capture_view(mut EngineConfig config) -> result<Engine, text> {
+    config.graphics_backend = GraphicsBackendKind::gpu();
+    config.native_multisampling = NativeMultisampling::Off;
+    Engine::from_config_with_webgl(config, WebGlOptions {
+        preserve_drawing_buffer: true,
+        power_preference: WebGlPowerPreference::HighPerformance,
+    })
+}
+```
+
+Retaining the drawing buffer lets the host read it after the browser
+composites a frame. This can increase memory use and reduce frame rate.
+Leave it off for continuous animation unless you need that readback.
+`WebGlPowerPreference` accepts `Default`, `LowPower` and `HighPerformance`.
+The browser can ignore a preference. It does not select Lantern's scene
+detail level.
+
+The RustV-SDL browser driver reads two SDL window properties,
+`rustv.webgl.preserve_drawing_buffer` and `rustv.webgl.power_preference`.
+Stock SDL ignores these extension properties. Both paths request
+antialiasing through `native_multisampling`.
+
+[Lookout](#run-lookout-in-a-browser) requests a retained buffer and high
+performance in its full view, and low power in its compact view.
+When testing the RustV-SDL build, set `LANTERN_WEBGL_OPTIONS=1` for
+`tests/web_lookout.mjs` to verify the requested options and the actual
+retained-buffer setting on both paths.
+
 ### Size a responsive canvas
 
 Measure the parent that sets the canvas's CSS size. Measuring the canvas

@@ -134,6 +134,27 @@ impl NativeMultisampling {
     }
 }
 
+/// A browser power hint. The browser decides which device to use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WebGlPowerPreference {
+    #[default]
+    Default,
+    LowPower,
+    HighPerformance,
+}
+
+/// Optional context creation settings for the RustV-SDL WebGL driver.
+/// Defaults leave the browser in charge. Other SDL drivers ignore them.
+/// Use EngineConfig::native_multisampling to request antialiasing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WebGlOptions {
+    /// Keep the color buffer after compositing for a later read or capture.
+    /// This can cost memory and time on tiled GPUs.
+    pub bool preserve_drawing_buffer,
+    /// A device preference, independent from the scene's detail settings.
+    pub WebGlPowerPreference power_preference,
+}
+
 pub struct EngineConfig {
     pub text title,
     pub usize width,

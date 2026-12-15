@@ -1,5 +1,5 @@
 use rust native;
-pub use crate::{GraphicsLifecycle, GraphicsMaintenance};
+pub use crate::{GraphicsLifecycle, GraphicsMaintenance, WebGlOptions, WebGlPowerPreference};
 
 #[cfg(target_os = "android")]
 pub use crate::android_external_storage_path;

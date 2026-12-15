@@ -225,6 +225,7 @@ mod native {
             bool audio_enabled,
             GraphicsBackendKind graphics_backend,
             NativeMultisampling _native_multisampling,
+            crate::WebGlOptions _webgl,
         ) -> result<Self, text> {
             unsafe {
                 // Set this before mouse initialization so the first relative
@@ -281,6 +282,14 @@ mod native {
 
                 #[cfg(target_os = "emscripten")]
                 let gl_context = if graphics_backend == GraphicsBackendKind::WebGl {
+                    if _webgl != crate::WebGlOptions::default() {
+                        let props = sdl3_sys::video::SDL_GetWindowProperties(window);
+                        if props.0 == 0 || !set_webgl_properties(props, _webgl) {
+                            let reason = last_error();
+                            SDL_DestroyWindow(window);
+                            return err(format!("failed to configure the WebGL window: {reason}"));
+                        }
+                    }
                     let mut context = SDL_GL_CreateContext(window);
                     if context.is_null() && _native_multisampling.samples() > 1 {
                         // Browsers expose antialiasing as a context capability,
@@ -292,11 +301,9 @@ mod native {
                         context = SDL_GL_CreateContext(window);
                     }
                     if context.is_null() {
+                        let reason = last_error();
                         SDL_DestroyWindow(window);
-                        return err(format!(
-                            "failed to create the WebGL 2 context: {}",
-                            last_error()
-                        ));
+                        return err(format!("failed to create the WebGL 2 context: {reason}"));
                     }
                     // Browser presentation is already paced by
                     // requestAnimationFrame. Asking ANGLE for an additional
@@ -1409,6 +1416,29 @@ mod native {
         true
     }
 
+    // Settings live on the new window. SDL reads them when it creates the
+    // context, including any retry with multisampling disabled.
+    #[cfg(any(target_os = "emscripten", test))]
+    fn set_webgl_properties(
+        sdl3_sys::properties::SDL_PropertiesID props, crate::WebGlOptions options,
+    ) -> bool {
+        use crate::WebGlPowerPreference;
+        use sdl3_sys::properties::{SDL_SetBooleanProperty, SDL_SetStringProperty};
+        unsafe {
+            if options.preserve_drawing_buffer && !SDL_SetBooleanProperty(
+                props, c"rustv.webgl.preserve_drawing_buffer".as_ptr(), true,
+            ) {
+                return false;
+            }
+            let value = match options.power_preference {
+                WebGlPowerPreference::Default => return true,
+                WebGlPowerPreference::LowPower => c"low-power",
+                WebGlPowerPreference::HighPerformance => c"high-performance",
+            };
+            SDL_SetStringProperty(props, c"rustv.webgl.power_preference".as_ptr(), value.as_ptr())
+        }
+    }
+
     fn last_error() -> text {
         let ptr = SDL_GetError();
         if ptr.is_null() {
@@ -1830,6 +1860,38 @@ mod native {
         use super::{SDL_HitTestResult, WindowHitTestState, classify_window_hit_test};
         use crate::{GraphicsBackendKind, Input, PresentationInput, SoftwarePresentation};
 
+        #[test]
+        fn webgl_options_belong_to_one_window() {
+            use crate::{WebGlOptions, WebGlPowerPreference};
+            use sdl3_sys::properties::*;
+            unsafe {
+                let retain = c"rustv.webgl.preserve_drawing_buffer".as_ptr();
+                let power = c"rustv.webgl.power_preference".as_ptr();
+                let first = SDL_CreateProperties();
+                let second = SDL_CreateProperties();
+                assert_ne!(first.0, 0);
+                assert_ne!(second.0, 0);
+                assert!(super::set_webgl_properties(first, WebGlOptions {
+                    preserve_drawing_buffer: true,
+                    power_preference: WebGlPowerPreference::HighPerformance,
+                }));
+                assert!(super::set_webgl_properties(second, WebGlOptions::default()));
+                assert!(!SDL_HasProperty(second, retain));
+                assert!(!SDL_HasProperty(second, power));
+                assert!(super::set_webgl_properties(second, WebGlOptions {
+                    preserve_drawing_buffer: false,
+                    power_preference: WebGlPowerPreference::LowPower,
+                }));
+                assert!(SDL_GetBooleanProperty(first, retain, false));
+                assert!(!SDL_GetBooleanProperty(second, retain, false));
+                for (props, expected) in [(first, c"high-performance"), (second, c"low-power")] {
+                    let value = SDL_GetStringProperty(props, power, c"unset".as_ptr());
+                    assert_eq!(std::ffi::CStr::from_ptr(value), expected);
+                    SDL_DestroyProperties(props);
+                }
+            }
+        }
+
         #[cfg(target_os = "linux")]
         #[test]
         #[ignore = "requires a Linux SDL build with SDL_JOYSTICK_VIRTUAL and the dummy video driver"]
@@ -1842,7 +1904,7 @@ mod native {
             };
             let mut app = super::SdlApp::new("Controller test", 128, 96, 1,
                 false, true, SoftwarePresentation::Letterbox, false, false, false, false, false,
-                GraphicsBackendKind::Software, NativeMultisampling::Off).unwrap();
+                GraphicsBackendKind::Software, NativeMultisampling::Off, crate::WebGlOptions::default()).unwrap();
             let desc = SDL_VirtualJoystickDesc {
                 r#type: SDL_JOYSTICK_TYPE_GAMEPAD.value() as u16,
                 naxes: 6,
@@ -1894,7 +1956,7 @@ mod native {
             assert_eq!(std::env::var("SDL_AUDIO_DRIVER").as_deref(), std::result::Result::Ok("dummy"));
             let mut app = super::SdlApp::new("Event test", 128, 96, 1,
                 false, true, SoftwarePresentation::Letterbox, false, false, false, false, false,
-                GraphicsBackendKind::Software, crate::NativeMultisampling::Off).unwrap();
+                GraphicsBackendKind::Software, crate::NativeMultisampling::Off, crate::WebGlOptions::default()).unwrap();
             let mut input = Input::default();
             app.set_text_input(true).unwrap();
             app.poll(&mut input, true, (128, 96)).unwrap();

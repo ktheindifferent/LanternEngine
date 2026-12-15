@@ -1234,6 +1234,14 @@ impl Engine {
     }
 
     pub fn from_config(EngineConfig config) -> result<Self, text> {
+        Self::from_config_with_webgl(config, crate::WebGlOptions::default())
+    }
+
+    /// Construct the engine with optional settings for its WebGL window.
+    /// This keeps the same config and backend selection on native hosts.
+    pub fn from_config_with_webgl(
+        EngineConfig config, crate::WebGlOptions webgl,
+    ) -> result<Self, text> {
         #[cfg(not(target_os = "emscripten"))]
         if config.graphics_backend == GraphicsBackendKind::WebGl {
             return err(
@@ -1279,6 +1287,7 @@ impl Engine {
             config.audio_enabled,
             window_backend,
             config.native_multisampling,
+            webgl,
         ) {
             ok(sdl) => sdl,
             err(err) => {

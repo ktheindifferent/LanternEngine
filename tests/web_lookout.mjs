@@ -25,6 +25,18 @@ async function verify(low) {
     if (m.type() === "error" || /WebGL|INVALID_/.test(m.text())) console.log(m.text());
   });
   await page.addInitScript(disableFloat => {
+    const open = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function(type, attributes, ...args) {
+      const gl = open.call(this, type, attributes, ...args);
+      if (gl && this.id === "canvas" && type === "webgl2" && attributes && !window.lookoutContext) {
+        window.lookoutContext = {
+          requested: attributes.powerPreference,
+          retain: attributes.preserveDrawingBuffer,
+          retained: gl.getContextAttributes().preserveDrawingBuffer,
+        };
+      }
+      return gl;
+    };
     const api = WebGL2RenderingContext.prototype;
     const counts = { allocated: 0, freed: 0, surfaces: [], draws: 0, errors: [] };
     const report = console.error;
@@ -67,6 +79,14 @@ async function verify(low) {
     await until(() => window.cameraCounts.draws > 12 || window.cameraCounts.errors.length > 0);
     assert.deepEqual(errors, []);
     console.log(low ? "Low" : "Full", await state());
+    const options = await page.evaluate(() => window.lookoutContext);
+    if (process.env.LANTERN_WEBGL_OPTIONS === "1") {
+      assert.deepEqual(options, {
+        requested: low ? "low-power" : "high-performance",
+        retain: !low, retained: !low,
+      });
+    }
+    console.log("WebGL window", options);
     assert.deepEqual(await page.evaluate(() => window.cameraCounts.errors), []);
     const sample = async (name, expected) => {
       const end = Date.now() + 45_000;

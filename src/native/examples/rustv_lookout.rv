@@ -183,7 +183,20 @@ fn main() -> result<(), text> {
     config.target_fps = some(60);
     config.graphics_backend = GraphicsBackendKind::gpu();
     config.startup_capture_path = std::env::var("LANTERN_CAPTURE_FRAME").ok();
-    let engine = Engine::from_config(config)?;
+    // Let the browser favor efficiency in the compact version. The
+    // full version keeps the displayed frame available for later reads.
+    let options = if lantern_engine::browser_low_power_adapter() {
+        WebGlOptions {
+            power_preference: WebGlPowerPreference::LowPower,
+            ..WebGlOptions::default()
+        }
+    } else {
+        WebGlOptions {
+            preserve_drawing_buffer: true,
+            power_preference: WebGlPowerPreference::HighPerformance,
+        }
+    };
+    let engine = Engine::from_config_with_webgl(config, options)?;
     let demo = Lookout::new().map_err(|error| error.to_string())?;
     engine.play(demo)
 }
