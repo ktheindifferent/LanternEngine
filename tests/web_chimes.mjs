@@ -28,6 +28,20 @@ try {
       timestamp: 1, mapping: "standard", axes: [0, 0, 0, 0],
       buttons: Array.from({ length: 17 }, () => ({ pressed: false, touched: false, value: 0 })),
     };
+    window.feedback = [];
+    pad.vibrationActuator = {
+      type: "dual-rumble",
+      effects: ["dual-rumble", "trigger-rumble"],
+      async playEffect(type, params) {
+        // SDL implementations can carry all four values in one request.
+        const { strongMagnitude, weakMagnitude, leftTrigger, rightTrigger } = params;
+        window.feedback.push({
+          type, levels: [strongMagnitude, weakMagnitude, leftTrigger, rightTrigger]
+            .map(level => Math.round((level ?? 0) * 65535)),
+        });
+        return "complete";
+      },
+    };
     window.padPolls = 0;
     Object.defineProperty(navigator, "getGamepads", {
       value: () => {
@@ -118,9 +132,17 @@ try {
     await wait(rate => window.meter.left.length >= rate / 20, rate);
     await page.keyboard.press("Space");
   }, 261.626, "left");
+  assert.deepEqual(await page.evaluate(() => window.feedback), [], "non-pad notes should be silent on the controller");
   async function button(index, hz, side, chord) {
     await strike(() => page.evaluate(i => window.padButton(i, 1), index), hz, side, chord);
     await page.evaluate(i => window.padButton(i, 0), index);
+    const received = await page.evaluate(() => window.feedback.splice(0));
+    const expected = [0, 0, 0, 0];
+    expected[(chord ? 2 : 0) + (side === "left" ? 0 : 1)] = chord ? 32768 : 16384;
+    assert.deepEqual(received.map(sample => sample.levels), [expected, [0, 0, 0, 0]]);
+    for (const sample of received) {
+      assert.ok(sample.type === "dual-rumble" || (chord && sample.type === "trigger-rumble"));
+    }
   }
   await button(14, 261.626, "left"); // D-pad left
   await button(1, 659.255, "right"); // east face button
@@ -174,7 +196,7 @@ try {
   }, 659.255, "right");
   assert.equal(await page.evaluate(() => window.meter.invalid), 0);
   assert.deepEqual(errors, []);
-  console.log(rate, "Hz stereo playback passed for mouse, keyboard, touch, gamepad, demo and resume");
+  console.log(rate, "Hz stereo playback passed for mouse, keyboard, touch, gamepad vibration, demo and resume");
 } finally {
   await browser.close();
 }

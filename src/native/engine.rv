@@ -687,7 +687,8 @@ pub struct EngineControl {
     pub(crate) option<bool> requested_text_input,
     pub(crate) option<text> requested_clipboard_text,
     pub(crate) option<f32> requested_audio_volume,
-    option<GamepadRumble> requested_gamepad_rumble,
+    option<MotorPulse> requested_gamepad_rumble,
+    option<MotorPulse> requested_trigger_rumble,
     pub(crate) option<text> requested_capture,
     pub(crate) bool requested_capture_pixels,
     bool quit,
@@ -696,11 +697,26 @@ pub struct EngineControl {
     WindowExtent window_extent,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct GamepadRumble {
-    f32 low_frequency,
-    f32 high_frequency,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MotorPulse {
+    u16 first,
+    u16 second,
     u32 duration_ms,
+}
+
+impl MotorPulse {
+    fn merge(&mut option<MotorPulse> pending, f32 first, f32 second, Duration duration) {
+        fn strength(f32 value) -> u16 {
+            if !value.is_finite() { return 0; }
+            (value.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16
+        }
+        let pulse = pending.get_or_insert_with(MotorPulse::default);
+        if duration.is_zero() { return; }
+        pulse.first = pulse.first.max(strength(first));
+        pulse.second = pulse.second.max(strength(second));
+        // Never hand SDL a nonzero motor level with an unbounded timeout.
+        pulse.duration_ms = pulse.duration_ms.max(duration.as_millis().clamp(1, 5_000) as u32);
+    }
 }
 
 impl Default for EngineControl {
@@ -727,6 +743,7 @@ impl EngineControl {
             requested_clipboard_text: none(),
             requested_audio_volume: none(),
             requested_gamepad_rumble: none(),
+            requested_trigger_rumble: none(),
             requested_capture: none(),
             requested_capture_pixels: false,
             quit: false,
@@ -812,23 +829,30 @@ impl EngineControl {
         self.requested_audio_volume = some(volume.clamp(0.0, 1.0));
     }
 
-    /// Requests optional whole-controller haptics after the current update.
-    /// Multiple requests in one fixed-step catch-up frame are merged so the
-    /// strongest feedback is retained. Unsupported pads fail silently.
+    /// Requests whole-controller vibration on the active gamepad.
+    /// Both levels range from 0 (off) to 1 (full strength). Durations
+    /// are limited to five seconds. Pass two zeros to stop the motors.
+    /// Across a frame's fixed updates the highest level for each motor
+    /// and the longest duration win. Unsupported devices ignore requests.
     pub fn rumble_gamepad(&mut self, f32 low_frequency, f32 high_frequency, Duration duration) {
-        let requested = GamepadRumble {
-            low_frequency: low_frequency.clamp(0.0, 1.0),
-            high_frequency: high_frequency.clamp(0.0, 1.0),
-            duration_ms: duration.as_millis().min(5_000) as u32,
-        };
-        self.requested_gamepad_rumble = some(match self.requested_gamepad_rumble {
-            some(current) => GamepadRumble {
-                low_frequency: current.low_frequency.max(requested.low_frequency),
-                high_frequency: current.high_frequency.max(requested.high_frequency),
-                duration_ms: current.duration_ms.max(requested.duration_ms),
-            },
-            none() => requested,
-        });
+        MotorPulse::merge(&mut self.requested_gamepad_rumble, low_frequency, high_frequency, duration);
+    }
+
+    /// Requests vibration in the left and right triggers. Use these for
+    /// independent tactile cues. Levels and timing follow `rumble_gamepad`,
+    /// but the trigger motors have their own strengths and expiration.
+    /// Many controllers only have whole-controller vibration.
+    pub fn rumble_gamepad_triggers(&mut self, f32 left, f32 right, Duration duration) {
+        MotorPulse::merge(&mut self.requested_trigger_rumble, left, right, duration);
+    }
+
+    pub(crate) fn send_gamepad_feedback(&self, &mut sdl::SdlApp app) {
+        if let some(pulse) = self.requested_gamepad_rumble {
+            let _ = app.rumble_gamepad(pulse.first, pulse.second, pulse.duration_ms);
+        }
+        if let some(pulse) = self.requested_trigger_rumble {
+            let _ = app.rumble_gamepad_triggers(pulse.first, pulse.second, pulse.duration_ms);
+        }
     }
 
     /// Save the next presented frame. Use a .png path for RGBA or any
@@ -1706,13 +1730,7 @@ impl Engine {
         if let some(volume) = control.requested_audio_volume {
             self.audio.set_volume(volume);
         }
-        if let some(rumble) = control.requested_gamepad_rumble {
-            let _ = self.sdl.rumble_gamepad(
-                rumble.low_frequency,
-                rumble.high_frequency,
-                rumble.duration_ms,
-            );
-        }
+        control.send_gamepad_feedback(&mut self.sdl);
         if let err(err) = self.sdl.queue_audio(self.audio.drain()) {
             self.log.warn(&format!("audio queue failed: {err}"));
             return err(err);
@@ -2033,7 +2051,7 @@ mod tests {
     };
 
     use super::{
-        DrawableExtent, FrameDeadlinePacer, GamepadRumble, GraphicsLifecycle, GraphicsMaintenance,
+        DrawableExtent, FrameDeadlinePacer, MotorPulse, GraphicsLifecycle, GraphicsMaintenance,
         GraphicsRenderTexture, GraphicsSubmission, GraphicsSubmissionError,
         NativePresentationBackend, PendingCaptureRequests, RunClock, SystemCursor, WindowExtent,
         WindowState, accumulate_fixed_steps, browser_drawable_extent_safe,
@@ -2246,18 +2264,28 @@ mod tests {
 
     #[test]
     fn gamepad_rumble_requests_are_clamped_and_merged() {
-        let mut control = EngineControl::new(Default::default());
-        control.rumble_gamepad(-0.5, 0.8, Duration::from_millis(45));
-        control.rumble_gamepad(0.6, 1.7, Duration::from_millis(80));
+        let mut control = EngineControl::default();
+        control.rumble_gamepad(-0.5, 0.8, Duration::from_millis(80));
+        control.rumble_gamepad(0.6, 1.7, Duration::from_millis(45));
+        control.rumble_gamepad_triggers(0.5, 0.0, Duration::from_millis(90));
+        control.rumble_gamepad_triggers(0.25, 0.2, Duration::MAX);
+        assert_eq!(control.requested_gamepad_rumble,
+            Some(MotorPulse { first: 39321, second: 65535, duration_ms: 80 }));
+        assert_eq!(control.requested_trigger_rumble,
+            Some(MotorPulse { first: 32768, second: 13107, duration_ms: 5000 }));
+    }
 
-        assert_eq!(
-            control.requested_gamepad_rumble,
-            Some(GamepadRumble {
-                low_frequency: 0.6,
-                high_frequency: 1.0,
-                duration_ms: 80,
-            })
-        );
+    #[test]
+    fn zero_duration_stops_and_short_motor_pulses_expire() {
+        let mut control = EngineControl::default();
+        assert_eq!(control.requested_trigger_rumble, None);
+        control.rumble_gamepad_triggers(0.8, 0.9, Duration::ZERO);
+        assert_eq!(control.requested_trigger_rumble, Some(MotorPulse::default()));
+        control.rumble_gamepad(1.0, f32::NAN, Duration::from_nanos(1));
+        control.rumble_gamepad(f32::NEG_INFINITY, f32::INFINITY, Duration::from_nanos(5));
+        control.rumble_gamepad(0.0, 1.0, Duration::ZERO);
+        assert_eq!(control.requested_gamepad_rumble,
+            Some(MotorPulse { first: 65535, second: 0, duration_ms: 1 }));
     }
 
     #[test]

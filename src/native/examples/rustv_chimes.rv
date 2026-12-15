@@ -1,4 +1,5 @@
 use rust native;
+use std::time::Duration;
 use lantern_engine::{
     Audio, AudioClip, AudioClipCursor, AudioClipPlayback, Color, Engine, EngineConfig,
     EngineControl, Frame, Game, GamepadButton, GraphicsBackendKind, Input, Key, MouseButton,
@@ -58,7 +59,7 @@ impl Chimes {
         self.tick = if self.tick.is_some() { none() } else { some(0) };
     }
 
-    fn controls(&mut self, &Input input) -> u8 {
+    fn controls(&mut self, &Input input, &mut EngineControl control) -> u8 {
         if !input.window_focused() || input.focus_lost() {
             self.held = 0;
             return 0;
@@ -73,8 +74,25 @@ impl Chimes {
         for (i, &button) in PAD.iter().enumerate() {
             if input.gamepad_pressed(button) { pad |= 1 << i; }
         }
-        if input.gamepad_pressed(GamepadButton::LeftTrigger) { pad |= 0x0d; }
-        if input.gamepad_pressed(GamepadButton::RightTrigger) { pad |= 0xa8; }
+        // Low notes use the low-frequency motor and high notes the other.
+        // Chords pulse only the corresponding trigger if the pad supports it.
+        if pad != 0 {
+            control.rumble_gamepad(
+                if pad & 0x0f != 0 { 0.25 } else { 0.0 },
+                if pad & 0xf0 != 0 { 0.25 } else { 0.0 },
+                Duration::from_millis(35),
+            );
+        }
+        let left = input.gamepad_pressed(GamepadButton::LeftTrigger);
+        let right = input.gamepad_pressed(GamepadButton::RightTrigger);
+        if left || right {
+            if left { pad |= 0x0d; }
+            if right { pad |= 0xa8; }
+            control.rumble_gamepad_triggers(
+                if left { 0.5 } else { 0.0 }, if right { 0.5 } else { 0.0 },
+                Duration::from_millis(65),
+            );
+        }
         let start = input.gamepad_pressed(GamepadButton::Start);
         let show_pad = input.gamepad_connected()
             && (start || pad != 0 || (self.show_pad && strikes == 0 && !toggle));
@@ -226,7 +244,7 @@ fn bar(&mut Frame frame, usize i, u8 light, bool show_pad) {
 impl Game for Chimes {
     fn update(&mut self, &Input input, &mut Audio audio, &mut EngineControl control, f32 _dt) {
         if input.pressed(Key::Escape) { control.quit(); }
-        let notes = self.controls(input);
+        let notes = self.controls(input, control);
         self.play_tick(audio, notes);
     }
 
@@ -310,12 +328,12 @@ mod tests {
         for (i, &button) in PAD.iter().enumerate() {
             let mut input = Input::default();
             input.set_gamepad_button_down(button, true);
-            assert_eq!(instrument.controls(&input), 1 << i);
+            assert_eq!(instrument.controls(&input, &mut EngineControl::default()), 1 << i);
             assert!(instrument.show_pad);
             input.set_gamepad_button_pressed(button, false);
-            assert_eq!(instrument.controls(&input), 0);
+            assert_eq!(instrument.controls(&input, &mut EngineControl::default()), 0);
             input.set_key_pressed(KEYS[i], true);
-            assert_eq!(instrument.controls(&input), 1 << i);
+            assert_eq!(instrument.controls(&input, &mut EngineControl::default()), 1 << i);
             assert!(!instrument.show_pad);
         }
 
@@ -323,11 +341,11 @@ mod tests {
         input.set_gamepad_axis(lantern_engine::GamepadAxis::LeftTrigger, 0.9);
         input.set_gamepad_axis(lantern_engine::GamepadAxis::RightTrigger, 0.8);
         input.set_gamepad_button_down(GamepadButton::Start, true);
-        assert_eq!(instrument.controls(&input), 0xad);
+        assert_eq!(instrument.controls(&input, &mut EngineControl::default()), 0xad);
         assert_eq!(instrument.tick, Some(0));
         assert!(instrument.show_pad);
         instrument.dirty = false;
-        assert_eq!(instrument.controls(&Input::default()), 0);
+        assert_eq!(instrument.controls(&Input::default(), &mut EngineControl::default()), 0);
         assert!(!instrument.show_pad);
         assert!(instrument.dirty);
     }
@@ -339,23 +357,23 @@ mod tests {
         let mut low = point(1, 83.0);
         let mut high = point(2, 685.0);
         input.set_contacts(&[low, high]).unwrap();
-        assert_eq!(instrument.controls(&input), 0x81);
+        assert_eq!(instrument.controls(&input, &mut EngineControl::default()), 0x81);
         low.pressed = false;
         high.pressed = false;
         input.set_contacts(&[low, high]).unwrap();
-        assert_eq!(instrument.controls(&input), 0);
+        assert_eq!(instrument.controls(&input, &mut EngineControl::default()), 0);
         low.x += 86.0;
         high.released = true;
         input.set_contacts(&[low, high]).unwrap();
-        assert_eq!(instrument.controls(&input), 2);
+        assert_eq!(instrument.controls(&input, &mut EngineControl::default()), 2);
         high.pressed = true;
         input.set_contacts(&[low, high]).unwrap();
-        assert_eq!(instrument.controls(&input), 0x80);
+        assert_eq!(instrument.controls(&input, &mut EngineControl::default()), 0x80);
         input.set_contacts(&[]).unwrap();
-        assert_eq!(instrument.controls(&input), 0);
+        assert_eq!(instrument.controls(&input, &mut EngineControl::default()), 0);
         input.set_key_pressed(Key::S, true);
         input.set_key_pressed(Key::G, true);
-        assert_eq!(instrument.controls(&input), 0x12);
+        assert_eq!(instrument.controls(&input, &mut EngineControl::default()), 0x12);
         assert_eq!(bar_at(39, 130) | bar_at(728, 130) | bar_at(82, 109), 0);
     }
 
@@ -388,7 +406,7 @@ mod tests {
         AudioClip::render_blocks(HZ, TICK * (RELEASE + 2), TICK, |audio, offset, _| {
             let i = offset / TICK;
             if i < 2 || i == RELEASE + 1 {
-                assert_eq!(player.controls(&input), 0);
+                assert_eq!(player.controls(&input, &mut EngineControl::default()), 0);
             }
             player.play_tick(audio, 0);
             if i == 0 || i == RELEASE + 1 {

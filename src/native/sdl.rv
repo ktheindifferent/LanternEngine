@@ -33,7 +33,7 @@ mod native {
         SDL_CloseGamepad, SDL_Gamepad, SDL_GamepadAxis as SysGamepadAxis,
         SDL_GamepadButton as SysGamepadButton, SDL_GamepadConnected, SDL_GetGamepadAxis,
         SDL_GetGamepadButton, SDL_GetGamepadID, SDL_GetGamepadName, SDL_OpenGamepad,
-        SDL_RumbleGamepad, SDL_GamepadHasSensor, SDL_GamepadSensorEnabled, SDL_SetGamepadSensorEnabled,
+        SDL_RumbleGamepad, SDL_RumbleGamepadTriggers, SDL_GamepadHasSensor, SDL_GamepadSensorEnabled, SDL_SetGamepadSensorEnabled,
     };
     #[cfg(target_os = "android")]
     use sdl3_sys::hints::SDL_HINT_ANDROID_BLOCK_ON_PAUSE;
@@ -1308,33 +1308,22 @@ mod native {
             ok(presentation_input)
         }
 
-        /// Starts an optional whole-controller rumble effect. Unsupported
-        /// devices and browser backends fail softly because haptics must never
-        /// interrupt input or presentation.
-        pub fn rumble_gamepad(
-            &mut self,
-            f32 low_frequency,
-            f32 high_frequency,
-            u32 duration_ms,
-        ) -> bool {
-            let gamepad = self
-                .active_gamepad_id
-                .and_then(|id| self.gamepads.iter().find(|gamepad| gamepad.id == id))
-                .or_else(|| self.gamepads.first());
-            let some(gamepad) = gamepad else {
-                return false;
-            };
-            let strength =
-                |value: f32| (value.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16;
-            unsafe {
-                SDL_RumbleGamepad(
-                    gamepad.handle,
-                    strength(low_frequency),
-                    strength(high_frequency),
-                    duration_ms.min(5_000),
-                )
-            }
+        fn feedback_target(&self) -> option<*mut SDL_Gamepad> {
+            let id = self.active_gamepad_id?;
+            let pad = self.gamepads.iter().find(|pad| pad.id == id)?;
+            unsafe { SDL_GamepadConnected(pad.handle) }.then_some(pad.handle)
         }
+
+        pub fn rumble_gamepad(&mut self, u16 low, u16 high, u32 duration_ms) -> bool {
+            let some(pad) = self.feedback_target() else { return false; };
+            unsafe { SDL_RumbleGamepad(pad, low, high, duration_ms) }
+        }
+
+        pub fn rumble_gamepad_triggers(&mut self, u16 left, u16 right, u32 duration_ms) -> bool {
+            let some(pad) = self.feedback_target() else { return false; };
+            unsafe { SDL_RumbleGamepadTriggers(pad, left, right, duration_ms) }
+        }
+
         #[cfg(not(target_os = "emscripten"))]
         pub fn wait_for_event_timeout(&mut self, std::time::Duration timeout) {
             let timeout_ms = timeout.as_millis().clamp(1, c_int::MAX as u128) as c_int;
@@ -1978,6 +1967,78 @@ mod native {
                     assert_eq!(std::ffi::CStr::from_ptr(value), expected);
                     SDL_DestroyProperties(props);
                 }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "requires SDL_JOYSTICK_VIRTUAL and a private dummy video and audio session"]
+        fn virtual_feedback_reaches_only_the_active_controller() {
+            use crate::{EngineControl, NativeMultisampling};
+            use sdl3_sys::joystick::{
+                SDL_AttachVirtualJoystick, SDL_DetachVirtualJoystick, SDL_JOYSTICK_TYPE_GAMEPAD,
+                SDL_UpdateJoysticks, SDL_VirtualJoystickDesc,
+            };
+            use std::ffi::c_void;
+            use std::sync::Mutex;
+            use std::time::Duration;
+
+            type Motors = Mutex<[u16; 4]>;
+            unsafe extern "C" fn body(*mut c_void data, u16 low, u16 high) -> bool {
+                let state = unsafe { &*data.cast::<Motors>() };
+                state.lock().unwrap()[..2].copy_from_slice(&[low, high]);
+                true
+            }
+            unsafe extern "C" fn triggers(*mut c_void data, u16 left, u16 right) -> bool {
+                let state = unsafe { &*data.cast::<Motors>() };
+                state.lock().unwrap()[2..].copy_from_slice(&[left, right]);
+                true
+            }
+
+            // The device state outlives both the virtual pads and SDL.
+            let a = Motors::default();
+            let b = Motors::default();
+            let mut app = super::SdlApp::new("Feedback test", 128, 96, 1,
+                false, true, SoftwarePresentation::Letterbox, false, false, false, false, false,
+                GraphicsBackendKind::Software, NativeMultisampling::Off, crate::WebGlOptions::default()).unwrap();
+            let mut desc = SDL_VirtualJoystickDesc {
+                r#type: SDL_JOYSTICK_TYPE_GAMEPAD.value() as u16,
+                naxes: 6, nbuttons: 21, name: c"Lantern feedback test".as_ptr(),
+                userdata: (&raw const a).cast_mut().cast(),
+                Rumble: some(body), RumbleTriggers: some(triggers),
+                ..SDL_VirtualJoystickDesc::new()
+            };
+            let mut input = Input::default();
+            let mut control = EngineControl::default();
+            control.rumble_gamepad(1.0, 0.2, Duration::from_secs(3));
+            control.rumble_gamepad_triggers(0.5, 0.25, Duration::from_secs(4));
+            unsafe {
+                let first = SDL_AttachVirtualJoystick(&desc);
+                desc.userdata = (&raw const b).cast_mut().cast();
+                desc.RumbleTriggers = none();
+                let second = SDL_AttachVirtualJoystick(&desc);
+                assert!(first.0 != 0 && second.0 != 0);
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert!(app.activate_gamepad(first.0));
+                control.send_gamepad_feedback(&mut app);
+                SDL_UpdateJoysticks();
+                assert_eq!(*a.lock().unwrap(), [65535, 13107, 32768, 16384]);
+                assert_eq!(*b.lock().unwrap(), [0; 4]);
+                let mut release = EngineControl::default();
+                release.rumble_gamepad_triggers(0.0, 0.0, Duration::ZERO);
+                release.send_gamepad_feedback(&mut app);
+                SDL_UpdateJoysticks();
+                assert_eq!(*a.lock().unwrap(), [65535, 13107, 0, 0]);
+                assert!(app.activate_gamepad(second.0));
+                control.send_gamepad_feedback(&mut app);
+                SDL_UpdateJoysticks();
+                assert_eq!(*b.lock().unwrap(), [65535, 13107, 0, 0]);
+                assert!(!app.rumble_gamepad_triggers(1, 2, 300));
+                assert!(SDL_DetachVirtualJoystick(second));
+                assert!(!app.rumble_gamepad(1, 2, 300));
+                assert!(SDL_DetachVirtualJoystick(first));
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert!(!input.gamepad_connected());
             }
         }
 

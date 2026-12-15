@@ -1130,6 +1130,38 @@ SDL_VIDEO_DRIVER=dummy SDL_RENDER_DRIVER=software RUSTV_SDL_PROFILE=full \
   "$RUSTV_SDL_DIR/tools/cargo.sh" test --locked --lib virtual_axis_taps -- --ignored --test-threads=1
 ```
 
+### Give a player tactile feedback
+
+Request vibration in `Game::update`. Use `rumble_gamepad` for the
+low and high frequency motors. Use `rumble_gamepad_triggers` to pulse the
+left and right triggers separately. Both methods target the active pad.
+Keep a visual or audible cue for players without compatible hardware.
+
+```rust
+use rust native;
+use lantern_engine::EngineControl;
+use std::time::Duration;
+
+fn pulse(&mut EngineControl control, bool left) {
+    let duration = Duration::from_millis(65);
+    control.rumble_gamepad(0.15, 0.0, duration);
+    let (a, b) = if left { (0.5, 0.0) } else { (0.0, 0.5) };
+    control.rumble_gamepad_triggers(a, b, duration);
+}
+```
+
+Pass a strength from 0 to 1 for each motor. Lantern clamps the values
+and treats nonfinite input as zero. A positive duration lasts at least
+one millisecond and at most five seconds. A zero duration or two zero
+strengths stops that pair. When several fixed updates share a frame,
+the strongest request for each motor wins. Each pair keeps its own
+longest duration. To cancel a pulse, send the stop request on a later
+frame.
+
+[Lantern Chimes](../src/native/examples/rustv_chimes.rv) uses short
+pulses for individual notes and longer ones for chords. The browser
+test records requests using a simulated controller.
+
 ### Read motion from a controller
 
 Opt in when you create the engine with
@@ -1320,7 +1352,9 @@ On a gamepad use the D-pad for the low notes and the four face buttons
 for the high notes. Each group follows **left, down, up, right**.
 Press either trigger for a chord or **Start** for the demo. The keycaps
 switch to controller diagrams as soon as you play a note on the pad.
-A keyboard note switches the labels back.
+A keyboard note switches the labels back. With vibration support, the
+D-pad and face buttons pulse different motors. Each chord pulses its
+own trigger on controllers with trigger motors.
 
 ```sh
 cargo run --locked --example rustv_chimes
@@ -1383,7 +1417,8 @@ Open `target/chimes/chimes.html` and tap a bar to enable sound. The
 inside the browser. Run `node tests/web_chimes.mjs target/chimes/chimes.html`
 with a working audio output. It checks pitch and panning on mouse,
 keyboard, touch and simulated gamepad input. It disconnects and reconnects
-the pad before playing both trigger chords. It also suspends Web Audio
+the pad before playing both trigger chords and checks the pulse and stop
+requests for all four motors. It also suspends Web Audio
 for over a second, plays a high note while paused and checks the note
 after playback resumes. Use `LANTERN_BROWSER=firefox` for Firefox.
 
