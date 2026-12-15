@@ -1013,6 +1013,9 @@ follow the frame's logical pixel boundaries at fractional display scales.
 When each column occupies one physical pixel, these sprites read the
 source row directly and skip the column table. The bilinear pass
 needs one column table and two filtered rows, all reused by the frame.
+It copies matching horizontal neighbors without blending. The comparison
+includes alpha. When two different pixels contribute, the linear filter
+writes opaque RGB. Use `blit_argb_alpha_scaled` to composite a sprite.
 At 1,920 visible physical columns these hold 23,040 bytes of `u32` values.
 The storage needed for filtering stays the same as source height grows.
 A frame can retain capacity from a wider draw.

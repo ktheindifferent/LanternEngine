@@ -192,6 +192,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn linear_runs_keep_alpha_until_a_different_pixel_is_mixed() {
+        let mut frame = Frame::new(12, 1);
+        for alpha in 0..=255u32 {
+            let left = alpha << 24 | 0x00ab_cdef;
+            let right = left ^ 0x8000_0000;
+            let src = [left, left, right, right];
+            frame.blit_argb_scaled_linear(0, 0, (12, 1), (4, 1), &src);
+            // The middle two samples mix equal RGB with different alpha.
+            // The other positions only sample one repeated ARGB value.
+            let mut expected = [left; 12];
+            expected[5..7].fill(0xffab_cdef);
+            expected[7..].fill(right);
+            assert_eq!(frame.pixels(), expected, "alpha={alpha}");
+        }
+    }
+
+    #[test]
     fn sprite_grid_preserves_argb_and_respects_transparent_source_pixels() {
         let mut frame = Frame::new(5, 2);
         let bg = 0xffcc_9933;

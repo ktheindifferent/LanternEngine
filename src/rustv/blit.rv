@@ -173,7 +173,10 @@ fn blit_row(native.U32View src, native.U32Buffer rows, native.U32View taps,
         };
         let a = native.u32_get(data, tap.first);
         let value = if tap.blend == 0 { a } else {
-            blit_mix(a, native.u32_get(data, tap.second), tap.blend)
+            // Skip the channel arithmetic for a flat run. Compare the
+            // whole ARGB word because mixed samples become opaque.
+            let b = native.u32_get(data, tap.second);
+            if a == b { a } else { blit_mix(a, b, tap.blend) }
         };
         native.u32_set(out, x, value);
     }
