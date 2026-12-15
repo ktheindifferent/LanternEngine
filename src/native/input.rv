@@ -54,6 +54,32 @@ impl GamepadAxis {
     ];
 }
 
+/// Printed labels on the four face buttons, in south, east, west and
+/// north order. The physical controls retain the same position names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GamepadLayout {
+    #[default]
+    Unknown,
+    Abxy,
+    Axby,
+    Bayx,
+    Symbols,
+}
+
+impl GamepadLayout {
+    /// Returns the printed name for a face button, when known.
+    pub fn button_label(self, GamepadButton button) -> option<&'static str> {
+        let labels = match self {
+            Self::Unknown => return none(),
+            Self::Abxy => ["A", "B", "X", "Y"],
+            Self::Axby => ["A", "X", "B", "Y"],
+            Self::Bayx => ["B", "A", "Y", "X"],
+            Self::Symbols => ["Cross", "Circle", "Square", "Triangle"],
+        };
+        labels.get(button as usize).copied()
+    }
+}
+
 /// Standard SDL3 gamepad buttons. Face-button names describe their physical
 /// position so mappings remain correct across common controller layouts.
 /// Trigger and left-stick direction variants are virtual buttons derived from
@@ -302,8 +328,9 @@ pub struct Input {
     pub i32 mouse_x,
     pub i32 mouse_y,
     option<text> gamepad_name,
+    GamepadLayout gamepad_layout,
     GamepadMotion gamepad_motion,
-    bool gamepad_motion_changed,
+    bool gamepad_changed,
     pub bool quit,
     text text_input,
     text text_input_fallback,
@@ -327,7 +354,7 @@ impl Default for Input {
             mouse_dragged: [false; MOUSE_BUTTON_COUNT],
             gamepad_connected: false,
             gamepad_motion: GamepadMotion::default(),
-            gamepad_motion_changed: false,
+            gamepad_changed: false,
             gamepad_axes: [0.0; GAMEPAD_AXIS_COUNT],
             gamepad_buttons: [false; GAMEPAD_BUTTON_COUNT],
             gamepad_pressed: [false; GAMEPAD_BUTTON_COUNT],
@@ -343,6 +370,7 @@ impl Default for Input {
             mouse_x: 0,
             mouse_y: 0,
             gamepad_name: none(),
+            gamepad_layout: GamepadLayout::Unknown,
             quit: false,
             text_input: String::new(),
             text_input_fallback: String::new(),
@@ -401,6 +429,28 @@ impl Input {
         self.gamepad_name.as_deref()
     }
 
+    /// Label layout reported by the active controller. Use the physical
+    /// button for input and the label for a prompt.
+    pub fn gamepad_layout(&self) -> GamepadLayout {
+        self.gamepad_layout
+    }
+
+    /// Returns no label for a disconnected pad, an unknown layout or a
+    /// button outside the face group.
+    pub fn gamepad_button_label(&self, GamepadButton button) -> option<&'static str> {
+        self.gamepad_layout.button_label(button)
+    }
+
+    /// Set the labels for synthetic input. A known layout connects a
+    /// synthetic controller when needed, without generating button edges.
+    pub fn set_gamepad_layout(&mut self, GamepadLayout layout) {
+        if !self.gamepad_connected && layout != GamepadLayout::Unknown {
+            self.set_gamepad_connected(true, none());
+        }
+        self.gamepad_changed |= self.gamepad_layout != layout;
+        self.gamepad_layout = layout;
+    }
+
     /// Returns a normalized gamepad axis. Stick axes use -1..=1 with positive
     /// Y pointing down; triggers use 0..=1.
     pub fn gamepad_axis(&self, GamepadAxis axis) -> f32 {
@@ -444,6 +494,7 @@ impl Input {
         self.gamepad_connected = connected;
         self.gamepad_name = connected.then(|| unwrap_or(name, "GAMEPAD").to_string());
         if !connected {
+            self.set_gamepad_layout(GamepadLayout::Unknown);
             self.set_gamepad_motion(GamepadMotion::default());
             self.gamepad_axes = [0.0; GAMEPAD_AXIS_COUNT];
             for index in 0..GAMEPAD_BUTTON_COUNT {
@@ -465,7 +516,7 @@ impl Input {
         if !self.gamepad_connected && motion != GamepadMotion::default() {
             self.set_gamepad_connected(true, none());
         }
-        self.gamepad_motion_changed |= self.gamepad_motion != motion;
+        self.gamepad_changed |= self.gamepad_motion != motion;
         self.gamepad_motion = motion;
     }
 
@@ -664,7 +715,7 @@ impl Input {
             || self.mouse_pressed.iter().any(|pressed| *pressed)
             || self.mouse_released.iter().any(|released| *released)
             || self.mouse_dragged.iter().any(|dragged| *dragged)
-            || self.gamepad_motion_changed
+            || self.gamepad_changed
             || self.gamepad_axes.iter().any(|axis| axis.abs() > 0.0001)
             || self.gamepad_buttons.iter().any(|down| *down)
             || self.gamepad_pressed.iter().any(|pressed| *pressed)
@@ -769,7 +820,7 @@ impl Input {
         self.repeated = [false; KEY_COUNT];
         self.mouse_pressed = [false; MOUSE_BUTTON_COUNT];
         self.mouse_released = [false; MOUSE_BUTTON_COUNT];
-        self.gamepad_motion_changed = false;
+        self.gamepad_changed = false;
         self.gamepad_pressed = [false; GAMEPAD_BUTTON_COUNT];
         self.gamepad_released = [false; GAMEPAD_BUTTON_COUNT];
         // A pointer drag commonly spans many presentation frames, especially
@@ -936,6 +987,43 @@ mod tests {
         for button in GamepadButton::ALL {
             assert!((button as usize) < GAMEPAD_BUTTON_COUNT);
         }
+    }
+
+    #[test]
+    fn face_labels_can_change_while_the_same_button_stays_down() {
+        use super::GamepadLayout;
+        use GamepadButton::{South, East, West, North};
+        let mut input = Input::default();
+        assert_eq!(input.gamepad_button_label(South), None);
+        input.set_gamepad_layout(GamepadLayout::Abxy);
+        assert!(input.gamepad_connected());
+        input.set_gamepad_button_down(South, true);
+        for (layout, labels) in [
+            (GamepadLayout::Abxy, ["A", "B", "X", "Y"]),
+            (GamepadLayout::Bayx, ["B", "A", "Y", "X"]),
+            (GamepadLayout::Axby, ["A", "X", "B", "Y"]),
+            (GamepadLayout::Symbols, ["Cross", "Circle", "Square", "Triangle"]),
+        ] {
+            input.consume_transient();
+            input.set_gamepad_layout(layout);
+            assert_eq!([South, East, West, North].map(|button| input.gamepad_button_label(button).unwrap()), labels);
+            assert_eq!(input.gamepad_button_label(GamepadButton::LeftTrigger), None);
+            assert!(input.gamepad_down(South));
+            assert!(!input.gamepad_pressed(South));
+        }
+        input.set_gamepad_connected(false, none());
+        assert_eq!(input.gamepad_layout(), GamepadLayout::Unknown);
+        input.consume_transient();
+        input.set_gamepad_layout(GamepadLayout::Unknown);
+        assert!(!input.gamepad_connected());
+        assert!(!input.has_frame_activity());
+        input.set_gamepad_layout(GamepadLayout::Abxy);
+        assert!(input.has_frame_activity());
+        input.consume_transient();
+        input.set_gamepad_layout(GamepadLayout::Abxy);
+        assert!(!input.has_frame_activity());
+        input.set_gamepad_layout(GamepadLayout::Bayx);
+        assert!(input.has_frame_activity());
     }
 
     #[test]

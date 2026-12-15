@@ -424,7 +424,9 @@ mod tests {
             .join("test-data")
             .join("capture");
         std::fs::create_dir_all(&directory).unwrap();
-        directory.join(name)
+        // Separate Cargo targets can run this suite in the same checkout.
+        // Prefix the name so the file extension still selects the encoder.
+        directory.join(format!("{}-{name}", std::process::id()))
     }
     use crate::{Color, Frame};
 

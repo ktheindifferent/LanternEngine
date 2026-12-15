@@ -1130,6 +1130,44 @@ SDL_VIDEO_DRIVER=dummy SDL_RENDER_DRIVER=software RUSTV_SDL_PROFILE=full \
   "$RUSTV_SDL_DIR/tools/cargo.sh" test --locked --lib virtual_axis_taps -- --ignored --test-threads=1
 ```
 
+### Show the label on the active pad
+
+Bind jump to `GamepadButton::South`. In a menu, look up the printed
+label for that position. Lantern refreshes the labels when a player
+switches controllers or SDL remaps the one in use.
+
+```rust
+use rust native;
+use lantern_engine::{GamepadButton, GamepadLayout, Input};
+
+fn jump_prompt(&Input input) -> &'static str {
+    return input.gamepad_button_label(GamepadButton::South).unwrap_or("South");
+}
+
+fn preview_prompt(GamepadLayout layout) -> &'static str {
+    let mut input = Input::default();
+    input.set_gamepad_layout(layout);
+    return jump_prompt(&input);
+}
+```
+
+Call `input.gamepad_layout()` to read the whole layout. The preview
+above supplies a layout for a test or a menu mockup. Setting a known
+layout connects a simulated pad without pressing a button.
+
+| GamepadLayout | South | East | West | North |
+| --- | --- | --- | --- | --- |
+| `Abxy` | A | B | X | Y |
+| `Axby` | A | X | B | Y |
+| `Bayx` | B | A | Y | X |
+| `Symbols` | Cross | Circle | Square | Triangle |
+
+An unknown layout, a disconnected pad or a button outside these four
+positions returns `none()`. Supply a position or action as a fallback.
+`InputReplay::record_input` saves known layouts in an optional field
+such as `| l1 symbols`. Playback with `play_next` restores the labels
+without storing the device name. Older recordings use `Unknown`.
+
 ### Give a player tactile feedback
 
 Request vibration in `Game::update`. Use `rumble_gamepad` for the
