@@ -300,6 +300,13 @@ fn main() -> io::Result<()> {
             player.grounded,
             queries.take()
         );
+        // Keep grid samples independent of the scene random stream.
+        let surface = Mesh::grid_with(i % 8, (i / 8) % 7, (i % 17) as f32 * 0.125, |x, z, v| {
+            v.pos.y = ((x * 13 + z * 7 + i) % 29) as f32 / 11.0;
+            v.uv = v.uv * 3.0;
+            v.color = Color::rgb(x as u8, z as u8, i as u8);
+        });
+        record!("grid", surface.bounds(), surface.vertices(), surface.indices());
     }
     out.flush()
 }

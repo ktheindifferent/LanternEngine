@@ -1,0 +1,27 @@
+// Sample a centered XZ grid in row-major order. The native caller owns
+// the mesh buffers and lends each vertex to an optional authoring callback.
+use std math;
+
+copy struct MeshGrid(f32 x, f32 z, f32 cell, f32 width, f32 depth);
+copy struct MeshPoint(V3 pos, V2 uv);
+copy struct MeshCell(int a, int b, int c, int d);
+
+export fn mesh_grid(int width, int depth, f32 cell) -> MeshGrid {
+    let w = math.from_int(width);
+    let d = math.from_int(depth);
+    return MeshGrid(w * cell * -0.5, d * cell * -0.5, cell, math.max(w, 1.0), math.max(d, 1.0));
+}
+
+export fn mesh_grid_point(MeshGrid grid, int col, int row) -> MeshPoint {
+    let x = math.from_int(col);
+    let z = math.from_int(row);
+    let pos = V3(grid.x + x * grid.cell, 0.0, grid.z + z * grid.cell);
+    return MeshPoint(pos, V2(x / grid.width, z / grid.depth));
+}
+
+// Both triangles face +Y on a flat grid. Keep the diagonal between
+// the high-X and high-Z corners so changing height preserves the surface.
+export fn mesh_grid_cell(int col, int row, int stride) -> MeshCell {
+    let a = row * stride + col;
+    return MeshCell(a, a + 1, a + stride, a + stride + 1);
+}

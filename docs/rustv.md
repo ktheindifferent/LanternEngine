@@ -969,6 +969,7 @@ SDL libraries in a separate directory for each architecture.
 | Orthographic 2D scene projection, picking and tile visibility | [viewport.rv](../src/rustv/viewport.rv) |
 | Software triangle drawing, depth and surface capture | [render3d.rv](../src/native/render3d.rv) |
 | Integer line drawing and clipping | [raster.rv](../src/rustv/raster.rv) |
+| Height fields, vertex editing and triangle order | [mesh.rv](../src/rustv/mesh.rv) and [grid example](#shape-a-colored-landscape) |
 | Gradients, rounded panels, outlines and shadows | [panels.rv](../src/rustv/panels.rv) and [clipping](../src/native/frame/panels.rv) |
 | Antialiased circles, strokes, curves and triangles | [shapes.rv](../src/rustv/shapes.rv) and the [Frame methods](../src/native/frame/shapes.rv) |
 | Ray intersections and axis-aligned boxes | [bounds.rv](../src/rustv/bounds.rv) |
@@ -1088,6 +1089,42 @@ writes opaque RGB. Use `blit_argb_alpha_scaled` to composite a sprite.
 At 1,920 visible physical columns these hold 23,040 bytes of `u32` values.
 The storage needed for filtering stays the same as source height grows.
 A frame can retain capacity from a wider draw.
+
+## Shape a colored landscape
+
+Use `Mesh::grid` for a single-color height field. Use `Mesh::grid_with`
+when a sample also changes the position, color or texture coordinates.
+Both methods take the number of **cells** along X and Z and a cell size.
+A 48 by 32 grid has 49 × 33 vertices and 3,072 triangles.
+
+```rustv
+use rust native;
+use lantern_engine::{Color, Mesh};
+
+pub fn landscape() -> Mesh {
+    Mesh::grid_with(48, 32, 0.25, |_, _, v| {
+        let ridge = (v.pos.x * 0.8).sin() * 0.7;
+        let height = (v.pos.z + ridge).cos() * 0.6 + ridge;
+        v.pos.y = height;
+        let low = Color::rgb(20, 108, 129);
+        let high = Color::rgb(249, 211, 124);
+        v.color = low.mix(high, (height + 1.3) / 2.6);
+        v.uv = v.uv * 4.0;
+    })
+}
+```
+
+The callback visits columns from left to right, then advances one row.
+The two leading arguments are zero-based column and row indices. Use
+them to read a height map. The third argument starts on the centered
+XZ plane with white color and UVs from zero to one. The UV origin is
+the first vertex. A zero-cell axis still emits its border with UV zero
+on that axis. It contributes no triangles.
+
+Set the vertex fields in the callback. Lantern builds the index buffer,
+computes bounds from the edited positions and recalculates smooth normals
+once. This avoids copying a finished mesh to add color or repeat a texture.
+Keep the mesh between frames and draw it with `Renderer3D::draw_mesh`.
 
 ## Choose a software 3D pass
 
@@ -1718,7 +1755,7 @@ after playback resumes. Use `LANTERN_BROWSER=firefox` for Firefox.
 
 ## Check a change
 
-The [trace program](../src/native/examples/rustv_trace.rv) runs the public engine API over 4,096 deterministic scenes without opening a window. It covers signed zero, tiny and non-finite values, antipodal rotations, collapsed scales, parallel rays, empty viewports, mirrored models, mixed audio, analog movement and the order of game-supplied collision queries. The script compares the ordered output byte for byte and reports the first differing line. Finite floats use round-trippable representations. NaN payloads are ignored.
+The [trace program](../src/native/examples/rustv_trace.rv) runs the public engine API over 4,096 deterministic scenes without opening a window. It covers signed zero, tiny and non-finite values, antipodal rotations, collapsed scales, parallel rays, empty viewports, mirrored models, edited grid vertices and indices, mixed audio, analog movement and the order of game-supplied collision queries. The script compares the ordered output byte for byte and reports the first differing line. Finite floats use round-trippable representations. NaN payloads are ignored.
 
 The [frame trace](../src/native/examples/rustv_frames.rv) compares every pixel in 5,376 captures across 256 scenes, including empty frames, narrow rows, fractional display scaling, transparent input, clipped sprites, circles, strokes, triangles, curves, gradients, rounded panels, shadows and repeated passes.
 

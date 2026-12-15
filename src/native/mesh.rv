@@ -526,6 +526,8 @@ impl Mesh {
         Self::tapered_cylinder(sides, radius, 0.0, height, color)
     }
 
+    /// Builds a centered XZ height field with a uniform color.
+    /// Use [`Mesh::grid_with`] to set per-vertex colors or texture coordinates.
     pub fn grid(
         usize width,
         usize depth,
@@ -533,35 +535,80 @@ impl Mesh {
         mut impl FnMut(usize, usize) -> f32 height_at,
         Color color,
     ) -> Self {
-        let mut vertices = Vec::with_capacity((width + 1) * (depth + 1));
+        Self::grid_with(width, depth, cell_size, |x, z, vertex| {
+            vertex.pos.y = height_at(x, z);
+            vertex.color = color;
+        })
+    }
+
+    /// Build a custom surface directly in its final vertex buffer.
+    ///
+    /// `width` and `depth` count cells. The callback receives the column,
+    /// row and a white vertex on the centered XZ plane with UVs in [0, 1].
+    /// It runs once per vertex from left to right, starting at row zero.
+    /// Set position, color and UVs here. Lantern computes bounds and smooth
+    /// normals after the last edit, replacing any normal set in the callback.
+    ///
+    /// ```
+    /// use lantern_engine::{Color, Mesh};
+    ///
+    /// let hills = Mesh::grid_with(12, 8, 0.5, |_, _, v| {
+    ///     v.pos.y = (v.pos.x * 2.0).sin() * 0.4;
+    ///     v.color = if v.pos.y > 0.0 { Color::rgb(96, 180, 126) }
+    ///               else { Color::rgb(42, 112, 140) };
+    ///     v.uv = v.uv * 3.0;
+    /// });
+    /// assert_eq!(hills.vertices().len(), 13 * 9);
+    /// assert_eq!(hills.indices().len(), 12 * 8 * 6);
+    /// ```
+    pub fn grid_with(
+        usize width,
+        usize depth,
+        f32 cell_size,
+        mut impl FnMut(usize, usize, &mut Vertex) edit,
+    ) -> Self {
+        let stride = width.checked_add(1).expect("grid width exceeds address space");
+        let count = depth.checked_add(1).and_then(|rows| rows.checked_mul(stride))
+            .expect("grid vertex count exceeds address space");
+        let index_count = width.checked_mul(depth).and_then(|cells| cells.checked_mul(6))
+            .expect("grid index count exceeds address space");
+        let mut vertices = Vec::with_capacity(count);
+        let mut indices = Vec::with_capacity(index_count);
+        #[cfg(feature = "rustv")]
+        let grid = crate::rustv::rv_mesh_grid(width as int, depth as int, cell_size);
+        #[cfg(not(feature = "rustv"))]
         let origin_x = width as f32 * cell_size * -0.5;
+        #[cfg(not(feature = "rustv"))]
         let origin_z = depth as f32 * cell_size * -0.5;
         for z in 0..=depth {
             for x in 0..=width {
-                let y = height_at(x, z);
-                push(vertices, Vertex::with_normal_uv(
-                    Vec3::new(
-                        origin_x + x as f32 * cell_size,
-                        y,
-                        origin_z + z as f32 * cell_size,
-                    ),
-                    Vec3::Y,
-                    Vec2::new(
-                        x as f32 / width.max(1) as f32,
-                        z as f32 / depth.max(1) as f32,
-                    ),
-                    color,
-                ));
+                #[cfg(feature = "rustv")]
+                let (pos, uv) = {
+                    let point = crate::rustv::rv_mesh_grid_point(grid, x as int, z as int);
+                    (point.p_pos.into(), point.p_uv.into())
+                };
+                #[cfg(not(feature = "rustv"))]
+                let (pos, uv) = (
+                    Vec3::new(origin_x + x as f32 * cell_size, 0.0, origin_z + z as f32 * cell_size),
+                    Vec2::new(x as f32 / width.max(1) as f32, z as f32 / depth.max(1) as f32),
+                );
+                let mut vertex = Vertex::with_normal_uv(pos, Vec3::Y, uv, Color::WHITE);
+                edit(x, z, &mut vertex);
+                push(vertices, vertex);
             }
         }
-        let stride = width + 1;
-        let mut indices = Vec::with_capacity(width * depth * 6);
         for z in 0..depth {
             for x in 0..width {
-                let a = z * stride + x;
-                let b = a + 1;
-                let c = a + stride;
-                let d = c + 1;
+                #[cfg(feature = "rustv")]
+                let (a, b, c, d) = {
+                    let cell = crate::rustv::rv_mesh_grid_cell(x as int, z as int, stride as int);
+                    (cell.p_a as usize, cell.p_b as usize, cell.p_c as usize, cell.p_d as usize)
+                };
+                #[cfg(not(feature = "rustv"))]
+                let (a, b, c, d) = {
+                    let a = z * stride + x;
+                    (a, a + 1, a + stride, a + stride + 1)
+                };
                 indices.extend_from_slice(&[a, c, b, b, c, d]);
             }
         }
@@ -670,6 +717,83 @@ fn parse_obj_index(&str value, usize len, usize line_number) -> result<usize, te
 mod tests {
     use super::Mesh;
     use crate::{Color, Vec2, Vec3};
+
+    #[test]
+    fn grid_edits_run_once_in_row_order_before_normals_and_bounds() {
+        let mut order = Vec::new();
+        let surface = Mesh::grid_with(3, 2, 2.0, |x, z, v| {
+            order.push((x, z));
+            assert_eq!(v.pos, Vec3::new(-3.0 + x as f32 * 2.0, 0.0, -2.0 + z as f32 * 2.0));
+            assert_eq!(v.uv, Vec2::new(x as f32 / 3.0, z as f32 / 2.0));
+            assert_eq!(v.color, Color::WHITE);
+            v.pos.y = v.pos.x * 0.5;
+            v.normal = Vec3::ZERO;
+            v.uv = v.uv * 6.0;
+            v.color = Color::rgb(x as u8, z as u8, 130);
+        });
+        assert_eq!(order, (0..3).flat_map(|z| (0..4).map(move |x| (x, z))).collect::<Vec<_>>());
+        assert_eq!(surface.bounds().min, Vec3::new(-3.0, -1.5, -2.0));
+        assert_eq!(surface.bounds().max, Vec3::new(3.0, 1.5, 2.0));
+        assert_eq!(surface.indices().len(), 36);
+        assert_eq!(&surface.indices()[0..6], &[0, 4, 1, 1, 4, 5]);
+        assert_eq!(&surface.indices()[30..], &[6, 10, 7, 7, 10, 11]);
+        for (i, v) in surface.vertices().iter().enumerate() {
+            let (x, z) = order[i];
+            assert_eq!(v.uv, Vec2::new(x as f32 * 2.0, z as f32 * 3.0));
+            assert_eq!(v.color, Color::rgb(x as u8, z as u8, 130));
+            assert!(v.normal.dot(Vec3::new(-0.5, 1.0, 0.0).normalized()) > 0.99999);
+        }
+    }
+
+    #[test]
+    fn empty_grid_axes_still_sample_the_border() {
+        for (width, depth) in [(0, 0), (0, 7), (23, 0)] {
+            let grid = Mesh::grid_with(width, depth, 0.25, |x, z, v| {
+                v.pos.y = (x + z) as f32;
+            });
+            assert!(grid.indices().is_empty());
+            assert_eq!(grid.vertices().len(), width + depth + 1);
+            for (i, v) in grid.vertices().iter().enumerate() {
+                assert_eq!(v.pos.y, i as f32);
+                assert_eq!(v.normal, Vec3::ZERO);
+                assert!(v.uv.x.is_finite() && v.uv.y.is_finite());
+                if width == 0 { assert_eq!(v.uv.x, 0.0); }
+                if depth == 0 { assert_eq!(v.uv.y, 0.0); }
+            }
+        }
+    }
+
+    #[test]
+    fn grid_height_callback_matches_vertex_authoring() {
+        let tint = Color::rgb(88, 152, 194);
+        for (w, d) in [(0, 0), (1, 1), (19, 5), (112, 80), (288, 288)] {
+            let sample = |x: usize, z: usize| ((x * 17 + z * 3) % 19) as f32 / 32.0;
+            let terrain = Mesh::grid(w, d, 0.125, sample, tint);
+            let surface = Mesh::grid_with(w, d, 0.125, |x, z, v| {
+                v.pos.y = sample(x, z);
+                v.color = tint;
+            });
+            assert_eq!(terrain.indices(), surface.indices());
+            for (a, b) in terrain.vertices().iter().zip(surface.vertices()) {
+                assert_eq!(a.pos, b.pos);
+                assert_eq!(a.uv, b.uv);
+                assert_eq!(a.color, b.color);
+                assert_eq!(a.normal, b.normal);
+            }
+        }
+    }
+
+    #[test]
+    fn impossible_grid_sizes_fail_before_the_first_callback() {
+        for (w, d) in [(usize::MAX, 0), (0, usize::MAX), (usize::MAX / 2, 2), (usize::MAX / 4, 1)] {
+            let called = std::cell::Cell::new(false);
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Mesh::grid_with(w, d, 1.0, |_, _, _| called.set(true))
+            }));
+            assert!(attempt.is_err());
+            assert!(!called.get());
+        }
+    }
 
     #[test]
     fn obj_loader_triangulates_quad_faces() {
