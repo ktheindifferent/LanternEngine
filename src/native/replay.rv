@@ -99,9 +99,13 @@ impl InputFrame {
         }
         let mut gamepad_buttons = [false; GAMEPAD_BUTTON_COUNT];
         let mut gamepad_pressed = [false; GAMEPAD_BUTTON_COUNT];
+        let mut gamepad_released = [false; GAMEPAD_BUTTON_COUNT];
         for i in 0..GAMEPAD_BUTTON_COUNT.min(32) {
             gamepad_buttons[i] = (self.gamepad_buttons & (1 << i)) != 0;
             gamepad_pressed[i] = (self.gamepad_pressed & (1 << i)) != 0;
+            // A tap can begin and end in the same update. Existing replay
+            // records already carry its press and final held state.
+            gamepad_released[i] = gamepad_pressed[i] && !gamepad_buttons[i];
         }
         input.sync_gamepad_state(
             self.gamepad_connected,
@@ -109,7 +113,7 @@ impl InputFrame {
             self.gamepad_axes,
             gamepad_buttons,
             gamepad_pressed,
-            [false; GAMEPAD_BUTTON_COUNT],
+            gamepad_released,
         );
     }
 }

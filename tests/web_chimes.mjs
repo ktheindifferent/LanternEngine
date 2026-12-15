@@ -20,6 +20,29 @@ try {
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   page.on("console", m => { if (m.type() === "error") console.error(m.text()); });
+  // Expose the browser gamepad API alone. SDL must discover the pad, map
+  // its buttons and analog triggers, and deliver events through Lantern.
+  await page.addInitScript(() => {
+    const pad = {
+      id: "Standard Gamepad (XInput STANDARD GAMEPAD)", index: 0, connected: true,
+      timestamp: 1, mapping: "standard", axes: [0, 0, 0, 0],
+      buttons: Array.from({ length: 17 }, () => ({ pressed: false, touched: false, value: 0 })),
+    };
+    Object.defineProperty(navigator, "getGamepads", {
+      value: () => [pad.connected ? pad : null],
+    });
+    window.padButton = (index, value) => {
+      pad.buttons[index] = { value, pressed: value >= 0.5, touched: value > 0 };
+      pad.timestamp++;
+    };
+    window.connectPad = connected => {
+      pad.connected = connected;
+      pad.timestamp++;
+      const event = new Event(connected ? "gamepadconnected" : "gamepaddisconnected");
+      Object.defineProperty(event, "gamepad", { value: pad });
+      window.dispatchEvent(event);
+    };
+  });
   await openExample(page, source, "rustv_chimes", errors);
   const wait = (fn, value) => page.waitForFunction(fn, value, { timeout: 60_000 });
   await wait(() => window.Module?.SDL3?.audio_playback?.scriptProcessorNode);
@@ -62,7 +85,7 @@ try {
     return Math.hypot(a, b) / samples.length;
   }
 
-  async function strike(input, expected, louder) {
+  async function strike(input, expected, louder, chord = []) {
     await page.evaluate(() => {
       window.meter.left = [];
       window.meter.right = [];
@@ -74,6 +97,10 @@ try {
     console.log(expected, "Hz", Math.round(a * 1000), Math.round(b * 1000));
     assert.ok(a > 0.015 && b > 0.015, "missing fundamental");
     assert.ok(louder === "left" ? a > b * 1.25 : b > a * 1.25, "pan");
+    for (const hz of chord) {
+      const level = Math.max(amplitude(left, hz), amplitude(right, hz));
+      assert.ok(level > 0.015, `missing ${hz} Hz in chord (${level})`);
+    }
     // Detect the end of the note on the playback clock, even on a slow host.
     await wait(rate => window.meter.frames - window.meter.last > rate / 4, rate);
   }
@@ -85,9 +112,22 @@ try {
     await wait(rate => window.meter.left.length >= rate / 20, rate);
     await page.keyboard.press("Space");
   }, 261.626, "left");
+  async function button(index, hz, side, chord) {
+    await strike(() => page.evaluate(i => window.padButton(i, 1), index), hz, side, chord);
+    await page.evaluate(i => window.padButton(i, 0), index);
+  }
+  await button(14, 261.626, "left"); // D-pad left
+  await button(1, 659.255, "right"); // east face button
+  if (screenshot) await page.screenshot({ path: screenshot + ".pad.png" });
+  await page.evaluate(() => window.connectPad(false));
+  await page.evaluate(() => window.connectPad(true));
+  await button(6, 261.626, "left", [329.628, 391.995]); // low chord, left trigger
+  await button(7, 659.255, "right", [391.995, 523.251]); // high chord, right trigger
+  await page.evaluate(() => window.connectPad(false));
+  await strike(() => page.keyboard.press("a"), 261.626, "left");
   assert.equal(await page.evaluate(() => window.meter.invalid), 0);
   assert.deepEqual(errors, []);
-  console.log(rate, "Hz stereo playback passed for mouse, keyboard, touch and demo");
+  console.log(rate, "Hz stereo playback passed for mouse, keyboard, touch, gamepad and demo");
 } finally {
   await browser.close();
 }

@@ -15,6 +15,7 @@ mod native {
         Frame, GAMEPAD_AXIS_COUNT, GAMEPAD_BUTTON_COUNT, GamepadButton, GraphicsBackendKind, Input,
         KEY_COUNT, NativeMultisampling, PresentationInput, SoftwarePresentation, SystemCursor,
     };
+    use crate::input::GamepadEvents;
     use sdl3_sys::audio::{SDL_AUDIO_F32, SDL_AudioSpec};
     #[cfg(not(target_os = "emscripten"))]
     use sdl3_sys::clipboard::{SDL_GetClipboardText, SDL_SetClipboardText};
@@ -778,8 +779,7 @@ mod native {
         fn sync_gamepad_input(
             &self,
             &mut Input input,
-            [bool; GAMEPAD_BUTTON_COUNT] event_pressed,
-            [bool; GAMEPAD_BUTTON_COUNT] event_released,
+            mut GamepadEvents events,
         ) {
             let some(gamepad) = self
                 .active_gamepad_id
@@ -791,8 +791,8 @@ mod native {
                     none(),
                     [0.0; GAMEPAD_AXIS_COUNT],
                     [false; GAMEPAD_BUTTON_COUNT],
-                    event_pressed,
-                    event_released,
+                    events.pressed,
+                    events.released,
                 );
                 return;
             };
@@ -808,9 +808,9 @@ mod native {
             .into_iter()
             .enumerate()
             {
-                axes[index] = normalized_gamepad_axis(index, unsafe {
+                axes[index] = gamepad_sample(index, unsafe {
                     SDL_GetGamepadAxis(gamepad.handle, axis)
-                });
+                }).0;
             }
             let mut buttons = [false; GAMEPAD_BUTTON_COUNT];
             for (index, down) in buttons
@@ -822,13 +822,14 @@ mod native {
                     SDL_GetGamepadButton(gamepad.handle, SysGamepadButton::new(index as c_int))
                 };
             }
+            events.sample(axes);
             input.sync_gamepad_state(
                 true,
                 some(&gamepad.name),
                 axes,
                 buttons,
-                event_pressed,
-                event_released,
+                events.pressed,
+                events.released,
             );
         }
 
@@ -1302,8 +1303,7 @@ mod native {
             let mut committed_text = String::new();
             let mut key_text_fallback = String::new();
             let mut clipboard_echo = none();
-            let mut gamepad_event_pressed = [false; GAMEPAD_BUTTON_COUNT];
-            let mut gamepad_event_released = [false; GAMEPAD_BUTTON_COUNT];
+            let mut gamepad = GamepadEvents::new(input.gamepad_axes);
             unsafe {
                 let mut event = SDL_Event { padding: [0; 128] };
                 while SDL_PollEvent(&mut event) {
@@ -1418,36 +1418,37 @@ mod native {
                             self.open_gamepad(event.gamepad_device.which);
                         }
                         SDL_EVENT_GAMEPAD_REMOVED => {
-                            self.close_gamepad(event.gamepad_device.which);
-                            gamepad_event_pressed = [false; GAMEPAD_BUTTON_COUNT];
-                            gamepad_event_released = [false; GAMEPAD_BUTTON_COUNT];
+                            let id = event.gamepad_device.which;
+                            if self.active_gamepad_id == some(id) {
+                                gamepad = GamepadEvents::default();
+                            }
+                            self.close_gamepad(id);
                         }
                         SDL_EVENT_GAMEPAD_AXIS_MOTION => {
-                            let gamepad_axis = event.gamepad_axis;
-                            if gamepad_axis_is_active(gamepad_axis.axis, gamepad_axis.value) {
-                                let changed = self.active_gamepad_id != some(gamepad_axis.which);
-                                if self.activate_gamepad(gamepad_axis.which) && changed {
-                                    gamepad_event_pressed = [false; GAMEPAD_BUTTON_COUNT];
-                                    gamepad_event_released = [false; GAMEPAD_BUTTON_COUNT];
+                            let motion = event.gamepad_axis;
+                            let axis = motion.axis as usize;
+                            if axis < GAMEPAD_AXIS_COUNT {
+                                let (value, active) = gamepad_sample(axis, motion.value);
+                                if active && self.active_gamepad_id != some(motion.which)
+                                    && self.activate_gamepad(motion.which)
+                                {
+                                    gamepad = GamepadEvents::default();
+                                }
+                                if self.active_gamepad_id == some(motion.which) {
+                                    gamepad.motion(axis, value);
                                 }
                             }
                         }
                         SDL_EVENT_GAMEPAD_BUTTON_DOWN | SDL_EVENT_GAMEPAD_BUTTON_UP => {
-                            let gamepad_button = event.gamepad_button;
+                            let button = event.gamepad_button;
                             let down = kind == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
-                            if down {
-                                let changed = self.active_gamepad_id != some(gamepad_button.which);
-                                if self.activate_gamepad(gamepad_button.which) && changed {
-                                    gamepad_event_pressed = [false; GAMEPAD_BUTTON_COUNT];
-                                    gamepad_event_released = [false; GAMEPAD_BUTTON_COUNT];
-                                }
+                            if down && self.active_gamepad_id != some(button.which)
+                                && self.activate_gamepad(button.which)
+                            {
+                                gamepad = GamepadEvents::default();
                             }
-                            if self.active_gamepad_id == some(gamepad_button.which) {
-                                let index = gamepad_button.button as usize;
-                                if index < GamepadButton::LeftTrigger as usize {
-                                    gamepad_event_pressed[index] |= down;
-                                    gamepad_event_released[index] |= !down;
-                                }
+                            if self.active_gamepad_id == some(button.which) {
+                                gamepad.button(button.button as usize, down);
                             }
                         }
                         SDL_EVENT_DROP_BEGIN => input.begin_drop_batch(),
@@ -1464,7 +1465,7 @@ mod native {
                     }
                 }
             }
-            self.sync_gamepad_input(input, gamepad_event_pressed, gamepad_event_released);
+            self.sync_gamepad_input(input, gamepad);
             if self.text_input_active {
                 input.push_text_input(&reconcile_text_input(&committed_text, &key_text_fallback));
             } else {
@@ -1774,23 +1775,25 @@ mod native {
         }
     }
 
-    fn normalized_gamepad_axis(usize index, i16 raw) -> f32 {
+    #[cfg(feature = "rustv")]
+    fn gamepad_sample(usize index, i16 raw) -> (f32, bool) {
+        let trigger = index >= SysGamepadAxis::LEFT_TRIGGER.value() as usize;
+        let sample = crate::rustv::rv_gamepad_sample(i64::from(raw), trigger);
+        (sample.p_value, sample.p_active)
+    }
+
+    #[cfg(any(test, not(feature = "rustv")))]
+    fn reference_gamepad_sample(usize index, i16 raw) -> (f32, bool) {
         if index >= SysGamepadAxis::LEFT_TRIGGER.value() as usize {
-            f32::from(raw.max(0)) / f32::from(i16::MAX)
-        } else if raw >= 0 {
-            f32::from(raw) / f32::from(i16::MAX)
+            (f32::from(raw.max(0)) / f32::from(i16::MAX), raw > 4_096)
         } else {
-            f32::from(raw) / 32_768.0
+            let scale = if raw >= 0 { f32::from(i16::MAX) } else { 32_768.0 };
+            (f32::from(raw) / scale, raw.unsigned_abs() > 8_192)
         }
     }
 
-    fn gamepad_axis_is_active(u8 axis, i16 raw) -> bool {
-        if axis as usize >= SysGamepadAxis::LEFT_TRIGGER.value() as usize {
-            raw > 4_096
-        } else {
-            raw.unsigned_abs() > 8_192
-        }
-    }
+    #[cfg(not(feature = "rustv"))]
+    use reference_gamepad_sample as gamepad_sample;
 
     fn gamepad_name(*mut SDL_Gamepad gamepad) -> text {
         let name = unsafe { SDL_GetGamepadName(gamepad) };
@@ -2054,8 +2057,8 @@ mod native {
             SDL_MouseButtonEvent, SDL_MouseMotionEvent, SDL_MouseWheelEvent, SDL_TextInputEvent,
             SDL_WINDOW_BORDERLESS, SDL_WINDOW_FULLSCREEN, SDL_WINDOW_HIGH_PIXEL_DENSITY,
             SDL_WINDOW_RESIZABLE, android_block_on_pause_value, append_committed_text,
-            apply_mouse_motion, audio_preroll_sample_count, gamepad_axis_is_active,
-            is_paste_shortcut, logical_presentation_mode, normalized_gamepad_axis,
+            apply_mouse_motion, audio_preroll_sample_count, gamepad_sample,
+            is_paste_shortcut, logical_presentation_mode,
             printable_key_event, reconcile_text_input, relative_mouse_system_scale_value,
             wheel_direction_multiplier, window_flags,
         };
@@ -2066,6 +2069,58 @@ mod native {
         #[cfg(not(target_os = "emscripten"))]
         use super::{SDL_HitTestResult, WindowHitTestState, classify_window_hit_test};
         use crate::{GraphicsBackendKind, Input, PresentationInput, SoftwarePresentation};
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "requires a Linux SDL build with SDL_JOYSTICK_VIRTUAL and the dummy video driver"]
+        fn virtual_axis_taps_survive_a_single_poll() {
+            use crate::{GamepadButton, NativeMultisampling};
+            use sdl3_sys::events::{SDL_EVENT_GAMEPAD_AXIS_MOTION, SDL_Event, SDL_GamepadAxisEvent, SDL_PushEvent};
+            use sdl3_sys::joystick::{
+                SDL_AttachVirtualJoystick, SDL_DetachVirtualJoystick, SDL_JOYSTICK_TYPE_GAMEPAD,
+                SDL_VirtualJoystickDesc,
+            };
+            let mut app = super::SdlApp::new("Controller test", 128, 96, 1,
+                false, true, SoftwarePresentation::Letterbox, false, false, false, false, false,
+                GraphicsBackendKind::Software, NativeMultisampling::Off).unwrap();
+            let desc = SDL_VirtualJoystickDesc {
+                r#type: SDL_JOYSTICK_TYPE_GAMEPAD.value() as u16,
+                naxes: 6,
+                nbuttons: 15,
+                name: c"Lantern virtual gamepad".as_ptr(),
+                ..SDL_VirtualJoystickDesc::new()
+            };
+            let id = unsafe { SDL_AttachVirtualJoystick(&desc) };
+            assert_ne!(id.0, 0);
+            let other = unsafe { SDL_AttachVirtualJoystick(&desc) };
+            assert_ne!(other.0, 0);
+            let mut input = Input::default();
+            app.poll(&mut input, true, (128, 96)).unwrap();
+            assert!(input.gamepad_connected());
+            assert!(app.activate_gamepad(id.0));
+            input.begin_frame();
+            for (axis, value) in [(4, i16::MAX), (4, 0), (0, i16::MIN), (0, i16::MAX), (0, 0)] {
+                let mut event = SDL_Event { gaxis: SDL_GamepadAxisEvent {
+                    r#type: SDL_EVENT_GAMEPAD_AXIS_MOTION, which: id, axis, value,
+                    ..Default::default()
+                }};
+                assert!(unsafe { SDL_PushEvent(&mut event) });
+            }
+            // Removing a different pad must preserve the active pad's queue.
+            assert!(unsafe { SDL_DetachVirtualJoystick(other) });
+            app.poll(&mut input, true, (128, 96)).unwrap();
+            let taps = [GamepadButton::LeftTrigger, GamepadButton::LeftStickLeft, GamepadButton::LeftStickRight];
+            for button in taps {
+                assert!(!input.gamepad_down(button));
+                assert!(input.gamepad_pressed(button), "missing press on {button:?}");
+                assert!(input.gamepad_released(button), "missing release on {button:?}");
+            }
+            input.consume_transient();
+            for button in taps {
+                assert!(!input.gamepad_pressed(button) && !input.gamepad_released(button));
+            }
+            assert!(unsafe { SDL_DetachVirtualJoystick(id) });
+        }
 
         #[test]
         fn software_presentation_modes_map_to_sdl() {
@@ -2327,14 +2382,26 @@ mod native {
 
         #[test]
         fn gamepad_axis_normalization_preserves_full_ranges_and_filters_activity() {
-            assert_eq!(normalized_gamepad_axis(0, i16::MIN), -1.0);
-            assert_eq!(normalized_gamepad_axis(0, i16::MAX), 1.0);
-            assert_eq!(normalized_gamepad_axis(4, -100), 0.0);
-            assert_eq!(normalized_gamepad_axis(5, i16::MAX), 1.0);
-            assert!(!gamepad_axis_is_active(0, 4_000));
-            assert!(gamepad_axis_is_active(0, 12_000));
-            assert!(!gamepad_axis_is_active(4, 4_000));
-            assert!(gamepad_axis_is_active(4, 12_000));
+            assert_eq!(gamepad_sample(0, i16::MIN).0, -1.0);
+            assert_eq!(gamepad_sample(0, i16::MAX).0, 1.0);
+            assert_eq!(gamepad_sample(4, -100).0, 0.0);
+            assert_eq!(gamepad_sample(5, i16::MAX).0, 1.0);
+            assert!(!gamepad_sample(0, 4_000).1);
+            assert!(gamepad_sample(0, 12_000).1);
+            assert!(!gamepad_sample(4, 4_000).1);
+            assert!(gamepad_sample(4, 12_000).1);
+        }
+
+        #[cfg(feature = "rustv")]
+        #[test]
+        fn gamepad_samples_match_for_every_signed_axis_value() {
+            for raw in i16::MIN..=i16::MAX {
+                for axis in 0..crate::GAMEPAD_AXIS_COUNT {
+                    let (value, active) = gamepad_sample(axis, raw);
+                    let (expected, moving) = super::reference_gamepad_sample(axis, raw);
+                    assert_eq!((value.to_bits(), active), (expected.to_bits(), moving));
+                }
+            }
         }
 
         #[test]

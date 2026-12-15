@@ -842,6 +842,52 @@ that suffix. The original `InputFrame`, `record`, `frames` and `next_frame`
 APIs expose just the keyboard, mouse and gamepad fields. Lantern's SDK
 commands for recording a game use a separate JSON format.
 
+## Read a gamepad
+
+Read the [active gamepad](../src/native/input.rv) in `Game::update`.
+Use `gamepad_pressed` for one action, `gamepad_down` for a held control
+and `gamepad_released` for the end of a press. A quick tap between two
+updates can produce both edges with `gamepad_down` false. Lantern clears
+the edges before the next simulation update, including catch-up steps.
+
+```rust
+use rust native;
+use lantern_engine::{GamepadAxis, GamepadButton, Input};
+
+fn read_pad(&Input input) -> ((f32, f32), f32, bool) {
+    let movement = input.gamepad_left_stick(0.18);
+    let strength = input.gamepad_axis(GamepadAxis::LeftTrigger);
+    let chord = input.gamepad_pressed(GamepadButton::LeftTrigger);
+    return (movement, strength, chord);
+}
+```
+
+Sticks run from −1 to 1 with positive Y down. Triggers run from 0 to 1.
+[Portable RustV](../src/rustv/controller.rv) normalizes the signed SDL
+readings and computes six virtual buttons. Each trigger activates at
+0.5. Left-stick directions activate at 0.55 on the corresponding axis.
+A diagonal can press two directions at once. The stick dead zone affects
+the returned movement vector independently of these thresholds.
+
+The [input collector](../src/native/input/events.rv) tracks transitions
+in SDL event order, then reads the active pad to settle the held state.
+A press on another controller or a deliberate stick or trigger movement
+switches the active device. The first four face buttons use positions
+such as `South` and `West` so a game can keep its layout across brands.
+Record and play taps through `InputReplay`. A press that ends with the
+button up restores both edges from the existing replay fields.
+
+For a queue-level regression test on Linux, use a build with SDL's virtual
+joystick driver. The [local build](#build-with-a-local-rustv-sdl-checkout)
+includes it in the `full` profile. This optional test queues a trigger tap
+and both stick directions, removes a second controller, then checks the
+next two updates. It uses the dummy driver and needs no physical pad.
+
+```sh
+SDL_VIDEO_DRIVER=dummy SDL_RENDER_DRIVER=software RUSTV_SDL_PROFILE=full \
+  "$RUSTV_SDL_DIR/tools/cargo.sh" test --locked --lib virtual_axis_taps -- --ignored --test-threads=1
+```
+
 ## Add a thumbstick
 
 With the default RustV feature, build the engine with
@@ -983,6 +1029,12 @@ or drag across them. Use two fingers for a chord. Press Space or choose
 **Play** to hear the demo. **Stop** lets the last notes fade. Escape
 closes the desktop window.
 
+On a gamepad use the D-pad for the low notes and the four face buttons
+for the high notes. Each group follows **left, down, up, right**.
+Press either trigger for a chord or **Start** for the demo. The keycaps
+switch to controller diagrams as soon as you play a note on the pad.
+A keyboard note switches the labels back.
+
 ```sh
 cargo run --locked --example rustv_chimes
 cargo run --locked --example rustv_chimes -- --wav chimes.wav
@@ -1043,7 +1095,9 @@ Open `target/chimes/chimes.html` and tap a bar to enable sound. The
 [Playwright test](../tests/web_chimes.mjs) listens to the stereo output
 inside the browser. Run `node tests/web_chimes.mjs target/chimes/chimes.html`
 with a working audio output. It checks pitch and panning on mouse,
-keyboard and touch input. Use `LANTERN_BROWSER=firefox` for Firefox.
+keyboard, touch and simulated gamepad input. It disconnects and reconnects
+the pad before playing both trigger chords. Use `LANTERN_BROWSER=firefox`
+for Firefox.
 
 ## Read audio samples
 

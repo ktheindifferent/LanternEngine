@@ -16,6 +16,30 @@ export fn gamepad_axis(f32 value, bool trigger) -> f32 {
     return clamp(value, if trigger { 0.0 } else { -1.0 }, 1.0);
 }
 
+// Normalize SDL's signed axis range without losing the negative endpoint.
+// A trigger never reports a negative strength. Only a deliberate movement
+// selects another controller.
+copy struct PadSample(f32 value, bool active);
+export fn gamepad_sample(i64 raw, bool trigger) -> PadSample {
+    if trigger && raw < 0i64 { return PadSample(0.0, false); }
+    let scale = if raw < 0i64 { 32768.0 } else { 32767.0 };
+    let active = if trigger { raw > 4096i64 } else { raw < -8192i64 || raw > 8192i64 };
+    return PadSample(math.from_i64(raw) / scale, active);
+}
+
+// Six virtual buttons, in GamepadButton order starting at LeftTrigger.
+// The same comparisons apply to SDL events, a whole poll and replay input.
+export fn gamepad_buttons(f32 x, f32 y, f32 left, f32 right, f32 stick, f32 trigger) -> int {
+    let mut buttons = 0;
+    if left >= trigger { buttons = buttons | 1; }
+    if right >= trigger { buttons = buttons | 2; }
+    if y <= -stick { buttons = buttons | 4; }
+    if y >= stick { buttons = buttons | 8; }
+    if x <= -stick { buttons = buttons | 16; }
+    if x >= stick { buttons = buttons | 32; }
+    return buttons;
+}
+
 export fn radial_stick(f32 x, f32 y, f32 dead_zone, f32 fallback) -> V2 {
     let raw = V2(gamepad_axis(x, false), gamepad_axis(y, false));
     let inner = if math.finite(dead_zone) { clamp(dead_zone, 0.0, 0.95) } else { fallback };

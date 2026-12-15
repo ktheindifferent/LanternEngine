@@ -1,4 +1,7 @@
 use rust native;
+mod events;
+pub(crate) use events::GamepadEvents;
+
 pub const KEY_COUNT: usize = 512;
 pub const MOUSE_BUTTON_COUNT: usize = 8;
 pub const GAMEPAD_AXIS_COUNT: usize = 6;
@@ -450,32 +453,7 @@ impl Input {
     }
 
     fn refresh_virtual_gamepad_buttons(&mut self) {
-        let left_trigger =
-            self.gamepad_axis(GamepadAxis::LeftTrigger) >= GAMEPAD_TRIGGER_BUTTON_THRESHOLD;
-        let right_trigger =
-            self.gamepad_axis(GamepadAxis::RightTrigger) >= GAMEPAD_TRIGGER_BUTTON_THRESHOLD;
-        let left_x = self.gamepad_axis(GamepadAxis::LeftX);
-        let left_y = self.gamepad_axis(GamepadAxis::LeftY);
-        for (button, down) in [
-            (GamepadButton::LeftTrigger, left_trigger),
-            (GamepadButton::RightTrigger, right_trigger),
-            (
-                GamepadButton::LeftStickUp,
-                left_y <= -GAMEPAD_DIGITAL_STICK_THRESHOLD,
-            ),
-            (
-                GamepadButton::LeftStickDown,
-                left_y >= GAMEPAD_DIGITAL_STICK_THRESHOLD,
-            ),
-            (
-                GamepadButton::LeftStickLeft,
-                left_x <= -GAMEPAD_DIGITAL_STICK_THRESHOLD,
-            ),
-            (
-                GamepadButton::LeftStickRight,
-                left_x >= GAMEPAD_DIGITAL_STICK_THRESHOLD,
-            ),
-        ] {
+        for (button, down) in events::virtual_buttons(self.gamepad_axes) {
             self.update_gamepad_button(button as usize, down);
         }
     }

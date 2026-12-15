@@ -27,7 +27,8 @@ and replays pressure-sensitive strokes on the desktop and in a browser.
 
 Play [Lantern Chimes](docs/rustv.md#play-lantern-chimes) with
 `cargo run --locked --example rustv_chimes`. Try a chord with two fingers
-or export the demo to a stereo WAV file with `-- --wav chimes.wav`.
+or either [gamepad](docs/rustv.md#read-a-gamepad) trigger. Export the demo
+to a stereo WAV file with `-- --wav chimes.wav`.
 
 An optional [direct SDL build](docs/rustv.md#build-with-a-local-rustv-sdl-checkout)
 uses a local RustV-SDL checkout to build the platform library from RustV.

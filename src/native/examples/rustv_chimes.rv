@@ -1,7 +1,7 @@
 use rust native;
 use lantern_engine::{
     Audio, AudioClip, AudioClipCursor, AudioClipPlayback, Color, Engine, EngineConfig,
-    EngineControl, Frame, Game, GraphicsBackendKind, Input, Key, MouseButton,
+    EngineControl, Frame, Game, GamepadButton, GraphicsBackendKind, Input, Key, MouseButton,
     draw_text_scaled, measure_text,
 };
 
@@ -12,6 +12,12 @@ const TICK: usize = HZ as usize / 60;
 const STEP: usize = 12;
 const RELEASE: usize = 45;
 const KEYS: [Key; 8] = [Key::A, Key::S, Key::D, Key::F, Key::G, Key::H, Key::J, Key::K];
+// Each group runs from left to right, using the two middle positions
+// for down and up. Face buttons use positions across controller brands.
+const PAD: [GamepadButton; 8] = [
+    GamepadButton::DpadLeft, GamepadButton::DpadDown, GamepadButton::DpadUp, GamepadButton::DpadRight,
+    GamepadButton::West, GamepadButton::South, GamepadButton::North, GamepadButton::East,
+];
 const RATES: [f32; 8] = [1.0, 1.122_462, 1.259_921, 1.498_307, 1.681_793, 2.0, 2.244_924, 2.519_842];
 // A set bit strikes that bar. A zero gives the previous notes time to ring.
 const SONG: [u8; 20] = [
@@ -26,6 +32,7 @@ struct Chimes {
     [AudioClipCursor; 8] voices,
     u8 ringing,
     u8 held,
+    bool show_pad,
     option<usize> tick,
     [u8; 8] flash,
     bool dirty,
@@ -42,7 +49,7 @@ impl Chimes {
         ok(Self {
             note,
             voices: [AudioClipCursor::default(); 8],
-            ringing: 0, held: 0, tick: none(), flash: [0; 8], dirty: true,
+            ringing: 0, held: 0, show_pad: false, tick: none(), flash: [0; 8], dirty: true,
         })
     }
 
@@ -61,6 +68,20 @@ impl Chimes {
         for (i, key) in KEYS.iter().enumerate() {
             if input.pressed(*key) { strikes |= 1 << i; }
         }
+
+        let mut pad = 0;
+        for (i, &button) in PAD.iter().enumerate() {
+            if input.gamepad_pressed(button) { pad |= 1 << i; }
+        }
+        if input.gamepad_pressed(GamepadButton::LeftTrigger) { pad |= 0x0d; }
+        if input.gamepad_pressed(GamepadButton::RightTrigger) { pad |= 0xa8; }
+        let start = input.gamepad_pressed(GamepadButton::Start);
+        let show_pad = input.gamepad_connected()
+            && (start || pad != 0 || (self.show_pad && strikes == 0 && !toggle));
+        self.dirty |= self.show_pad != show_pad;
+        self.show_pad = show_pad;
+        toggle |= start;
+        strikes |= pad;
 
         let mut down = 0;
         for p in input.contacts() {
@@ -159,7 +180,7 @@ fn label(&mut Frame frame, i32 x, i32 y, i32 scale, &str name, Color color) {
     draw_text_scaled(frame, x - w / 2, y, scale, name, color);
 }
 
-fn bar(&mut Frame frame, usize i, u8 light) {
+fn bar(&mut Frame frame, usize i, u8 light, bool show_pad) {
     let x = 83 + 86 * i as i32;
     let y = 120 + (light / 5) as i32;
     let h = 198 - (i as i32 * 12);
@@ -184,7 +205,22 @@ fn bar(&mut Frame frame, usize i, u8 light) {
 
     let key = if light > 0 { tint } else { Color::rgb(51, 54, 92) };
     frame.rounded_rect(x - 21, 345, 42, 36, 8, key);
-    label(frame, x, 356, 2, keys[i], if light > 0 { NIGHT } else { CLOUD });
+    let foreground = if light > 0 { NIGHT } else { CLOUD };
+    if show_pad {
+        let directions = [(-10, 0), (0, 9), (0, -9), (10, 0)];
+        for (n, &(dx, dy)) in directions.iter().enumerate() {
+            let active = n == i % 4;
+            let color = if active { foreground } else { key.mix(foreground, 0.30) };
+            let (cx, cy) = (x + dx, 363 + dy);
+            if i < 4 {
+                frame.rounded_rect(cx - 4, cy - 4, 9, 9, 2, color);
+            } else {
+                frame.filled_circle(cx, cy, 4.25, color);
+            }
+        }
+    } else {
+        label(frame, x, 356, 2, keys[i], foreground);
+    }
 }
 
 impl Game for Chimes {
@@ -220,9 +256,14 @@ impl Game for Chimes {
         }
         label(frame, 664, 46, 3, if playing { "STOP" } else { "PLAY" }, NIGHT);
         for (i, &light) in self.flash.iter().enumerate() {
-            bar(frame, i, light);
+            bar(frame, i, light, self.show_pad);
         }
-        label(frame, 384, 400, 2, "TAP OR SLIDE TO PLAY      SPACE FOR THE DEMO", Color::rgb(174, 174, 211));
+        let help = if self.show_pad {
+            "D-PAD + FACE BUTTONS   TRIGGERS FOR CHORDS   START FOR DEMO"
+        } else {
+            "TAP OR SLIDE TO PLAY      SPACE FOR THE DEMO"
+        };
+        label(frame, 384, 400, 2, help, Color::rgb(174, 174, 211));
     }
 }
 
@@ -261,6 +302,34 @@ mod tests {
             pen: false, tilt_x: 0.0, tilt_y: 0.0, eraser: false, barrel: false,
             released: false, canceled: false,
         }
+    }
+
+    #[test]
+    fn gamepad_positions_and_chords_share_the_keys() {
+        let mut instrument = Chimes::new().unwrap();
+        for (i, &button) in PAD.iter().enumerate() {
+            let mut input = Input::default();
+            input.set_gamepad_button_down(button, true);
+            assert_eq!(instrument.controls(&input), 1 << i);
+            assert!(instrument.show_pad);
+            input.set_gamepad_button_pressed(button, false);
+            assert_eq!(instrument.controls(&input), 0);
+            input.set_key_pressed(KEYS[i], true);
+            assert_eq!(instrument.controls(&input), 1 << i);
+            assert!(!instrument.show_pad);
+        }
+
+        let mut input = Input::default();
+        input.set_gamepad_axis(lantern_engine::GamepadAxis::LeftTrigger, 0.9);
+        input.set_gamepad_axis(lantern_engine::GamepadAxis::RightTrigger, 0.8);
+        input.set_gamepad_button_down(GamepadButton::Start, true);
+        assert_eq!(instrument.controls(&input), 0xad);
+        assert_eq!(instrument.tick, Some(0));
+        assert!(instrument.show_pad);
+        instrument.dirty = false;
+        assert_eq!(instrument.controls(&Input::default()), 0);
+        assert!(!instrument.show_pad);
+        assert!(instrument.dirty);
     }
 
     #[test]
