@@ -125,9 +125,39 @@ try {
   await button(7, 659.255, "right", [391.995, 523.251]); // high chord, right trigger
   await page.evaluate(() => window.connectPad(false));
   await strike(() => page.keyboard.press("a"), 261.626, "left");
+  // Keep the mixer ticking while the device is paused. A live queue that
+  // drops new data once full loses this note even after the device resumes.
+  await page.evaluate(async () => {
+    const { audioContext } = window.Module.SDL3;
+    await audioContext.suspend();
+    // Wait for more than one second of fixed updates. Count at most a
+    // quarter second per frame, matching the engine's wall-clock limit.
+    let previous = performance.now();
+    let elapsed = 0;
+    while (elapsed < 1200) {
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      const now = performance.now();
+      elapsed += Math.min(250, now - previous);
+      previous = now;
+    }
+  });
+  await strike(async () => {
+    await page.keyboard.press("k");
+    await page.evaluate(async () => {
+      // The highest note lasts just under 300 ms. Let all of it enter
+      // the queue so a surviving tail cannot satisfy the pitch check.
+      const start = performance.now();
+      while (performance.now() - start < 360) {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+      }
+      const { audioContext } = window.Module.SDL3;
+      if (audioContext.state !== "suspended") throw new Error("output resumed too soon");
+      await audioContext.resume();
+    });
+  }, 659.255, "right");
   assert.equal(await page.evaluate(() => window.meter.invalid), 0);
   assert.deepEqual(errors, []);
-  console.log(rate, "Hz stereo playback passed for mouse, keyboard, touch, gamepad and demo");
+  console.log(rate, "Hz stereo playback passed for mouse, keyboard, touch, gamepad, demo and resume");
 } finally {
   await browser.close();
 }

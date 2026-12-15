@@ -16,7 +16,12 @@ mod native {
         KEY_COUNT, NativeMultisampling, PresentationInput, SoftwarePresentation, SystemCursor,
     };
     use crate::input::GamepadEvents;
-    use sdl3_sys::audio::{SDL_AUDIO_F32, SDL_AudioSpec};
+    use sdl3_sys::audio::{
+        SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, SDL_AUDIO_F32, SDL_AudioSpec, SDL_AudioStream,
+        SDL_ClearAudioStream, SDL_DestroyAudioStream, SDL_GetAudioStreamData,
+        SDL_GetAudioStreamQueued, SDL_OpenAudioDeviceStream,
+        SDL_PutAudioStreamData, SDL_ResumeAudioStreamDevice,
+    };
     #[cfg(not(target_os = "emscripten"))]
     use sdl3_sys::clipboard::{SDL_GetClipboardText, SDL_SetClipboardText};
     #[cfg(not(target_os = "emscripten"))]
@@ -73,7 +78,6 @@ mod native {
     const SDL_LOGICAL_PRESENTATION_DISABLED: c_int = 0;
     const SDL_LOGICAL_PRESENTATION_STRETCH: c_int = 1;
     const SDL_LOGICAL_PRESENTATION_LETTERBOX: c_int = 2;
-    const SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK: u32 = 0xffff_ffff;
     const SDL_AUDIO_PREROLL_MILLISECONDS: usize = 120;
     const SDL_EVENT_QUIT: u32 = 0x100;
     #[cfg(target_os = "android")]
@@ -127,11 +131,6 @@ mod native {
 
     #[repr(C)]
     struct SDL_Texture {
-        [u8; 0] _private,
-    }
-
-    #[repr(C)]
-    struct SDL_AudioStream {
         [u8; 0] _private,
     }
 
@@ -289,15 +288,6 @@ mod native {
         *const c_char data,
     }
 
-    type SdlAudioStreamCallback = option<
-        extern "C" fn(
-            userdata: *mut c_void,
-            stream: *mut SDL_AudioStream,
-            additional_amount: c_int,
-            total_amount: c_int,
-        ),
-    >;
-
     #[cfg(target_os = "android")]
     type SdlEventFilter = option<unsafe extern "C" fn(*mut c_void, *mut SDL_Event) -> bool>;
 
@@ -385,20 +375,6 @@ mod native {
             *const c_void dstrect,
         ) -> bool;
         fn SDL_RenderPresent(*mut SDL_Renderer renderer) -> bool;
-        fn SDL_OpenAudioDeviceStream(
-            u32 devid,
-            *const SDL_AudioSpec spec,
-            SdlAudioStreamCallback callback,
-            *mut c_void userdata,
-        ) -> *mut SDL_AudioStream;
-        fn SDL_ResumeAudioStreamDevice(*mut SDL_AudioStream stream) -> bool;
-        fn SDL_DestroyAudioStream(*mut SDL_AudioStream stream);
-        fn SDL_PutAudioStreamData(
-            *mut SDL_AudioStream stream,
-            *const c_void buf,
-            c_int len,
-        ) -> bool;
-        fn SDL_GetAudioStreamQueued(*mut SDL_AudioStream stream) -> c_int;
         fn SDL_GetError() -> *const c_char;
     }
 
@@ -1573,20 +1549,44 @@ mod native {
         }
 
         pub fn queue_audio(&mut self, &[f32] samples) -> result<(), text> {
-            if self.audio_stream.is_null() || is_empty(samples) {
-                return ok(());
-            }
-            unsafe {
-                if SDL_GetAudioStreamQueued(self.audio_stream) > self.sample_rate * 4 * 2 {
-                    return ok(());
-                }
-                let len = std::mem::size_of_val(samples) as c_int;
-                if !SDL_PutAudioStreamData(self.audio_stream, samples.as_ptr().cast(), len) {
-                    return err(last_error());
-                }
-            }
-            ok(())
+            unsafe { send_audio(self.audio_stream, self.sample_rate, samples) }
         }
+    }
+
+    unsafe fn send_audio(*mut SDL_AudioStream stream, i32 sample_rate, &[f32] samples) -> result<(), text> {
+        if stream.is_null() || is_empty(samples) {
+            return ok(());
+        }
+        unsafe {
+            // Keep at most one second of the newest stereo input. The
+            // normal path queries once and delivers the mix unchanged.
+            let limit = sample_rate.max(1) as usize * 2;
+            let samples = &samples[len(samples).saturating_sub(limit)..];
+            let len = c_int::try_from(std::mem::size_of_val(samples))
+                .map_err(|_| "SDL audio block is too large".to_string())?;
+            let room = sample_rate.saturating_mul(8).saturating_sub(len).max(0);
+            loop {
+                // Queued is measured in input bytes. A read discards
+                // *output* bytes, possibly at a different sample rate.
+                let queued = SDL_GetAudioStreamQueued(stream);
+                if queued < 0 { return err(last_error()); }
+                if queued <= room { break; }
+                let mut discard = [0u32; 512];
+                let count = SDL_GetAudioStreamData(
+                    stream, discard.as_mut_ptr().cast(), std::mem::size_of_val(&discard) as c_int,
+                );
+                if count < 0 { return err(last_error()); }
+                if count == 0 {
+                    // A resampler may retain a partial frame at the end.
+                    if !SDL_ClearAudioStream(stream) { return err(last_error()); }
+                    break;
+                }
+            }
+            if !SDL_PutAudioStreamData(stream, samples.as_ptr().cast(), len) {
+                return err(last_error());
+            }
+        }
+        ok(())
     }
 
     impl Drop for SdlApp {
@@ -2471,6 +2471,130 @@ mod native {
             assert_eq!(std::mem::offset_of!(SDL_AudioSpec, format), 0);
             assert_eq!(std::mem::offset_of!(SDL_AudioSpec, channels), 4);
             assert_eq!(std::mem::offset_of!(SDL_AudioSpec, freq), 8);
+        }
+
+        // An unbound SDL stream gives us a paused consumer with no real
+        // audio device. Resume by pulling the samples out synchronously.
+        struct TestStream(*mut super::SDL_AudioStream);
+
+        impl TestStream {
+            fn new(i32 rate) -> Self {
+                let spec = SDL_AudioSpec { format: SDL_AUDIO_F32, channels: 2, freq: rate };
+                let stream = unsafe { sdl3_sys::audio::SDL_CreateAudioStream(&spec, &spec) };
+                assert!(!stream.is_null());
+                Self(stream)
+            }
+
+            fn read(&self) -> list<f32> {
+                unsafe {
+                    let bytes = super::SDL_GetAudioStreamQueued(self.0);
+                    assert!(bytes >= 0 && bytes % 8 == 0);
+                    let mut output = list![0.0; bytes as usize / 4];
+                    if bytes > 0 {
+                        let count = sdl3_sys::audio::SDL_GetAudioStreamData(
+                            self.0, output.as_mut_ptr().cast(), bytes,
+                        );
+                        assert_eq!(count, bytes);
+                    }
+                    output
+                }
+            }
+        }
+
+        impl Drop for TestStream {
+            fn drop(&mut self) {
+                unsafe { super::SDL_DestroyAudioStream(self.0); }
+            }
+        }
+
+        #[test]
+        fn audio_queue_keeps_the_latest_cue_after_playback_stalls() {
+            let rate = 8000;
+            let stream = TestStream::new(rate);
+            let input = list![0.0f32; rate as usize * 2 + 2];
+            unsafe {
+                assert!(super::SDL_PutAudioStreamData(
+                    stream.0, input.as_ptr().cast(), std::mem::size_of_val(input.as_slice()) as i32,
+                ));
+                super::send_audio(stream.0, rate, &[0.25, -0.25, 0.5, -0.5]).unwrap();
+            }
+            let samples = stream.read();
+            assert!(samples.len() <= rate as usize * 2);
+            assert!(samples.ends_with(&[0.25, -0.25, 0.5, -0.5]));
+            assert!(samples[..samples.len() - 4].iter().all(|value| *value == 0.0));
+        }
+
+        #[test]
+        fn audio_queue_keeps_a_note_that_spans_the_limit() {
+            let rate = 8000;
+            let stream = TestStream::new(rate);
+            let input = list![0.0f32; rate as usize * 2 - 2];
+            unsafe {
+                super::send_audio(stream.0, rate, &input).unwrap();
+                super::send_audio(stream.0, rate, &[0.25, -0.25]).unwrap();
+                assert_eq!(super::SDL_GetAudioStreamQueued(stream.0), rate * 8);
+                super::send_audio(stream.0, rate, &[0.75, -0.625]).unwrap();
+            }
+            let samples = stream.read();
+            assert!(samples.len() <= rate as usize * 2);
+            assert!(samples.ends_with(&[0.25, -0.25, 0.75, -0.625]));
+        }
+
+        #[test]
+        fn audio_queue_retains_a_contiguous_tail_during_a_long_pause() {
+            let rate = 44100;
+            let stream = TestStream::new(rate);
+            let input: list<f32> = (0..(rate * 6)).map(|i| (i % 127) as f32 / 128.0).collect();
+            for block in input.chunks(1470) {
+                unsafe { super::send_audio(stream.0, rate, block).unwrap(); }
+            }
+            let samples = stream.read();
+            assert!(samples.len() > rate as usize && samples.len() <= rate as usize * 2);
+            assert!(input.ends_with(&samples));
+        }
+
+        #[test]
+        fn audio_queue_counts_input_bytes_when_the_device_resamples() {
+            let input = SDL_AudioSpec { format: SDL_AUDIO_F32, channels: 2, freq: 44100 };
+            let output = SDL_AudioSpec { format: SDL_AUDIO_F32, channels: 1, freq: 22050 };
+            let raw = unsafe { sdl3_sys::audio::SDL_CreateAudioStream(&input, &output) };
+            assert!(!raw.is_null());
+            let stream = TestStream(raw);
+            let block = list![0.25; 1470];
+            for _ in 0..120 {
+                unsafe { super::send_audio(stream.0, input.freq, &block).unwrap(); }
+            }
+            let queued = unsafe { super::SDL_GetAudioStreamQueued(stream.0) };
+            assert!(queued > 42000 * 8 && queued <= input.freq * 8);
+            let mut sample = 0.0f32;
+            let read = unsafe {
+                super::SDL_GetAudioStreamData(stream.0, std::ptr::addr_of_mut!(sample).cast(), 4)
+            };
+            assert_eq!(read, 4);
+            assert!((sample - 0.25).abs() < 0.01);
+        }
+
+        #[test]
+        fn audio_queue_keeps_only_the_tail_of_an_oversized_block() {
+            let stream = TestStream::new(8000);
+            let mut block = list![0.125; 16002];
+            block[0] = 1.0;
+            block[1] = -1.0;
+            unsafe { super::send_audio(stream.0, 8000, &block).unwrap(); }
+            let samples = stream.read();
+            assert_eq!(samples.len(), 16000);
+            assert!(samples.iter().all(|v| *v == 0.125));
+        }
+
+        #[test]
+        fn audio_queue_preserves_normal_order_and_an_empty_update() {
+            let stream = TestStream::new(44100);
+            unsafe {
+                super::send_audio(stream.0, 44100, &[0.125, -0.125, 0.0, 0.0]).unwrap();
+                super::send_audio(stream.0, 44100, &[]).unwrap();
+                super::send_audio(stream.0, 44100, &[-0.25, 0.5]).unwrap();
+            }
+            assert_eq!(stream.read(), [0.125, -0.125, 0.0, 0.0, -0.25, 0.5]);
         }
 
         #[test]

@@ -1012,6 +1012,11 @@ cursor and call `mix_clip` each update until it returns `false`.
 
 Lantern sends the device only the elapsed part of the mix. The rest
 can still combine with later voices before the samples are clamped.
+If the output device stops draining audio, the [SDL stream](../src/native/sdl.rv)
+can fall behind the game. When a new update would bring the queued audio
+past one second, Lantern drains small blocks from the oldest end before
+adding the new mix. A note can start before this limit and finish after
+it. Recording an `AudioClip` keeps every frame, even during a long pause.
 
 Lantern ignores a procedural voice with a non-finite duration, frequency
 or gain. A non-finite sample gain mutes that voice while the cursor keeps
@@ -1096,8 +1101,9 @@ Open `target/chimes/chimes.html` and tap a bar to enable sound. The
 inside the browser. Run `node tests/web_chimes.mjs target/chimes/chimes.html`
 with a working audio output. It checks pitch and panning on mouse,
 keyboard, touch and simulated gamepad input. It disconnects and reconnects
-the pad before playing both trigger chords. Use `LANTERN_BROWSER=firefox`
-for Firefox.
+the pad before playing both trigger chords. It also suspends Web Audio
+for over a second, plays a high note while paused and checks the note
+after playback resumes. Use `LANTERN_BROWSER=firefox` for Firefox.
 
 ## Read audio samples
 
