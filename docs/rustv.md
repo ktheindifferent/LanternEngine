@@ -777,6 +777,34 @@ the slice returned by `pose.morph_weights_mut(node)`. If a required key is missi
 row widths disagree, `sample_into` returns `false` and leaves the slice
 unchanged. Use `sample` when you want an owned copy.
 
+### Build several skin palettes from one pose
+
+Each skin selects its own joints and inverse bind matrices. When a model
+has several skins, compute the global transforms once after sampling its
+animation. Keep their original node order. The instance's world transform
+belongs on the draw, after skinning.
+
+```rustv
+use rust native;
+use lantern_engine::prelude::*;
+
+fn palettes(&ModelAsset model, &ModelPose pose) -> result<list<SkinPalette>, ModelAnimationError> {
+    let nodes = pose.global_matrices(model)?;
+    let mut palettes = Vec::with_capacity(len(model.skins));
+    for index in 0..len(model.skins) {
+        let palette = SkinPalette::from_global_matrices(model, index, &nodes)?;
+        push(palettes, palette);
+    }
+    ok(palettes)
+}
+```
+
+For a single skin, `pose.skin_palette(model, index)` performs both steps.
+`prepare_model_draws` already shares the global transforms across skins
+and the palette across primitives that use the same skin. Nodes may appear
+before their parents. The engine walks each branch iteratively and reports
+the node involved if it finds a cycle or an out-of-range parent.
+
 ## Animate a model in WebGL 2
 
 [Wind Study](../src/native/examples/native_model.rv) uses a two-joint banner

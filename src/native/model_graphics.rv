@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::{
     GraphicsResources, Mat4, ModelAnimationError, ModelAsset, ModelHandle, ModelPose,
-    PbrMaterialAsset, PbrTextureRef, ResourceRevision, TextureHandle,
+    PbrMaterialAsset, PbrTextureRef, ResourceRevision, SkinPalette, TextureHandle,
 };
 
 /// Stable texture positions used by a metallic-roughness model shader.
@@ -310,7 +310,10 @@ pub fn prepare_validated_model_draws(
             if let some(palette) = skin_palettes.get(&skin_index) {
                 some(Arc::clone(palette))
             } else {
-                let palette: Arc<[Mat4]> = pose.skin_palette(model, skin_index)?.matrices.into();
+                let palette: Arc<[Mat4]> =
+                    SkinPalette::from_global_matrices(model, skin_index, &global_matrices)?
+                        .matrices
+                        .into();
                 skin_palettes.insert(skin_index, Arc::clone(&palette));
                 some(palette)
             }
@@ -796,6 +799,56 @@ mod tests {
         assert!(Arc::ptr_eq(
             &draws[0].morph_weights,
             &draws[1].morph_weights
+        ));
+    }
+
+    #[test]
+    fn different_skins_share_a_pose_but_keep_their_joint_order_and_bind_matrices() {
+        let mut model = static_model(PbrMaterialAsset::default());
+        model.meshes[0].primitives[0] = triangle(none(), true);
+        model.nodes = (0..3)
+            .map(|node| ModelNodeAsset {
+                name: format!("piece {node}"),
+                parent: (node < 2).then_some(2),
+                local_transform: TransformTrs {
+                    translation: [Vec3::X, Vec3::Y, Vec3::Z][node],
+                    ..TransformTrs::default()
+                },
+                mesh: some(0),
+                skin: some(node % 2),
+                ..ModelNodeAsset::default()
+            })
+            .collect();
+        model.skins = list![
+            SkinAsset {
+                joints: vec![0, 2],
+                inverse_bind_matrices: vec![Mat4::IDENTITY, Mat4::translation(Vec3::Y)],
+                ..SkinAsset::default()
+            },
+            SkinAsset {
+                joints: vec![2, 1],
+                inverse_bind_matrices: vec![Mat4::translation(Vec3::X * 2.0), Mat4::IDENTITY],
+                ..SkinAsset::default()
+            },
+        ];
+        let mut pose = ModelPose::from_bind_pose(&model);
+        pose.local_mut(2).unwrap().translation = Vec3::Z * 4.0;
+        let world = Mat4::translation(Vec3::X * 9.0);
+        let draws = prepare_model_draws(&model, &pose, world).unwrap();
+        assert_eq!(draws.len(), 3);
+        for (index, draw) in draws.iter().enumerate() {
+            let expected = pose.skin_palette(&model, index % 2).unwrap();
+            assert_eq!(draw.skin_palette.as_deref(), Some(expected.as_slice()));
+            assert_eq!(draw.transform, world);
+        }
+        assert!(Arc::ptr_eq(
+            draws[0].skin_palette.as_ref().unwrap(),
+            draws[2].skin_palette.as_ref().unwrap()
+        ));
+        assert_ne!(draws[0].skin_palette, draws[1].skin_palette);
+        assert!(!Arc::ptr_eq(
+            draws[0].skin_palette.as_ref().unwrap(),
+            draws[1].skin_palette.as_ref().unwrap()
         ));
     }
 

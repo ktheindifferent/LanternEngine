@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
-use crate::model::{MODEL_VALIDATION_ERROR_LIMIT, ModelAsset, TransformTrs};
+use crate::model::{MODEL_VALIDATION_ERROR_LIMIT, ModelAsset, SkinAsset, TransformTrs};
 use crate::{Mat4, Quat, Vec3};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -478,10 +478,43 @@ impl ModelPose {
                 actual: len(self.local_transforms),
             });
         }
-        let mut matrices = list![Mat4::IDENTITY; model.nodes.len()];
-        let mut states = list![0_u8; model.nodes.len()];
-        for node in 0..len(model.nodes) {
-            resolve_global_matrix(node, model, self, &mut matrices, &mut states)?;
+        // Parents may follow their children in an imported model. Record
+        // the next unresolved branch, then compose it from the root down.
+        // Each node enters and leaves the path at most once.
+        let count = len(model.nodes);
+        let mut matrices = list![Mat4::IDENTITY; count];
+        let mut states = list![0_u8; count];
+        let mut path = Vec::new();
+        for start in 0..count {
+            let mut node = start;
+            while states[node] != 2 {
+                if states[node] == 1 {
+                    return err(ModelAnimationError::InvalidHierarchy {
+                        node,
+                        reason: "parent cycle".to_string(),
+                    });
+                }
+                states[node] = 1;
+                push(path, node);
+                let some(parent) = model.nodes[node].parent else {
+                    break;
+                };
+                if parent >= count {
+                    return err(ModelAnimationError::InvalidHierarchy {
+                        node,
+                        reason: format!("parent {parent} is out of range"),
+                    });
+                }
+                node = parent;
+            }
+            while let some(node) = path.pop() {
+                let local = self.local_transforms[node].matrix();
+                matrices[node] = match model.nodes[node].parent {
+                    some(parent) => matrices[parent] * local,
+                    none() => local,
+                };
+                states[node] = 2;
+            }
         }
         ok(matrices)
     }
@@ -491,35 +524,27 @@ impl ModelPose {
         &ModelAsset model,
         usize skin_index,
     ) -> result<SkinPalette, ModelAnimationError> {
-        let skin = model
-            .skins
-            .get(skin_index)
-            .ok_or(ModelAnimationError::SkinOutOfRange { skin: skin_index })?;
-        if len(skin.joints) != len(skin.inverse_bind_matrices) {
-            return err(ModelAnimationError::InvalidSkin {
-                skin: skin_index,
-                reason: format!(
-                    "{} joints have {} inverse bind matrices",
-                    skin.joints.len(),
-                    skin.inverse_bind_matrices.len()
-                ),
-            });
-        }
-        let global = self.global_matrices(model)?;
-        let mut matrices = Vec::with_capacity(len(skin.joints));
-        for (joint, inverse_bind) in skin
-            .joints
-            .iter()
-            .copied()
-            .zip(skin.inverse_bind_matrices.iter().copied())
-        {
-            let joint_matrix = global
-                .get(joint)
-                .ok_or(ModelAnimationError::NodeOutOfRange { node: joint })?;
-            push(matrices, *joint_matrix * inverse_bind);
-        }
-        ok(SkinPalette { matrices })
+        let skin = checked_skin(model, skin_index)?;
+        SkinPalette::compose(skin, &self.global_matrices(model)?)
     }
+}
+
+fn checked_skin(&ModelAsset model, usize skin_index) -> result<&SkinAsset, ModelAnimationError> {
+    let skin = model
+        .skins
+        .get(skin_index)
+        .ok_or(ModelAnimationError::SkinOutOfRange { skin: skin_index })?;
+    if len(skin.joints) != len(skin.inverse_bind_matrices) {
+        return err(ModelAnimationError::InvalidSkin {
+            skin: skin_index,
+            reason: format!(
+                "{} joints have {} inverse bind matrices",
+                skin.joints.len(),
+                skin.inverse_bind_matrices.len()
+            ),
+        });
+    }
+    ok(skin)
 }
 
 /// Model-space joint matrices ready for CPU skinning or renderer upload.
@@ -530,6 +555,35 @@ pub struct SkinPalette {
 }
 
 impl SkinPalette {
+    /// Compose a skin using model-space transforms computed once by
+    /// [`ModelPose::global_matrices`]. Supply the nodes of this model in
+    /// their original order, before applying the instance transform.
+    pub fn from_global_matrices(
+        &ModelAsset model,
+        usize skin_index,
+        &[Mat4] global,
+    ) -> result<Self, ModelAnimationError> {
+        let skin = checked_skin(model, skin_index)?;
+        if len(global) != len(model.nodes) {
+            return err(ModelAnimationError::PoseNodeCountMismatch {
+                expected: len(model.nodes),
+                actual: len(global),
+            });
+        }
+        Self::compose(skin, global)
+    }
+
+    fn compose(&SkinAsset skin, &[Mat4] global) -> result<Self, ModelAnimationError> {
+        let mut matrices = Vec::with_capacity(len(skin.joints));
+        for (&joint, &inverse_bind) in skin.joints.iter().zip(&skin.inverse_bind_matrices) {
+            let joint_matrix = global
+                .get(joint)
+                .ok_or(ModelAnimationError::NodeOutOfRange { node: joint })?;
+            push(matrices, *joint_matrix * inverse_bind);
+        }
+        ok(Self { matrices })
+    }
+
     pub fn len(&self) -> usize {
         len(self.matrices)
     }
@@ -893,46 +947,12 @@ fn morph_target_count(&ModelAsset model, option<usize> mesh) -> usize {
         .unwrap_or(0)
 }
 
-fn resolve_global_matrix(
-    usize node,
-    &ModelAsset model,
-    &ModelPose pose,
-    &mut [Mat4] matrices,
-    &mut [u8] states,
-) -> result<Mat4, ModelAnimationError> {
-    match states[node] {
-        1 => {
-            return err(ModelAnimationError::InvalidHierarchy {
-                node,
-                reason: "parent cycle".to_string(),
-            });
-        }
-        2 => return ok(matrices[node]),
-        _ => {}
-    }
-    states[node] = 1;
-    let local = pose.local_transforms[node].matrix();
-    let global = if let some(parent) = model.nodes[node].parent {
-        if parent >= len(model.nodes) {
-            return err(ModelAnimationError::InvalidHierarchy {
-                node,
-                reason: format!("parent {parent} is out of range"),
-            });
-        }
-        resolve_global_matrix(parent, model, pose, matrices, states)? * local
-    } else {
-        local
-    };
-    matrices[node] = global;
-    states[node] = 2;
-    ok(global)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        AnimationChannel, AnimationClip, AnimationInterpolation, AnimationPlayer, ModelPose,
-        MorphWeightAnimationTrack, PlaybackMode, QuatAnimationTrack, Vec3AnimationTrack,
+        AnimationChannel, AnimationClip, AnimationInterpolation, AnimationPlayer,
+        ModelAnimationError, ModelPose, MorphWeightAnimationTrack, PlaybackMode,
+        QuatAnimationTrack, SkinPalette, Vec3AnimationTrack,
     };
     use crate::model::{
         ModelAsset, ModelMeshAsset, ModelNodeAsset, ModelPrimitiveAsset, MorphTargetAsset,
@@ -1159,6 +1179,92 @@ mod tests {
             Vec3::new(child[0], child[1], child[2]),
             Vec3::new(1.0, 1.0, 0.0)
         );
+    }
+
+    #[test]
+    fn deep_child_first_pose_resolves_without_recursion() {
+        let count = 20_000;
+        let model = ModelAsset {
+            nodes: (0..count)
+                .map(|node| ModelNodeAsset {
+                    parent: (node + 1 < count).then_some(node + 1),
+                    local_transform: TransformTrs {
+                        translation: Vec3::X,
+                        ..TransformTrs::default()
+                    },
+                    ..ModelNodeAsset::default()
+                })
+                .collect(),
+            ..ModelAsset::default()
+        };
+        let pose = ModelPose::from_bind_pose(&model);
+        let matrices = pose.global_matrices(&model).unwrap();
+        for (index, matrix) in matrices.iter().enumerate() {
+            assert_eq!(matrix.m[0][3], (count - index) as f32);
+        }
+    }
+
+    #[test]
+    fn hierarchy_errors_keep_the_offending_node_and_validate_pose_size_first() {
+        let mut model = model_with_child_first();
+        let pose = ModelPose::from_bind_pose(&model);
+        model.nodes[1].parent = some(0);
+        assert_eq!(
+            pose.global_matrices(&model),
+            Err(ModelAnimationError::InvalidHierarchy { node: 0, reason: "parent cycle".into() })
+        );
+        model.nodes[1].parent = some(1);
+        assert_eq!(
+            pose.global_matrices(&model),
+            Err(ModelAnimationError::InvalidHierarchy { node: 1, reason: "parent cycle".into() })
+        );
+        model.nodes[1].parent = some(9);
+        assert_eq!(
+            pose.global_matrices(&model),
+            Err(ModelAnimationError::InvalidHierarchy {
+                node: 1,
+                reason: "parent 9 is out of range".into()
+            })
+        );
+        model.nodes.pop();
+        assert_eq!(
+            pose.global_matrices(&model),
+            Err(ModelAnimationError::PoseNodeCountMismatch { expected: 1, actual: 2 })
+        );
+    }
+
+    #[test]
+    fn shared_global_matrices_check_skin_and_joint_indices() {
+        let mut model = model_with_child_first();
+        let pose = ModelPose::from_bind_pose(&model);
+        let global = pose.global_matrices(&model).unwrap();
+        let palette = |model: &ModelAsset, matrices: &[Mat4]| {
+            SkinPalette::from_global_matrices(model, 0, matrices)
+        };
+        assert_eq!(
+            palette(&model, &global),
+            Err(ModelAnimationError::SkinOutOfRange { skin: 0 })
+        );
+        push(model.skins, SkinAsset {
+            joints: list![0, 1],
+            inverse_bind_matrices: list![Mat4::IDENTITY, Mat4::translation(Vec3::Y)],
+            ..SkinAsset::default()
+        });
+        assert_eq!(
+            palette(&model, &global[..1]),
+            Err(ModelAnimationError::PoseNodeCountMismatch { expected: 2, actual: 1 })
+        );
+        assert_eq!(palette(&model, &global), pose.skin_palette(&model, 0));
+        model.skins[0].joints[0] = 2;
+        assert_eq!(
+            palette(&model, &global),
+            Err(ModelAnimationError::NodeOutOfRange { node: 2 })
+        );
+        model.skins[0].joints.pop();
+        assert!(matches!(
+            palette(&model, &global),
+            Err(ModelAnimationError::InvalidSkin { skin: 0, .. })
+        ));
     }
 
     #[test]
