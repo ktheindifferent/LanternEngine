@@ -48,7 +48,7 @@ mod native {
     };
     #[cfg(target_os = "emscripten")]
     use sdl3_sys::video::{
-        SDL_GL_CONTEXT_MAJOR_VERSION, SDL_GL_CONTEXT_MINOR_VERSION, SDL_GL_CONTEXT_PROFILE_ES,
+        SDL_GLContext, SDL_GL_CONTEXT_MAJOR_VERSION, SDL_GL_CONTEXT_MINOR_VERSION, SDL_GL_CONTEXT_PROFILE_ES,
         SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CreateContext, SDL_GL_DEPTH_SIZE,
         SDL_GL_DestroyContext, SDL_GL_GetProcAddress, SDL_GL_MULTISAMPLEBUFFERS,
         SDL_GL_MULTISAMPLESAMPLES, SDL_GL_SetAttribute, SDL_GL_SetSwapInterval, SDL_GL_SwapWindow,
@@ -59,330 +59,90 @@ mod native {
         rect::SDL_Point,
         surface::{SDL_CreateSurfaceFrom, SDL_DestroySurface},
         video::{
-            SDL_HitTestResult, SDL_SetWindowHitTest, SDL_SetWindowIcon, SDL_Window as SysSdlWindow,
+            SDL_HitTestResult, SDL_SetWindowHitTest, SDL_SetWindowIcon,
         },
     };
 
-    const SDL_INIT_VIDEO: u32 = 0x0000_0020;
-    const SDL_INIT_AUDIO: u32 = 0x0000_0010;
-    const SDL_INIT_GAMEPAD: u32 = 0x0000_2000;
-    const SDL_WINDOW_FULLSCREEN: int = 0x0000_0000_0000_0001;
-    const SDL_WINDOW_OPENGL: int = 0x0000_0000_0000_0002;
-    const SDL_WINDOW_BORDERLESS: int = 0x0000_0000_0000_0010;
-    const SDL_WINDOW_RESIZABLE: int = 0x0000_0000_0000_0020;
-    const SDL_WINDOW_MINIMIZED: int = 0x0000_0000_0000_0040;
-    const SDL_WINDOW_MAXIMIZED: int = 0x0000_0000_0000_0080;
-    const SDL_WINDOW_HIGH_PIXEL_DENSITY: int = 0x0000_0000_0000_2000;
-    const SDL_TEXTUREACCESS_STREAMING: c_int = 1;
-    const SDL_PIXELFORMAT_ARGB8888: u32 = 0x1636_2004;
-    const SDL_LOGICAL_PRESENTATION_DISABLED: c_int = 0;
-    const SDL_LOGICAL_PRESENTATION_STRETCH: c_int = 1;
-    const SDL_LOGICAL_PRESENTATION_LETTERBOX: c_int = 2;
+    use sdl3_sys::error::SDL_GetError;
+    use sdl3_sys::events::{
+        SDL_Event, SDL_EventType, SDL_KeyboardEvent, SDL_PollEvent,
+        SDL_EVENT_DROP_BEGIN, SDL_EVENT_DROP_COMPLETE, SDL_EVENT_DROP_FILE,
+        SDL_EVENT_GAMEPAD_ADDED, SDL_EVENT_GAMEPAD_REMOVED, SDL_EVENT_GAMEPAD_AXIS_MOTION,
+        SDL_EVENT_GAMEPAD_BUTTON_DOWN, SDL_EVENT_GAMEPAD_BUTTON_UP,
+        SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP, SDL_EVENT_TEXT_INPUT,
+        SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_UP, SDL_EVENT_MOUSE_MOTION,
+        SDL_EVENT_MOUSE_WHEEL, SDL_EVENT_QUIT,
+        SDL_EVENT_RENDER_DEVICE_LOST, SDL_EVENT_RENDER_DEVICE_RESET,
+        SDL_EVENT_WINDOW_EXPOSED, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, SDL_EVENT_WINDOW_RESIZED,
+    };
+    #[cfg(target_os = "android")]
+    use sdl3_sys::events::{
+        SDL_AddEventWatch, SDL_RemoveEventWatch, SDL_EVENT_DID_ENTER_BACKGROUND,
+        SDL_EVENT_DID_ENTER_FOREGROUND, SDL_EVENT_WILL_ENTER_BACKGROUND,
+        SDL_EVENT_WILL_ENTER_FOREGROUND,
+    };
+    #[cfg(not(target_os = "emscripten"))]
+    use sdl3_sys::events::SDL_WaitEventTimeout;
+    use sdl3_sys::init::{SDL_Init, SDL_Quit, SDL_INIT_AUDIO, SDL_INIT_GAMEPAD, SDL_INIT_VIDEO};
+    use sdl3_sys::keyboard::{SDL_StartTextInput, SDL_StopTextInput};
+    use sdl3_sys::keycode::{
+        SDL_KMOD_ALT, SDL_KMOD_CAPS, SDL_KMOD_CTRL, SDL_KMOD_GUI, SDL_KMOD_MODE, SDL_KMOD_SHIFT,
+    };
+    use sdl3_sys::mouse::{
+        SDL_MouseID, SDL_MouseWheelDirection, SDL_SetWindowRelativeMouseMode, SDL_MOUSEWHEEL_FLIPPED,
+    };
+    use sdl3_sys::pixels::SDL_PIXELFORMAT_ARGB8888;
+    use sdl3_sys::render::{
+        SDL_ConvertEventToRenderCoordinates, SDL_CreateRenderer, SDL_CreateTexture,
+        SDL_DestroyRenderer, SDL_DestroyTexture, SDL_RenderClear, SDL_RenderPresent,
+        SDL_RenderTexture, SDL_Renderer, SDL_RendererLogicalPresentation,
+        SDL_SetRenderLogicalPresentation, SDL_Texture, SDL_UpdateTexture,
+        SDL_LOGICAL_PRESENTATION_DISABLED, SDL_LOGICAL_PRESENTATION_LETTERBOX,
+        SDL_LOGICAL_PRESENTATION_STRETCH, SDL_TEXTUREACCESS_STREAMING,
+    };
+    #[cfg(target_os = "emscripten")]
+    use sdl3_sys::render::SDL_SetRenderVSync;
+    use sdl3_sys::scancode::SDL_SCANCODE_V;
+    #[cfg(not(target_os = "emscripten"))]
+    use sdl3_sys::timer::{SDL_GetPerformanceCounter, SDL_GetPerformanceFrequency};
+    use sdl3_sys::video::{
+        SDL_CreateWindow, SDL_DestroyWindow, SDL_GetWindowFlags, SDL_GetWindowID,
+        SDL_GetWindowSize, SDL_GetWindowSizeInPixels, SDL_MaximizeWindow, SDL_MinimizeWindow,
+        SDL_RestoreWindow, SDL_SetWindowFullscreen, SDL_SetWindowMinimumSize, SDL_SyncWindow,
+        SDL_Window, SDL_WindowFlags, SDL_WINDOW_BORDERLESS, SDL_WINDOW_FULLSCREEN,
+        SDL_WINDOW_HIGH_PIXEL_DENSITY, SDL_WINDOW_MAXIMIZED, SDL_WINDOW_MINIMIZED,
+        SDL_WINDOW_OPENGL, SDL_WINDOW_RESIZABLE,
+    };
+    #[cfg(target_os = "emscripten")]
+    use sdl3_sys::video::SDL_SetWindowSize;
+
     const SDL_AUDIO_PREROLL_MILLISECONDS: usize = 120;
-    const SDL_EVENT_QUIT: u32 = 0x100;
-    #[cfg(target_os = "android")]
-    const SDL_EVENT_WILL_ENTER_BACKGROUND: u32 = 259;
-    #[cfg(target_os = "android")]
-    const SDL_EVENT_DID_ENTER_BACKGROUND: u32 = 260;
-    #[cfg(target_os = "android")]
-    const SDL_EVENT_WILL_ENTER_FOREGROUND: u32 = 261;
-    #[cfg(target_os = "android")]
-    const SDL_EVENT_DID_ENTER_FOREGROUND: u32 = 262;
-    const SDL_EVENT_KEY_DOWN: u32 = 0x300;
-    const SDL_EVENT_KEY_UP: u32 = 0x301;
-    const SDL_EVENT_TEXT_INPUT: u32 = 0x303;
-    const SDL_EVENT_MOUSE_MOTION: u32 = 0x400;
-    const SDL_EVENT_MOUSE_BUTTON_DOWN: u32 = 0x401;
-    const SDL_EVENT_MOUSE_BUTTON_UP: u32 = 0x402;
-    const SDL_EVENT_MOUSE_WHEEL: u32 = 0x403;
-    const SDL_EVENT_GAMEPAD_AXIS_MOTION: u32 =
-        sdl3_sys::events::SDL_EVENT_GAMEPAD_AXIS_MOTION.value();
-    const SDL_EVENT_GAMEPAD_BUTTON_DOWN: u32 =
-        sdl3_sys::events::SDL_EVENT_GAMEPAD_BUTTON_DOWN.value();
-    const SDL_EVENT_GAMEPAD_BUTTON_UP: u32 = sdl3_sys::events::SDL_EVENT_GAMEPAD_BUTTON_UP.value();
-    const SDL_EVENT_GAMEPAD_ADDED: u32 = sdl3_sys::events::SDL_EVENT_GAMEPAD_ADDED.value();
-    const SDL_EVENT_GAMEPAD_REMOVED: u32 = sdl3_sys::events::SDL_EVENT_GAMEPAD_REMOVED.value();
-    const SDL_EVENT_WINDOW_EXPOSED: u32 = sdl3_sys::events::SDL_EVENT_WINDOW_EXPOSED.value();
-    const SDL_EVENT_WINDOW_RESIZED: u32 = sdl3_sys::events::SDL_EVENT_WINDOW_RESIZED.value();
-    const SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: u32 =
-        sdl3_sys::events::SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED.value();
-    const SDL_EVENT_RENDER_DEVICE_RESET: u32 =
-        sdl3_sys::events::SDL_EVENT_RENDER_DEVICE_RESET.value();
-    const SDL_EVENT_RENDER_DEVICE_LOST: u32 =
-        sdl3_sys::events::SDL_EVENT_RENDER_DEVICE_LOST.value();
-    const SDL_EVENT_DROP_FILE: u32 = 0x1000;
-    const SDL_EVENT_DROP_BEGIN: u32 = 0x1002;
-    const SDL_EVENT_DROP_COMPLETE: u32 = 0x1003;
-    const SDL_MOUSEWHEEL_FLIPPED: c_int = 1;
-    const SDL_SCANCODE_V: SdlScancode = 25;
-    const SDL_KMOD_CTRL_OR_GUI: SdlKeymod = 0x0040 | 0x0080 | 0x0400 | 0x0800;
     #[cfg(not(target_os = "emscripten"))]
     const MAX_CLIPBOARD_TEXT_BYTES: usize = 64 * 1024;
 
-    #[repr(C)]
-    struct SDL_Window {
-        [u8; 0] _private,
+    fn accept_mouse(SDL_MouseID device, bool touch_mouse_events) -> bool {
+        touch_mouse_events || device != sdl3_sys::touch::SDL_TOUCH_MOUSEID
     }
 
-    #[repr(C)]
-    struct SDL_Renderer {
-        [u8; 0] _private,
-    }
-
-    #[repr(C)]
-    struct SDL_Texture {
-        [u8; 0] _private,
-    }
-
-    type SdlWindowId = u32;
-    type SdlKeyboardId = u32;
-    type SdlMouseId = u32;
-
-    fn accept_mouse(SdlMouseId device, bool touch_mouse_events) -> bool {
-        touch_mouse_events || device != sdl3_sys::touch::SDL_TOUCH_MOUSEID.0
-    }
-
-    type SdlMouseButtonFlags = u32;
-    type SdlKeycode = u32;
-    type SdlKeymod = u16;
-    type SdlScancode = c_int;
-    type SdlMouseWheelDirection = c_int;
-
-    #[repr(C)]
-    union SDL_Event {
-        typed: sdl3_sys::events::SDL_Event,
-        type_: u32,
-        key: SDL_KeyboardEvent,
-        text: SDL_TextInputEvent,
-        motion: SDL_MouseMotionEvent,
-        button: SDL_MouseButtonEvent,
-        wheel: SDL_MouseWheelEvent,
-        gamepad_axis: SDL_GamepadAxisEvent,
-        gamepad_button: SDL_GamepadButtonEvent,
-        gamepad_device: SDL_GamepadDeviceEvent,
-        drop_event: SDL_DropEvent,
-        padding: [u8; 128],
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SDL_KeyboardEvent {
-        u32 type_,
-        u32 reserved,
-        int timestamp,
-        SdlWindowId window_id,
-        SdlKeyboardId which,
-        SdlScancode scancode,
-        SdlKeycode key,
-        SdlKeymod keymod,
-        u16 raw,
-        bool down,
-        bool repeat,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SDL_TextInputEvent {
-        u32 type_,
-        u32 reserved,
-        int timestamp,
-        SdlWindowId window_id,
-        *const c_char text,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SDL_MouseMotionEvent {
-        u32 type_,
-        u32 reserved,
-        int timestamp,
-        SdlWindowId window_id,
-        SdlMouseId which,
-        SdlMouseButtonFlags state,
-        f32 x,
-        f32 y,
-        f32 xrel,
-        f32 yrel,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SDL_MouseButtonEvent {
-        u32 type_,
-        u32 reserved,
-        int timestamp,
-        SdlWindowId window_id,
-        SdlMouseId which,
-        u8 button,
-        bool down,
-        u8 clicks,
-        u8 padding,
-        f32 x,
-        f32 y,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SDL_MouseWheelEvent {
-        u32 type_,
-        u32 reserved,
-        int timestamp,
-        SdlWindowId window_id,
-        SdlMouseId which,
-        f32 x,
-        f32 y,
-        SdlMouseWheelDirection direction,
-        f32 mouse_x,
-        f32 mouse_y,
-        i32 integer_x,
-        i32 integer_y,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SDL_GamepadAxisEvent {
-        u32 type_,
-        u32 reserved,
-        int timestamp,
-        u32 which,
-        u8 axis,
-        u8 padding1,
-        u8 padding2,
-        u8 padding3,
-        i16 value,
-        u16 padding4,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SDL_GamepadButtonEvent {
-        u32 type_,
-        u32 reserved,
-        int timestamp,
-        u32 which,
-        u8 button,
-        bool down,
-        u8 padding1,
-        u8 padding2,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SDL_GamepadDeviceEvent {
-        u32 type_,
-        u32 reserved,
-        int timestamp,
-        u32 which,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct SDL_DropEvent {
-        u32 type_,
-        u32 reserved,
-        int timestamp,
-        SdlWindowId window_id,
-        f32 x,
-        f32 y,
-        *const c_char source,
-        *const c_char data,
-    }
-
-    #[cfg(target_os = "android")]
-    type SdlEventFilter = option<unsafe extern "C" fn(*mut c_void, *mut SDL_Event) -> bool>;
-
+    #[cfg(target_os = "emscripten")]
     unsafe extern "C" {
-        fn SDL_Init(u32 flags) -> bool;
-        fn SDL_Quit();
-        fn SDL_CreateWindow(
-            *const c_char title,
-            c_int w,
-            c_int h,
-            int flags,
-        ) -> *mut SDL_Window;
-        fn SDL_CreateRenderer(*mut SDL_Window window, *const c_char name) -> *mut SDL_Renderer;
-        fn SDL_CreateTexture(
-            *mut SDL_Renderer renderer,
-            u32 format,
-            c_int access,
-            c_int w,
-            c_int h,
-        ) -> *mut SDL_Texture;
-        fn SDL_SetRenderLogicalPresentation(
-            *mut SDL_Renderer renderer,
-            c_int w,
-            c_int h,
-            c_int mode,
-        ) -> bool;
-        #[cfg(target_os = "emscripten")]
-        fn SDL_SetRenderVSync(*mut SDL_Renderer renderer, c_int vsync) -> bool;
-        fn SDL_ConvertEventToRenderCoordinates(
-            *mut SDL_Renderer renderer,
-            *mut SDL_Event event,
-        ) -> bool;
-        fn SDL_DestroyTexture(*mut SDL_Texture texture);
-        fn SDL_DestroyRenderer(*mut SDL_Renderer renderer);
-        fn SDL_DestroyWindow(*mut SDL_Window window);
-        fn SDL_GetWindowFlags(*mut SDL_Window window) -> int;
-        fn SDL_MaximizeWindow(*mut SDL_Window window) -> bool;
-        fn SDL_MinimizeWindow(*mut SDL_Window window) -> bool;
-        fn SDL_RestoreWindow(*mut SDL_Window window) -> bool;
-        fn SDL_SetWindowMinimumSize(*mut SDL_Window window, c_int width, c_int height) -> bool;
-        fn SDL_SetWindowFullscreen(*mut SDL_Window window, bool fullscreen) -> bool;
-        fn SDL_SyncWindow(*mut SDL_Window window) -> bool;
-        #[cfg(target_os = "emscripten")]
-        fn SDL_SetWindowSize(*mut SDL_Window window, c_int width, c_int height) -> bool;
-        fn SDL_GetWindowSize(*mut SDL_Window window, *mut c_int w, *mut c_int h) -> bool;
-        fn SDL_GetWindowSizeInPixels(*mut SDL_Window window, *mut c_int w, *mut c_int h)
-        -> bool;
-        #[cfg(target_os = "emscripten")]
         fn emscripten_get_canvas_element_size(
             *const c_char target,
             *mut c_int width,
             *mut c_int height,
         ) -> c_int;
-        #[cfg(target_os = "emscripten")]
         fn emscripten_set_canvas_element_size(
             *const c_char target,
             c_int width,
             c_int height,
         ) -> c_int;
-        fn SDL_PollEvent(*mut SDL_Event event) -> bool;
-        #[cfg(target_os = "android")]
-        fn SDL_AddEventWatch(SdlEventFilter filter, *mut c_void userdata) -> bool;
-        #[cfg(target_os = "android")]
-        fn SDL_RemoveEventWatch(SdlEventFilter filter, *mut c_void userdata);
-        #[cfg(not(target_os = "emscripten"))]
-        fn SDL_WaitEventTimeout(*mut SDL_Event event, c_int timeout_ms) -> bool;
-        #[cfg(not(target_os = "emscripten"))]
-        fn SDL_GetPerformanceCounter() -> int;
-        #[cfg(not(target_os = "emscripten"))]
-        fn SDL_GetPerformanceFrequency() -> int;
-        fn SDL_SetWindowRelativeMouseMode(*mut SDL_Window window, bool enabled) -> bool;
-        fn SDL_StartTextInput(*mut SDL_Window window) -> bool;
-        fn SDL_StopTextInput(*mut SDL_Window window) -> bool;
-        fn SDL_UpdateTexture(
-            *mut SDL_Texture texture,
-            *const c_void rect,
-            *const c_void pixels,
-            c_int pitch,
-        ) -> bool;
-        fn SDL_RenderClear(*mut SDL_Renderer renderer) -> bool;
-        fn SDL_RenderTexture(
-            *mut SDL_Renderer renderer,
-            *mut SDL_Texture texture,
-            *const c_void srcrect,
-            *const c_void dstrect,
-        ) -> bool;
-        fn SDL_RenderPresent(*mut SDL_Renderer renderer) -> bool;
-        fn SDL_GetError() -> *const c_char;
     }
 
     pub struct SdlApp {
         *mut SDL_Window window,
         option<SoftwarePresenter> renderer,
         #[cfg(target_os = "emscripten")]
-        *mut c_void gl_context,
+        SDL_GLContext gl_context,
         *mut SDL_AudioStream audio_stream,
         list<OpenedGamepad> gamepads,
         option<u32> active_gamepad_id,
@@ -427,7 +187,7 @@ mod native {
             self.repaint_pending |= window != 0 && window == affected;
         }
 
-        fn device_event(&mut self, u32 window, u32 affected, u32 kind) -> result<(), text> {
+        fn device_event(&mut self, u32 window, u32 affected, SDL_EventType kind) -> result<(), text> {
             if window != 0 && window == affected {
                 if kind == SDL_EVENT_RENDER_DEVICE_LOST {
                     return err("SDL lost the software presentation device".to_string());
@@ -482,9 +242,8 @@ mod native {
                 );
                 #[cfg(not(target_os = "android"))]
                 let _ = android_background_updates;
-                let init_flags = SDL_INIT_VIDEO
-                    | SDL_INIT_GAMEPAD
-                    | if audio_enabled { SDL_INIT_AUDIO } else { 0 };
+                let mut init_flags = SDL_INIT_VIDEO | SDL_INIT_GAMEPAD;
+                if audio_enabled { init_flags |= SDL_INIT_AUDIO; }
                 if !SDL_Init(init_flags) {
                     return err(last_error());
                 }
@@ -522,7 +281,7 @@ mod native {
 
                 #[cfg(target_os = "emscripten")]
                 let gl_context = if graphics_backend == GraphicsBackendKind::WebGl {
-                    let mut context = SDL_GL_CreateContext(window.cast());
+                    let mut context = SDL_GL_CreateContext(window);
                     if context.is_null() && _native_multisampling.samples() > 1 {
                         // Browsers expose antialiasing as a context capability,
                         // not a guaranteed exact sample count. Retry without it
@@ -530,7 +289,7 @@ mod native {
                         // a startup failure.
                         let _ = SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
                         let _ = SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 1);
-                        context = SDL_GL_CreateContext(window.cast());
+                        context = SDL_GL_CreateContext(window);
                     }
                     if context.is_null() {
                         SDL_DestroyWindow(window);
@@ -545,7 +304,7 @@ mod native {
                     // second time (and is especially costly on Vulkan-backed
                     // browsers), so keep SDL's swap unthrottled here.
                     let _ = SDL_GL_SetSwapInterval(0);
-                    context.cast()
+                    context
                 } else {
                     std::ptr::null_mut()
                 };
@@ -968,7 +727,7 @@ mod native {
                 return err("WebGL presentation requested without a current context".to_string());
             }
             unsafe {
-                if !SDL_GL_SwapWindow(self.window.cast()) {
+                if !SDL_GL_SwapWindow(self.window) {
                     return err(last_error());
                 }
             }
@@ -1064,7 +823,7 @@ mod native {
                 }
             };
             if !changed {
-                return err(unsafe { last_error() });
+                return err(last_error());
             }
             ok(())
         }
@@ -1073,7 +832,7 @@ mod native {
             if unsafe { SDL_MinimizeWindow(self.window) } {
                 ok(())
             } else {
-                err(unsafe { last_error() })
+                err(last_error())
             }
         }
 
@@ -1088,7 +847,7 @@ mod native {
             if unsafe { SDL_SetWindowMinimumSize(self.window, width, height) } {
                 ok(())
             } else {
-                err(unsafe { last_error() })
+                err(last_error())
             }
         }
 
@@ -1121,13 +880,13 @@ mod native {
             let callback_data = state.as_ref() as *const WindowHitTestState as *mut c_void;
             let configured = unsafe {
                 SDL_SetWindowHitTest(
-                    self.window.cast::<SysSdlWindow>(),
+                    self.window,
                     some(window_hit_test),
                     callback_data,
                 )
             };
             if !configured {
-                return err(unsafe { last_error() });
+                return err(last_error());
             }
             self.window_hit_test = some(state);
             ok(())
@@ -1166,17 +925,17 @@ mod native {
                 )
             };
             if surface.is_null() {
-                return err(unsafe { last_error() });
+                return err(last_error());
             }
             let updated = unsafe {
-                let updated = SDL_SetWindowIcon(self.window.cast::<SysSdlWindow>(), surface);
+                let updated = SDL_SetWindowIcon(self.window, surface);
                 SDL_DestroySurface(surface);
                 updated
             };
             if updated {
                 ok(())
             } else {
-                err(unsafe { last_error() })
+                err(last_error())
             }
         }
 
@@ -1255,7 +1014,7 @@ mod native {
                 if unsafe { SDL_SetClipboardText(text.as_ptr()) } {
                     ok(())
                 } else {
-                    err(unsafe { last_error() })
+                    err(last_error())
                 }
             }
             #[cfg(target_os = "emscripten")]
@@ -1281,7 +1040,7 @@ mod native {
             let mut clipboard_echo = none();
             let mut gamepad = GamepadEvents::new(input.gamepad_axes);
             unsafe {
-                let mut event = SDL_Event { padding: [0; 128] };
+                let mut event = SDL_Event::default();
                 while SDL_PollEvent(&mut event) {
                     if let some(presenter) = &self.renderer {
                         // SDL mouse coordinates arrive in the window/canvas
@@ -1293,24 +1052,24 @@ mod native {
                     #[cfg(feature = "rustv")]
                     super::pointer::capture(
                         &mut input.pointers,
-                        self.window.cast(),
-                        &event.typed,
+                        self.window,
+                        &event,
                         self.renderer.is_none().then_some(_overlay_extent),
                     );
-                    let kind = event.type_;
+                    let kind = SDL_EventType(event.r#type);
                     match kind {
                         SDL_EVENT_QUIT => input.quit = true,
                         SDL_EVENT_WINDOW_EXPOSED | SDL_EVENT_WINDOW_RESIZED
                         | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
                             if let some(presenter) = &mut self.renderer {
-                                let window = sdl3_sys::video::SDL_GetWindowID(self.window.cast());
-                                presenter.window_event(window.0, event.typed.window.windowID.0);
+                                let window = SDL_GetWindowID(self.window);
+                                presenter.window_event(window.0, event.window.windowID.0);
                             }
                         }
                         SDL_EVENT_RENDER_DEVICE_RESET | SDL_EVENT_RENDER_DEVICE_LOST => {
                             if let some(presenter) = &mut self.renderer {
-                                let window = sdl3_sys::video::SDL_GetWindowID(self.window.cast());
-                                presenter.device_event(window.0, event.typed.render.windowID.0, kind)?;
+                                let window = SDL_GetWindowID(self.window);
+                                presenter.device_event(window.0, event.render.windowID.0, kind)?;
                             }
                         }
                         SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => {
@@ -1328,7 +1087,7 @@ mod native {
                             {
                                 push(key_text_fallback, character);
                             }
-                            let scancode = key.scancode as usize;
+                            let scancode = key.scancode.0 as usize;
                             if scancode < KEY_COUNT {
                                 let down = kind == SDL_EVENT_KEY_DOWN;
                                 input.pressed[scancode] |= down && !input.keys[scancode];
@@ -1391,45 +1150,45 @@ mod native {
                             input.mouse_y = wheel.mouse_y as i32;
                         }
                         SDL_EVENT_GAMEPAD_ADDED => {
-                            self.open_gamepad(event.gamepad_device.which);
+                            self.open_gamepad(event.gdevice.which.0);
                         }
                         SDL_EVENT_GAMEPAD_REMOVED => {
-                            let id = event.gamepad_device.which;
+                            let id = event.gdevice.which.0;
                             if self.active_gamepad_id == some(id) {
                                 gamepad = GamepadEvents::default();
                             }
                             self.close_gamepad(id);
                         }
                         SDL_EVENT_GAMEPAD_AXIS_MOTION => {
-                            let motion = event.gamepad_axis;
+                            let motion = event.gaxis;
                             let axis = motion.axis as usize;
                             if axis < GAMEPAD_AXIS_COUNT {
                                 let (value, active) = gamepad_sample(axis, motion.value);
-                                if active && self.active_gamepad_id != some(motion.which)
-                                    && self.activate_gamepad(motion.which)
+                                if active && self.active_gamepad_id != some(motion.which.0)
+                                    && self.activate_gamepad(motion.which.0)
                                 {
                                     gamepad = GamepadEvents::default();
                                 }
-                                if self.active_gamepad_id == some(motion.which) {
+                                if self.active_gamepad_id == some(motion.which.0) {
                                     gamepad.motion(axis, value);
                                 }
                             }
                         }
                         SDL_EVENT_GAMEPAD_BUTTON_DOWN | SDL_EVENT_GAMEPAD_BUTTON_UP => {
-                            let button = event.gamepad_button;
+                            let button = event.gbutton;
                             let down = kind == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
-                            if down && self.active_gamepad_id != some(button.which)
-                                && self.activate_gamepad(button.which)
+                            if down && self.active_gamepad_id != some(button.which.0)
+                                && self.activate_gamepad(button.which.0)
                             {
                                 gamepad = GamepadEvents::default();
                             }
-                            if self.active_gamepad_id == some(button.which) {
+                            if self.active_gamepad_id == some(button.which.0) {
                                 gamepad.button(button.button as usize, down);
                             }
                         }
                         SDL_EVENT_DROP_BEGIN => input.begin_drop_batch(),
                         SDL_EVENT_DROP_FILE => {
-                            let drop_event = event.drop_event;
+                            let drop_event = event.drop;
                             if !drop_event.data.is_null() {
                                 let path =
                                     std::ffi::CStr::from_ptr(drop_event.data).to_string_lossy();
@@ -1620,7 +1379,7 @@ mod native {
                 }
                 #[cfg(target_os = "emscripten")]
                 if !self.gl_context.is_null() {
-                    let _ = SDL_GL_DestroyContext(self.gl_context.cast());
+                    let _ = SDL_GL_DestroyContext(self.gl_context);
                     self.gl_context = std::ptr::null_mut();
                 }
                 SDL_DestroyWindow(self.window);
@@ -1638,7 +1397,7 @@ mod native {
             return true;
         }
         let backgrounded = unsafe { &*userdata.cast::<AtomicBool>() };
-        match unsafe { (*event).type_ } {
+        match SDL_EventType(unsafe { (*event).r#type }) {
             SDL_EVENT_WILL_ENTER_BACKGROUND | SDL_EVENT_DID_ENTER_BACKGROUND => {
                 backgrounded.store(true, Ordering::Release);
             }
@@ -1650,8 +1409,8 @@ mod native {
         true
     }
 
-    unsafe fn last_error() -> text {
-        let ptr = unsafe { SDL_GetError() };
+    fn last_error() -> text {
+        let ptr = SDL_GetError();
         if ptr.is_null() {
             return "unknown SDL error".to_string();
         }
@@ -1662,7 +1421,7 @@ mod native {
 
     #[cfg(not(target_os = "emscripten"))]
     unsafe extern "C" fn window_hit_test(
-        *mut SysSdlWindow window,
+        *mut SDL_Window window,
         *const SDL_Point point,
         *mut c_void callback_data,
     ) -> SDL_HitTestResult {
@@ -1673,7 +1432,7 @@ mod native {
         let state = unsafe { &*callback_data.cast::<WindowHitTestState>() };
         let mut width = 0;
         let mut height = 0;
-        if !unsafe { SDL_GetWindowSize(window.cast::<SDL_Window>(), &mut width, &mut height) } {
+        if !unsafe { SDL_GetWindowSize(window, &mut width, &mut height) } {
             return SDL_HitTestResult::NORMAL;
         }
         classify_window_hit_test(point.x, point.y, width, height, *state)
@@ -1731,7 +1490,7 @@ mod native {
         bool window_decorations,
         bool high_pixel_density,
         GraphicsBackendKind graphics_backend,
-    ) -> int {
+    ) -> SDL_WindowFlags {
         let mut flags = SDL_WINDOW_RESIZABLE;
         if fullscreen {
             flags |= SDL_WINDOW_FULLSCREEN;
@@ -1767,7 +1526,7 @@ mod native {
         }
     }
 
-    fn wheel_direction_multiplier(SdlMouseWheelDirection direction) -> i32 {
+    fn wheel_direction_multiplier(SDL_MouseWheelDirection direction) -> i32 {
         if direction == SDL_MOUSEWHEEL_FLIPPED {
             -1
         } else {
@@ -1835,18 +1594,15 @@ mod native {
     }
 
     fn printable_key_event(SDL_KeyboardEvent event) -> option<char> {
-        const SHIFT: SdlKeymod = 0x0001 | 0x0002;
-        const CTRL_ALT_GUI_MODE: SdlKeymod =
-            0x0040 | 0x0080 | 0x0100 | 0x0200 | 0x0400 | 0x0800 | 0x4000;
-        const CAPS: SdlKeymod = 0x2000;
-        if event.keymod & CTRL_ALT_GUI_MODE != 0 {
+        let modifiers = event.r#mod;
+        if modifiers & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI | SDL_KMOD_MODE) != 0 {
             return none();
         }
-        let scancode = event.scancode;
-        let shifted = event.keymod & SHIFT != 0;
+        let scancode = event.scancode.0;
+        let shifted = modifiers & SDL_KMOD_SHIFT != 0;
         if (4..=29).contains(&scancode) {
             let mut character = (b'a' + (scancode - 4) as u8) as char;
-            if shifted ^ (event.keymod & CAPS != 0) {
+            if shifted ^ (modifiers & SDL_KMOD_CAPS != 0) {
                 character = character.to_ascii_uppercase();
             }
             return some(character);
@@ -1898,7 +1654,7 @@ mod native {
     }
 
     fn is_paste_shortcut(SDL_KeyboardEvent event) -> bool {
-        event.scancode == SDL_SCANCODE_V && event.keymod & SDL_KMOD_CTRL_OR_GUI != 0
+        event.scancode == SDL_SCANCODE_V && event.r#mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI) != 0
     }
 
     fn append_committed_text(
@@ -1969,7 +1725,7 @@ mod native {
         }
     }
 
-    const fn logical_presentation_mode(SoftwarePresentation presentation) -> c_int {
+    const fn logical_presentation_mode(SoftwarePresentation presentation) -> SDL_RendererLogicalPresentation {
         match presentation {
             SoftwarePresentation::Letterbox => SDL_LOGICAL_PRESENTATION_LETTERBOX,
             SoftwarePresentation::Stretch => SDL_LOGICAL_PRESENTATION_STRETCH,
@@ -1994,7 +1750,7 @@ mod native {
             return ok(());
         }
         if !unsafe { SDL_SetWindowSize(window, width, height) } {
-            return err(unsafe { last_error() });
+            return err(last_error());
         }
         if unsafe { emscripten_set_canvas_element_size(c"#canvas".as_ptr(), width, height) } != 0 {
             return err("failed to size the browser software canvas".to_string());
@@ -2042,19 +1798,23 @@ mod native {
 
         #[test]
         fn games_can_ignore_only_the_emulated_touch_mouse() {
-            let touch = sdl3_sys::touch::SDL_TOUCH_MOUSEID.0;
+            let touch = sdl3_sys::touch::SDL_TOUCH_MOUSEID;
             assert!(super::accept_mouse(touch, true));
             assert!(!super::accept_mouse(touch, false));
-            for device in [0, 1, 903, sdl3_sys::pen::SDL_PEN_MOUSEID.0] {
+            for device in [super::SDL_MouseID(0), super::SDL_MouseID(1), super::SDL_MouseID(903), sdl3_sys::pen::SDL_PEN_MOUSEID] {
                 assert!(super::accept_mouse(device, false));
                 assert!(super::accept_mouse(device, true));
             }
         }
 
-        use super::{
-            SDL_AUDIO_F32, SDL_AudioSpec, SDL_DropEvent, SDL_Event, SDL_GamepadAxisEvent,
-            SDL_GamepadButtonEvent, SDL_GamepadDeviceEvent, SDL_KeyboardEvent,
+        use sdl3_sys::events::{
+            SDL_DropEvent, SDL_GamepadAxisEvent, SDL_GamepadButtonEvent, SDL_GamepadDeviceEvent,
             SDL_MouseButtonEvent, SDL_MouseMotionEvent, SDL_MouseWheelEvent, SDL_TextInputEvent,
+        };
+        use sdl3_sys::keycode::SDL_Keymod;
+        use sdl3_sys::scancode::SDL_Scancode;
+        use super::{
+            SDL_AUDIO_F32, SDL_AudioSpec, SDL_Event, SDL_KeyboardEvent,
             SDL_WINDOW_BORDERLESS, SDL_WINDOW_FULLSCREEN, SDL_WINDOW_HIGH_PIXEL_DENSITY,
             SDL_WINDOW_RESIZABLE, android_block_on_pause_value, append_committed_text,
             apply_mouse_motion, audio_preroll_sample_count, gamepad_sample,
@@ -2122,15 +1882,92 @@ mod native {
             assert!(unsafe { SDL_DetachVirtualJoystick(id) });
         }
 
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "uses a private SDL event queue and the dummy video and audio drivers"]
+        fn typed_events_reach_the_next_input_frame() {
+            use sdl3_sys::events::{
+                SDL_EVENT_DROP_BEGIN, SDL_EVENT_DROP_FILE, SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP,
+                SDL_EVENT_MOUSE_WHEEL, SDL_EVENT_TEXT_INPUT, SDL_PushEvent,
+            };
+            assert_eq!(std::env::var("SDL_VIDEO_DRIVER").as_deref(), std::result::Result::Ok("dummy"));
+            assert_eq!(std::env::var("SDL_AUDIO_DRIVER").as_deref(), std::result::Result::Ok("dummy"));
+            let mut app = super::SdlApp::new("Event test", 128, 96, 1,
+                false, true, SoftwarePresentation::Letterbox, false, false, false, false, false,
+                GraphicsBackendKind::Software, crate::NativeMultisampling::Off).unwrap();
+            let mut input = Input::default();
+            app.set_text_input(true).unwrap();
+            app.poll(&mut input, true, (128, 96)).unwrap();
+            input.begin_frame();
+            let window = unsafe { super::SDL_GetWindowID(app.window) };
+            app.set_clipboard_text("café").unwrap();
+            assert!(app.set_clipboard_text("invalid text").is_err());
+
+            // A paste may also produce a matching text event. A separate
+            // input method commit in the same poll must survive deduplication.
+            let key = SDL_KeyboardEvent {
+                r#type: SDL_EVENT_KEY_DOWN, windowID: window,
+                scancode: SDL_Scancode(25), r#mod: SDL_Keymod(0x0040), down: true,
+                ..Default::default()
+            };
+            for mut event in [
+                SDL_Event { key },
+                SDL_Event { key: SDL_KeyboardEvent {
+                    r#type: SDL_EVENT_KEY_UP, down: false, ..key
+                } },
+                SDL_Event { text: SDL_TextInputEvent {
+                    r#type: SDL_EVENT_TEXT_INPUT, windowID: window,
+                    text: c"café".as_ptr(), ..Default::default()
+                } },
+                SDL_Event { text: SDL_TextInputEvent {
+                    r#type: SDL_EVENT_TEXT_INPUT, windowID: window,
+                    text: c" 星".as_ptr(), ..Default::default()
+                } },
+                SDL_Event { wheel: SDL_MouseWheelEvent {
+                    r#type: SDL_EVENT_MOUSE_WHEEL, windowID: window,
+                    direction: super::SDL_MOUSEWHEEL_FLIPPED,
+                    x: -1.5, y: 2.25, integer_x: -1, integer_y: 2,
+                    ..Default::default()
+                } },
+                SDL_Event { drop: SDL_DropEvent {
+                    r#type: SDL_EVENT_DROP_BEGIN, windowID: window, ..Default::default()
+                } },
+                SDL_Event { drop: SDL_DropEvent {
+                    r#type: SDL_EVENT_DROP_FILE, windowID: window,
+                    data: c"/art/été.png".as_ptr(), x: 20.25, y: 11.5,
+                    ..Default::default()
+                } },
+            ] {
+                assert!(unsafe { SDL_PushEvent(&raw mut event) });
+            }
+            app.poll(&mut input, true, (128, 96)).unwrap();
+            assert!(input.pressed[25] && !input.keys[25]);
+            assert_eq!(input.text_input(), "café 星");
+            assert_eq!((input.mouse_wheel_x, input.mouse_wheel_y), (1, -2));
+            assert_eq!((input.mouse_wheel_precise_x, input.mouse_wheel_precise_y), (1.5, -2.25));
+            // A file is visible even when the platform omits DROP_COMPLETE.
+            assert_eq!(input.dropped_files(), &["/art/été.png"]);
+            let file = &input.dropped_file_events()[0];
+            assert_eq!((file.x, file.y), (20.25, 11.5));
+
+            input.begin_frame();
+            app.poll(&mut input, true, (128, 96)).unwrap();
+            assert!(!input.pressed[25]);
+            assert!(input.text_input().is_empty());
+            assert!(input.dropped_files().is_empty());
+            assert_eq!(input.mouse_wheel_precise_y, 0.0);
+            app.set_text_input(false).unwrap();
+        }
+
         #[test]
         fn software_presentation_modes_map_to_sdl() {
             assert_eq!(
-                logical_presentation_mode(SoftwarePresentation::Letterbox),
+                logical_presentation_mode(SoftwarePresentation::Letterbox).value(),
                 2
             );
-            assert_eq!(logical_presentation_mode(SoftwarePresentation::Stretch), 1);
+            assert_eq!(logical_presentation_mode(SoftwarePresentation::Stretch).value(), 1);
             assert_eq!(
-                logical_presentation_mode(SoftwarePresentation::MatchDrawable),
+                logical_presentation_mode(SoftwarePresentation::MatchDrawable).value(),
                 0
             );
         }
@@ -2175,45 +2012,27 @@ mod native {
         #[test]
         fn printable_key_fallback_respects_shift_and_shortcut_modifiers() {
             let mut event = SDL_KeyboardEvent {
-                type_: 0,
-                reserved: 0,
-                timestamp: 0,
-                window_id: 0,
-                which: 0,
-                scancode: 5,
-                key: 0,
-                keymod: 0x0001,
-                raw: 0,
-                down: true,
-                repeat: false,
+                scancode: SDL_Scancode(5), r#mod: SDL_Keymod(0x0001), down: true,
+                ..Default::default()
             };
             assert_eq!(printable_key_event(event), Some('B'));
-            event.keymod = 0x0040;
+            event.r#mod = SDL_Keymod(0x0040);
             assert_eq!(printable_key_event(event), None);
         }
 
         #[test]
         fn paste_shortcut_accepts_command_or_control_v_without_duplicate_text() {
             let mut event = SDL_KeyboardEvent {
-                type_: 0,
-                reserved: 0,
-                timestamp: 0,
-                window_id: 0,
-                which: 0,
-                scancode: 25,
-                key: 0,
-                keymod: 0x0400,
-                raw: 0,
-                down: true,
-                repeat: false,
+                scancode: SDL_Scancode(25), r#mod: SDL_Keymod(0x0400), down: true,
+                ..Default::default()
             };
             assert!(is_paste_shortcut(event));
-            event.keymod = 0x0040;
+            event.r#mod = SDL_Keymod(0x0040);
             assert!(is_paste_shortcut(event));
-            event.keymod = 0;
+            event.r#mod = SDL_Keymod(0);
             assert!(!is_paste_shortcut(event));
-            event.scancode = 6;
-            event.keymod = 0x0400;
+            event.scancode = SDL_Scancode(6);
+            event.r#mod = SDL_Keymod(0x0400);
             assert!(!is_paste_shortcut(event));
 
             let pasted = "rpa_example_token".to_string();
@@ -2337,47 +2156,47 @@ mod native {
         #[test]
         fn window_flags_apply_high_density_only_to_native_graphics() {
             assert_eq!(
-                window_flags(false, true, true, GraphicsBackendKind::SdlGpu),
-                SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
+                window_flags(false, true, true, GraphicsBackendKind::SdlGpu).value(),
+                (SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY).value()
             );
             assert_eq!(
-                window_flags(false, true, true, GraphicsBackendKind::Auto),
-                SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
+                window_flags(false, true, true, GraphicsBackendKind::Auto).value(),
+                (SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY).value()
             );
             assert_eq!(
-                window_flags(false, true, true, GraphicsBackendKind::Software),
-                SDL_WINDOW_RESIZABLE
+                window_flags(false, true, true, GraphicsBackendKind::Software).value(),
+                SDL_WINDOW_RESIZABLE.value()
             );
         }
 
         #[test]
         fn window_flags_compose_fullscreen_without_changing_default_density() {
             assert_eq!(
-                window_flags(true, true, false, GraphicsBackendKind::SdlGpu),
-                SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN
+                window_flags(true, true, false, GraphicsBackendKind::SdlGpu).value(),
+                (SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN).value()
             );
             assert_eq!(
-                window_flags(true, true, true, GraphicsBackendKind::SdlGpu),
-                SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY
+                window_flags(true, true, true, GraphicsBackendKind::SdlGpu).value(),
+                (SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY).value()
             );
         }
 
         #[test]
         fn borderless_window_flag_is_opt_in() {
             assert_eq!(
-                window_flags(false, false, false, GraphicsBackendKind::SdlGpu),
-                SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS
+                window_flags(false, false, false, GraphicsBackendKind::SdlGpu).value(),
+                (SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS).value()
             );
             assert_eq!(
-                window_flags(false, true, false, GraphicsBackendKind::SdlGpu),
-                SDL_WINDOW_RESIZABLE
+                window_flags(false, true, false, GraphicsBackendKind::SdlGpu).value(),
+                SDL_WINDOW_RESIZABLE.value()
             );
         }
 
         #[test]
         fn wheel_direction_normalizes_natural_scrolling() {
-            assert_eq!(wheel_direction_multiplier(0), 1);
-            assert_eq!(wheel_direction_multiplier(1), -1);
+            assert_eq!(wheel_direction_multiplier(sdl3_sys::mouse::SDL_MOUSEWHEEL_NORMAL), 1);
+            assert_eq!(wheel_direction_multiplier(super::SDL_MOUSEWHEEL_FLIPPED), -1);
         }
 
         #[test]
@@ -2420,13 +2239,13 @@ mod native {
             assert_eq!(std::mem::size_of::<SDL_KeyboardEvent>(), 40);
             assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, scancode), 24);
             assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, key), 28);
-            assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, keymod), 32);
+            assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, r#mod), 32);
             assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, raw), 34);
             assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, down), 36);
             assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, repeat), 37);
 
             assert_eq!(std::mem::size_of::<SDL_TextInputEvent>(), 32);
-            assert_eq!(std::mem::offset_of!(SDL_TextInputEvent, window_id), 16);
+            assert_eq!(std::mem::offset_of!(SDL_TextInputEvent, windowID), 16);
             assert_eq!(std::mem::offset_of!(SDL_TextInputEvent, text), 24);
 
             assert_eq!(std::mem::size_of::<SDL_MouseMotionEvent>(), 48);

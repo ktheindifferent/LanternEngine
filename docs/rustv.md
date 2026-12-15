@@ -101,6 +101,23 @@ export RUSTV_SDL_DIRECT=1
 "$RUSTV_SDL_DIR/tools/cargo.sh" test --locked --lib
 ```
 
+Lantern uses `sdl3_sys` for the window, renderer, textures, audio stream
+and input event union. Both build paths use the same typed calls. In a
+game, use `Input::text_input()` for committed text, `Input::dropped_files()`
+for paths and `Input::dropped_file_events()` for paths with positions.
+Read them during the frame in which they arrive. A file is available
+even when the desktop never sends the end of a drop batch.
+
+On Linux, run the event test in its own process with dummy drivers.
+It pastes UTF-8 text, checks that the matching text event is counted
+once, then receives an independent text commit, a wheel movement and
+a file drop. It also checks that the next frame starts empty.
+
+```sh
+SDL_VIDEO_DRIVER=dummy SDL_AUDIO_DRIVER=dummy SDL_RENDER_DRIVER=software \
+  cargo test --locked --lib typed_events_reach -- --ignored --test-threads=1
+```
+
 The wrapper builds the smaller engine driver set in `target/rustv-sdl`.
 It passes Cargo a target-specific library path and content digest.
 Use `RUSTV_SDL_TARGET_DIR` for a separate cache or `RUSTV_SDL_PROFILE=full`

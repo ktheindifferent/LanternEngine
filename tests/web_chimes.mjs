@@ -28,8 +28,12 @@ try {
       timestamp: 1, mapping: "standard", axes: [0, 0, 0, 0],
       buttons: Array.from({ length: 17 }, () => ({ pressed: false, touched: false, value: 0 })),
     };
+    window.padPolls = 0;
     Object.defineProperty(navigator, "getGamepads", {
-      value: () => [pad.connected ? pad : null],
+      value: () => {
+        window.padPolls++;
+        return [pad.connected ? pad : null];
+      },
     });
     window.padButton = (index, value) => {
       pad.buttons[index] = { value, pressed: value >= 0.5, touched: value > 0 };
@@ -57,8 +61,10 @@ try {
         meter.frames++;
         const level = Math.max(Math.abs(left[i]), Math.abs(right[i]));
         if (!Number.isFinite(level) || level > 1) meter.invalid++;
-        if (level <= 0.0001) continue;
-        meter.last = meter.frames;
+        if (level > 0.0001) meter.last = meter.frames;
+        // Discard leading silence only. Dropping samples at zero crossings
+        // or during a quiet attack changes the phase of the measured tone.
+        if (!meter.left.length && level <= 0.0001) continue;
         if (meter.left.length < outputBuffer.sampleRate / 20) {
           meter.left.push(left[i]);
           meter.right.push(right[i]);
@@ -119,8 +125,14 @@ try {
   await button(14, 261.626, "left"); // D-pad left
   await button(1, 659.255, "right"); // east face button
   if (screenshot) await page.screenshot({ path: screenshot + ".pad.png" });
+  // A device can be reconnected at the same browser index. Present a
+  // neutral sample to SDL before moving the new pad's analog triggers.
   await page.evaluate(() => window.connectPad(false));
-  await page.evaluate(() => window.connectPad(true));
+  const reconnected = await page.evaluate(() => {
+    window.connectPad(true);
+    return window.padPolls;
+  });
+  await wait(previous => window.padPolls > previous, reconnected);
   await button(6, 261.626, "left", [329.628, 391.995]); // low chord, left trigger
   await button(7, 659.255, "right", [391.995, 523.251]); // high chord, right trigger
   await page.evaluate(() => window.connectPad(false));
