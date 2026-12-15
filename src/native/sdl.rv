@@ -16,6 +16,9 @@ mod native {
         KEY_COUNT, NativeMultisampling, PresentationInput, SoftwarePresentation, SystemCursor,
     };
     use crate::input::GamepadEvents;
+    use crate::GamepadMotion;
+    use sdl3_sys::events::SDL_EVENT_GAMEPAD_SENSOR_UPDATE;
+    use sdl3_sys::sensor::{SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO, SDL_SensorType};
     use sdl3_sys::audio::{
         SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, SDL_AUDIO_F32, SDL_AudioSpec, SDL_AudioStream,
         SDL_ClearAudioStream, SDL_DestroyAudioStream, SDL_GetAudioStreamData,
@@ -30,7 +33,7 @@ mod native {
         SDL_CloseGamepad, SDL_Gamepad, SDL_GamepadAxis as SysGamepadAxis,
         SDL_GamepadButton as SysGamepadButton, SDL_GamepadConnected, SDL_GetGamepadAxis,
         SDL_GetGamepadButton, SDL_GetGamepadID, SDL_GetGamepadName, SDL_OpenGamepad,
-        SDL_RumbleGamepad,
+        SDL_RumbleGamepad, SDL_GamepadHasSensor, SDL_GamepadSensorEnabled, SDL_SetGamepadSensorEnabled,
     };
     #[cfg(target_os = "android")]
     use sdl3_sys::hints::SDL_HINT_ANDROID_BLOCK_ON_PAUSE;
@@ -147,6 +150,7 @@ mod native {
         *mut SDL_AudioStream audio_stream,
         list<OpenedGamepad> gamepads,
         option<u32> active_gamepad_id,
+        bool gamepad_motion,
         i32 sample_rate,
         i32 width,
         #[cfg(target_os = "emscripten")]
@@ -203,10 +207,62 @@ mod native {
         }
     }
 
+    #[derive(Clone, Copy, Default, PartialEq)]
+    enum SensorAccess {
+        #[default]
+        Off,
+        Shared,
+        Owned,
+    }
+
     struct OpenedGamepad {
         u32 id,
         *mut SDL_Gamepad handle,
         text name,
+        [SensorAccess; 2] sensors,
+        GamepadMotion motion,
+    }
+
+    const MOTION_SENSORS: [SDL_SensorType; 2] = [SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO];
+
+    impl OpenedGamepad {
+        fn set_motion(&mut self, bool enabled) {
+            if !enabled {
+                self.motion = GamepadMotion::default();
+            }
+            for (access, kind) in self.sensors.iter_mut().zip(MOTION_SENSORS) {
+                // SDL shares a handle across opens. Leave a previous
+                // subscriber's sensors running when this game stops reading.
+                if !enabled {
+                    if *access == SensorAccess::Owned {
+                        unsafe { SDL_SetGamepadSensorEnabled(self.handle, kind, false); }
+                    }
+                    *access = SensorAccess::Off;
+                } else if *access == SensorAccess::Off && unsafe { SDL_GamepadHasSensor(self.handle, kind) } {
+                    if unsafe { SDL_GamepadSensorEnabled(self.handle, kind) } {
+                        *access = SensorAccess::Shared;
+                    } else if unsafe { SDL_SetGamepadSensorEnabled(self.handle, kind, true) } {
+                        *access = SensorAccess::Owned;
+                    }
+                }
+            }
+        }
+
+        fn receive_motion(&mut self, i32 sensor, [f32; 3] data) {
+            let value = data.iter().all(|v| v.is_finite()).then_some(data);
+            if sensor == SDL_SENSOR_ACCEL.0 && self.sensors[0] != SensorAccess::Off {
+                self.motion.acceleration = value;
+            } else if sensor == SDL_SENSOR_GYRO.0 && self.sensors[1] != SensorAccess::Off {
+                self.motion.angular_velocity = value;
+            }
+        }
+    }
+
+    impl Drop for OpenedGamepad {
+        fn drop(&mut self) {
+            self.set_motion(false);
+            unsafe { SDL_CloseGamepad(self.handle); }
+        }
     }
 
     impl SdlApp {
@@ -427,6 +483,7 @@ mod native {
                     audio_stream,
                     gamepads: Vec::new(),
                     active_gamepad_id: none(),
+                    gamepad_motion: false,
                     sample_rate,
                     width,
                     #[cfg(target_os = "emscripten")]
@@ -486,8 +543,12 @@ mod native {
             if gamepad_diagnostics_enabled() {
                 eprintln!("Lantern gamepad connected id={} name={}", id, name);
             }
-            push(self.gamepads, OpenedGamepad { id, handle, name });
-            self.active_gamepad_id.get_or_insert(id);
+            push(self.gamepads, OpenedGamepad {
+                id, handle, name, sensors: Default::default(), motion: GamepadMotion::default(),
+            });
+            if self.active_gamepad_id.is_none() {
+                self.select_gamepad(some(id));
+            }
         }
 
         fn close_gamepad(&mut self, u32 id) {
@@ -501,9 +562,23 @@ mod native {
                     id, gamepad.name
                 );
             }
-            unsafe { SDL_CloseGamepad(gamepad.handle) };
+            drop(gamepad);
             if self.active_gamepad_id == some(id) {
-                self.active_gamepad_id = self.gamepads.first().map(|gamepad| gamepad.id);
+                self.select_gamepad(self.gamepads.first().map(|gamepad| gamepad.id));
+            }
+        }
+
+        fn select_gamepad(&mut self, option<u32> id) {
+            if self.active_gamepad_id != id {
+                self.active_gamepad_id = id;
+                if self.gamepad_motion { self.set_gamepad_motion(true); }
+            }
+        }
+
+        pub fn set_gamepad_motion(&mut self, bool enabled) {
+            self.gamepad_motion = enabled;
+            for gamepad in &mut self.gamepads {
+                gamepad.set_motion(enabled && self.active_gamepad_id == some(gamepad.id));
             }
         }
 
@@ -512,7 +587,7 @@ mod native {
                 self.open_gamepad(id);
             }
             if self.gamepads.iter().any(|gamepad| gamepad.id == id) {
-                self.active_gamepad_id = some(id);
+                self.select_gamepad(some(id));
                 true
             } else {
                 false
@@ -574,6 +649,7 @@ mod native {
                 events.pressed,
                 events.released,
             );
+            input.set_gamepad_motion(gamepad.motion);
         }
 
         pub fn maximized(&self) -> bool {
@@ -1167,6 +1243,16 @@ mod native {
                             }
                             self.close_gamepad(id);
                         }
+                        SDL_EVENT_GAMEPAD_SENSOR_UPDATE if self.gamepad_motion => {
+                            let reading = event.gsensor;
+                            let id = reading.which.0;
+                            // Sensor noise must never switch the active device.
+                            if self.active_gamepad_id == some(id)
+                                && let some(pad) = self.gamepads.iter_mut().find(|pad| pad.id == id)
+                            {
+                                pad.receive_motion(reading.sensor, reading.data);
+                            }
+                        }
                         SDL_EVENT_GAMEPAD_AXIS_MOTION => {
                             let motion = event.gaxis;
                             let axis = motion.axis as usize;
@@ -1363,9 +1449,7 @@ mod native {
     impl Drop for SdlApp {
         fn drop(&mut self) {
             unsafe {
-                for gamepad in self.gamepads.drain(..) {
-                    SDL_CloseGamepad(gamepad.handle);
-                }
+                self.gamepads.clear();
                 #[cfg(target_os = "android")]
                 if let some(state) = self.backgrounded.as_mut() {
                     let userdata = (&mut **state as *mut AtomicBool).cast::<c_void>();
@@ -1894,6 +1978,93 @@ mod native {
                     assert_eq!(std::ffi::CStr::from_ptr(value), expected);
                     SDL_DestroyProperties(props);
                 }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "requires SDL_JOYSTICK_VIRTUAL and a private dummy video and audio session"]
+        fn virtual_motion_follows_active_pad_and_keeps_shared_sensors() {
+            use crate::{GamepadMotion, NativeMultisampling};
+            use sdl3_sys::gamepad::{
+                SDL_GamepadSensorEnabled, SDL_GetGamepadJoystick, SDL_SetGamepadSensorEnabled,
+            };
+            use sdl3_sys::joystick::{
+                SDL_AttachVirtualJoystick, SDL_DetachVirtualJoystick, SDL_JOYSTICK_TYPE_GAMEPAD,
+                SDL_SendJoystickVirtualSensorData, SDL_UpdateJoysticks, SDL_VirtualJoystickDesc,
+                SDL_VirtualJoystickSensorDesc,
+            };
+            use sdl3_sys::sensor::{SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO};
+            let mut app = super::SdlApp::new("Motion test", 128, 96, 1,
+                false, true, SoftwarePresentation::Letterbox, false, false, false, false, false,
+                GraphicsBackendKind::Software, NativeMultisampling::Off, crate::WebGlOptions::default()).unwrap();
+            let sensors = [
+                SDL_VirtualJoystickSensorDesc { r#type: SDL_SENSOR_ACCEL, rate: 120.0 },
+                SDL_VirtualJoystickSensorDesc { r#type: SDL_SENSOR_GYRO, rate: 85.0 },
+            ];
+            let desc = SDL_VirtualJoystickDesc {
+                r#type: SDL_JOYSTICK_TYPE_GAMEPAD.value() as u16,
+                naxes: 6, nbuttons: 21, name: c"Lantern motion test".as_ptr(),
+                sensors: sensors.as_ptr(), nsensors: 2,
+                ..SDL_VirtualJoystickDesc::new()
+            };
+            let mut input = Input::default();
+            unsafe {
+                let first = SDL_AttachVirtualJoystick(&desc);
+                let second = SDL_AttachVirtualJoystick(&desc);
+                assert!(first.0 != 0 && second.0 != 0);
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert!(app.activate_gamepad(first.0));
+                let a = app.gamepads.iter().find(|pad| pad.id == first.0).unwrap().handle;
+                let b = app.gamepads.iter().find(|pad| pad.id == second.0).unwrap().handle;
+                assert!(!SDL_GamepadSensorEnabled(a, SDL_SENSOR_GYRO));
+                assert!(SDL_SetGamepadSensorEnabled(b, SDL_SENSOR_ACCEL, true));
+                app.set_gamepad_motion(true);
+                assert!(SDL_GamepadSensorEnabled(a, SDL_SENSOR_ACCEL));
+                assert!(SDL_GamepadSensorEnabled(a, SDL_SENSOR_GYRO));
+                assert!(!SDL_GamepadSensorEnabled(b, SDL_SENSOR_GYRO));
+                let gravity = [0.0, 9.81, -0.75];
+                let spin = [0.5, -1.0, 0.75];
+                for (handle, sensor, values) in [
+                    (a, SDL_SENSOR_GYRO, gravity), (a, SDL_SENSOR_ACCEL, gravity),
+                    (a, SDL_SENSOR_GYRO, spin), (b, SDL_SENSOR_ACCEL, spin),
+                ] {
+                    assert!(SDL_SendJoystickVirtualSensorData(
+                        SDL_GetGamepadJoystick(handle), sensor, 999, values.as_ptr(), 3,
+                    ));
+                }
+                SDL_UpdateJoysticks();
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                let motion = GamepadMotion { acceleration: some(gravity), angular_velocity: some(spin) };
+                assert_eq!(input.gamepad_motion(), motion);
+                input.consume_transient();
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert_eq!(input.gamepad_motion(), motion);
+                assert!(app.activate_gamepad(second.0));
+                assert!(!SDL_GamepadSensorEnabled(a, SDL_SENSOR_ACCEL));
+                assert!(SDL_GamepadSensorEnabled(b, SDL_SENSOR_GYRO));
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert_eq!(input.gamepad_motion(), GamepadMotion::default());
+                assert!(SDL_SendJoystickVirtualSensorData(SDL_GetGamepadJoystick(b),
+                    SDL_SENSOR_ACCEL, 1000, gravity.as_ptr(), 3));
+                SDL_UpdateJoysticks();
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert_eq!(input.gamepad_motion().acceleration, Some(gravity));
+                assert_eq!(input.gamepad_motion().angular_velocity, None);
+                app.set_gamepad_motion(false);
+                assert!(SDL_GamepadSensorEnabled(b, SDL_SENSOR_ACCEL));
+                assert!(!SDL_GamepadSensorEnabled(b, SDL_SENSOR_GYRO));
+                assert!(SDL_SetGamepadSensorEnabled(b, SDL_SENSOR_ACCEL, false));
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert_eq!(input.gamepad_motion(), GamepadMotion::default());
+                app.set_gamepad_motion(true);
+                assert!(SDL_DetachVirtualJoystick(second));
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert!(SDL_GamepadSensorEnabled(a, SDL_SENSOR_GYRO));
+                assert_eq!(input.gamepad_motion(), GamepadMotion::default());
+                assert!(SDL_DetachVirtualJoystick(first));
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert!(!input.gamepad_connected());
             }
         }
 

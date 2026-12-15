@@ -2,6 +2,26 @@ use rust native;
 mod events;
 pub(crate) use events::GamepadEvents;
 
+/// Latest three-axis readings from the active gamepad, in SDL controller
+/// coordinates. Each field stays absent until its first valid sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GamepadMotion {
+    /// Linear acceleration including gravity in metres per second squared.
+    pub option<[f32; 3]> acceleration,
+    /// Rate of rotation around each axis in radians per second.
+    pub option<[f32; 3]> angular_velocity,
+}
+
+impl GamepadMotion {
+    fn finite(self) -> Self {
+        let valid = |v: &[f32; 3]| v.iter().all(|value| value.is_finite());
+        Self {
+            acceleration: self.acceleration.filter(valid),
+            angular_velocity: self.angular_velocity.filter(valid),
+        }
+    }
+}
+
 pub const KEY_COUNT: usize = 512;
 pub const MOUSE_BUTTON_COUNT: usize = 8;
 pub const GAMEPAD_AXIS_COUNT: usize = 6;
@@ -282,6 +302,8 @@ pub struct Input {
     pub i32 mouse_x,
     pub i32 mouse_y,
     option<text> gamepad_name,
+    GamepadMotion gamepad_motion,
+    bool gamepad_motion_changed,
     pub bool quit,
     text text_input,
     text text_input_fallback,
@@ -304,6 +326,8 @@ impl Default for Input {
             mouse_released: [false; MOUSE_BUTTON_COUNT],
             mouse_dragged: [false; MOUSE_BUTTON_COUNT],
             gamepad_connected: false,
+            gamepad_motion: GamepadMotion::default(),
+            gamepad_motion_changed: false,
             gamepad_axes: [0.0; GAMEPAD_AXIS_COUNT],
             gamepad_buttons: [false; GAMEPAD_BUTTON_COUNT],
             gamepad_pressed: [false; GAMEPAD_BUTTON_COUNT],
@@ -420,11 +444,29 @@ impl Input {
         self.gamepad_connected = connected;
         self.gamepad_name = connected.then(|| unwrap_or(name, "GAMEPAD").to_string());
         if !connected {
+            self.set_gamepad_motion(GamepadMotion::default());
             self.gamepad_axes = [0.0; GAMEPAD_AXIS_COUNT];
             for index in 0..GAMEPAD_BUTTON_COUNT {
                 self.update_gamepad_button(index, false);
             }
         }
+    }
+
+    /// Enable sensors with [`Engine::with_gamepad_motion`](crate::Engine::with_gamepad_motion).
+    /// Samples persist through fixed updates and clear on disconnection.
+    pub fn gamepad_motion(&self) -> GamepadMotion {
+        self.gamepad_motion
+    }
+
+    /// Set a snapshot for synthetic input or a replay. A non-finite component
+    /// invalidates just that sensor. Empty snapshots preserve connection state.
+    pub fn set_gamepad_motion(&mut self, GamepadMotion value) {
+        let motion = value.finite();
+        if !self.gamepad_connected && motion != GamepadMotion::default() {
+            self.set_gamepad_connected(true, none());
+        }
+        self.gamepad_motion_changed |= self.gamepad_motion != motion;
+        self.gamepad_motion = motion;
     }
 
     /// Sets one normalized axis for synthetic input and tests.
@@ -622,6 +664,7 @@ impl Input {
             || self.mouse_pressed.iter().any(|pressed| *pressed)
             || self.mouse_released.iter().any(|released| *released)
             || self.mouse_dragged.iter().any(|dragged| *dragged)
+            || self.gamepad_motion_changed
             || self.gamepad_axes.iter().any(|axis| axis.abs() > 0.0001)
             || self.gamepad_buttons.iter().any(|down| *down)
             || self.gamepad_pressed.iter().any(|pressed| *pressed)
@@ -726,6 +769,7 @@ impl Input {
         self.repeated = [false; KEY_COUNT];
         self.mouse_pressed = [false; MOUSE_BUTTON_COUNT];
         self.mouse_released = [false; MOUSE_BUTTON_COUNT];
+        self.gamepad_motion_changed = false;
         self.gamepad_pressed = [false; GAMEPAD_BUTTON_COUNT];
         self.gamepad_released = [false; GAMEPAD_BUTTON_COUNT];
         // A pointer drag commonly spans many presentation frames, especially

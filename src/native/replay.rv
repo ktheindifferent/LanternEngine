@@ -4,7 +4,7 @@ use std::fs::read_to_string;
 #[cfg(feature = "rustv")]
 use crate::rustv::pointer::RecordedPointers;
 
-use crate::{GAMEPAD_AXIS_COUNT, GAMEPAD_BUTTON_COUNT, Input, KEY_COUNT, Key};
+use crate::{GAMEPAD_AXIS_COUNT, GAMEPAD_BUTTON_COUNT, GamepadMotion, Input, KEY_COUNT, Key};
 
 #[derive(Clone, Copy, Default)]
 pub struct InputFrame {
@@ -76,6 +76,10 @@ impl InputFrame {
     }
 
     pub fn apply(self, &mut Input input, &[Key] keys) {
+        self.apply_with_motion(input, keys, GamepadMotion::default());
+    }
+
+    fn apply_with_motion(self, &mut Input input, &[Key] keys, GamepadMotion motion) {
         input.begin_frame();
         input.mouse_dx = self.mouse_dx;
         input.mouse_dy = self.mouse_dy;
@@ -115,24 +119,30 @@ impl InputFrame {
             gamepad_pressed,
             gamepad_released,
         );
+        input.set_gamepad_motion(motion);
     }
 }
 
 #[derive(Default)]
 pub struct InputReplay {
     list<InputFrame> frames,
+    std::collections::BTreeMap<usize, GamepadMotion> motion,
     #[cfg(feature = "rustv")]
     std::collections::BTreeMap<usize, RecordedPointers> pointers,
     usize cursor,
 }
 
 impl InputReplay {
-    /// Store one simulation update with the logical contacts and focus
-    /// changes visible to the game. Use the same key order for playback.
+    /// Store one simulation update with active gamepad sensors, logical
+    /// contacts and focus changes visible to the game. Use the same key order for playback.
     pub fn record_input(&mut self, &Input input, &[Key] keys) {
         #[cfg(feature = "rustv")]
         if let some(points) = input.pointers.capture() {
             self.pointers.insert(self.frames.len(), points);
+        }
+        let motion = input.gamepad_motion();
+        if motion != GamepadMotion::default() {
+            self.motion.insert(self.frames.len(), motion);
         }
         self.record(InputFrame::capture(input, keys));
     }
@@ -143,7 +153,8 @@ impl InputReplay {
         let some(frame) = self.frames.get(self.cursor) else {
             return false;
         };
-        frame.apply(input, keys);
+        let motion = self.motion.get(&self.cursor).copied().unwrap_or_default();
+        frame.apply_with_motion(input, keys, motion);
         #[cfg(feature = "rustv")]
         input.pointers.restore(self.pointers.get(&self.cursor));
         self.cursor += 1;
@@ -155,7 +166,7 @@ impl InputReplay {
         push(self.frames, frame);
     }
 
-    /// Return the base frame. Use play_next to restore contacts and focus.
+    /// Return the base frame. Use play_next to restore motion, contacts and focus.
     pub fn next_frame(&mut self) -> option<InputFrame> {
         let frame = self.frames.get(self.cursor).copied();
         if is_some(frame) {
@@ -219,6 +230,14 @@ impl InputReplay {
         if let some(points) = self.pointers.get(&index) {
             points.append(output);
         }
+        if let some(motion) = self.motion.get(&index) {
+            let mask = u8::from(motion.acceleration.is_some())
+                | (u8::from(motion.angular_velocity.is_some()) << 1);
+            write!(output, " | m1 {mask}").unwrap();
+            for [x, y, z] in [motion.acceleration, motion.angular_velocity].into_iter().flatten() {
+                write!(output, " {x} {y} {z}").unwrap();
+            }
+        }
         output.push('\n');
     }
 
@@ -230,10 +249,8 @@ impl InputReplay {
     pub fn from_text(&str text) -> result<Self, text> {
         let mut replay = Self::default();
         for (line_number, line) in text.lines().enumerate() {
-            let (base, extension) = match line.split_once('|') {
-                some((base, extra)) => (base, some(extra)),
-                none() => (line, none()),
-            };
+            let mut sections = line.split('|');
+            let base = sections.next().unwrap_or_default();
             let parts: list<_> = base.split_whitespace().collect();
             if len(parts) != 5
                 && len(parts) != 9
@@ -380,12 +397,25 @@ impl InputReplay {
                         .map_err(|_| "invalid replay gamepad_pressed")?,
                 }
             };
-            if let some(_data) = extension {
+            for data in sections {
+                let index = replay.frames.len();
+                if data.split_whitespace().next() == some("m1") {
+                    if !frame.gamepad_connected || replay.motion.contains_key(&index) {
+                        return err(format!("replay line {} has unexpected motion", line_number + 1));
+                    }
+                    let motion = parse_motion(data)
+                        .map_err(|err| format!("replay line {}: {err}", line_number + 1))?;
+                    replay.motion.insert(index, motion);
+                    continue;
+                }
                 #[cfg(feature = "rustv")]
                 {
-                    let points = RecordedPointers::parse(_data)
+                    if replay.pointers.contains_key(&index) {
+                        return err(format!("replay line {} has duplicate contacts", line_number + 1));
+                    }
+                    let points = RecordedPointers::parse(data)
                         .map_err(|err| format!("replay line {}: {err}", line_number + 1))?;
-                    replay.pointers.insert(replay.frames.len(), points);
+                    replay.pointers.insert(index, points);
                 }
                 #[cfg(not(feature = "rustv"))]
                 return err(format!("replay line {} requires RustV contact support", line_number + 1));
@@ -396,12 +426,102 @@ impl InputReplay {
     }
 }
 
+fn parse_motion(&str data) -> result<GamepadMotion, &'static str> {
+    let mut fields = data.split_whitespace().skip(1);
+    let mask = match fields.next() {
+        some("1") => 1,
+        some("2") => 2,
+        some("3") => 3,
+        _ => return err("invalid sensor mask"),
+    };
+    let mut axes = |bit| -> result<option<[f32; 3]>, &'static str> {
+        if mask & bit == 0 { return ok(none()); }
+        let mut value = [0.0; 3];
+        for axis in &mut value {
+            *axis = fields.next().and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite()).ok_or("invalid sensor value")?;
+        }
+        ok(some(value))
+    };
+    let motion = GamepadMotion { acceleration: axes(1)?, angular_velocity: axes(2)? };
+    if fields.next().is_some() { return err("extra sensor data"); }
+    ok(motion)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use super::{InputFrame, InputReplay};
     use crate::{GamepadAxis, GamepadButton, Input};
+
+    #[test]
+    fn motion_replay_preserves_missing_axes_changes_and_legacy_frames() {
+        use crate::GamepadMotion;
+        let mut input = Input::default();
+        let mut replay = InputReplay::default();
+        let gravity = [1.125, 9.805, -0.001];
+        let turn = [0.0, -0.75, 2.25];
+        input.set_gamepad_motion(GamepadMotion { acceleration: some(gravity), angular_velocity: some([f32::NAN; 3]) });
+        assert!(input.gamepad_connected() && input.has_frame_activity());
+        let acceleration = input.gamepad_motion();
+        assert_eq!(acceleration.angular_velocity, None);
+        replay.record_input(&input, &[]);
+        input.consume_transient();
+        assert!(!input.has_frame_activity());
+        let both = GamepadMotion { acceleration: some(gravity), angular_velocity: some(turn) };
+        input.set_gamepad_motion(both);
+        replay.record_input(&input, &[]);
+        input.consume_transient();
+        assert_eq!(input.gamepad_motion(), both);
+        input.set_gamepad_motion(both);
+        assert!(!input.has_frame_activity());
+        replay.record_input(&input, &[]);
+        input.set_gamepad_motion(GamepadMotion { acceleration: some([f32::INFINITY; 3]), angular_velocity: some(turn) });
+        replay.record_input(&input, &[]);
+        input.set_gamepad_connected(false, none());
+        assert!(input.has_frame_activity());
+        assert_eq!(input.gamepad_motion(), GamepadMotion::default());
+        replay.record_input(&input, &[]);
+        let encoded = replay.to_text();
+        assert_eq!(encoded.matches(" | m1 ").count(), 4);
+        let mut loaded = InputReplay::from_text(&encoded).unwrap();
+        assert_eq!(loaded.to_text(), encoded);
+        for _ in 0..2 {
+            loaded.rewind();
+            assert!(loaded.play_next(&mut input, &[]));
+            assert_eq!(input.gamepad_motion(), acceleration);
+            assert!(loaded.play_next(&mut input, &[]) && input.has_frame_activity());
+            assert_eq!(input.gamepad_motion(), both);
+            assert!(loaded.play_next(&mut input, &[]) && !input.has_frame_activity());
+            assert_eq!(input.gamepad_motion(), both);
+            assert!(loaded.play_next(&mut input, &[]));
+            assert_eq!(input.gamepad_motion().acceleration, None);
+            assert_eq!(input.gamepad_motion().angular_velocity, Some(turn));
+            assert!(loaded.play_next(&mut input, &[]));
+            assert_eq!(input.gamepad_motion(), GamepadMotion::default());
+            assert!(!input.gamepad_connected());
+        }
+        input.set_gamepad_motion(both);
+        replay.frames()[0].apply(&mut input, &[]);
+        assert_eq!(input.gamepad_motion(), GamepadMotion::default());
+        let base = encoded.split_once('|').unwrap().0;
+        for extra in ["m1 0", "m1 3 1 2 3", "m1 4 1 2 3", "m1 1 1 2 NaN", "m1 2 1 2 3 4",
+                      "m1 1 1 2 3 | m1 2 0 0 0", "m1 1 0 0 inf"] {
+            assert!(InputReplay::from_text(&format!("{base}| {extra}")).is_err());
+        }
+        assert!(InputReplay::from_text("0 0 0 0 0 | m1 2 0 0 0").is_err());
+        #[cfg(feature = "rustv")]
+        {
+            let combined = format!("{base}| p1 0 0 | m1 1 2 3 4\n");
+            let mut restored = InputReplay::from_text(&combined).unwrap();
+            assert_eq!(restored.to_text(), combined);
+            assert!(restored.play_next(&mut input, &[]));
+            assert!(!input.window_focused());
+            assert_eq!(input.gamepad_motion().acceleration, Some([2.0, 3.0, 4.0]));
+            assert!(InputReplay::from_text(&format!("{base}| p1 0 0 | p1 0 0")).is_err());
+        }
+    }
 
     fn test_path(&str name) -> PathBuf {
         let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

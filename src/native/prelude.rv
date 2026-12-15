@@ -18,7 +18,7 @@ pub use crate::{
     DeveloperConsoleConfig, DeveloperConsoleStats, Diagnostics, DirectionalLight, CanvasLimits, DrawableExtent,
     DropEvent, DroppedFile, DroppedText, Engine, EngineConfig, EngineControl, FileStorage, FileWatcher,
     FirstPersonController, FlickerAnimation, Fog, Frame, FrameBlend, FrameCapture, FrameClip,
-    Frustum, Fxaa, Game, GamepadAxis, GamepadButton, GpuAdapterInfo, GraphicsBackendKind,
+    Frustum, Fxaa, Game, GamepadAxis, GamepadButton, GamepadMotion, GpuAdapterInfo, GraphicsBackendKind,
     GraphicsMaterial, GraphicsOverlayResolution, GraphicsRenderTexture, GraphicsResourceError,
     GraphicsResources, GraphicsSubmission, GraphicsSubmissionError, GridPathError, GridPathfinder,
     GridPoint, HeightField2D, HeightFieldError, HemisphereLight, Input, InputReplay, Key,

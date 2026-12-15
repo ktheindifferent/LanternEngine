@@ -1223,6 +1223,15 @@ impl Engine {
         Self::from_config(config)
     }
 
+    /// Opt in to the active gamepad's accelerometer and gyroscope.
+    /// Read samples with [`Input::gamepad_motion`]. Unsupported sensors
+    /// remain absent. Sensors are off by default.
+    #[must_use]
+    pub fn with_gamepad_motion(mut self, bool enabled) -> Self {
+        self.sdl.set_gamepad_motion(enabled);
+        self
+    }
+
     /// Include SDL mouse events synthesized from finger input (the default).
     /// Disable these before running a game that reads contacts, so one tap
     /// cannot also trigger a mouse action. Real mice and pens are unaffected.

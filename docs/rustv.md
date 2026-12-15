@@ -1012,8 +1012,10 @@ in tests. An invalid sample leaves the old list intact.
 The [reader](../src/native/replay.rv) accepts the five earlier frame
 layouts. New lines keep the existing 22 fields. A frame with contact or
 focus data adds a `| p1` suffix. A build without the RustV feature rejects
-that suffix. The original `InputFrame`, `record`, `frames` and `next_frame`
-APIs expose just the keyboard, mouse and gamepad fields. Lantern's SDK
+that suffix. Both builds support an optional `| m1` section for the active
+gamepad's motion samples. The original `InputFrame`, `record`, `frames` and
+`next_frame` APIs keep their keyboard, mouse, axes and button fields. Use
+`record_input` and `play_next` to include the additional samples. Lantern's SDK
 commands for recording a game use a separate JSON format.
 
 ## Read a gamepad
@@ -1060,6 +1062,46 @@ next two updates. It uses the dummy driver and needs no physical pad.
 ```sh
 SDL_VIDEO_DRIVER=dummy SDL_RENDER_DRIVER=software RUSTV_SDL_PROFILE=full \
   "$RUSTV_SDL_DIR/tools/cargo.sh" test --locked --lib virtual_axis_taps -- --ignored --test-threads=1
+```
+
+### Read motion from a controller
+
+Opt in when you create the engine with
+`Engine::from_config(config)?.with_gamepad_motion(true)`. Lantern enables
+the available sensors on the active gamepad. A button or stick can switch
+pads. Moving a second pad leaves the active controller alone.
+
+`input.gamepad_motion()` returns the latest three-axis samples. Acceleration
+includes gravity and uses metres per second squared. Angular velocity uses
+radians per second. Each field is `none()` until a valid reading arrives.
+Use a stick for pads without a gyroscope and browsers that only supply
+buttons and axes. Multiply the angular velocity by the duration
+of each fixed update to get the angle in radians.
+
+```rustv
+use rust native;
+use lantern_engine::Input;
+
+fn turn(&Input input, f32 dt) -> f32 {
+    let speed = match input.gamepad_motion().angular_velocity {
+        some([_, y, _]) => y,
+        none() => -2.0 * input.gamepad_right_stick(0.15).0,
+    };
+    speed * dt
+}
+```
+
+A changed reading wakes `Input::has_frame_activity`. Fixed updates retain
+the last measurement. Switching pads or disconnecting the active controller
+clears it. Use `Input::set_gamepad_motion` to supply a synthetic snapshot.
+Replay stores a bit mask after `m1` and three numbers for each present
+field, acceleration first (1) and angular velocity second (2).
+
+Run the two-pad test with a Linux build containing the virtual driver.
+
+```sh
+SDL_VIDEO_DRIVER=dummy SDL_AUDIO_DRIVER=dummy SDL_RENDER_DRIVER=software RUSTV_SDL_PROFILE=full \
+  "$RUSTV_SDL_DIR/tools/cargo.sh" test --locked --lib virtual_motion -- --ignored --test-threads=1
 ```
 
 ## Add a thumbstick
