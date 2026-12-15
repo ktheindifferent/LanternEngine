@@ -523,10 +523,11 @@ Its MSL is handwritten in `assets/shaders/model.metal`, with the corresponding
 Linux GLSL compiled to SPIR-V; this path does not use WGSL or a runtime shader
 translator.
 
-Lantern also includes reusable rigid-part animation primitives. `TransformRig`
+For [rigid-part animation](docs/rustv.md#animate-a-hinged-lamp), `TransformRig`
 validates a named, parent-first joint hierarchy, `TransformPose` stores its
 local transforms, and pose composition produces model matrices beneath an
-arbitrary character or prop root. Pose blending takes the shortest path around
+arbitrary character or prop root. Portable RustV handles timers, pulses,
+pose blending and smoothing. Pose blending takes the shortest path around
 Euler rotation axes, while exponential pose smoothing remains stable across
 different frame rates. These APIs support procedural articulated characters
 and compatibility fallbacks beside the skinned model path.

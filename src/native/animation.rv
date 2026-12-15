@@ -3,8 +3,15 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
-use crate::math::{Mat4, Vec3};
+use crate::math::Mat4;
 use crate::scene3d::Transform3D;
+#[cfg(feature = "rustv")]
+use crate::rustv::{
+    rv_animation_smoothing as smooth, rv_pulse as sample_pulse,
+    rv_timer_fraction as fraction, rv_timer_remaining as remaining, rv_timer_tick as tick,
+};
+#[cfg(not(feature = "rustv"))]
+use reference::{fraction, remaining, sample_pulse, smooth, tick};
 
 #[derive(Clone, Copy, Default)]
 pub struct Timer {
@@ -14,17 +21,17 @@ pub struct Timer {
 impl Timer {
     pub fn new(f32 seconds) -> Self {
         Self {
-            remaining: seconds.max(0.0),
+            remaining: remaining(seconds),
         }
     }
 
     pub fn tick(&mut self, f32 dt) -> bool {
-        self.remaining = (self.remaining - dt).max(0.0);
+        self.remaining = tick(self.remaining, dt);
         self.done()
     }
 
     pub fn reset(&mut self, f32 seconds) {
-        self.remaining = seconds.max(0.0);
+        self.remaining = remaining(seconds);
     }
 
     pub fn done(self) -> bool {
@@ -36,17 +43,13 @@ impl Timer {
     }
 
     pub fn fraction(self, f32 duration) -> f32 {
-        if duration <= 0.0 {
-            0.0
-        } else {
-            (self.remaining / duration).clamp(0.0, 1.0)
-        }
+        fraction(self.remaining, duration)
     }
 }
 
+/// Samples a sine wave between two values. Time is in seconds.
 pub fn pulse(f32 time, f32 hz, f32 low, f32 high) -> f32 {
-    let t = (time * hz * std::f32::consts::TAU).sin() * 0.5 + 0.5;
-    low + (high - low) * t
+    sample_pulse(time, hz, low, high)
 }
 
 /// A rigid joint in a transform hierarchy.
@@ -292,41 +295,91 @@ impl TransformPose {
 /// Interpolates a local transform, taking the shortest path around each Euler
 /// rotation axis.
 pub fn blend_transform(Transform3D from, Transform3D to, f32 amount) -> Transform3D {
-    let amount = if amount.is_finite() {
-        amount.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    Transform3D {
-        position: lerp_vec3(from.position, to.position, amount),
-        rotation: Vec3::new(
-            blend_angle(from.rotation.x, to.rotation.x, amount),
-            blend_angle(from.rotation.y, to.rotation.y, amount),
-            blend_angle(from.rotation.z, to.rotation.z, amount),
-        ),
-        scale: lerp_vec3(from.scale, to.scale, amount),
+    #[cfg(feature = "rustv")]
+    {
+        use crate::rustv::{rv_LocalPose, rv_blend_transform};
+        let record = |pose: Transform3D| {
+            rv_LocalPose(pose.position.into(), pose.rotation.into(), pose.scale.into())
+        };
+        let blended = rv_blend_transform(record(from), record(to), amount);
+        Transform3D {
+            position: blended.p_position.into(),
+            rotation: blended.p_rotation.into(),
+            scale: blended.p_scale.into(),
+        }
     }
+    #[cfg(not(feature = "rustv"))]
+    reference::blend_transform(from, to, amount)
 }
 
 /// Returns the frame-independent blend fraction for an exponential response.
 pub fn animation_smoothing(f32 response, f32 dt) -> f32 {
-    if response.is_nan() || dt.is_nan() || response <= 0.0 || dt <= 0.0 {
-        return 0.0;
-    }
-    if response.is_infinite() || dt.is_infinite() {
-        return 1.0;
-    }
-    (1.0 - (-response * dt).exp()).clamp(0.0, 1.0)
+    smooth(response, dt)
 }
 
-fn lerp_vec3(Vec3 from, Vec3 to, f32 amount) -> Vec3 {
-    from + (to - from) * amount
-}
+#[cfg(any(test, not(feature = "rustv")))]
+mod reference {
+    use crate::math::Vec3;
+    use crate::scene3d::Transform3D;
 
-fn blend_angle(f32 from, f32 to, f32 amount) -> f32 {
-    let delta =
-        (to - from + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-    from + delta * amount
+    pub(super) fn remaining(f32 seconds) -> f32 {
+        seconds.max(0.0)
+    }
+
+    pub(super) fn tick(f32 remaining, f32 dt) -> f32 {
+        (remaining - dt).max(0.0)
+    }
+
+    pub(super) fn fraction(f32 remaining, f32 duration) -> f32 {
+        if duration <= 0.0 {
+            0.0
+        } else {
+            (remaining / duration).clamp(0.0, 1.0)
+        }
+    }
+
+    pub(super) fn sample_pulse(f32 time, f32 hz, f32 low, f32 high) -> f32 {
+        let t = (time * hz * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+        low + (high - low) * t
+    }
+
+    pub(super) fn blend_transform(Transform3D from, Transform3D to, f32 amount) -> Transform3D {
+        let amount = if amount.is_finite() {
+            amount.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Transform3D {
+            position: lerp_vec3(from.position, to.position, amount),
+            rotation: Vec3::new(
+                blend_angle(from.rotation.x, to.rotation.x, amount),
+                blend_angle(from.rotation.y, to.rotation.y, amount),
+                blend_angle(from.rotation.z, to.rotation.z, amount),
+            ),
+            scale: lerp_vec3(from.scale, to.scale, amount),
+        }
+    }
+
+    /// Returns the frame-independent blend fraction for an exponential response.
+    pub(super) fn smooth(f32 response, f32 dt) -> f32 {
+        if response.is_nan() || dt.is_nan() || response <= 0.0 || dt <= 0.0 {
+            return 0.0;
+        }
+        if response.is_infinite() || dt.is_infinite() {
+            return 1.0;
+        }
+        (1.0 - (-response * dt).exp()).clamp(0.0, 1.0)
+    }
+
+    fn lerp_vec3(Vec3 from, Vec3 to, f32 amount) -> Vec3 {
+        from + (to - from) * amount
+    }
+
+    fn blend_angle(f32 from, f32 to, f32 amount) -> f32 {
+        let delta =
+            (to - from + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        from + delta * amount
+    }
 }
 
 #[cfg(test)]
@@ -544,5 +597,80 @@ mod tests {
         assert_eq!(pose.local(0).unwrap().position, Vec3::ZERO);
         assert_eq!(animation_smoothing(f32::NAN, 1.0), 0.0);
         assert_eq!(animation_smoothing(4.0, f32::INFINITY), 1.0);
+    }
+
+    fn same_sample(f32 actual, f32 expected) {
+        if expected.is_nan() {
+            assert!(actual.is_nan(), "expected NaN, got {actual}");
+        } else {
+            assert_eq!(actual.to_bits(), expected.to_bits(), "{actual} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn timer_and_pulse_match_the_native_clock_including_pauses_and_rewinds() {
+        use super::{Timer, pulse, reference};
+
+        let times = [
+            f32::NEG_INFINITY, -1.25, -0.0, 0.0, f32::MIN_POSITIVE,
+            1.0 / 120.0, 1.0 / 60.0, 0.25, 1.0, 5.0, f32::MAX, f32::INFINITY, f32::NAN,
+        ];
+        for initial in times {
+            let mut timer = Timer::new(initial);
+            let start = reference::remaining(initial);
+            same_sample(timer.remaining(), start);
+            for dt in times {
+                timer.reset(initial);
+                let left = reference::tick(start, dt);
+                assert_eq!(timer.tick(dt), left <= 0.0);
+                same_sample(timer.remaining(), left);
+                same_sample(animation_smoothing(initial, dt), reference::smooth(initial, dt));
+                for duration in times {
+                    same_sample(timer.fraction(duration), reference::fraction(left, duration));
+                }
+            }
+        }
+
+        for i in -256..=256 {
+            let time = i as f32 / 60.0;
+            for hz in [-3.0, 0.0, 0.25, 1.0, 4.5, 120.0] {
+                same_sample(pulse(time, hz, 0.8, 0.3), reference::sample_pulse(time, hz, 0.8, 0.3));
+            }
+        }
+    }
+
+    #[test]
+    fn every_axis_matches_the_reference_at_wraps_and_invalid_blend_amounts() {
+        use super::reference;
+        use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+        let angles = [
+            -7.0 * TAU, -PI, -FRAC_PI_2, -0.0, 0.0, 0.125, FRAC_PI_2,
+            f32::from_bits(PI.to_bits() - 1), PI, f32::from_bits(PI.to_bits() + 1),
+            TAU, 5.0 * TAU, f32::NAN, f32::INFINITY,
+        ];
+        for x in angles {
+            for y in angles {
+                let a = Transform3D {
+                    position: Vec3::new(-3.0, 0.5, 20.0),
+                    rotation: Vec3::new(x, y, x + PI),
+                    scale: Vec3::new(1.0, 0.0, 1.0),
+                };
+                let b = Transform3D {
+                    position: Vec3::new(4.0, -7.0, 2.0),
+                    rotation: Vec3::new(y, -x, y - PI),
+                    scale: Vec3::new(-1.0, 2.0, 0.5),
+                };
+                for t in [-1.0, -0.0, 0.0, 0.01, 0.25, 0.5, 0.875, 1.0, 2.0, f32::INFINITY, f32::NAN] {
+                    let actual = blend_transform(a, b, t);
+                    let expected = reference::blend_transform(a, b, t);
+                    assert_eq!(actual.position, expected.position);
+                    assert_eq!(actual.scale, expected.scale);
+                    same_sample(actual.rotation.x, expected.rotation.x);
+                    same_sample(actual.rotation.y, expected.rotation.y);
+                    same_sample(actual.rotation.z, expected.rotation.z);
+                }
+            }
+        }
     }
 }

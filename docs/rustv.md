@@ -656,6 +656,61 @@ and `002.ppm`. Call `write_contact_sheet("frames", "sheet.png",
 ContactSheetConfig::default())` to assemble them in filename order.
 A PNG sheet preserves the sampled alpha values.
 
+## Animate a hinged lamp
+
+A `TransformRig` describes a hierarchy of rigid parts. Make the base
+the first joint and put the shade one unit above it. Turn the base
+from 170° to −170°. A halfway blend travels ten degrees toward 180°.
+
+Save this as `lamp.rv`. The program runs without a window.
+
+```rustv
+use rust native;
+use lantern_engine::{Mat4, RigJoint, Timer, Transform3D, TransformRig, Vec3, pulse};
+
+fn main() -> result<(), lantern_engine::RigError> {
+    let base = Transform3D {
+        rotation: Vec3::new(0.0, 170.0_f32.to_radians(), 0.0),
+        ..Transform3D::default()
+    };
+    let shade = Transform3D {
+        position: Vec3::new(0.0, 1.0, 0.0),
+        ..Transform3D::default()
+    };
+    let rig = TransformRig::new(list![
+        RigJoint::root("base", base),
+        RigJoint::child("shade", 0, shade),
+    ])?;
+    let start = rig.bind_pose();
+    let mut end = start.clone();
+    end.local_mut(0).unwrap().rotation.y = -170.0_f32.to_radians();
+
+    let mut timer = Timer::new(1.0);
+    timer.tick(0.5);
+    let pose = start.blended(&end, 1.0 - timer.fraction(1.0))?;
+    let world = rig.model_matrices(&pose, Mat4::IDENTITY)?;
+    let degrees = pose.local(0).unwrap().rotation.y.to_degrees();
+    let brightness = pulse(0.5, 0.5, 0.25, 1.0);
+    println!("{degrees:.0} degrees, {} parts, {brightness:.2} light", world.len());
+    ok(())
+}
+```
+
+```sh
+scripts/rustv-example.sh lamp.rv
+target/rustv/lamp
+```
+
+The output is `180 degrees, 2 parts, 1.00 light`. Use `world[0]` for
+the base mesh and `world[1]` for the shade mesh. The shade inherits the
+base’s rotation. For a moving target, call `pose.smooth_towards(&end, 6.0, dt)?`
+on a mutable pose each frame, with `dt` in seconds.
+
+[Portable RustV](../src/rustv/animation.rv) computes the timer,
+brightness, blend fraction and shortest rotation on each axis. The
+[native rig](../src/native/animation.rv) keeps the joint names and
+local transforms. Joint indices must be in parent-first order.
+
 ## Animate a model in WebGL 2
 
 [Wind Study](../src/native/examples/native_model.rv) uses a two-joint banner

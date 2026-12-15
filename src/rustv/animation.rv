@@ -1,0 +1,51 @@
+use std math;
+
+// The native scene keeps the rig and pose buffers. Each step works on
+// small values so the same functions can also run without a renderer.
+copy struct LocalPose(V3 position, V3 rotation, V3 scale);
+
+export fn timer_remaining(f32 seconds) -> f32 {
+    return math.max(seconds, 0.0);
+}
+
+export fn timer_tick(f32 remaining, f32 dt) -> f32 {
+    return timer_remaining(remaining - dt);
+}
+
+export fn timer_fraction(f32 remaining, f32 duration) -> f32 {
+    if duration <= 0.0 { return 0.0; }
+    return clamp(remaining / duration, 0.0, 1.0);
+}
+
+export fn pulse(f32 time, f32 hz, f32 low, f32 high) -> f32 {
+    let cycle = time * hz * (math.pi() * 2.0);
+    let t = math.sin(cycle) * 0.5 + 0.5;
+    return low + (high - low) * t;
+}
+
+// Reject negative, zero and unordered inputs before handling infinity.
+export fn animation_smoothing(f32 response, f32 dt) -> f32 {
+    if !(response > 0.0 && dt > 0.0) { return 0.0; }
+    if !math.finite(response) || !math.finite(dt) { return 1.0; }
+    return clamp(1.0 - math.exp(-response * dt), 0.0, 1.0);
+}
+
+fn blend_angle(f32 start, f32 end, f32 amount) -> f32 {
+    let delta = math.rem_euclid(end - start + math.pi(), math.pi() * 2.0) - math.pi();
+    return start + delta * amount;
+}
+
+fn blend_vector(V3 start, V3 end, f32 amount) -> V3 {
+    return add3(start, scale3(sub3(end, start), amount));
+}
+
+export fn blend_transform(LocalPose start, LocalPose end, f32 t) -> LocalPose {
+    let amount = if math.finite(t) { clamp(t, 0.0, 1.0) } else { 0.0 };
+    let a = start.rotation;
+    let b = end.rotation;
+    let rotation = V3(blend_angle(a.x, b.x, amount),
+                      blend_angle(a.y, b.y, amount),
+                      blend_angle(a.z, b.z, amount));
+    return LocalPose(blend_vector(start.position, end.position, amount),
+                     rotation, blend_vector(start.scale, end.scale, amount));
+}
