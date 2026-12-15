@@ -22,7 +22,8 @@ without a window or speaker.
 With a [Lantern-enabled RustV SDK](docs/rustv.md#build-a-scene-with-the-lantern-sdk),
 run `scripts/rustv-example.sh rustv_ink` and open `target/rustv/rustv_ink`.
 The SDK links its own engine and SDL. You can also pass a single native
-RustV scene to the same command.
+RustV scene to the same command. Use [`--logic`](docs/rustv.md#share-portable-logic-with-a-native-scene)
+to call portable RustV functions from a native scene and its tests.
 
 Building the engine uses the [RustV 0.0.2 tools](docs/rustv.md) alongside Rust
 and Cargo. Set `RUSTV_COMPILER` to the absolute path of `rustv1` with

@@ -120,6 +120,62 @@ The compiler writes generated modules to a temporary directory.
 Use the Cargo build for additional dependencies. [The SDK smoke test](../tests/rustv_example.sh)
 checks both forms and verifies that a failed rebuild keeps the last working program.
 
+### Share portable logic with a native scene
+
+Here is a little beacon that brightens for ten ticks and fades for ten.
+Save the timing rule as `glow.rv`. This is ordinary portable RustV.
+You can use the same rule in a second renderer or a simulation.
+
+```rustv
+fn glow(int tick) -> int {
+    let phase = tick % 20;
+    if phase < 10 { return 40 + 20 * phase; }
+    return 40 + 20 * (20 - phase);
+}
+```
+
+Save the native scene as `beacon.rv`. The driver puts the rule in
+`crate::rustv` with an `rv_` prefix. A portable `int` crosses this boundary as a native `u64`.
+The scene owns the colors and the test can call both sides.
+
+```rustv
+use rust native;
+use crate::rustv;
+use lantern_engine::Color;
+
+fn light(u64 tick) -> Color {
+    Color::rgb(43, rustv::rv_glow(tick) as u8, 157)
+}
+
+fn main() {
+    for tick in [0, 5, 10, 15, 20] {
+        println!("{} {}", tick, light(tick).g());
+    }
+}
+
+#[test]
+fn repeats() {
+    for tick in 0..20 {
+        assert_eq!(light(tick), light(tick + 20));
+    }
+}
+```
+
+```sh
+scripts/rustv-example.sh --logic glow.rv beacon.rv
+target/rustv/beacon
+scripts/rustv-example.sh --test --logic glow.rv beacon.rv
+target/rustv/beacon-tests
+```
+
+The green channel goes from 40 to 140 to 240 and back to 40. Try
+changing the multiplier in `glow.rv` to 12 and rebuilding.
+
+For several rules, pass `--logic rules` to compile the `*.rv` files
+directly inside `rules/` together. Keep the native scene in its own
+file or directory. The builder supplies the portable entry point, so
+define `main` only in the native scene.
+
 ## Start a game on desktop and in a browser
 
 Give [`Engine::play`](../src/native/engine.rv) the game by value.

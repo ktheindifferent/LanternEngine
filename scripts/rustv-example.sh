@@ -3,18 +3,36 @@
 set -eu
 
 usage() {
-    echo "usage: scripts/rustv-example.sh [--test] NAME|FILE.rv|DIRECTORY [-o PROGRAM]"
-    echo "A scene directory must contain main.rv."
+    echo "usage: scripts/rustv-example.sh [--test] [--logic PATH] NAME|FILE.rv|DIRECTORY [-o PROGRAM]"
+    echo "A native scene directory must contain main.rv."
+    echo "Pass a portable .rv file or a separate folder of .rv files to --logic."
     echo "Examples: rustv_ink, rustv_chimes, rustv_frames, rustv_lookout, rustv_relief"
     echo "Set RUSTV_SDK to the installed SDK directory or RUSTV_COMPILER to rustv1."
 }
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-case "${1:-}" in
-    --help|-h) usage; exit 0 ;;
-    --test) tests=--test; suffix=-tests; shift ;;
-    *) tests=; suffix= ;;
-esac
+tests=
+suffix=
+logic=
+while test "$#" -gt 0; do
+    case "$1" in
+        --help|-h) usage; exit 0 ;;
+        --test)
+            if test -n "$tests"; then usage >&2; exit 2; fi
+            tests=--test
+            suffix=-tests
+            shift ;;
+        --logic)
+            if test -n "$logic" || test -z "${2:-}"; then usage >&2; exit 2; fi
+            if ! test -d "$2" && ! test -f "$2"; then
+                echo "No portable RustV source at $2" >&2
+                exit 2
+            fi
+            logic=$(realpath -- "$2")
+            shift 2 ;;
+        *) break ;;
+    esac
+done
 modules=
 if test -d "${1:-}" && test -f "$1/main.rv"; then
     modules=$(realpath -- "$1")
@@ -51,6 +69,25 @@ if test -L "$output" || test -e "$output"; then
     fi
 fi
 
+# The SDK provides one main function. Portable files contribute helpers
+# to the same rustv module, in addition to the startup function.
+set -- "$root/scripts/sdk/start.rv"
+if test -n "$logic"; then
+    if test -d "$logic"; then
+        set -- "$@" "$logic"/*.rv
+    else
+        set -- "$@" "$logic"
+    fi
+    for source do
+        case "$source" in
+            *.rv) if test -f "$source"; then continue; fi ;;
+        esac
+        echo "Expected a portable .rv file or a folder of .rv files at $logic" >&2
+        exit 2
+    done
+fi
+if test -n "$tests"; then set -- "$tests" "$@"; fi
+
 driver=${RUSTV_COMPILER:-rustv1}
 if test -n "${RUSTV_SDK:-}"; then driver=$RUSTV_SDK/rustv1; fi
 engine=$("$driver" --lantern)
@@ -77,8 +114,6 @@ fi
 printf '\n' >> "$work/scene/main.rs"
 "$driver" project lower "$root/scripts/sdk/entry.rv" >> "$work/scene/main.rs"
 "$driver" project lower "$root/scripts/sdk/host.rv" > "$work/host.rs"
-set --
-if test -n "$tests"; then set -- "$tests"; fi
-"$driver" build -O --lantern-host "$work/host.rs" "$@" "$root/scripts/sdk/start.rv" -o "$work/program"
+"$driver" build -O --lantern-host "$work/host.rs" "$@" -o "$work/program"
 mv -fT -- "$work/program" "$output"
 printf 'Built %s with %s\n' "$output" "$engine"

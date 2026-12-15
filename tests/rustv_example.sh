@@ -60,6 +60,43 @@ SCENE
 "$build" --test route.rv
 target/rustv/route-tests --test-threads=1
 
+# Build the two exact sources in the guide, then split the portable
+# function across files while keeping the native scene unchanged.
+awk '
+    /^### Share portable logic with a native scene$/ { section=1; next }
+    section && /^```rustv$/ { part++; code=1; next }
+    code && /^```$/ { code=0; if (part==2) exit }
+    code { print > (part==1 ? "glow.rv" : "beacon.rv") }
+' "$root/docs/rustv.md"
+printf '0 40\n5 140\n10 240\n15 140\n20 40\n' > expected.txt
+"$build" --logic glow.rv beacon.rv
+target/rustv/beacon > actual.txt
+cmp expected.txt actual.txt
+"$build" --test --logic glow.rv beacon.rv
+target/rustv/beacon-tests
+mkdir "signal rules" "beacon study"
+cp beacon.rv "beacon study/main.rv"
+sed 's/tick % 20/cycle(tick)/' glow.rv > "signal rules/lamp.rv"
+echo 'fn cycle(int tick) -> int { return tick % 20; }' > "signal rules/phase clock.rv"
+"$build" --logic "signal rules" "beacon study" -o "bin/beacon"
+bin/beacon > actual.txt
+cmp expected.txt actual.txt
+"$build" --logic "signal rules" --test "beacon study" -o "bin/beacon tests"
+"bin/beacon tests" --list | grep -F 'repeats: test'
+"bin/beacon tests"
+echo 'fn cycle(int tick) -> int { return lost_tick(tick); }' > "signal rules/phase clock.rv"
+if "$build" --logic "signal rules" "beacon study" -o bin/beacon >broken.log 2>&1; then exit 1; fi
+grep -q lost_tick broken.log
+bin/beacon > actual.txt
+cmp expected.txt actual.txt
+mkdir "empty rules"
+for missing in "missing.rv" "empty rules" expected.txt; do
+    if "$build" --logic "$missing" beacon.rv -o bin/beacon >broken.log 2>&1; then exit 1; fi
+    grep -q 'portable' broken.log
+done
+if "$build" --logic glow.rv --logic glow.rv beacon.rv >broken.log 2>&1; then exit 1; fi
+grep -q usage broken.log
+
 # Single-file scenes can return unit or any displayable error.
 cat > "simple scene.rv" <<'SCENE'
 use rust native;
@@ -129,4 +166,4 @@ test "$("bin/my sample")" = "19 41 83"
 if "$build" "simple scene.rv" -o "simple scene.rv" >dup.log 2>&1; then exit 1; fi
 grep -q 'Expected a program output path' dup.log
 test -z "$(find . -type d -name '.lantern.*' -print)"
-echo "SDK scene files and trees, tests, custom file names and failure cleanup passed"
+echo "SDK scene files and trees, portable logic, tests, custom file names and failure cleanup passed"
