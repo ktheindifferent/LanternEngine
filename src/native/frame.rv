@@ -2,6 +2,8 @@ use rust native;
 
 use crate::Color;
 
+mod blit;
+
 #[cfg(feature = "rustv")]
 #[path = "rustv/frame.rs"]
 mod port;
@@ -137,12 +139,14 @@ pub struct Frame {
     list<[f32; 3]> bloom_extract,
     list<[f32; 3]> bloom_blur,
     list<u32> antialias_scratch,
-    list<usize> scaled_blit_x,
-    list<LinearBlitSample> scaled_blit_linear_x,
+    #[cfg(feature = "rustv")]
+    list<u32> scaled_blit_x,
+    #[cfg(feature = "rustv")]
     list<u32> scaled_blit_linear_rows,
     option<FrameClip> clip,
 }
 
+#[cfg(any(not(feature = "rustv"), test))]
 #[derive(Clone, Copy, Debug, Default)]
 struct LinearBlitSample {
     usize first,
@@ -163,8 +167,9 @@ impl Frame {
             bloom_extract: Vec::new(),
             bloom_blur: Vec::new(),
             antialias_scratch: Vec::new(),
+            #[cfg(feature = "rustv")]
             scaled_blit_x: Vec::new(),
-            scaled_blit_linear_x: Vec::new(),
+            #[cfg(feature = "rustv")]
             scaled_blit_linear_rows: Vec::new(),
             clip: none(),
         }
@@ -616,15 +621,10 @@ impl Frame {
         }
     }
 
+    /// Copies packed ARGB pixels at one sample per logical pixel.
+    /// All four channels are written, including zero alpha.
     pub fn blit_argb(&mut self, i32 x, i32 y, usize width, usize height, &[u32] pixels) {
-        if len(pixels) < width * height {
-            return;
-        }
-        for sy in 0..height as i32 {
-            for sx in 0..width as i32 {
-                self.set_argb(x + sx, y + sy, pixels[sy as usize * width + sx as usize]);
-            }
-        }
+        self.draw_sprite(x, y, (width, height), pixels, false);
     }
 
     /// Scales an opaque ARGB source into a logical destination rectangle.
@@ -641,69 +641,7 @@ impl Frame {
         (usize, usize) source_extent,
         &[u32] pixels,
     ) {
-        let (destination_width, destination_height) = destination_extent;
-        let (source_width, source_height) = source_extent;
-        if destination_width == 0
-            || destination_height == 0
-            || source_width == 0
-            || source_height == 0
-            || len(pixels) < source_width.saturating_mul(source_height)
-        {
-            return;
-        }
-        let ok(destination_width_i32) = i32::try_from(destination_width) else {
-            return;
-        };
-        let ok(destination_height_i32) = i32::try_from(destination_height) else {
-            return;
-        };
-        let raw_x0 = map_axis(x, self.width, self.logical_width);
-        let raw_y0 = map_axis(y, self.height, self.logical_height);
-        let raw_x1 = map_axis(
-            x.saturating_add(destination_width_i32),
-            self.width,
-            self.logical_width,
-        );
-        let raw_y1 = map_axis(
-            y.saturating_add(destination_height_i32),
-            self.height,
-            self.logical_height,
-        );
-        let physical_width = i64::from(raw_x1).saturating_sub(i64::from(raw_x0));
-        let physical_height = i64::from(raw_y1).saturating_sub(i64::from(raw_y0));
-        if physical_width <= 0 || physical_height <= 0 {
-            return;
-        }
-        let some((x0, y0, x1, y1)) =
-            self.logical_rect_bounds(x, y, destination_width_i32, destination_height_i32)
-        else {
-            return;
-        };
-        let source_width_i64 = unwrap_or(i64::try_from(source_width), i64::MAX);
-        let source_height_i64 = unwrap_or(i64::try_from(source_height), i64::MAX);
-
-        clear(self.scaled_blit_x);
-        self.scaled_blit_x.reserve((x1 - x0) as usize);
-        self.scaled_blit_x.extend((x0..x1).map(|physical_x| {
-            i64::from(physical_x)
-                .saturating_sub(i64::from(raw_x0))
-                .saturating_mul(source_width_i64)
-                .div_euclid(physical_width)
-                .clamp(0, source_width_i64 - 1) as usize
-        }));
-
-        for physical_y in y0..y1 {
-            let source_y = i64::from(physical_y)
-                .saturating_sub(i64::from(raw_y0))
-                .saturating_mul(source_height_i64)
-                .div_euclid(physical_height)
-                .clamp(0, source_height_i64 - 1) as usize;
-            let source_row = source_y * source_width;
-            let destination_row = physical_y as usize * self.width;
-            for (offset, &source_x) in self.scaled_blit_x.iter().enumerate() {
-                self.pixels[destination_row + x0 as usize + offset] = pixels[source_row + source_x];
-            }
-        }
+        self.scale_image(x, y, destination_extent, source_extent, pixels, blit::Filter::Nearest);
     }
 
     /// Scales an opaque ARGB source with pixel-center-aligned bilinear filtering.
@@ -722,87 +660,7 @@ impl Frame {
         (usize, usize) source_extent,
         &[u32] pixels,
     ) {
-        let (destination_width, destination_height) = destination_extent;
-        let (source_width, source_height) = source_extent;
-        if destination_width == 0
-            || destination_height == 0
-            || source_width == 0
-            || source_height == 0
-            || len(pixels) < source_width.saturating_mul(source_height)
-        {
-            return;
-        }
-        let ok(destination_width_i32) = i32::try_from(destination_width) else {
-            return;
-        };
-        let ok(destination_height_i32) = i32::try_from(destination_height) else {
-            return;
-        };
-        let raw_x0 = map_axis(x, self.width, self.logical_width);
-        let raw_y0 = map_axis(y, self.height, self.logical_height);
-        let raw_x1 = map_axis(
-            x.saturating_add(destination_width_i32),
-            self.width,
-            self.logical_width,
-        );
-        let raw_y1 = map_axis(
-            y.saturating_add(destination_height_i32),
-            self.height,
-            self.logical_height,
-        );
-        let physical_width = i64::from(raw_x1).saturating_sub(i64::from(raw_x0));
-        let physical_height = i64::from(raw_y1).saturating_sub(i64::from(raw_y0));
-        if physical_width <= 0 || physical_height <= 0 {
-            return;
-        }
-        let some((x0, y0, x1, y1)) =
-            self.logical_rect_bounds(x, y, destination_width_i32, destination_height_i32)
-        else {
-            return;
-        };
-
-        clear(self.scaled_blit_linear_x);
-        self.scaled_blit_linear_x.reserve((x1 - x0) as usize);
-        self.scaled_blit_linear_x.extend((x0..x1).map(|physical_x| {
-            linear_blit_sample(
-                i64::from(physical_x).saturating_sub(i64::from(raw_x0)),
-                physical_width,
-                source_width,
-            )
-        }));
-
-        let horizontal_width = (x1 - x0) as usize;
-        self.scaled_blit_linear_rows
-            .resize(horizontal_width.saturating_mul(source_height), 0);
-        for source_y in 0..source_height {
-            let source_row = source_y * source_width;
-            let filtered_row = source_y * horizontal_width;
-            for (offset, horizontal) in self.scaled_blit_linear_x.iter().enumerate() {
-                self.scaled_blit_linear_rows[filtered_row + offset] = mix_argb_fixed(
-                    pixels[source_row + horizontal.first],
-                    pixels[source_row + horizontal.second],
-                    horizontal.blend,
-                );
-            }
-        }
-
-        for physical_y in y0..y1 {
-            let vertical = linear_blit_sample(
-                i64::from(physical_y).saturating_sub(i64::from(raw_y0)),
-                physical_height,
-                source_height,
-            );
-            let first_row = vertical.first * horizontal_width;
-            let second_row = vertical.second * horizontal_width;
-            let destination_row = physical_y as usize * self.width;
-            for offset in 0..horizontal_width {
-                self.pixels[destination_row + x0 as usize + offset] = mix_argb_fixed(
-                    self.scaled_blit_linear_rows[first_row + offset],
-                    self.scaled_blit_linear_rows[second_row + offset],
-                    vertical.blend,
-                );
-            }
-        }
+        self.scale_image(x, y, destination_extent, source_extent, pixels, blit::Filter::Linear);
     }
 
     /// Scales straight-alpha ARGB pixels into a logical destination rectangle.
@@ -818,72 +676,7 @@ impl Frame {
         (usize, usize) source_extent,
         &[u32] pixels,
     ) {
-        let (destination_width, destination_height) = destination_extent;
-        let (source_width, source_height) = source_extent;
-        if destination_width == 0
-            || destination_height == 0
-            || source_width == 0
-            || source_height == 0
-            || len(pixels) < source_width.saturating_mul(source_height)
-        {
-            return;
-        }
-        let ok(destination_width_i32) = i32::try_from(destination_width) else {
-            return;
-        };
-        let ok(destination_height_i32) = i32::try_from(destination_height) else {
-            return;
-        };
-        let raw_x0 = cached_axis_edge(x, self.width, self.logical_width, &self.logical_x_edges);
-        let raw_y0 = cached_axis_edge(y, self.height, self.logical_height, &self.logical_y_edges);
-        let raw_x1 = cached_axis_edge(
-            x.saturating_add(destination_width_i32),
-            self.width,
-            self.logical_width,
-            &self.logical_x_edges,
-        );
-        let raw_y1 = cached_axis_edge(
-            y.saturating_add(destination_height_i32),
-            self.height,
-            self.logical_height,
-            &self.logical_y_edges,
-        );
-        let physical_width = i64::from(raw_x1).saturating_sub(i64::from(raw_x0));
-        let physical_height = i64::from(raw_y1).saturating_sub(i64::from(raw_y0));
-        if physical_width <= 0 || physical_height <= 0 {
-            return;
-        }
-        let some((x0, y0, x1, y1)) =
-            self.logical_rect_bounds(x, y, destination_width_i32, destination_height_i32)
-        else {
-            return;
-        };
-        let source_width_i64 = unwrap_or(i64::try_from(source_width), i64::MAX);
-        let source_height_i64 = unwrap_or(i64::try_from(source_height), i64::MAX);
-
-        for physical_y in y0..y1 {
-            let source_y = i64::from(physical_y)
-                .saturating_sub(i64::from(raw_y0))
-                .saturating_mul(source_height_i64)
-                .div_euclid(physical_height)
-                .clamp(0, source_height_i64 - 1) as usize;
-            let source_row = source_y * source_width;
-            let destination_row = physical_y as usize * self.width;
-            for physical_x in x0..x1 {
-                let source_x = i64::from(physical_x)
-                    .saturating_sub(i64::from(raw_x0))
-                    .saturating_mul(source_width_i64)
-                    .div_euclid(physical_width)
-                    .clamp(0, source_width_i64 - 1) as usize;
-                let source = pixels[source_row + source_x];
-                let index = destination_row + physical_x as usize;
-                match source >> 24 {
-                    0 => {}
-                    255 => self.pixels[index] = source,
-                    _ => self.pixels[index] = source_over_argb(source, self.pixels[index]),
-                }
-            }
-        }
+        self.scale_image(x, y, destination_extent, source_extent, pixels, blit::Filter::Alpha);
     }
 
     /// Blits straight-alpha `0xAARRGGBB` pixels using source-over blending.
@@ -892,15 +685,7 @@ impl Frame {
     /// frame was initialized with [`Self::clear_transparent`] for native GPU
     /// overlay composition.
     pub fn blit_argb_alpha(&mut self, i32 x, i32 y, usize width, usize height, &[u32] pixels) {
-        if len(pixels) < width * height {
-            return;
-        }
-        for sy in 0..height as i32 {
-            for sx in 0..width as i32 {
-                let src = pixels[sy as usize * width + sx as usize];
-                self.blend_argb(x + sx, y + sy, src);
-            }
-        }
+        self.draw_sprite(x, y, (width, height), pixels, true);
     }
 
     pub fn set(&mut self, i32 x, i32 y, Color color) {
@@ -1471,6 +1256,7 @@ impl Frame {
         self.pixels[index] = source_over_argb(source, self.pixels[index]);
     }
 
+    #[cfg(any(not(feature = "rustv"), test))]
     fn blend_argb(&mut self, i32 x, i32 y, u32 source) {
         if source >> 24 == 0 {
             return;
@@ -1610,6 +1396,7 @@ fn cached_axis_edge(i32 value, usize physical, usize logical, &[i32] edges) -> i
         .unwrap_or_else(|| map_axis(value, physical, logical))
 }
 
+#[cfg(any(not(feature = "rustv"), test))]
 fn linear_blit_sample(
     i64 destination,
     i64 destination_extent,
@@ -1637,6 +1424,7 @@ fn linear_blit_sample(
     }
 }
 
+#[cfg(any(not(feature = "rustv"), test))]
 #[inline]
 fn mix_argb_fixed(u32 first, u32 second, u16 blend) -> u32 {
     if blend == 0 || first == second {
@@ -1656,10 +1444,20 @@ fn mix_argb_fixed(u32 first, u32 second, u16 blend) -> u32 {
     0xff00_0000 | red_blue | green
 }
 
+#[cfg(not(feature = "rustv"))]
+use self::source_over_reference as source_over_argb;
+
+#[cfg(feature = "rustv")]
+#[inline]
+fn source_over_argb(u32 source, u32 destination) -> u32 {
+    crate::rustv::rv_argb_over(source.into(), destination.into()) as u32
+}
+
+#[cfg(any(not(feature = "rustv"), test))]
 /// Composites two straight-alpha ARGB pixels with the Porter-Duff source-over
 /// operation. Integer arithmetic keeps transparent destinations from
 /// darkening the source color and makes the packing deterministic.
-fn source_over_argb(u32 source, u32 destination) -> u32 {
+fn source_over_reference(u32 source, u32 destination) -> u32 {
     let source_alpha = u64::from((source >> 24) & 0xff);
     if source_alpha == 0 {
         return destination;

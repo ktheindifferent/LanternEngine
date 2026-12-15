@@ -29,3 +29,34 @@ export fn color_shade(int a, f32 amount) -> int {
                 channel(math.from_int((a >> 8) & 255) * amount),
                 channel(math.from_int(a & 255) * amount));
 }
+
+// Blend straight-alpha ARGB. On opaque backgrounds preserve the exact
+// f32 truncation of the software renderer. On transparent backgrounds,
+// normalize by the combined alpha before rounding each channel.
+fn over_channel(int front, int back, int fg, int bg, int bias, int inverse) -> int {
+    let sum = (front & 255) * fg + (back & 255) * bg + bias;
+    return (sum * inverse) >> 40;
+}
+
+export fn argb_over(int front, int back) -> int {
+    let a = front >> 24;
+    if a == 0 { return back; }
+    if a == 255 { return front; }
+    let b = back >> 24;
+    if b == 0 { return front; }
+    let fg = a * 255;
+    let bg = b * (255 - a);
+    let scale = fg + bg;
+    let alpha = ((scale + 127) / 255) << 24;
+    if ((front ^ back) & 0xffffff) == 0 { return alpha | (front & 0xffffff); }
+    if b == 255 { return color_mix(back, front, math.from_int(a) / 255.0); }
+
+    // The three channels have the same divisor. With scale < 2^16
+    // and each biased sum < 2^24, rounding 2^40 / scale up introduces
+    // an error below 1 / scale. Truncating gives the exact quotient.
+    let inverse = (0xffffffffff / scale) + 1;
+    let r = over_channel(front >> 16, back >> 16, fg, bg, scale / 2, inverse);
+    let g = over_channel(front >> 8, back >> 8, fg, bg, scale / 2, inverse);
+    let blue = over_channel(front, back, fg, bg, scale / 2, inverse);
+    return alpha | (r << 16) | (g << 8) | blue;
+}

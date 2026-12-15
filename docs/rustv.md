@@ -560,9 +560,46 @@ SDL libraries in a separate directory for each architecture.
 | Pixel text, scaled bitmap cells and clipped drawing | [pixel.rv](../src/rustv/pixel.rv) and [text.rv](../src/native/text.rv) |
 | Proportional text, ordered fallback fonts, clip bounds and the glyph cache | [typeface.rv](../src/native/typeface.rv) |
 | Framebuffer colors, multiplication, shading and blending | [color.rv](../src/rustv/color.rv) |
+| Scaling, clipping and compositing images | [blit.rv](../src/rustv/blit.rv) |
 | Fade, grain, vignette, color grading, FXAA and separable Gaussian bloom | [post.rv](../src/rustv/post.rv) |
 
 The [frame adapter](../src/native/rustv/frame.rv) borrows ARGB pixels and reusable float arrays. Bloom works in two passes, adjusting its weights at the border. FXAA reads the original neighborhood while writing the next frame. The engine reuses the arrays on subsequent frames.
+
+## Scale an image into a frame
+
+Use `blit_argb_scaled` for sharp pixel art, `blit_argb_scaled_linear` for
+smooth scaling of an opaque image, and `blit_argb_alpha_scaled` for a
+straight-alpha sprite. For a sprite shown at its own logical size,
+call `frame.blit_argb(x, y, width, height, pixels)` to copy all four
+channels or `frame.blit_argb_alpha(x, y, width, height, pixels)` to
+blend it over the frame. All five methods take a row-major slice of
+`0xAARRGGBB` pixels. The destination uses logical coordinates. The source
+size counts pixels in the slice. A short slice or empty extent draws
+nothing.
+
+```rustv
+use rust native;
+use lantern_engine::Frame;
+
+pub fn draw_preview(&mut Frame frame, &[u32] image) {
+    let saved = frame.push_clip_rect(12, 8, 160, 90);
+    frame.blit_argb_scaled_linear(12, 8, (160, 90), (640, 360), image);
+    let badge = [0xffff_9030, 0x80ff_9030, 0x80ff_9030, 0x0000_0000];
+    frame.blit_argb_alpha_scaled(16, 12, (12, 12), (2, 2), &badge);
+    frame.restore_clip(saved);
+}
+```
+
+The [frame code](../src/native/frame/blit.rv) keeps the original sampling
+position when a clip cuts through the image. The [RustV scaler](../src/rustv/blit.rv)
+maps each visible column once for ordinary images. Unscaled sprites
+follow the frame's logical pixel boundaries at fractional display scales.
+When each column occupies one physical pixel, these sprites read the
+source row directly and skip the column table. The bilinear pass
+needs one column table and two filtered rows, all reused by the frame.
+At 1,920 visible physical columns these hold 23,040 bytes of `u32` values.
+The storage needed for filtering stays the same as source height grows.
+A frame can retain capacity from a wider draw.
 
 ## Choose a software 3D pass
 
