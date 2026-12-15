@@ -897,7 +897,9 @@ pub fn chime() -> result<AudioClip, text> {
 Call this once when loading the scene. For playback, keep an
 `AudioClipCursor` per voice. In your update, pass the clip, cursor,
 step duration and `AudioClipPlayback::default()` to `audio.mix_clip`.
-Reset the cursor to play again. A looping clip interpolates from its
+A one-shot returns `false` in the block that consumes its last frame,
+even if the last frame fills the block exactly. Reset the cursor to play
+from the start. A looping clip interpolates from its
 last stereo pair to its first. The cursor retains fractional source
 frames between updates, including when the output rate differs.
 
@@ -914,6 +916,42 @@ check the sample bits and the cursor against a scalar implementation.
 Run `cargo test --locked --lib audio::` to exercise it without a sound
 device.
 
+## Load and save a WAV file
+
+The [WAVE reader](../src/native/audio/wave.rv) accepts mono or stereo,
+8,000 through 192,000 Hz, with 16-, 24- or 32-bit integer PCM or 32-bit
+IEEE float samples. It also accepts those encodings in a
+`WAVEFORMATEXTENSIBLE` header, as used by common 24-bit exporters.
+The reader checks the format identifier, sample precision, speaker count
+and frame alignment. It duplicates a mono channel into both ears.
+
+Append this function to the [chime above](#make-a-sound-without-an-audio-device)
+to save a file. To load an existing file, pass its bytes to
+`AudioClip::from_wav_bytes`.
+
+```rustv
+pub fn save_chime() -> result<(), text> {
+    let source = chime()?;
+    let bytes = source.to_wav_bytes()?;
+    let copy = AudioClip::from_wav_bytes(&bytes)?;
+    assert_eq!(source.stereo_frames(), copy.stereo_frames());
+    std::fs::write("chime.wav", bytes).map_err(|e| e.to_string())
+}
+```
+
+`to_wav_bytes` returns stereo IEEE float WAVE at the clip's sample rate.
+It clamps out-of-range channels to `[-1, 1]` and preserves the other
+sample bits, including signed zero. The file contains the decoded
+samples and frame count. Source metadata and extra chunks are discarded.
+The conversion uses [portable RustV](../src/rustv/wave.rv) over borrowed
+slices. The file call in this example is optional. A browser app can keep
+the bytes in memory.
+
+```sh
+cargo test --locked --lib audio::wave
+cargo test --locked --lib audio::comparison::wave
+```
+
 ## Play a sound across updates
 
 In a game update, call `audio.tone(440.0, 0.09, 0.25)` once when an
@@ -925,6 +963,11 @@ cursor and call `mix_clip` each update until it returns `false`.
 
 Lantern sends the device only the elapsed part of the mix. The rest
 can still combine with later voices before the samples are clamped.
+
+Lantern ignores a procedural voice with a non-finite duration, frequency
+or gain. A non-finite sample gain mutes that voice while the cursor keeps
+moving. Non-finite pan defaults to center and non-finite playback rate
+defaults to normal speed. A non-finite master volume mutes the mixer.
 Fractional output frames carry over, so 120 updates per second can
 alternate 368 and 367 stereo frames at 44,100 Hz. The samples are
 the same when the engine runs several fixed updates before drawing.

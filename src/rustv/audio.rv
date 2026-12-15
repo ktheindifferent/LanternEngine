@@ -97,5 +97,7 @@ export fn audio_mix(native.F32View src, native.F32Buffer dst, AudioVoice voice) 
         audio_add(dst, 2 * i, left * voice.left, right * voice.right);
         position += voice.step;
     }
-    return AudioPosition(position, false);
+    // Reaching the end on the last pair finishes this update. A caller
+    // may have no further audio blocks in which to observe the boundary.
+    return AudioPosition(position, !voice.looping && position >= end);
 }

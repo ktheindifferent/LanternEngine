@@ -1,4 +1,5 @@
 use rust native;
+mod wave;
 #[cfg(any(test, not(feature = "rustv")))]
 mod reference;
 #[cfg(all(test, feature = "rustv"))]
@@ -71,101 +72,6 @@ impl AudioClip {
             source_channels: 2,
             samples,
         })
-    }
-
-    /// Decodes a little-endian RIFF/WAVE source into interleaved stereo f32.
-    ///
-    /// PCM 16-, 24-, and 32-bit integer data and IEEE-float 32-bit data are
-    /// accepted. Mono sources are duplicated into both output channels;
-    /// stereo sources retain their authored channels. Multichannel sources are
-    /// rejected so a game cannot silently discard a surround layout.
-    pub fn from_wav_bytes(&[u8] bytes) -> result<Self, text> {
-        if len(bytes) < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-            return err("audio source is not a little-endian RIFF/WAVE file".to_string());
-        }
-
-        let declared_size = read_u32(bytes, 4)? as usize + 8;
-        if declared_size > len(bytes) {
-            return err(format!(
-                "WAVE declares {declared_size} bytes but only {} are available",
-                bytes.len()
-            ));
-        }
-
-        let mut format = none();
-        let mut data = none();
-        let mut offset = 12_usize;
-        while offset + 8 <= declared_size {
-            let chunk_id = &bytes[offset..offset + 4];
-            let chunk_size = read_u32(bytes, offset + 4)? as usize;
-            let start = offset + 8;
-            let end = start
-                .checked_add(chunk_size)
-                .ok_or_else(|| "WAVE chunk size overflowed address space".to_string())?;
-            if end > declared_size {
-                return err(format!(
-                    "WAVE chunk '{}' exceeds the declared RIFF payload",
-                    String::from_utf8_lossy(chunk_id)
-                ));
-            }
-            match chunk_id {
-                b"fmt " => {
-                    if is_some(format) {
-                        return err("WAVE contains more than one 'fmt ' chunk".to_string());
-                    }
-                    format = some(parse_wav_format(&bytes[start..end])?);
-                }
-                b"data" => {
-                    if is_some(data) {
-                        return err("WAVE contains more than one 'data' chunk".to_string());
-                    }
-                    data = some(&bytes[start..end]);
-                }
-                _ => {}
-            }
-            offset = end + (chunk_size & 1);
-        }
-
-        let format = format.ok_or_else(|| "WAVE is missing its 'fmt ' chunk".to_string())?;
-        let data = data.ok_or_else(|| "WAVE is missing its 'data' chunk".to_string())?;
-        if !(format.channels == 1 || format.channels == 2) {
-            return err(format!(
-                "WAVE has {} channels; only mono or stereo is supported",
-                format.channels
-            ));
-        }
-
-        let bytes_per_sample = usize::from(format.bits_per_sample / 8);
-        let frame_bytes = bytes_per_sample * usize::from(format.channels);
-        if frame_bytes == 0 || !len(data).is_multiple_of(frame_bytes) {
-            return err(format!(
-                "WAVE data length {} does not contain complete {}-byte frames",
-                data.len(),
-                frame_bytes
-            ));
-        }
-
-        let frame_count = len(data) / frame_bytes;
-        if frame_count == 0 {
-            return err("WAVE contains no audio frames".to_string());
-        }
-        let mut samples = Vec::with_capacity(frame_count * 2);
-        for frame in data.chunks_exact(frame_bytes) {
-            let left = decode_wav_sample(frame, format.encoding, format.bits_per_sample)?;
-            let right = if format.channels == 1 {
-                left
-            } else {
-                decode_wav_sample(
-                    &frame[bytes_per_sample..],
-                    format.encoding,
-                    format.bits_per_sample,
-                )?
-            };
-            samples.extend_from_slice(&[left, right]);
-        }
-        let mut clip = Self::from_stereo_samples(format.sample_rate, samples)?;
-        clip.source_channels = format.channels;
-        ok(clip)
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -252,7 +158,7 @@ impl Audio {
     fn with_queue(i32 sample_rate, f32 volume, list<f32> queue) -> Self {
         Self {
             sample_rate,
-            volume: volume.clamp(0.0, 1.0),
+            volume: Self::level(volume),
             queue,
             head_frame: 0,
             frame_remainder: 0.0,
@@ -268,8 +174,12 @@ impl Audio {
         self.sample_rate
     }
 
+    fn level(f32 value) -> f32 {
+        if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 }
+    }
+
     pub fn set_volume(&mut self, f32 volume) {
-        self.volume = volume.clamp(0.0, 1.0);
+        self.volume = Self::level(volume);
     }
 
     /// Opens one simulation-time mixing segment.
@@ -294,6 +204,7 @@ impl Audio {
     }
 
     pub fn tone(&mut self, f32 hz, f32 seconds, f32 gain) {
+        if !hz.is_finite() || !gain.is_finite() { return; }
         let frames = self.seconds_to_frames(seconds);
         let rate = self.sample_rate as f32;
         let volume = self.volume;
@@ -301,13 +212,15 @@ impl Audio {
     }
 
     pub fn noise_burst(&mut self, f32 seconds, f32 gain, u32 seed) {
+        if !gain.is_finite() { return; }
         let frames = self.seconds_to_frames(seconds);
         let volume = self.volume;
         mix_noise(self.voice_window(frames), frames as int, seed as int, gain, volume);
     }
 
     /// Mixes a decoded clip into the current update segment and advances its
-    /// caller-owned cursor. Returning `false` means a non-looping clip ended.
+    /// caller-owned cursor. Returning `false` means a non-looping clip ended,
+    /// including when its last frame exactly filled the output segment.
     pub fn mix_clip(
         &mut self,
         &AudioClip clip,
@@ -338,8 +251,8 @@ impl Audio {
             1.0
         };
         let source_step = clip.sample_rate as f64 / self.sample_rate.max(1) as f64 * rate as f64;
-        let pan = playback.pan.clamp(-1.0, 1.0);
-        let gain = playback.gain.max(0.0) * self.volume;
+        let pan = if playback.pan.is_finite() { playback.pan.clamp(-1.0, 1.0) } else { 0.0 };
+        let gain = if playback.gain.is_finite() { playback.gain.max(0.0) * self.volume } else { 0.0 };
         let left_gain = gain * (1.0 - pan.max(0.0));
         let right_gain = gain * (1.0 + pan.min(0.0));
         let output = self.voice_window(output_frames);
@@ -351,7 +264,7 @@ impl Audio {
                 p_left: left_gain, p_right: right_gain, p_looping: playback.looping,
             });
             cursor.frame = position.p_frame;
-            cursor.finished |= position.p_finished;
+            cursor.finished = position.p_finished;
         }
         #[cfg(not(feature = "rustv"))]
         reference::mix(clip.stereo_frames(), output, cursor, source_step, [left_gain, right_gain], playback.looping);
@@ -359,7 +272,11 @@ impl Audio {
     }
 
     fn seconds_to_frames(&self, f32 seconds) -> usize {
-        (self.sample_rate.max(0) as f32 * seconds.max(0.0)) as usize
+        let frames = self.sample_rate.max(0) as f32 * seconds;
+        // Reject durations that cannot describe a stereo f32 slice before
+        // casting. Saturating an infinity to usize::MAX would wrap indices.
+        if !frames.is_finite() || frames > (isize::MAX as usize / 8) as f32 { return 0; }
+        frames as usize
     }
 
     fn ensure_frames(&mut self, usize frames) {
@@ -414,76 +331,6 @@ impl Audio {
         self.timeline_frames = 0;
         self.segment_active = false;
     }
-}
-
-#[derive(Clone, Copy)]
-struct WavFormat {
-    u16 encoding,
-    u16 channels,
-    u32 sample_rate,
-    u16 bits_per_sample,
-}
-
-fn parse_wav_format(&[u8] bytes) -> result<WavFormat, text> {
-    if len(bytes) < 16 {
-        return err("WAVE 'fmt ' chunk is shorter than 16 bytes".to_string());
-    }
-    let encoding = u16::from_le_bytes([bytes[0], bytes[1]]);
-    let channels = u16::from_le_bytes([bytes[2], bytes[3]]);
-    let sample_rate = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let block_align = u16::from_le_bytes([bytes[12], bytes[13]]);
-    let bits_per_sample = u16::from_le_bytes([bytes[14], bytes[15]]);
-    let supported = matches!((encoding, bits_per_sample), (1, 16 | 24 | 32) | (3, 32));
-    if !supported {
-        return err(format!(
-            "unsupported WAVE encoding {encoding} with {bits_per_sample}-bit samples"
-        ));
-    }
-    let expected_align = channels
-        .checked_mul(bits_per_sample / 8)
-        .ok_or_else(|| "WAVE block alignment overflowed".to_string())?;
-    if block_align != expected_align {
-        return err(format!(
-            "WAVE block alignment is {block_align}, expected {expected_align}"
-        ));
-    }
-    ok(WavFormat {
-        encoding,
-        channels,
-        sample_rate,
-        bits_per_sample,
-    })
-}
-
-fn decode_wav_sample(&[u8] bytes, u16 encoding, u16 bits) -> result<f32, text> {
-    let sample = match (encoding, bits) {
-        (1, 16) => i16::from_le_bytes([bytes[0], bytes[1]]) as f32 / 32_768.0,
-        (1, 24) => {
-            let raw = i32::from_le_bytes([
-                bytes[0],
-                bytes[1],
-                bytes[2],
-                if bytes[2] & 0x80 == 0 { 0 } else { 0xff },
-            ]);
-            raw as f32 / 8_388_608.0
-        }
-        (1, 32) => {
-            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32 / 2_147_483_648.0
-        }
-        (3, 32) => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-        _ => return err("unsupported WAVE sample format".to_string()),
-    };
-    if !sample.is_finite() {
-        return err("WAVE contains a non-finite floating-point sample".to_string());
-    }
-    ok(sample.clamp(-1.0, 1.0))
-}
-
-fn read_u32(&[u8] bytes, usize offset) -> result<u32, text> {
-    let value = bytes
-        .get(offset..offset + 4)
-        .ok_or_else(|| "unexpected end of WAVE data".to_string())?;
-    ok(u32::from_le_bytes([value[0], value[1], value[2], value[3]]))
 }
 
 include!("sdk/audio.rs");
@@ -719,6 +566,65 @@ mod tests {
         ));
         assert_eq!(audio.drain().len(), 16);
         assert!(audio.drain().iter().any(|sample| *sample > 0.125));
+    }
+
+    #[test]
+    fn sampled_voice_finishes_with_the_last_output_pair() {
+        let source = AudioClip::from_stereo_samples(8000, list![0.5, 0.25, -0.5, -0.25]).unwrap();
+        for (rate, count) in [(0.5, 4), (1.0, 2), (1.5, 2), (2.0, 1), (4.0, 1)] {
+            let voice = AudioClipPlayback { rate, ..AudioClipPlayback::default() };
+            let mut cursor = AudioClipCursor::default();
+            for i in 0..count {
+                let block = AudioClip::render(8000, 1, |audio| {
+                    let live = audio.mix_clip(&source, &mut cursor, 0.0, voice);
+                    assert_eq!(live, i + 1 < count, "rate {rate}, pair {i}");
+                }).unwrap();
+                if i == 0 { assert_eq!(block.stereo_frames()[0], [0.5, 0.25]); }
+                assert_eq!(cursor.finished(), i + 1 == count);
+            }
+            let done = cursor;
+            let muted = AudioClip::render(8000, 7, |audio| {
+                assert!(!audio.mix_clip(&source, &mut cursor, 0.0, voice));
+            }).unwrap();
+            assert_eq!(muted.samples, [0.0; 14]);
+            assert_eq!(cursor, done);
+            let looped = AudioClipPlayback { looping: true, ..voice };
+            let block = AudioClip::render(8000, 3, |audio| {
+                assert!(audio.mix_clip(&source, &mut cursor, 0.0, looped));
+            }).unwrap();
+            assert!(!cursor.finished());
+            assert!(block.peak_amplitude() > 0.0);
+            cursor.reset();
+            assert_eq!(cursor, AudioClipCursor::default());
+        }
+    }
+
+    #[test]
+    fn invalid_sounds_do_not_mask_a_valid_voice_or_extend_the_queue() {
+        let mut mixer = Audio::new(8000, 1.0);
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            mixer.tone(bad, 0.01, 0.25);
+            mixer.noise_burst(0.01, bad, 12);
+            mixer.tone(220.0, 0.02, bad);
+        }
+        assert!(mixer.drain().is_empty());
+        for time in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::MAX] {
+            mixer.tone(110.0, time, 0.25);
+            mixer.noise_burst(time, 0.25, 35);
+        }
+        let clip = AudioClip::from_stereo_samples(8000, list![0.5; 16]).unwrap();
+        let mut cursor = AudioClipCursor::default();
+        mixer.mix_clip(&clip, &mut cursor, f32::INFINITY, AudioClipPlayback::default());
+        assert_eq!(cursor, AudioClipCursor::default());
+        assert!(mixer.drain().is_empty());
+        mixer.begin_update(0.001);
+        mixer.mix_clip(&clip, &mut cursor, 0.001, AudioClipPlayback {
+            gain: f32::INFINITY, ..AudioClipPlayback::default()
+        });
+        mixer.noise_burst(0.001, 0.5, 0);
+        let mut expected = Audio::new(8000, 1.0);
+        expected.noise_burst(0.001, 0.5, 0);
+        assert_eq!(mixer.drain(), expected.drain());
     }
 
     #[test]

@@ -11,6 +11,9 @@ It also includes small reusable diagnostics primitives such as fixed-size visit
 counters for route pressure and repeated-area telemetry.
 
 Lantern uses SDL3 for native window, audio, and input plumbing.
+You can [synthesize a clip](docs/rustv.md#make-a-sound-without-an-audio-device)
+and [load or save WAVE bytes](docs/rustv.md#load-and-save-a-wav-file) in RustV
+without a window or speaker.
 
 This branch requires the [RustV 0.0.2 tools](docs/rustv.md) alongside Rust
 and Cargo. Set `RUSTV_COMPILER` to the absolute path of `rustv1` with

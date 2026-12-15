@@ -92,3 +92,61 @@ fn stereo_resampling_matches_each_update_at_loop_boundaries() {
         }
     }
 }
+
+#[test]
+fn wave_conversion_matches_signed_mono_stereo_and_float_channel_bits() {
+    use crate::rustv::{rv_wave_stereo, rv_wave_floats};
+    for (width, real) in [(2usize, false), (3, false), (4, false), (4, true)] {
+        let mut input = Vec::new();
+        for i in 0..65536u32 {
+            let bits = if real {
+                ((i as i32 - 32768) as f32 / 27183.0).to_bits()
+            } else if width == 2 {
+                i
+            } else {
+                i.wrapping_mul(0x9e3779b9).wrapping_add(0x810020ee)
+            };
+            input.extend_from_slice(&bits.to_le_bytes()[..width]);
+        }
+        for channels in [1usize, 2] {
+            let count = 2 * (len(input) / width / channels);
+            let mut decoded = list![7.0; count + 2];
+            let mut expected = list![0.0; count];
+            assert!(reference::wave_stereo(
+                &input, channels as u16, (width * 8) as u16,
+                if real { 3 } else { 1 }, &mut expected,
+            ));
+            assert!(rv_wave_stereo(&input, channels as u64, width as u64, real, &mut decoded[1..=count]));
+            compare(width, &decoded[1..=count], &expected);
+            assert_eq!((decoded[0], decoded[count + 1]), (7.0, 7.0));
+
+            let size = count * 4;
+            let mut bytes = list![0xba; size + 2];
+            let mut baseline = list![0; size];
+            assert!(reference::wave_floats(&expected, &mut baseline));
+            assert!(rv_wave_floats(&decoded[1..=count], &mut bytes[1..=size]));
+            assert_eq!(&bytes[1..=size], baseline);
+            assert_eq!((bytes[0], bytes[size + 1]), (0xba, 0xba));
+        }
+    }
+}
+
+#[test]
+fn wave_conversion_requires_exact_slices_and_supported_widths() {
+    use crate::rustv::{rv_wave_stereo, rv_wave_floats};
+    let pcm = [0u8; 16];
+    let mut floats = [5.0; 8];
+    for (width, channels, real) in [(0, 1, false), (1, 2, false), (5, 1, false),
+                                    (2, 0, false), (2, 3, false), (2, 2, true)] {
+        assert!(!rv_wave_stereo(&pcm, channels, width, real, &mut floats));
+    }
+    assert!(!rv_wave_stereo(&pcm[..15], 2, 2, false, &mut floats));
+    assert!(!rv_wave_stereo(&pcm, 2, 2, false, &mut floats[..7]));
+    assert!(!rv_wave_stereo(&pcm, 2, 4, true, &mut floats));
+    assert_eq!(floats, [5.0; 8]);
+    let mut bytes = [29u8; 33];
+    assert!(!rv_wave_floats(&floats, &mut bytes));
+    assert!(!rv_wave_floats(&floats, &mut bytes[..31]));
+    assert!(!rv_wave_floats(&floats[..7], &mut bytes[..28]));
+    assert_eq!(bytes, [29u8; 33]);
+}
