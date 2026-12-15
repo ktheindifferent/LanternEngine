@@ -39,6 +39,21 @@ const browser = process.env.LANTERN_BROWSER === "firefox"
     args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--disable-dev-shm-usage"] });
 try {
   const page = await browser.newPage({ viewport: { width: 512, height: 256 }, serviceWorkers: "block" });
+  await page.addInitScript(() => {
+    window.shadowFilters = [];
+    const prototype = WebGL2RenderingContext.prototype;
+    const set = prototype.texParameteri;
+    prototype.texParameteri = function (target, parameter, value) {
+      const result = set.call(this, target, parameter, value);
+      if (parameter === this.TEXTURE_COMPARE_MODE && value === this.COMPARE_REF_TO_TEXTURE) {
+        window.shadowFilters.push(
+          this.getTexParameter(target, this.TEXTURE_MIN_FILTER) === this.LINEAR &&
+          this.getTexParameter(target, this.TEXTURE_MAG_FILTER) === this.LINEAR,
+        );
+      }
+      return result;
+    };
+  });
   const errors = [];
   page.on("pageerror", error => { console.error(error.message); errors.push(error.message); });
   page.on("console", message => {
@@ -59,6 +74,8 @@ try {
   const result = await page.evaluate(() => window.result);
   assert.deepEqual(errors, []);
   assert.equal(result, "Matched 32 PBR texture selections with and without shadows");
+  const filters = await page.evaluate(() => window.shadowFilters);
+  assert.ok(filters.length > 0 && filters.every(Boolean), "Expected linear depth comparisons");
   console.log(result);
 } finally {
   await browser.close();

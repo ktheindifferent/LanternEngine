@@ -465,6 +465,27 @@ bound each data texture. Low-power mode skips shadows, normal maps,
 metallic-roughness and occlusion textures. Both modes use albedo and
 emission.
 
+### Filter soft shadows in WebGL 2
+
+At full detail, the browser renderer combines four hardware depth
+comparisons for each shadowed pixel. It keeps the footprint of a three
+by three grid of bilinear comparisons. Along one axis, a position with
+fractional offset `f` gives the four neighboring texels weights of
+`1 - f`, `1`, `1` and `f`. One linear lookup covers each pair. Combining
+both axes takes four lookups. The low-power tier skips this pass.
+
+The [filter test](../tests/web_shadows.mjs) extracts the function from
+the scene shader. It checks 213,309 subpixel positions on nine depth
+maps from 1 to 2,048 texels per side, including the clamped edges.
+The reference computes all nine bilinear comparisons on the CPU. The
+test allows a difference of one step on an 8-bit channel. The browser
+and graphics driver choose the precision of linear depth filtering.
+
+```sh
+node tests/web_shadows.mjs
+LANTERN_BROWSER=firefox node tests/web_shadows.mjs
+```
+
 ### Choose texture coordinates per material slot
 
 A mesh can carry two sets of texture coordinates. Use the first for a
