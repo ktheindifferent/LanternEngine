@@ -44,6 +44,24 @@ pub struct Mesh {
     Aabb bounds,
 }
 
+// A single angular sample places the outer and inner edges. The two
+// points can sit at different heights when building the side of a frustum.
+#[cfg(feature = "rustv")]
+fn flat_rim(usize i, usize count, f32 outer, f32 inner) -> (Vec3, Vec3, Vec2) {
+    let rim = crate::rustv::rv_mesh_rim(i as int, count as int, outer, inner, 0.0);
+    (rim.p_first.into(), rim.p_second.into(), rim.p_uv.into())
+}
+
+#[cfg(not(feature = "rustv"))]
+fn flat_rim(usize i, usize count, f32 outer, f32 inner) -> (Vec3, Vec3, Vec2) {
+    let (z, x) = (i as f32 / count as f32 * std::f32::consts::TAU).sin_cos();
+    (
+        Vec3::new(x * outer, 0.0, z * outer),
+        Vec3::new(x * inner, 0.0, z * inner),
+        Vec2::new(x * 0.5 + 0.5, z * 0.5 + 0.5),
+    )
+}
+
 impl Mesh {
     pub fn new(impl Into<list<Vertex>> vertices, impl Into<list<usize>> indices) -> Self {
         let vertices = vertices.into();
@@ -301,28 +319,58 @@ impl Mesh {
     pub fn disc(usize segments, f32 radius, Color color) -> Self {
         let segments = segments.max(3);
         let radius = radius.abs();
-        let mut vertices = Vec::with_capacity(segments + 1);
-        let mut indices = Vec::with_capacity(segments * 3);
-        push(vertices, Vertex::with_normal_uv(
-            Vec3::ZERO,
-            Vec3::Y,
-            Vec2::new(0.5, 0.5),
-            color,
-        ));
+        let count = segments.checked_add(1).expect("disc vertex count exceeds address space");
+        let size = segments.checked_mul(3).expect("disc index count exceeds address space");
+        let mut vertices = Vec::with_capacity(count);
+        let mut indices = Vec::with_capacity(size);
+        push(vertices, Vertex::with_normal_uv(Vec3::ZERO, Vec3::Y, Vec2::new(0.5, 0.5), color));
         for index in 0..segments {
-            let angle = index as f32 / segments as f32 * std::f32::consts::TAU;
-            let (sin, cos) = angle.sin_cos();
-            push(vertices, Vertex::with_normal_uv(
-                Vec3::new(cos * radius, 0.0, sin * radius),
-                Vec3::Y,
-                Vec2::new(cos * 0.5 + 0.5, sin * 0.5 + 0.5),
-                color,
-            ));
+            let (pos, _, uv) = flat_rim(index, segments, radius, 0.0);
+            push(vertices, Vertex::with_normal_uv(pos, Vec3::Y, uv, color));
         }
         for index in 0..segments {
             let current = index + 1;
             let next = (index + 1) % segments + 1;
             indices.extend_from_slice(&[0, next, current]);
+        }
+        Self::new(vertices, indices)
+    }
+
+    /// Builds a horizontal ring with an open center, facing +Y.
+    /// Use the same UV at each end of a spoke for a tint that follows the
+    /// angle and stays constant across the width. The outer radius uses its
+    /// magnitude. Lantern clamps the inner radius to that interval.
+    ///
+    /// ```
+    /// use lantern_engine::{Color, Mesh};
+    /// let halo = Mesh::ring(32, 0.85, 1.0, Color::rgb(250, 206, 92));
+    /// assert_eq!(halo.vertices().len(), 64);
+    /// assert_eq!(halo.indices().len() / 3, 64);
+    /// ```
+    pub fn ring(usize segments, f32 inner_radius, f32 outer_radius, Color color) -> Self {
+        let segments = segments.max(3);
+        let outer = outer_radius.abs();
+        let inner = inner_radius.max(0.0).min(outer);
+        let count = segments.checked_mul(2).expect("ring vertex count exceeds address space");
+        let size = segments.checked_mul(6).expect("ring index count exceeds address space");
+        let mut vertices = Vec::with_capacity(count);
+        let mut indices = Vec::with_capacity(size);
+        for index in 0..segments {
+            let (a, b, uv) = flat_rim(index, segments, outer, inner);
+            push(vertices, Vertex::with_normal_uv(a, Vec3::Y, uv, color));
+            push(vertices, Vertex::with_normal_uv(b, Vec3::Y, uv, color));
+            #[cfg(feature = "rustv")]
+            let (i, j, k, l) = {
+                let cell = crate::rustv::rv_mesh_ring_cell(index as int, segments as int);
+                (cell.p_a as usize, cell.p_b as usize, cell.p_c as usize, cell.p_d as usize)
+            };
+            #[cfg(not(feature = "rustv"))]
+            let (i, j, k, l) = {
+                let i = index * 2;
+                let next = (index + 1) % segments * 2;
+                (i, i + 1, next + 1, next)
+            };
+            indices.extend_from_slice(&[i, j, k, i, k, l]);
         }
         Self::new(vertices, indices)
     }
@@ -426,99 +474,62 @@ impl Mesh {
         Color color,
     ) -> Self {
         let sides = sides.max(3);
-        let ring_vertices = sides + 1;
-        let mut vertices = Vec::with_capacity(ring_vertices * 4 + 2);
-        let mut indices = Vec::with_capacity(sides * 12);
+        let count = sides.checked_mul(4).and_then(|n| n.checked_add(6))
+            .expect("cylinder vertex count exceeds address space");
+        let size = sides.checked_mul(12).expect("cylinder index count exceeds address space");
+        let mut vertices = vec![Vertex::new(Vec3::ZERO, color); count];
+        let mut indices = Vec::with_capacity(size);
 
-        // A frustum's side normal is not purely radial unless both radii are
-        // equal. Include the surface slope so cones and tapered trunks catch
-        // light along their actual silhouette instead of shading as straight
-        // cylinders. Near-zero height cannot define a meaningful slope, so
-        // retain a finite radial fallback for that degenerate input.
-        let side_slope = if height.abs() > 0.000_001 {
-            (bottom_radius - top_radius) / height
-        } else {
-            0.0
-        };
+        // Preserve the side, center, bottom rim and top rim order. The caps
+        // have their own normals and UVs but share the side positions.
+        let bottom_center = (sides + 1) * 2;
+        let top_center = bottom_center + 1;
+        let bottom_ring = top_center + 1;
+        let top_ring = bottom_ring + sides + 1;
+        let center = Vec2::new(0.5, 0.5);
+        vertices[bottom_center] = Vertex::with_normal_uv(
+            Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), center, color,
+        );
+        vertices[top_center] = Vertex::with_normal_uv(
+            Vec3::new(0.0, height, 0.0), Vec3::Y, center, color,
+        );
 
-        // Duplicate the final side pair at U=1.0. Sharing the U=0 vertices at
-        // the wrap would interpolate almost the entire texture across the
-        // seam and destabilize derivative-based normal mapping.
+        // Duplicate the final side pair at U=1 so a texture can wrap without
+        // interpolating all the way back across the last triangle.
         for i in 0..=sides {
-            let t = i as f32 / sides as f32;
-            let angle = t * std::f32::consts::TAU;
-            let (sin, cos) = angle.sin_cos();
-            let normal = Vec3::new(cos, side_slope, sin).normalized();
-            push(vertices, Vertex::with_normal_uv(
-                Vec3::new(cos * bottom_radius, 0.0, sin * bottom_radius),
-                normal,
-                Vec2::new(t, 1.0),
-                color,
-            ));
-            push(vertices, Vertex::with_normal_uv(
-                Vec3::new(cos * top_radius, height, sin * top_radius),
-                normal,
-                Vec2::new(t, 0.0),
-                color,
-            ));
+            #[cfg(feature = "rustv")]
+            let (bottom, top, normal, cap, t) = {
+                let side = crate::rustv::rv_mesh_side(i as int, sides as int, bottom_radius, top_radius, height);
+                let rim = side.p_rim;
+                (rim.p_first.into(), rim.p_second.into(), side.p_normal.into(), rim.p_uv.into(), rim.p_u)
+            };
+            #[cfg(not(feature = "rustv"))]
+            let (bottom, top, normal, cap, t) = {
+                let t = i as f32 / sides as f32;
+                let (z, x) = (t * std::f32::consts::TAU).sin_cos();
+                let slope = if height.abs() > 0.000_001 { (bottom_radius - top_radius) / height } else { 0.0 };
+                (
+                    Vec3::new(x * bottom_radius, 0.0, z * bottom_radius),
+                    Vec3::new(x * top_radius, height, z * top_radius),
+                    Vec3::new(x, slope, z).normalized(),
+                    Vec2::new(x * 0.5 + 0.5, z * 0.5 + 0.5),
+                    t,
+                )
+            };
+            vertices[i * 2] = Vertex::with_normal_uv(bottom, normal, Vec2::new(t, 1.0), color);
+            vertices[i * 2 + 1] = Vertex::with_normal_uv(top, normal, Vec2::new(t, 0.0), color);
+            vertices[bottom_ring + i] = Vertex::with_normal_uv(bottom, Vec3::Y * -1.0, cap, color);
+            vertices[top_ring + i] = Vertex::with_normal_uv(top, Vec3::Y, cap, color);
         }
-
         for i in 0..sides {
             let a = i * 2;
             let b = (i + 1) * 2;
-            // Counter-clockwise when viewed from outside the frustum. This
-            // must agree with the authored radial/slope normals because the
-            // native renderer uses front-face classification for two-sided
-            // normal orientation.
             indices.extend_from_slice(&[a, a + 1, b, a + 1, b + 1, b]);
         }
-
-        // Caps need independent rim vertices: sharing the sloped side normals
-        // would round a nominally hard edge and can even point a cap vertex
-        // against its triangle winding on steep cones.
-        let bottom_center = len(vertices);
-        push(vertices, Vertex::with_normal_uv(
-            Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(0.0, -1.0, 0.0),
-            Vec2::new(0.5, 0.5),
-            color,
-        ));
-        let top_center = len(vertices);
-        push(vertices, Vertex::with_normal_uv(
-            Vec3::new(0.0, height, 0.0),
-            Vec3::Y,
-            Vec2::new(0.5, 0.5),
-            color,
-        ));
-
-        let bottom_ring = len(vertices);
-        for i in 0..=sides {
-            let angle = i as f32 / sides as f32 * std::f32::consts::TAU;
-            let (sin, cos) = angle.sin_cos();
-            push(vertices, Vertex::with_normal_uv(
-                Vec3::new(cos * bottom_radius, 0.0, sin * bottom_radius),
-                Vec3::Y * -1.0,
-                Vec2::new(cos * 0.5 + 0.5, sin * 0.5 + 0.5),
-                color,
-            ));
-        }
-        let top_ring = len(vertices);
-        for i in 0..=sides {
-            let angle = i as f32 / sides as f32 * std::f32::consts::TAU;
-            let (sin, cos) = angle.sin_cos();
-            push(vertices, Vertex::with_normal_uv(
-                Vec3::new(cos * top_radius, height, sin * top_radius),
-                Vec3::Y,
-                Vec2::new(cos * 0.5 + 0.5, sin * 0.5 + 0.5),
-                color,
-            ));
-        }
-
         for i in 0..sides {
             indices.extend_from_slice(&[bottom_center, bottom_ring + i, bottom_ring + i + 1]);
             indices.extend_from_slice(&[top_center, top_ring + i + 1, top_ring + i]);
         }
-
         Self::new(vertices, indices)
     }
 
@@ -948,6 +959,87 @@ f 1/1 2/2 3/3 4/4
     }
 
     #[test]
+    fn ring_closes_at_the_first_spoke_with_an_open_center() {
+        let color = Color::rgb(58, 210, 173);
+        for segments in [3, 5, 8, 17, 64, 255] {
+            let ring = Mesh::ring(segments, 0.5, 2.0, color);
+            let disc = Mesh::disc(segments, 2.0, color);
+            assert_eq!(ring.vertices().len(), segments * 2);
+            assert_eq!(ring.indices().len(), segments * 6);
+            for i in 0..segments {
+                let outer = ring.vertices()[2 * i];
+                let inner = ring.vertices()[2 * i + 1];
+                assert_eq!(outer.pos, disc.vertices()[i + 1].pos);
+                assert_eq!(inner.pos, outer.pos * 0.25);
+                assert_eq!(outer.uv, inner.uv);
+                assert_eq!(outer.uv, disc.vertices()[i + 1].uv);
+                assert_eq!(outer.normal, Vec3::Y);
+                assert_eq!(inner.normal, Vec3::Y);
+                assert!(outer.color == color && inner.color == color);
+                let a = i * 2;
+                let b = (i + 1) % segments * 2;
+                assert_eq!(&ring.indices()[6 * i..6 * i + 6], &[a, a + 1, b + 1, a, b + 1, b]);
+            }
+        }
+    }
+
+    #[test]
+    fn ring_clamps_radii_and_uses_at_least_three_segments() {
+        let thin = Mesh::ring(0, 5.0, -2.0, Color::WHITE);
+        let solid = Mesh::ring(1, -1.0, 0.8, Color::WHITE);
+        assert_eq!(thin.vertices().len(), 6);
+        assert_eq!(solid.indices().len(), 18);
+        for i in 0..3 {
+            assert_eq!(thin.vertices()[i * 2].pos, thin.vertices()[i * 2 + 1].pos);
+            assert_eq!(solid.vertices()[i * 2 + 1].pos, Vec3::ZERO);
+        }
+        assert_eq!(thin.vertices()[0].pos, Vec3::new(2.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn frustum_keeps_the_texture_seam_and_flat_cap_normals() {
+        for n in [3, 7, 12, 31, 128] {
+            for (r, t, h) in [(0.7, 0.25, 1.8), (0.4, 0.4, 1.0), (1.0, 0.0, 2.0),
+                               (0.3, 1.0, 0.0), (2.0, 1.0, 0.0000005)] {
+                let mesh = Mesh::tapered_cylinder(n, r, t, h, Color::WHITE);
+                let vertices = mesh.vertices();
+                assert_eq!(vertices.len(), 4 * n + 6);
+                assert_eq!(mesh.indices().len(), 12 * n);
+                let low = 2 * (n + 1) + 2;
+                let high = low + n + 1;
+                for i in 0..=n {
+                    let u = i as f32 / n as f32;
+                    let (z, x) = (u * std::f32::consts::TAU).sin_cos();
+                    let slope = if h.abs() > 0.000_001 { (r - t) / h } else { 0.0 };
+                    let expected = Vec3::new(x, slope, z).normalized();
+                    let a = vertices[i * 2];
+                    let b = vertices[i * 2 + 1];
+                    assert_eq!(a.uv, Vec2::new(u, 1.0));
+                    assert_eq!(b.uv, Vec2::new(u, 0.0));
+                    assert!((a.pos - Vec3::new(x * r, 0.0, z * r)).len() < 0.000_001);
+                    assert!((b.pos - Vec3::new(x * t, h, z * t)).len() < 0.000_001);
+                    assert!((a.normal - expected).len() < 0.000_001);
+                    assert_eq!(a.normal, b.normal);
+                    assert_eq!(vertices[low + i].pos, a.pos);
+                    assert_eq!(vertices[high + i].pos, b.pos);
+                    assert_eq!(vertices[low + i].normal, Vec3::Y * -1.0);
+                    assert_eq!(vertices[high + i].normal, Vec3::Y);
+                    assert_eq!(vertices[low + i].uv, vertices[high + i].uv);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn radial_mesh_sizes_fail_before_wrapping() {
+        for segments in [usize::MAX, usize::MAX / 2 + 1] {
+            assert!(std::panic::catch_unwind(|| Mesh::disc(segments, 1.0, Color::WHITE)).is_err());
+            assert!(std::panic::catch_unwind(|| Mesh::ring(segments, 0.5, 1.0, Color::WHITE)).is_err());
+            assert!(std::panic::catch_unwind(|| Mesh::cone(segments, 1.0, 1.0, Color::WHITE)).is_err());
+        }
+    }
+
+    #[test]
     fn disc_builds_planar_triangle_fan() {
         let mesh = Mesh::disc(12, 0.75, Color::WHITE);
         let bounds = mesh.bounds();
@@ -990,6 +1082,7 @@ f 1/1 2/2 3/3 4/4
             ("beveled_cube", Mesh::beveled_cube(2.0, 0.15, Color::WHITE)),
             ("plane", Mesh::plane(2.0, Color::WHITE)),
             ("disc", Mesh::disc(12, 0.75, Color::WHITE)),
+            ("ring", Mesh::ring(12, 0.65, 0.75, Color::WHITE)),
             ("upright_quad", Mesh::upright_quad(2.0, 1.5, Color::WHITE)),
             (
                 "crossed_upright_quads",

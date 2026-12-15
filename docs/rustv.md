@@ -969,7 +969,7 @@ SDL libraries in a separate directory for each architecture.
 | Orthographic 2D scene projection, picking and tile visibility | [viewport.rv](../src/rustv/viewport.rv) |
 | Software triangle drawing, depth and surface capture | [render3d.rv](../src/native/render3d.rv) |
 | Integer line drawing and clipping | [raster.rv](../src/rustv/raster.rv) |
-| Height fields, vertex editing and triangle order | [mesh.rv](../src/rustv/mesh.rv) and [grid example](#shape-a-colored-landscape) |
+| Height fields, discs, rings, tapered cylinders and triangle order | [mesh.rv](../src/rustv/mesh.rv) and [grid example](#shape-a-colored-landscape) |
 | Gradients, rounded panels, outlines and shadows | [panels.rv](../src/rustv/panels.rv) and [clipping](../src/native/frame/panels.rv) |
 | Antialiased circles, strokes, curves and triangles | [shapes.rv](../src/rustv/shapes.rv) and the [Frame methods](../src/native/frame/shapes.rv) |
 | Ray intersections and axis-aligned boxes | [bounds.rv](../src/rustv/bounds.rv) |
@@ -1089,6 +1089,37 @@ writes opaque RGB. Use `blit_argb_alpha_scaled` to composite a sprite.
 At 1,920 visible physical columns these hold 23,040 bytes of `u32` values.
 The storage needed for filtering stays the same as source height grows.
 A frame can retain capacity from a wider draw.
+
+## Make a ring or a tapered column
+
+Use a `Mesh::disc` for a flat pool or a shadow. Use `Mesh::ring` to
+leave the center open. Both face up on the XZ plane. This example
+places a marker around the base of a column.
+
+```rust
+use rust native;
+use lantern_engine::{Color, Mesh};
+
+fn marker() -> (Mesh, Mesh) {
+    let amber = Color::rgb(255, 188, 73);
+    let stone = Color::rgb(104, 158, 164);
+    let rim = Mesh::ring(32, 0.8, 1.0, amber);
+    let column = Mesh::tapered_cylinder(32, 0.8, 0.5, 2.0, stone);
+    (rim, column)
+}
+```
+
+The ring and column meet at radius 0.8. Each ring segment contributes
+two triangles. It uses the outer radius’s magnitude and limits the inner
+radius to the interval from zero to that distance. Both ends of a spoke
+have the same UV, so a texture can vary around the ring while keeping
+the same tint across its width.
+
+For a straight column give both ends the same radius. For a point use
+`Mesh::cone(32, 0.8, 2.0, stone)`. The cylinder and cone keep a separate
+texture seam at U=1. Caps share positions with the sloped side and have
+their own flat normals. See the [lighthouse](../src/native/examples/rustv_relief.rv)
+for an example of stacking tapered sections.
 
 ## Shape a colored landscape
 

@@ -25,3 +25,30 @@ export fn mesh_grid_cell(int col, int row, int stride) -> MeshCell {
     let a = row * stride + col;
     return MeshCell(a, a + 1, a + stride, a + stride + 1);
 }
+
+// Horizontal discs and rings share the rim of a capped frustum. Each
+// section computes one angle for both radii. The cylinder repeats section
+// zero at U=1 to keep interpolation local to the final triangle pair.
+copy struct MeshRim(V3 first, V3 second, V2 uv, f32 u, V2 direction);
+copy struct MeshSide(MeshRim rim, V3 normal);
+
+export fn mesh_rim(int index, int sides, f32 first, f32 second, f32 height) -> MeshRim {
+    let u = math.from_int(index) / math.from_int(sides);
+    let angle = u * 6.2831855;
+    let x = math.cos(angle);
+    let z = math.sin(angle);
+    let uv = V2(x * 0.5 + 0.5, z * 0.5 + 0.5);
+    return MeshRim(V3(x * first, 0.0, z * first), V3(x * second, height, z * second), uv, u, V2(x, z));
+}
+
+export fn mesh_side(int index, int sides, f32 bottom, f32 top, f32 height) -> MeshSide {
+    let rim = mesh_rim(index, sides, bottom, top, height);
+    let slope = if math.abs(height) > 0.000001 { (bottom - top) / height } else { 0.0 };
+    return MeshSide(rim, normalize3(V3(rim.direction.x, slope, rim.direction.y)));
+}
+
+export fn mesh_ring_cell(int index, int count) -> MeshCell {
+    let outer = index * 2;
+    let next = ((index + 1) % count) * 2;
+    return MeshCell(outer, outer + 1, next + 1, next);
+}
