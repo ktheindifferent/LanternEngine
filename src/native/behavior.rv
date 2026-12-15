@@ -826,8 +826,7 @@ fn compile_behavior(
     }
 
     validate_groups(asset, &node_index, &mut diagnostics);
-    validate_flow_cycles(asset, &node_index, &outgoing, &mut diagnostics);
-    validate_reachability(asset, &node_index, &outgoing, &mut diagnostics);
+    validate_flow(asset, &node_index, &outgoing, &mut diagnostics);
 
     if !asset
         .nodes
@@ -997,99 +996,122 @@ fn validate_groups(
     }
 }
 
-fn validate_flow_cycles(
-    &BehaviorAsset asset,
-    &HashMap<text, usize> node_index,
-    &HashMap<(text, text), list<usize>> outgoing,
-    &mut list<BehaviorDiagnostic> diagnostics,
-) {
-    fn visit(
-        usize index,
-        &BehaviorAsset asset,
-        &HashMap<text, usize> node_index,
-        &HashMap<(text, text), list<usize>> outgoing,
-        &mut [u8] colors,
-    ) -> option<text> {
-        colors[index] = 1;
-        let node = &asset.nodes[index];
-        for port in node.kind.ports().into_iter().filter(|port| {
-            port.direction == BehaviorPortDirection::Output
-                && port.value_type == BehaviorPortType::Flow
-        }) {
-            let some(edges) = outgoing.get(&(node.id.clone(), port.id.into())) else {
-                continue;
-            };
-            for edge_index in edges {
-                let edge = &asset.edges[*edge_index];
-                let some(target) = node_index.get(&edge.to_node).copied() else {
+// Visit ports in declaration order and edges within each port in ID order.
+// The same ordering decides which edge the editor should highlight first.
+struct FlowConnections<'a> {
+    &'a BehaviorAsset asset,
+    &'a HashMap<text, usize> nodes,
+    &'a HashMap<(text, text), list<usize>> outgoing,
+}
+
+impl FlowConnections<'_> {
+    fn targets(&self, usize index) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let node = &self.asset.nodes[index];
+        node.kind.ports().into_iter()
+            .filter(|port| port.direction == BehaviorPortDirection::Output
+                && port.value_type == BehaviorPortType::Flow)
+            .filter_map(move |port| self.outgoing.get(&(node.id.clone(), port.id.into())))
+            .flatten()
+            .filter_map(|&edge| {
+                let to = &self.asset.edges[edge].to_node;
+                self.nodes.get(to).map(|&target| (edge, target))
+            })
+    }
+
+    #[cfg(feature = "rustv")]
+    fn analyze(&self, &mut [u8] reachable) -> option<usize> {
+        let count = len(self.asset.nodes);
+        // An invalid asset can repeat one ID many times. Avoid expanding
+        // its outgoing edges into every duplicate row of the compact table.
+        if count != len(self.nodes) || count > MAX_BEHAVIOR_NODES
+            || len(self.asset.edges) > MAX_BEHAVIOR_EDGES
+        {
+            return self.analyze_direct(reachable);
+        }
+        let mut rows = Vec::with_capacity(count + 1);
+        let mut targets = Vec::with_capacity(len(self.asset.edges));
+        let mut edges = Vec::with_capacity(len(self.asset.edges));
+        for node in 0..count {
+            push(rows, len(targets) as u32);
+            for (edge, target) in self.targets(node) {
+                push(targets, target as u32);
+                push(edges, edge);
+            }
+        }
+        push(rows, len(targets) as u32);
+        let mut scratch = list![0; count * 2];
+        let cycle = crate::rustv::rv_behavior_flow(&rows, &targets, reachable, &mut scratch);
+        debug_assert!(cycle <= edges.len() as u64);
+        edges.get(cycle as usize).copied()
+    }
+
+    // Hold open iterators on the heap, including in the reference build
+    // and when validating malformed graphs on a small worker stack.
+    fn analyze_direct(&self, &mut [u8] reachable) -> option<usize> {
+        let mut colors = list![0u8; reachable.len()];
+        let mut stack = Vec::new();
+        let mut cycle = none();
+        'roots: for root in 0..len(colors) {
+            if colors[root] != 0 { continue; }
+            colors[root] = 1;
+            push(stack, (root, self.targets(root)));
+            while let some((node, targets)) = stack.last_mut() {
+                let some((edge, target)) = targets.next() else {
+                    colors[*node] = 2;
+                    stack.pop();
                     continue;
                 };
                 if colors[target] == 1 {
-                    return some(edge.id.clone());
+                    cycle = some(edge);
+                    break 'roots;
                 }
-                if colors[target] == 0
-                    && let some(edge_id) = visit(target, asset, node_index, outgoing, colors)
-                {
-                    return some(edge_id);
+                if colors[target] == 0 {
+                    colors[target] = 1;
+                    push(stack, (target, self.targets(target)));
                 }
             }
         }
-        colors[index] = 2;
-        none()
-    }
 
-    let mut colors = list![0; asset.nodes.len()];
-    for index in 0..len(asset.nodes) {
-        if colors[index] == 0
-            && let some(edge_id) = visit(index, asset, node_index, outgoing, &mut colors)
-        {
-            push_diagnostic(
-                diagnostics,
-                BehaviorDiagnostic::edge(
-                    BehaviorDiagnosticSeverity::Error,
-                    "BHV030",
-                    &edge_id,
-                    "unbounded flow cycle is not allowed",
-                ),
-            );
-            return;
+        let mut pending: list<usize> = reachable.iter().enumerate()
+            .filter_map(|(i, &seed)| (seed != 0).then_some(i)).collect();
+        while let some(index) = pop(pending) {
+            for (_, target) in self.targets(index) {
+                if reachable[target] == 0 {
+                    reachable[target] = 1;
+                    push(pending, target);
+                }
+            }
         }
+        cycle
     }
 }
 
-fn validate_reachability(
+fn validate_flow(
     &BehaviorAsset asset,
     &HashMap<text, usize> node_index,
     &HashMap<(text, text), list<usize>> outgoing,
     &mut list<BehaviorDiagnostic> diagnostics,
 ) {
-    let mut reachable = HashSet::new();
-    let mut pending: list<usize> = asset
-        .nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(index, node)| {
-            (node.kind.family() == BehaviorNodeFamily::Event).then_some(index)
-        })
-        .collect();
-    while let some(index) = pop(pending) {
-        if !reachable.insert(index) {
-            continue;
-        }
-        let node = &asset.nodes[index];
-        for port in node.kind.ports().into_iter().filter(|port| {
-            port.direction == BehaviorPortDirection::Output
-                && port.value_type == BehaviorPortType::Flow
-        }) {
-            if let some(edges) = outgoing.get(&(node.id.clone(), port.id.into())) {
-                pending.extend(edges.iter().filter_map(|edge_index| {
-                    node_index.get(&asset.edges[*edge_index].to_node).copied()
-                }));
-            }
-        }
+    let graph = FlowConnections { asset, nodes: node_index, outgoing };
+    let mut reachable: list<u8> = asset.nodes.iter()
+        .map(|node| u8::from(node.kind.family() == BehaviorNodeFamily::Event)).collect();
+    #[cfg(feature = "rustv")]
+    let cycle = graph.analyze(&mut reachable);
+    #[cfg(not(feature = "rustv"))]
+    let cycle = graph.analyze_direct(&mut reachable);
+    if let some(edge) = cycle {
+        push_diagnostic(
+            diagnostics,
+            BehaviorDiagnostic::edge(
+                BehaviorDiagnosticSeverity::Error,
+                "BHV030",
+                &asset.edges[edge].id,
+                "unbounded flow cycle is not allowed",
+            ),
+        );
     }
     for (index, node) in asset.nodes.iter().enumerate() {
-        if !reachable.contains(&index)
+        if reachable[index] == 0
             && node.kind.family() != BehaviorNodeFamily::Organization
             && !matches!(node.kind.family(), BehaviorNodeFamily::Condition)
         {
@@ -2898,6 +2920,73 @@ mod tests {
         );
         let error = cyclic.compile().expect_err("cycle");
         assert!(error.diagnostics.iter().any(|value| value.code == "BHV030"));
+    }
+
+    #[test]
+    fn full_length_flow_compiles_on_a_small_stack_and_finds_the_closing_edge() {
+        let count = MAX_BEHAVIOR_NODES;
+        let nodes = (0..count).map(|i| {
+            let kind = if i == 0 { BehaviorNodeKind::GameStart } else { BehaviorNodeKind::Reroute };
+            node(&format!("n{i}"), kind)
+        }).collect();
+        let edges = (1..count).map(|i| {
+            edge(&format!("e{i}"), &format!("n{}", i - 1), "out", &format!("n{i}"), "in")
+        }).collect();
+        let mut graph = asset(nodes, edges);
+        let check = move || {
+            let program = graph.compile().expect("long valid chain");
+            assert!(program.diagnostics().is_empty());
+            graph.edges.push(edge("loopback", &format!("n{}", count - 1), "out", "n1", "in"));
+            let error = graph.compile().expect_err("cycle at the last node");
+            let cycle = error.diagnostics.iter().find(|d| d.code == "BHV030").unwrap();
+            assert_eq!(cycle.edge_id.as_deref(), Some("loopback"));
+        };
+        #[cfg(not(target_family = "wasm"))]
+        std::thread::Builder::new().stack_size(256 * 1024).spawn(check).unwrap().join().unwrap();
+        #[cfg(target_family = "wasm")]
+        { let mut check = check; check(); }
+    }
+
+    #[test]
+    fn a_disconnected_loop_reports_one_cycle_and_preserves_unreachable_warnings() {
+        let graph = asset(
+            list![
+                node("start", BehaviorNodeKind::GameStart),
+                node("branch", BehaviorNodeKind::FlagEquals { key: "ready".into(), value: true }),
+                node("left", BehaviorNodeKind::Reroute),
+                node("right", BehaviorNodeKind::Reroute),
+                node("visible", BehaviorNodeKind::Reroute),
+            ],
+            list![
+                edge("first_id", "branch", "false", "right", "in"),
+                edge("right_cycle", "right", "out", "right", "in"),
+                edge("last_id", "branch", "true", "left", "in"),
+                edge("left_cycle", "left", "out", "left", "in"),
+                edge("begin", "start", "out", "visible", "in"),
+            ],
+        );
+        let diagnostics = graph.diagnostics();
+        let cycles: list<_> = diagnostics.iter().filter(|d| d.code == "BHV030")
+            .map(|d| d.edge_id.as_deref().unwrap()).collect();
+        assert_eq!(cycles, ["left_cycle"]);
+        let warnings: list<_> = diagnostics.iter().filter(|d| d.code == "BHV041")
+            .map(|d| d.node_id.as_deref().unwrap()).collect();
+        assert_eq!(warnings, ["left", "right"]);
+    }
+
+    #[test]
+    fn repeated_ids_keep_their_diagnostic_without_expanding_each_edge() {
+        let graph = asset(
+            list![
+                node("start", BehaviorNodeKind::GameStart),
+                node("dup", BehaviorNodeKind::Reroute),
+                node("dup", BehaviorNodeKind::Reroute),
+            ],
+            list![edge("start_dup", "start", "out", "dup", "in"), edge("again", "dup", "out", "dup", "in")],
+        );
+        let diagnostics = graph.diagnostics();
+        assert!(diagnostics.iter().any(|d| d.code == "BHV010"));
+        assert!(diagnostics.iter().any(|d| d.code == "BHV030" && d.edge_id.as_deref() == Some("again")));
     }
 
     #[test]

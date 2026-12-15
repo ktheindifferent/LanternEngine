@@ -206,6 +206,56 @@ Calling that blocking loop in a browser returns an error.
 - Keep `Auto` on desktop for a game that can fall back to `Game::render`.
   Inspect `engine.graphics_backend()` before loading expensive assets.
 
+## Run a behavior graph
+
+Save this as `sunrise.rv`. The three nodes start a clock, wait half a
+second and turn on the courtyard lights. Each `edge` line names a source
+node, its output, a destination and its input. The two numbers after a
+node ID place it in the editor.
+
+```rustv
+use rust native;
+use lantern_engine::prelude::*;
+
+fn main() {
+    let source = "lantern_behavior 2
+id sunrise
+node start 0 0 game_start
+node dawn 180 0 wait 0.5
+node light 360 0 world set_flag courtyard_lit true
+edge tick start out dawn in
+edge shine dawn out light in
+";
+    let graph = BehaviorAsset::parse(source).unwrap().asset;
+    let mut runtime = BehaviorRuntime::new(graph.compile().unwrap());
+    let mut world = WorldRuntime::new(WorldBuilder::new().build());
+    let mut host = NoopBehaviorHost;
+    runtime.dispatch(&BehaviorEvent::GameStart);
+    let first = runtime.advance(0.0, &mut world, &mut host);
+    assert_eq!(first.executed_nodes, ["start", "dawn"]);
+    assert!(!world.state().flag("courtyard_lit"));
+
+    runtime.set_breakpoint("light", true);
+    assert!(runtime.advance(0.5, &mut world, &mut host).paused);
+    runtime.step_once();
+    let step = runtime.advance(0.0, &mut world, &mut host);
+    assert_eq!(step.executed_nodes, ["light"]);
+    assert!(world.state().flag("courtyard_lit"));
+    println!("Courtyard lights on");
+}
+```
+
+Build with `scripts/rustv-example.sh sunrise.rv` and run
+`target/rustv/sunrise`. In a game, pass elapsed seconds to `advance`
+each frame. Read `world.state().flag("courtyard_lit")` to choose the
+lighting for that frame. Remove the breakpoint for uninterrupted play.
+
+Use `graph.diagnostics()` to inspect a graph while editing. `BHV030`
+identifies the edge that closes a flow cycle. `BHV041` warns about nodes
+that no event can reach. The [portable traversal](../src/rustv/flow.rv)
+checks both properties without a recursive call for each node. It walks
+outputs in declaration order, then follows each output's edges by ID.
+
 ## Choose a scene budget at startup
 
 Once `Engine::from_config` succeeds, `engine.graphics_backend()` tells you
@@ -1210,6 +1260,7 @@ SDL libraries in a separate directory for each architecture.
 
 | Engine behavior | RustV implementation |
 | --- | --- |
+| Flow cycles and event reachability | [flow.rv](../src/rustv/flow.rv) |
 | Save paths, local storage encoding and URL components | [storage.rv](../src/rustv/storage.rv) |
 | Vector arithmetic and normalization thresholds | [vector.rv](../src/rustv/vector.rv) |
 | Quaternion rotation and shortest-arc interpolation | [rotation.rv](../src/rustv/rotation.rv) |
