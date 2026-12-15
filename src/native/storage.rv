@@ -1,4 +1,7 @@
 use rust native;
+mod sdl;
+pub use sdl::SdlStorage;
+
 use std::collections::HashMap;
 use std::env;
 use std::fs::{create_dir_all, read, read_dir, remove_file, write};

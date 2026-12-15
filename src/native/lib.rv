@@ -206,6 +206,7 @@ pub use sidebar_nav::{
     SidebarNavPresentation, SidebarNavRect, SidebarNavStyle, draw_sidebar_nav,
 };
 pub use storage::{
+    SdlStorage,
     BlockingHttpLanternApiClient, FileStorage, LanternApiClient, LanternApiMethod,
     LanternApiRequest, LanternApiResponse, LanternApiStorage, LocalStorageBackend, MemoryStorage,
     NoopLanternApiClient, STORAGE_NS_APP_STATE, STORAGE_NS_NOTES, STORAGE_NS_SAVES,

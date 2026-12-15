@@ -41,7 +41,7 @@ pub use crate::{
     ShadowMapSettings, SidebarNav, SidebarNavAction, SidebarNavConfig, SidebarNavItem,
     SidebarNavLayout, SidebarNavPresentation, SidebarNavRect, SidebarNavStyle, SoftwareLighting,
     SoftwarePresentation, SpawnHandoff, SpinAnimation, SpotLight, StorageBackend, StorageDocument,
-    StorageNamespace, StoragePaths, StorageProvider, StorageScope, SystemCursor, TerrainChunk,
+    SdlStorage, StorageNamespace, StoragePaths, StorageProvider, StorageScope, SystemCursor, TerrainChunk,
     TerrainChunkConfig, TerrainPatchConfig, TextureAsset, TextureFilter, TextureHandle,
     TextureLoadLimits, ToneMapper, Transform2D, Transform3D, TransformPose, TransformRig, Vec2,
     Vec3, Vertex, VisitCounter, VisualAsset, VisualAssetCatalog, VisualCatalogDiagnostics,

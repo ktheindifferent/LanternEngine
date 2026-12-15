@@ -43,6 +43,7 @@ try {
     window.violations = [];
     window.addEventListener("securitypolicyviolation", e => window.violations.push([e.violatedDirective, e.blockedURI]));
     window.Module = {
+      arguments: location.search === "?sdl" ? ["--sdl"] : [],
       print: text => window.output.push(text),
       printErr: text => window.output.push(text),
     };
@@ -79,6 +80,26 @@ try {
     assert.equal(report.bytes["lantern:Other:saves/another"], "ffff");
     assert.deepEqual(errors, []);
   }
+  // SDL's generic browser provider lives in Emscripten's virtual
+  // filesystem. Reloading the page creates a fresh one. The default
+  // localStorage save should still contain exactly two visits.
+  for (const first of [true, false]) {
+    if (first) await page.goto(origin + "/?sdl");
+    else await page.reload();
+    await page.waitForFunction(() => window.output.some(line => line.includes("notes/journal.txt")));
+    const report = await page.evaluate(() => ({
+      lines: window.output, bytes: Object.fromEntries(Object.entries(localStorage)),
+      violations: window.violations,
+    }));
+    assert.deepEqual(report.violations, []);
+    assert.deepEqual(report.lines, [
+      "Visit 1, 4 bytes in saves/夜/slot-1", "saves:", "  saves/quick.txt",
+      "  saves/夜/slot-1", "notes:", "  notes/journal.txt",
+    ]);
+    assert.equal(report.bytes[file], hex("fullscreen=true\nscale=4\nvisits=2\n"));
+    assert.deepEqual(errors, []);
+  }
+  console.log("Temporary SDL storage and persistent browser saves stayed separate");
   for (const [mode, message] of [
     ["denied", "browser localStorage is unavailable"],
     ["quota", "browser storage quota exceeded"],

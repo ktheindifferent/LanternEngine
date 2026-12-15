@@ -393,7 +393,7 @@ the saves. Keep secrets out of browser storage.
 With the [Emscripten toolchain](#animate-a-model-in-webgl-2) active, build
 the same example and run the [Playwright check](../tests/web_storage.mjs)
 on an isolated test origin. It verifies reloads, Unicode names, malformed
-data and quota errors with dynamic JavaScript evaluation disabled.
+data, quota errors and the separate SDL container with dynamic JavaScript evaluation disabled.
 
 ```sh
 cargo build --locked --release --target wasm32-unknown-emscripten --example storage_demo
@@ -401,6 +401,46 @@ examples=target/wasm32-unknown-emscripten/release/examples
 node tests/web_storage.mjs "$examples"
 LANTERN_BROWSER=firefox node tests/web_storage.mjs "$examples"
 ```
+
+### Use SDL storage
+
+Use [`SdlStorage`](../src/native/storage/sdl.rv) when your game already
+uses SDL containers. Pass the open container to the same `visit` function
+above. Pick a stable organization and app name for user saves.
+
+```rust
+use rust native;
+use lantern_engine::{SdlStorage, StorageBackend, StorageDocument, StorageNamespace};
+
+fn main() -> result<(), text> {
+    let store = SdlStorage::user("Lantern", "LanternStorageDemo")?
+        .with_read_limit(1024 * 1024);
+    if store.is_ready() {
+        let visits = visit(&store)?;
+        println!("Visit {visits}");
+    }
+    store.close()
+}
+```
+
+A provider can finish opening on a later frame. In a game, keep the
+container and check `is_ready()` on subsequent updates. The read limit
+above rejects files larger than one MiB before allocating the buffer.
+Call `close()` to check for errors when finishing a session. Dropping
+the container also closes it.
+
+* `SdlStorage::directory(&root)?` opens a writable directory. Create it
+  first and use a directory your game controls.
+* `SdlStorage::title(none())?` opens the default read-only assets.
+  Use `SdlStorage::title(some(root.as_path()))?` to supply an asset root.
+* `SdlStorage::user("Studio", "MyGame")?` asks SDL for user storage.
+  Its location depends on the provider and can differ from the default
+  `StorageProvider` path. Switching providers does not move old saves.
+
+Try `cargo run --locked --example storage_demo -- --sdl` twice to see
+the count change on desktop. In the browser this example's generic SDL
+files live only until the page reloads. Use `StorageProvider::for_app`
+for browser saves that survive a reload.
 
 ## Embed a PNG in a game
 
