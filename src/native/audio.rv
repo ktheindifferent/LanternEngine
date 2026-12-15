@@ -59,6 +59,29 @@ impl AudioClip {
         Self::from_stereo_samples(sample_rate, audio.queue)
     }
 
+    /// Render an offline sequence one block at a time. The callback receives
+    /// the first frame index and the number of frames in this block. The
+    /// last block may be shorter. Procedural sounds can ring across blocks.
+    /// Keep one cursor per sampled voice and mix it in each active block.
+    pub fn render_blocks(
+        u32 sample_rate, usize frames, usize block_frames,
+        mut impl FnMut(&mut Audio, usize, usize) mix,
+    ) -> result<Self, text> {
+        if block_frames == 0 {
+            return err("render a positive number of frames per block".to_string());
+        }
+        Self::render(sample_rate, frames, |audio| {
+            let mut start = 0;
+            while start < frames {
+                let count = block_frames.min(frames - start);
+                audio.segment_start_frame = start;
+                audio.segment_frames = count;
+                mix(audio, start, count);
+                start += count;
+            }
+        })
+    }
+
     pub fn from_stereo_samples(u32 sample_rate, list<f32> samples) -> result<Self, text> {
         Self::check_rate(sample_rate)?;
         if is_empty(samples) || !len(samples).is_multiple_of(2) {
@@ -294,7 +317,9 @@ impl Audio {
 
     fn voice_window(&mut self, usize frames) -> &mut [f32] {
         if self.fixed_output {
-            return &mut self.queue[..frames.min(self.segment_frames) * 2];
+            let start = self.segment_start_frame;
+            let count = frames.min(self.timeline_frames - start);
+            return &mut self.queue[start * 2..(start + count) * 2];
         }
         let start = if self.segment_active {
             self.segment_start_frame
@@ -394,6 +419,52 @@ mod tests {
         assert_eq!(first.samples, combined.samples[..62]);
         assert_eq!(second.samples, combined.samples[62..]);
         assert_eq!(split, whole);
+    }
+
+    #[test]
+    fn render_blocks_places_tails_in_the_same_queue_and_clips_only_after_mixing() {
+        let mut spans = Vec::new();
+        let mut address = none();
+        let result = AudioClip::render_blocks(8000, 43, 8, |audio, start, count| {
+            push(spans, (start, count));
+            assert_eq!(audio.queue.len(), 86);
+            assert_eq!(*address.get_or_insert(audio.queue.as_ptr()), audio.queue.as_ptr());
+            if start == 0 { audio.noise_burst(0.004, 2.0, 0); }
+            if start == 8 { audio.noise_burst(0.002, -1.0, 0); }
+            if start == 40 { audio.tone(1000.0, 0.1, 0.5); }
+        }).unwrap();
+        assert_eq!(spans, [(0, 8), (8, 8), (16, 8), (24, 8), (32, 8), (40, 3)]);
+        let pairs = result.stereo_frames();
+        assert_eq!(pairs[0], [-1.0; 2]);
+        assert_eq!(pairs[8], [-0.5; 2]);
+        assert_eq!(pairs[16], [-0.5; 2]);
+        assert_eq!(pairs[24], [-0.5; 2]);
+        assert!(pairs[32..=40].iter().all(|pair| *pair == [0.0; 2]));
+        assert!(pairs[42][0] > 0.49);
+    }
+
+    #[test]
+    fn render_blocks_and_render_agree_at_arbitrary_sampled_voice_boundaries() {
+        let source = AudioClip::from_stereo_samples(44100, list![0.25, -0.75, 0.9, -0.5]).unwrap();
+        let playback = AudioClipPlayback { looping: true, rate: 0.9, ..AudioClipPlayback::default() };
+        let mut target = AudioClipCursor::default();
+        let expected = AudioClip::render(48000, 257, |audio| {
+            audio.tone(440.0, 0.01, 0.15);
+            audio.mix_clip(&source, &mut target, 0.0, playback);
+        }).unwrap();
+        for width in [1, 2, 7, 128, 256, 257, usize::MAX] {
+            let mut cursor = AudioClipCursor::default();
+            let actual = AudioClip::render_blocks(48000, 257, width, |audio, start, count| {
+                if start == 0 { audio.tone(440.0, 0.01, 0.15); }
+                assert!(count <= width && start + count <= 257);
+                audio.mix_clip(&source, &mut cursor, 0.0, playback);
+            }).unwrap();
+            assert_eq!(actual, expected, "block size {width}");
+            assert_eq!(cursor, target);
+        }
+        for (frames, width) in [(0, 1), (1, 0), (0, 0), (usize::MAX, 2)] {
+            assert!(AudioClip::render_blocks(8000, frames, width, |_, _, _| panic!()).is_err());
+        }
     }
 
     #[test]

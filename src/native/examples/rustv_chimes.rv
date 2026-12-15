@@ -1,0 +1,336 @@
+use rust native;
+use lantern_engine::{
+    Audio, AudioClip, AudioClipCursor, AudioClipPlayback, Color, Engine, EngineConfig,
+    EngineControl, Frame, Game, GraphicsBackendKind, Input, Key, MouseButton,
+    draw_text_scaled, measure_text,
+};
+
+const WIDTH: usize = 768;
+const HEIGHT: usize = 432;
+const HZ: u32 = 48_000;
+const TICK: usize = HZ as usize / 60;
+const STEP: usize = 12;
+const RELEASE: usize = 45;
+const KEYS: [Key; 8] = [Key::A, Key::S, Key::D, Key::F, Key::G, Key::H, Key::J, Key::K];
+const RATES: [f32; 8] = [1.0, 1.122_462, 1.259_921, 1.498_307, 1.681_793, 2.0, 2.244_924, 2.519_842];
+// A set bit strikes that bar. A zero gives the previous notes time to ring.
+const SONG: [u8; 20] = [
+    0b0010_0001, 0, 0x08, 0x10, 0x20, 0x80, 0, 0x40, 0b0010_0100, 0,
+    0x08, 0x02, 0x10, 0, 0x08, 0x04, 0x02, 0, 0b0010_0001, 0,
+];
+
+// Derive the entire instrument from a single note. Keep a separate playback
+// cursor for each bar so the shortest chime can finish while another rings.
+struct Chimes {
+    AudioClip note,
+    [AudioClipCursor; 8] voices,
+    u8 ringing,
+    u8 held,
+    option<usize> tick,
+    [u8; 8] flash,
+    bool dirty,
+}
+
+impl Chimes {
+    fn new() -> result<Self, text> {
+        let note = AudioClip::render(HZ, TICK * RELEASE, |audio| {
+            audio.tone(261.626, 0.75, 0.44);
+            audio.tone(524.04, 0.27, 0.16);
+            audio.tone(1050.0, 0.11, 0.09);
+            audio.noise_burst(0.012, 0.038, 73);
+        })?;
+        ok(Self {
+            note,
+            voices: [AudioClipCursor::default(); 8],
+            ringing: 0, held: 0, tick: none(), flash: [0; 8], dirty: true,
+        })
+    }
+
+    fn toggle(&mut self) {
+        self.dirty = true;
+        self.tick = if self.tick.is_some() { none() } else { some(0) };
+    }
+
+    fn controls(&mut self, &Input input) -> u8 {
+        if !input.window_focused() || input.focus_lost() {
+            self.held = 0;
+            return 0;
+        }
+        let mut strikes = 0;
+        let mut toggle = input.pressed(Key::Space);
+        for (i, key) in KEYS.iter().enumerate() {
+            if input.pressed(*key) { strikes |= 1 << i; }
+        }
+
+        let mut down = 0;
+        for p in input.contacts() {
+            if p.canceled { continue; }
+            let (x, y) = (p.x.floor() as i32, p.y.floor() as i32);
+            if p.pressed {
+                toggle |= over_play(x, y);
+                strikes |= bar_at(x, y);
+            }
+            if !p.released { down |= bar_at(x, y); }
+        }
+        if let some((x, y)) = input.mouse_pressed_position(MouseButton::Left) {
+            toggle |= over_play(x, y);
+            strikes |= bar_at(x, y);
+        }
+        if input.mouse_down(MouseButton::Left) {
+            down |= bar_at(input.mouse_x, input.mouse_y);
+        }
+        if toggle { self.toggle(); }
+        strikes |= down & !self.held;
+        self.held = down;
+        strikes
+    }
+
+    fn play_tick(&mut self, &mut Audio audio, u8 strikes) {
+        let mut notes = strikes;
+        if let some(tick) = self.tick {
+            if tick.is_multiple_of(STEP) {
+                notes |= SONG[tick / STEP];
+                self.dirty = true;
+            }
+            self.tick = (tick + 1 < SONG.len() * STEP).then_some(tick + 1);
+            self.dirty |= self.tick.is_none();
+        }
+
+        self.ringing |= notes;
+        for (i, voice) in self.voices.iter_mut().enumerate() {
+            let bit = 1 << i;
+            if notes & bit != 0 {
+                voice.reset();
+                self.flash[i] = 24;
+            } else if self.flash[i] > 0 {
+                self.dirty = true;
+                self.flash[i] -= 1;
+            }
+            if self.ringing & bit == 0 { continue; }
+            self.dirty = true;
+            let playback = AudioClipPlayback {
+                gain: 0.52,
+                rate: RATES[i],
+                pan: (i as f32 - 3.5) * 0.16,
+                looping: false,
+            };
+            if !audio.mix_clip(&self.note, voice, 1.0 / 60.0, playback) {
+                self.ringing &= !bit;
+            }
+        }
+    }
+
+    #[cfg(any(test, not(target_os = "emscripten")))]
+    fn record(mut self) -> result<AudioClip, text> {
+        self.tick = some(0);
+        let frames = TICK * ((SONG.len() - 1) * STEP + RELEASE);
+        AudioClip::render_blocks(HZ, frames, TICK, |audio, _, _| self.play_tick(audio, 0))
+    }
+}
+
+fn over_play(i32 x, i32 y) -> bool {
+    (574..726).contains(&x) && (29..83).contains(&y)
+}
+
+fn bar_at(i32 x, i32 y) -> u8 {
+    if !(40..728).contains(&x) || !(110..388).contains(&y) { return 0; }
+    1 << ((x - 40) / 86)
+}
+
+const NIGHT: Color = Color::rgb(18, 20, 46);
+const CLOUD: Color = Color::rgb(252, 247, 231);
+const SEA: Color = Color::rgb(122, 238, 209);
+const TINT: [Color; 8] = [
+    Color::rgb(255, 118, 129), Color::rgb(255, 156, 108),
+    Color::rgb(255, 206, 104), Color::rgb(211, 226, 115),
+    Color::rgb(108, 228, 184), Color::rgb(92, 212, 235),
+    Color::rgb(140, 169, 255), Color::rgb(200, 151, 246),
+];
+
+fn star(&mut Frame frame, i32 x, i32 y, i32 r, Color color) {
+    for d in -r..=r {
+        let w = (r - d.abs()).pow(2) / r;
+        frame.rect(x - w, y + d, 2 * w + 1, 1, color);
+    }
+}
+
+fn label(&mut Frame frame, i32 x, i32 y, i32 scale, &str name, Color color) {
+    let w = measure_text(name, scale).0;
+    draw_text_scaled(frame, x - w / 2, y, scale, name, color);
+}
+
+fn bar(&mut Frame frame, usize i, u8 light) {
+    let x = 83 + 86 * i as i32;
+    let y = 120 + (light / 5) as i32;
+    let h = 198 - (i as i32 * 12);
+    let tint = TINT[i].mix(CLOUD, light as f32 / 32.0);
+    let ink = NIGHT.mix(tint, 0.20);
+    let names = ["C4", "D4", "E4", "G4", "A4", "C5", "D5", "E5"];
+    let keys = ["A", "S", "D", "F", "G", "H", "J", "K"];
+
+    if light > 0 {
+        let halo = NIGHT.mix(tint, light as f32 / 60.0);
+        frame.rounded_rect(x - 41, y - 6, 82, h + 16, 19, halo);
+    }
+    frame.rounded_rect(x - 35, 127, 70, h, 13, tint.mix(NIGHT, 0.45));
+    frame.rounded_rect(x - 35, y, 70, h, 13, tint);
+    frame.rounded_rect(x - 26, y + 4, 52, 3, 2, tint.mix(CLOUD, 0.40));
+    frame.filled_circle(x, y + 23, 5.0, ink);
+    frame.filled_circle(x - 1, y + 22, 2.0, tint);
+    label(frame, x, y + h - 39, 2, names[i], ink);
+    if light > 0 {
+        star(frame, x, y + h / 2 - 5, 5 + light as i32 / 2, ink);
+    }
+
+    let key = if light > 0 { tint } else { Color::rgb(51, 54, 92) };
+    frame.rounded_rect(x - 21, 345, 42, 36, 8, key);
+    label(frame, x, 356, 2, keys[i], if light > 0 { NIGHT } else { CLOUD });
+}
+
+impl Game for Chimes {
+    fn update(&mut self, &Input input, &mut Audio audio, &mut EngineControl control, f32 _dt) {
+        if input.pressed(Key::Escape) { control.quit(); }
+        let notes = self.controls(input);
+        self.play_tick(audio, notes);
+    }
+
+    fn redraw_requested(&self) -> bool {
+        self.dirty
+    }
+
+    fn render(&mut self, &mut Frame frame) {
+        self.dirty = false;
+        frame.vertical_gradient_rect(0, 0, 768, 432, Color::rgb(41, 39, 78), NIGHT);
+        let playing = self.tick.is_some();
+        star(frame, 60, 55, 17, TINT[2]);
+        star(frame, 78, 37, 7, TINT[0]);
+        star(frame, 82, 67, 4, SEA);
+        draw_text_scaled(frame, 103, 37, 5, "CHIMES", CLOUD);
+        for i in 0..SONG.len() {
+            let lit = self.tick.is_some_and(|tick| tick.saturating_sub(1) / STEP == i);
+            let color = if lit { SEA } else { Color::rgb(87, 85, 132) };
+            let h = if lit { 24 } else if i % 5 == 0 { 14 } else { 7 };
+            frame.rounded_rect(335 + 10 * i as i32, 55 - h / 2, 5, h, 2, color);
+        }
+        frame.rounded_rect(574, 29, 152, 54, 15, if playing { TINT[0] } else { SEA });
+        if playing {
+            frame.rounded_rect(598, 48, 16, 16, 2, NIGHT);
+        } else {
+            frame.filled_triangle((599, 45), (617, 56), (599, 67), NIGHT);
+        }
+        label(frame, 664, 46, 3, if playing { "STOP" } else { "PLAY" }, NIGHT);
+        for (i, &light) in self.flash.iter().enumerate() {
+            bar(frame, i, light);
+        }
+        label(frame, 384, 400, 2, "TAP OR SLIDE TO PLAY      SPACE FOR THE DEMO", Color::rgb(174, 174, 211));
+    }
+}
+
+fn main() -> result<(), text> {
+    let instrument = Chimes::new()?;
+    #[cfg(not(target_os = "emscripten"))]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if let some(flag) = args.next() {
+            if flag == "--wav" && args.len() == 1 {
+                let wav = instrument.record()?.to_wav_bytes()?;
+                return std::fs::write(args.next().unwrap(), wav).map_err(|e| e.to_string());
+            }
+            return err("usage: rustv_chimes [--wav output.wav]".to_string());
+        }
+    }
+    let mut config = EngineConfig::new("Lantern Chimes", WIDTH, HEIGHT);
+    config.scale = 1;
+    config.capture_mouse = false;
+    config.audio_enabled = true;
+    config.fixed_timestep = some(1.0 / 60.0);
+    config.target_fps = some(60);
+    config.graphics_backend = GraphicsBackendKind::Software;
+    let engine = Engine::from_config(config)?.with_touch_mouse_events(false);
+    engine.play(instrument)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lantern_engine::PointerContact;
+
+    fn point(u32 id, f32 x) -> PointerContact {
+        PointerContact {
+            id, x, y: 172.0, pressure: 1.0, pressed: true, dx: 0.0, dy: 0.0,
+            pen: false, tilt_x: 0.0, tilt_y: 0.0, eraser: false, barrel: false,
+            released: false, canceled: false,
+        }
+    }
+
+    #[test]
+    fn chord_slide_release_and_short_tap_are_edges() {
+        let mut instrument = Chimes::new().unwrap();
+        let mut input = Input::default();
+        let mut low = point(1, 83.0);
+        let mut high = point(2, 685.0);
+        input.set_contacts(&[low, high]).unwrap();
+        assert_eq!(instrument.controls(&input), 0x81);
+        low.pressed = false;
+        high.pressed = false;
+        input.set_contacts(&[low, high]).unwrap();
+        assert_eq!(instrument.controls(&input), 0);
+        low.x += 86.0;
+        high.released = true;
+        input.set_contacts(&[low, high]).unwrap();
+        assert_eq!(instrument.controls(&input), 2);
+        high.pressed = true;
+        input.set_contacts(&[low, high]).unwrap();
+        assert_eq!(instrument.controls(&input), 0x80);
+        input.set_contacts(&[]).unwrap();
+        assert_eq!(instrument.controls(&input), 0);
+        input.set_key_pressed(Key::S, true);
+        input.set_key_pressed(Key::G, true);
+        assert_eq!(instrument.controls(&input), 0x12);
+        assert_eq!(bar_at(39, 130) | bar_at(728, 130) | bar_at(82, 109), 0);
+    }
+
+    #[test]
+    fn exported_demo_matches_live_chords_and_leaves_space_for_the_tail() {
+        let song = Chimes::new().unwrap().record().unwrap();
+        let mut player = Chimes::new().unwrap();
+        let manual = AudioClip::render_blocks(HZ, song.frame_count(), TICK, |audio, offset, _| {
+            let tick = offset / TICK;
+            let keys = if tick.is_multiple_of(STEP) {
+                SONG.get(tick / STEP).copied().unwrap_or(0)
+            } else { 0 };
+            player.play_tick(audio, keys);
+        }).unwrap();
+        assert_eq!(song.stereo_frames(), manual.stereo_frames());
+        assert_eq!(player.ringing, 0);
+        assert!(song.peak_amplitude() > 0.15 && song.peak_amplitude() < 1.0);
+        assert!(song.stereo_frames().iter().any(|[l, r]| (l - r).abs() > 0.05));
+        assert!(song.stereo_frames().iter().rev().take(TICK).all(|v| *v == [0.0; 2]));
+    }
+
+    #[test]
+    fn stop_allows_the_last_chord_to_decay_and_play_restarts_at_zero() {
+        let mut player = Chimes::new().unwrap();
+        let mut input = Input::default();
+        input.set_key_pressed(Key::Space, true);
+        let mut frame = Frame::new(WIDTH, HEIGHT);
+        player.render(&mut frame);
+        assert!(!player.redraw_requested());
+        AudioClip::render_blocks(HZ, TICK * (RELEASE + 2), TICK, |audio, offset, _| {
+            let i = offset / TICK;
+            if i < 2 || i == RELEASE + 1 {
+                assert_eq!(player.controls(&input), 0);
+            }
+            player.play_tick(audio, 0);
+            if i == 0 || i == RELEASE + 1 {
+                assert_eq!(player.ringing, SONG[0]);
+                assert_eq!(player.tick, Some(1));
+                assert!(player.redraw_requested());
+            }
+            if i == RELEASE {
+                assert_eq!(player.ringing, 0);
+                assert!(player.tick.is_none());
+            }
+        }).unwrap();
+    }
+}

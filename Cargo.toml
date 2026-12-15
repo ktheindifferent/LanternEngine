@@ -28,6 +28,12 @@ path = "src/examples/rustv_ink.rs"
 required-features = ["rustv"]
 test = true
 
+[[example]]
+name = "rustv_chimes"
+path = "src/examples/rustv_chimes.rs"
+required-features = ["rustv"]
+test = true
+
 # Linux uses the SDL release that generated these bindings instead of silently
 # loading an older system ABI. Static linkage also prevents the dynamic loader
 # from substituting a different libSDL3.so at runtime.

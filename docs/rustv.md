@@ -708,7 +708,10 @@ cargo test --locked --example rustv_ink
 The example keeps the last rendered paper in a `Frame` and records up to
 1,800 active updates in memory. Idle gaps are omitted. A full recording
 waits for **Clear**. The test renders two strokes with different pressures
-and compares every pixel after replay.
+and compares every pixel after replay. When an idle software window
+is exposed or resized, Lantern presents the last frame again without
+asking the game to draw it a second time. This preserves ink when the
+browser rotates and clears the canvas.
 
 ### Run Ink in a browser
 
@@ -971,6 +974,76 @@ defaults to normal speed. A non-finite master volume mutes the mixer.
 Fractional output frames carry over, so 120 updates per second can
 alternate 368 and 367 stereo frames at 44,100 Hz. The samples are
 the same when the engine runs several fixed updates before drawing.
+
+## Play Lantern Chimes
+
+[Chimes](../src/native/examples/rustv_chimes.rv) turns one synthesized
+note into a stereo instrument. Press `A S D F G H J K`, tap the bars,
+or drag across them. Use two fingers for a chord. Press Space or choose
+**Play** to hear the demo. **Stop** lets the last notes fade. Escape
+closes the desktop window.
+
+```sh
+cargo run --locked --example rustv_chimes
+cargo run --locked --example rustv_chimes -- --wav chimes.wav
+cargo test --locked --example rustv_chimes
+```
+
+The second command writes the same melody without opening a window or
+an audio device. Choose a fresh file name to keep an earlier recording.
+The 48 kHz stereo file is 4.55 seconds long, including a final decay
+window. The test compares the export with playing each chord manually
+and checks all the stereo pairs.
+
+To change the tune, edit `SONG`. Each entry lasts twelve ticks at
+60 updates per second. Set bit 0 to strike the leftmost bar, bit 7 for
+the rightmost, or both for a chord. A zero lets the previous notes ring.
+Each bar plays the same clip through its own `AudioClipCursor`.
+Changing `rate` changes both pitch and duration. Changing `pan` places
+the note between the left and right channels.
+
+### Record a sequence
+
+`AudioClip::render_blocks` calls a mixer once per block with the output
+audio, the first frame index and the actual number of frames. One frame
+holds two samples. The final block can be shorter. This example schedules
+a pair of notes one tick apart, each with a tail spanning several ticks.
+
+```rustv
+use rust native;
+use lantern_engine::AudioClip;
+
+pub fn two_notes() -> result<AudioClip, text> {
+    AudioClip::render_blocks(48_000, 6000, 800, |audio, start, _count| {
+        if start == 0   { audio.tone(440.0, 0.10, 0.35); }
+        if start == 800 { audio.tone(660.0, 0.10, 0.25); }
+    })
+}
+```
+
+For sampled voices, call `audio.mix_clip` on each active block with
+the same cursor. Lantern mixes exactly the block length and advances
+that cursor. It clips the combined output once, then returns the full
+clip in memory. Use `to_wav_bytes` to save it.
+
+### Play Chimes in a browser
+
+With [the Emscripten toolchain](#run-ink-in-a-browser) and Node.js,
+build the same example and package it as [one offline page](#open-an-example-offline).
+
+```sh
+export EMCC_CFLAGS="-O2 -sALLOW_MEMORY_GROWTH=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sGL_ENABLE_GET_PROC_ADDRESS=1"
+export CARGO_TARGET_DIR="$PWD/target/chimes"
+cargo build --locked --release --target wasm32-unknown-emscripten --example rustv_chimes
+programs="$CARGO_TARGET_DIR/wasm32-unknown-emscripten/release/examples"
+node scripts/browser-example.mjs "$programs/rustv_chimes.js" "$CARGO_TARGET_DIR/chimes.html"
+```
+
+Open `target/chimes/chimes.html` and tap a bar to enable sound. The
+[Playwright test](../tests/web_chimes.mjs) listens to the stereo output
+inside the browser. Run `node tests/web_chimes.mjs target/chimes/chimes.html`
+with a working audio output. It checks pitch and panning on mouse,
+keyboard and touch input. Use `LANTERN_BROWSER=firefox` for Firefox.
 
 ## Read audio samples
 
