@@ -1,0 +1,70 @@
+use rust native;
+// Compare channel bits and the precise position carried into the next call.
+use super::{AudioClipCursor, mix_noise, mix_tone, peak, reference, rms};
+use crate::rustv::{rv_AudioVoice, rv_audio_mix};
+
+fn compare(usize case, &[f32] actual, &[f32] expected) {
+    assert_eq!(actual.len(), expected.len());
+    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "case {case}, channel {i}: {a} vs {b}");
+    }
+}
+
+fn samples(usize count, mut u32 seed) -> list<f32> {
+    (0..count).map(|_| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed as i32) as f32 / 2_147_483_648.0
+    }).collect()
+}
+
+#[test]
+fn procedural_voices_and_levels_match_channel_bits() {
+    for case in 0..1024 {
+        let frames = [0, 1, 2, 3, 9, 24, 65, 257, 511][case % 9];
+        let duration = (frames + case % 11) as int;
+        let rate = [8000.0, 22050.0, 44100.0, 48000.0, 192000.0][case % 5];
+        let hz = [0.0, -30.0, 110.0, 440.0, 523.25, 7000.0, 12134.5][case % 7];
+        let gain = (case % 29) as f32 / 13.0;
+        let volume = (case % 31) as f32 / 30.0;
+        let seed = (case as u32).wrapping_mul(0x9e37_79b9);
+        let mut out = samples(2 * frames, seed);
+        let mut expected = out.clone();
+        reference::mix_tone(&mut expected, duration, rate, hz, gain, volume);
+        mix_tone(&mut out, duration, rate, hz, gain, volume);
+        compare(case, &out, &expected);
+        reference::mix_noise(&mut expected, duration, seed as int, gain, volume);
+        mix_noise(&mut out, duration, seed as int, gain, volume);
+        compare(case, &out, &expected);
+        if frames != 0 {
+            assert_eq!(peak(&out).to_bits(), reference::peak(&expected).to_bits());
+            assert_eq!(rms(&out).to_bits(), reference::rms(&expected).to_bits());
+        }
+    }
+}
+
+#[test]
+fn stereo_resampling_matches_each_update_at_loop_boundaries() {
+    for case in 0..2048 {
+        let frames = [1, 2, 3, 7, 32, 81, 257][case % 7];
+        let src = samples(frames * 2, case as u32);
+        let step = [1.0 / 96.0, 0.25, 0.5, 1.0, 44100.0 / 48000.0, 48000.0 / 44100.0,
+                    1.5, 4.0, 96.0][case % 9];
+        let start = [0.0, 0.125, frames as f64 - 0.5, frames as f64, frames as f64 + 0.25][case % 5];
+        let looping = case % 2 == 1;
+        let gain = [[0.0, 1.0], [1.0, 0.0], [0.5, 0.5], [0.125, 1.75]][(case / 2) % 4];
+        let mut cursor = AudioClipCursor { frame: start, finished: false };
+        let mut voice = rv_AudioVoice { p_frame: start, p_step: step, p_left: gain[0],
+                                        p_right: gain[1], p_looping: looping };
+        for count in [0, 1, 19, 64, 253] {
+            let mut out = samples(2 * count, !(case as u32));
+            let mut expected = out.clone();
+            reference::mix(src.as_chunks::<2>().0, &mut expected, &mut cursor, step, gain, looping);
+            let position = rv_audio_mix(&src, &mut out, voice);
+            compare(case, &out, &expected);
+            assert_eq!(cursor.frame.to_bits(), position.p_frame.to_bits(), "case {case}");
+            assert_eq!(cursor.finished, position.p_finished, "case {case}");
+            if cursor.finished { break; }
+            voice.p_frame = position.p_frame;
+        }
+    }
+}

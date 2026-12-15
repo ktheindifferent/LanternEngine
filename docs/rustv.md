@@ -874,13 +874,53 @@ cancellation returns zero. The software renderer uses SDL’s viewport
 conversion. GPU overlays convert normalized finger coordinates and pen
 window positions into the logical frame used by `render_graphics_overlay`.
 
+## Make a sound without an audio device
+
+`AudioClip::render` mixes one block into a reusable stereo clip. Give it the
+sample rate in Hz, the exact number of stereo frames and a closure. All
+voices in that closure start together. For example, at 48 kHz, 4,800
+frames last a tenth of a second.
+
+```rustv
+use rust native;
+use lantern_engine::AudioClip;
+
+pub fn chime() -> result<AudioClip, text> {
+    AudioClip::render(48_000, 4800, |audio| {
+        audio.tone(660.0, 0.10, 0.30);
+        audio.tone(990.0, 0.06, 0.15);
+        audio.noise_burst(0.012, 0.03, 17);
+    })
+}
+```
+
+Call this once when loading the scene. For playback, keep an
+`AudioClipCursor` per voice. In your update, pass the clip, cursor,
+step duration and `AudioClipPlayback::default()` to `audio.mix_clip`.
+Reset the cursor to play again. A looping clip interpolates from its
+last stereo pair to its first. The cursor retains fractional source
+frames between updates, including when the output rate differs.
+
+A silent part of the block stays zero. A longer tone keeps its fade
+and stops at the edge of the block. Lantern clamps the final sum to
+`[-1, 1]` after mixing. It accepts 8,000 to 192,000 Hz and requires
+at least one frame. Read `clip.peak_amplitude()` for the largest
+absolute sample and `clip.rms_amplitude()` for the root mean square
+of both channels.
+
+The [portable mixer](../src/rustv/audio.rv) borrows the voice and
+output buffers. The [comparisons](../src/native/audio/comparison.rv)
+check the sample bits and the cursor against a scalar implementation.
+Run `cargo test --locked --lib audio::` to exercise it without a sound
+device.
+
 ## Read audio samples
 
 `AudioClip::stereo_frames()` borrows the decoded master as stereo pairs in left/right order. Read a window with `clip.stereo_frames().get(first..end)`. The underlying storage stays with the clip.
 
 ## Check a change
 
-The [trace program](../src/native/examples/rustv_trace.rv) runs the public engine API over 4,096 deterministic scenes without opening a window. It covers signed zero, tiny and non-finite values, antipodal rotations, collapsed scales, parallel rays, empty viewports, mirrored models, analog movement and the order of game-supplied collision queries. The script compares the ordered output byte for byte and reports the first differing line. Finite floats use round-trippable representations. NaN payloads are ignored.
+The [trace program](../src/native/examples/rustv_trace.rv) runs the public engine API over 4,096 deterministic scenes without opening a window. It covers signed zero, tiny and non-finite values, antipodal rotations, collapsed scales, parallel rays, empty viewports, mirrored models, mixed audio, analog movement and the order of game-supplied collision queries. The script compares the ordered output byte for byte and reports the first differing line. Finite floats use round-trippable representations. NaN payloads are ignored.
 
 The [frame trace](../src/native/examples/rustv_frames.rv) compares every pixel in 2,816 captures across 256 scenes, including empty frames, narrow rows, fractional display scaling, transparent input, clipped sprites and repeated passes.
 

@@ -43,6 +43,20 @@ fn main() -> io::Result<()> {
                 writeln!(out, "{} {} {:?}", i, $name, ($($item,)+))?
             }
         }
+        let rates = [8000, 22050, 44100, 48000, 96000];
+        let source = AudioClip::from_stereo_samples(
+            rates[i % rates.len()], list![0.75, -0.75, -0.5, 0.125, 0.25, -0.25],
+        ).unwrap();
+        let mut cursor = AudioClipCursor::default();
+        let clip = AudioClip::render(48_000, 1 + i % 89, |audio| {
+            audio.tone(27.5 + (i % 1000) as f32, 0.002, 0.2);
+            audio.noise_burst(0.001, 0.125, i as u32);
+            audio.mix_clip(&source, &mut cursor, 0.0, AudioClipPlayback {
+                pan: (i % 21) as f32 * 0.1 - 1.0, looping: i % 2 == 1,
+                ..AudioClipPlayback::default()
+            });
+        }).unwrap();
+        record!("audio", clip.peak_amplitude(), clip.rms_amplitude(), cursor, clip.stereo_frames().last());
         let a = cases.vector();
         let b = cases.vector();
         let t = cases.number();
