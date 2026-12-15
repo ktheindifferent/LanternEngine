@@ -275,6 +275,20 @@ timers are ready than the budget allows, older deadlines run first, then
 node IDs break ties. Check `report.budget_exhausted` to see whether work
 remains for a later update.
 
+### Pause a busy graph
+
+The runtime picks the earliest ready node. A single output connected to
+several nodes schedules its edges by edge ID. Nodes queued for the same
+instant keep their insertion order across frames. A breakpoint leaves
+the stopped node at the front. Call `runtime.step_once()` and then
+`advance` to execute that node, or `runtime.continue_execution()` to
+resume until the next breakpoint. `pending_count()` includes future
+waits. It can be positive while `budget_exhausted` is false.
+
+Set `runtime.set_trace_limit(0)` to disable history while keeping the
+current frame's `report.trace`. Use `runtime.reset()` to discard pending
+work and restart the graph clock.
+
 ## Choose a scene budget at startup
 
 Once `Engine::from_config` succeeds, `engine.graphics_backend()` tells you

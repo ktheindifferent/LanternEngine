@@ -6,7 +6,8 @@ use rust native;
 //! graph model in memory. `lantern_behavior 2` is the shared Engine/Studio
 //! contract with stable node, port, edge, group, and metadata identities.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fmt;
 
 use crate::{Vec3, World3D, WorldCommand, WorldRuntime};
@@ -1238,7 +1239,7 @@ pub struct BehaviorStepReport {
     pub bool paused,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 struct ScheduledNode {
     f64 ready_at,
     int order,
@@ -1246,13 +1247,63 @@ struct ScheduledNode {
     text input_port,
 }
 
+// A BinaryHeap returns the greatest key first, so reverse both comparisons.
+// Identity and payload never override the order in which two nodes were queued.
+impl Ord for ScheduledNode {
+    fn cmp(&self, &Self other) -> Ordering {
+        other.ready_at.total_cmp(&self.ready_at)
+            .then_with(|| other.order.cmp(&self.order))
+    }
+}
+
+impl PartialOrd for ScheduledNode {
+    fn partial_cmp(&self, &Self other) -> option<Ordering> {
+        some(self.cmp(other))
+    }
+}
+
+impl PartialEq for ScheduledNode {
+    fn eq(&self, &Self other) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for ScheduledNode {}
+
+#[derive(Clone, Debug, Default)]
+struct BehaviorQueue {
+    int next_order,
+    BinaryHeap<ScheduledNode> entries,
+}
+
+impl BehaviorQueue {
+    fn schedule(&mut self, &str node_id, &str input_port, f64 ready_at) {
+        let order = self.next_order;
+        self.next_order = self.next_order.saturating_add(1);
+        self.entries.push(ScheduledNode {
+            ready_at,
+            order,
+            node_id: node_id.to_string(),
+            input_port: input_port.to_string(),
+        });
+    }
+
+    fn ready(&self, f64 now) -> option<&ScheduledNode> {
+        self.entries.peek().filter(|entry| entry.ready_at <= now)
+    }
+
+    fn reset(&mut self) {
+        self.next_order = 0;
+        self.entries.clear();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BehaviorRuntime {
     BehaviorProgram program,
     f64 time_seconds,
     int tick,
-    int next_order,
-    list<ScheduledNode> queue,
+    BehaviorQueue queue,
     map<text, f64> timer_deadlines,
     HashSet<text> once_nodes,
     HashSet<text> breakpoints,
@@ -1281,8 +1332,7 @@ impl BehaviorRuntime {
             program,
             time_seconds: 0.0,
             tick: 0,
-            next_order: 0,
-            queue: Vec::new(),
+            queue: BehaviorQueue::default(),
             timer_deadlines,
             once_nodes: HashSet::new(),
             breakpoints: HashSet::new(),
@@ -1318,7 +1368,7 @@ impl BehaviorRuntime {
     }
 
     pub fn pending_count(&self) -> usize {
-        len(self.queue)
+        len(self.queue.entries)
     }
 
     pub fn recent_trace(&self) -> &[BehaviorTraceEvent] {
@@ -1375,8 +1425,7 @@ impl BehaviorRuntime {
     pub fn reset(&mut self) {
         self.time_seconds = 0.0;
         self.tick = 0;
-        self.next_order = 0;
-        clear(self.queue);
+        self.queue.reset();
         clear(self.once_nodes);
         self.paused = false;
         self.current_node = none();
@@ -1396,18 +1445,14 @@ impl BehaviorRuntime {
     }
 
     pub fn dispatch(&mut self, &BehaviorEvent event) -> usize {
-        let matching: list<text> = self
-            .program
-            .asset
-            .nodes
-            .iter()
-            .filter(|node| event_matches(&node.kind, event))
-            .map(|node| node.id.clone())
-            .collect();
-        for node_id in &matching {
-            self.schedule(node_id, "event", self.time_seconds);
+        let mut matching = 0;
+        for node in &self.program.asset.nodes {
+            if event_matches(&node.kind, event) {
+                self.queue.schedule(&node.id, "event", self.time_seconds);
+                matching += 1;
+            }
         }
-        len(matching)
+        matching
     }
 
     pub fn advance(
@@ -1433,29 +1478,28 @@ impl BehaviorRuntime {
 
         let mut executed = 0;
         while executed < self.step_budget {
-            let some(queue_index) = self.next_ready_index() else {
+            let some(scheduled) = self.queue.ready(self.time_seconds) else {
                 break;
             };
-            let scheduled = self.queue.remove(queue_index);
             self.current_node = some(scheduled.node_id.clone());
             if self.breakpoints.contains(&scheduled.node_id)
                 && self.skip_breakpoint_once.as_deref() != some(&scheduled.node_id)
             {
-                push(self.queue, scheduled.clone());
                 self.paused = true;
                 let mut trace = self.trace_for(&scheduled.node_id, BehaviorTracePhase::Breakpoint);
                 trace
                     .inputs
-                    .push(("flow".to_string(), scheduled.input_port));
+                    .push(("flow".to_string(), scheduled.input_port.clone()));
                 self.record_trace(trace, &mut report);
                 break;
             }
             if self.skip_breakpoint_once.as_deref() == some(&scheduled.node_id) {
                 self.skip_breakpoint_once = none();
             }
+            let scheduled = self.queue.entries.pop().expect("ready entry");
             executed += 1;
-            push(report.executed_nodes, scheduled.node_id.clone());
             self.execute_scheduled(&scheduled, world, host, &mut report);
+            push(report.executed_nodes, scheduled.node_id);
             if let some(remaining) = &mut self.step_remaining {
                 *remaining = remaining.saturating_sub(1);
                 if *remaining == 0 {
@@ -1468,7 +1512,7 @@ impl BehaviorRuntime {
                 break;
             }
         }
-        if executed == self.step_budget && is_some(self.next_ready_index()) {
+        if executed == self.step_budget && is_some(self.queue.ready(self.time_seconds)) {
             report.budget_exhausted = true;
         }
         report.paused = self.paused;
@@ -1495,7 +1539,7 @@ impl BehaviorRuntime {
                 continue;
             };
             let interval = f64::from(*seconds);
-            self.schedule(&node_id, "timer", deadline);
+            self.queue.schedule(&node_id, "timer", deadline);
             let next = next_timer(self.time_seconds, deadline, interval);
             self.timer_deadlines.insert(node_id, next);
         }
@@ -1510,30 +1554,6 @@ impl BehaviorRuntime {
                 .errors
                 .push("timer activation budget exhausted".to_string());
         }
-    }
-
-    fn next_ready_index(&self) -> option<usize> {
-        self.queue
-            .iter()
-            .enumerate()
-            .filter(|(_, scheduled)| scheduled.ready_at <= self.time_seconds)
-            .min_by(|(_, left), (_, right)| {
-                left.ready_at
-                    .total_cmp(&right.ready_at)
-                    .then_with(|| left.order.cmp(&right.order))
-            })
-            .map(|(index, _)| index)
-    }
-
-    fn schedule(&mut self, &str node_id, &str input_port, f64 ready_at) {
-        let order = self.next_order;
-        self.next_order = self.next_order.saturating_add(1);
-        push(self.queue, ScheduledNode {
-            ready_at,
-            order,
-            node_id: node_id.to_string(),
-            input_port: input_port.to_string(),
-        });
     }
 
     fn execute_scheduled(
@@ -1698,13 +1718,12 @@ impl BehaviorRuntime {
             .program
             .outgoing
             .get(&(node_id.to_string(), port.to_string()))
-            .cloned()
         else {
             return;
         };
         for edge_index in edges {
-            let edge = self.program.asset.edges[edge_index].clone();
-            self.schedule(&edge.to_node, &edge.to_port, ready_at);
+            let edge = &self.program.asset.edges[*edge_index];
+            self.queue.schedule(&edge.to_node, &edge.to_port, ready_at);
         }
     }
 
@@ -1730,11 +1749,11 @@ impl BehaviorRuntime {
     }
 
     fn record_trace(&mut self, BehaviorTraceEvent trace, &mut BehaviorStepReport report) {
-        push(report.trace, trace.clone());
         if self.recent_trace_limit > 0 {
-            push(self.recent_trace, trace);
+            push(self.recent_trace, trace.clone());
             trim_trace(&mut self.recent_trace, self.recent_trace_limit);
         }
+        push(report.trace, trace);
     }
 }
 
@@ -3106,6 +3125,93 @@ mod tests {
         assert_eq!(final_step.executed_nodes, ["a"]);
         assert!(!final_step.budget_exhausted);
         assert!(runtime.advance(0.0, &mut world, &mut NoopBehaviorHost).executed_nodes.is_empty());
+    }
+
+    #[test]
+    fn the_ready_queue_matches_a_stable_deadline_sort() {
+        let mut queue = BehaviorQueue::default();
+        let mut expected = Vec::new();
+        for index in 0..4096_usize {
+            let deadline = ((index * 197) % 43) as f64 / 8.0;
+            let id = format!("queued-{index}");
+            queue.schedule(&id, "in", deadline);
+            push(expected, (deadline, id));
+        }
+        expected.sort_by(|left, right| left.0.total_cmp(&right.0));
+        for (deadline, id) in expected {
+            assert!(queue.ready(deadline - 0.0625).is_none());
+            assert_eq!(queue.ready(deadline).unwrap().node_id, id);
+            assert_eq!(queue.entries.pop().unwrap().node_id, id);
+        }
+        assert!(queue.entries.is_empty());
+    }
+
+    #[test]
+    fn same_frame_edges_keep_their_order_across_a_breakpoint_and_budget() {
+        let graph = asset(
+            list![
+                node("start", BehaviorNodeKind::GameStart),
+                node("a", BehaviorNodeKind::Reroute),
+                node("b", BehaviorNodeKind::Reroute),
+                node("c", BehaviorNodeKind::Reroute),
+            ],
+            list![
+                edge("02", "start", "out", "a", "in"),
+                edge("03", "start", "out", "b", "in"),
+                edge("01", "start", "out", "c", "in"),
+            ],
+        );
+        let mut runtime = BehaviorRuntime::new(graph.compile().expect("compile"));
+        let mut world = empty_runtime();
+        runtime.set_breakpoint("c", true);
+        runtime.set_trace_limit(0);
+        runtime.dispatch(&BehaviorEvent::GameStart);
+        let stopped = runtime.advance(0.0, &mut world, &mut NoopBehaviorHost);
+        assert!(stopped.paused);
+        assert_eq!(stopped.executed_nodes, ["start"]);
+        assert_eq!(stopped.trace.last().unwrap().phase, BehaviorTracePhase::Breakpoint);
+        assert!(runtime.recent_trace().is_empty());
+        assert_eq!(runtime.pending_count(), 3);
+        runtime.set_step_budget(2);
+        runtime.continue_execution();
+        let next = runtime.advance(0.0, &mut world, &mut NoopBehaviorHost);
+        assert_eq!(next.executed_nodes, ["c", "a"]);
+        assert!(next.budget_exhausted);
+        assert_eq!(runtime.pending_count(), 1);
+        let mut resumed = runtime.clone();
+        runtime.reset();
+        assert_eq!(runtime.pending_count(), 0);
+        assert_eq!(resumed.advance(0.0, &mut world, &mut NoopBehaviorHost).executed_nodes, ["b"]);
+    }
+
+    #[test]
+    fn earlier_waits_preempt_later_deadlines_without_an_extra_frame() {
+        let graph = asset(
+            list![
+                node("go", BehaviorNodeKind::GameStart),
+                node("long", BehaviorNodeKind::Wait { seconds: 2.0 }),
+                node("short", BehaviorNodeKind::Wait { seconds: 0.5 }),
+                node("first", BehaviorNodeKind::Reroute),
+                node("last", BehaviorNodeKind::Reroute),
+            ],
+            list![
+                edge("01", "go", "out", "long", "in"),
+                edge("02", "go", "out", "short", "in"),
+                edge("03", "long", "out", "last", "in"),
+                edge("04", "short", "out", "first", "in"),
+            ],
+        );
+        let mut runtime = BehaviorRuntime::new(graph.compile().expect("compile"));
+        let mut world = empty_runtime();
+        runtime.dispatch(&BehaviorEvent::GameStart);
+        runtime.set_step_budget(3);
+        let start = runtime.advance(0.0, &mut world, &mut NoopBehaviorHost);
+        assert_eq!(start.executed_nodes, ["go", "long", "short"]);
+        assert!(!start.budget_exhausted);
+        assert_eq!(runtime.pending_count(), 2);
+        let end = runtime.advance(2.0, &mut world, &mut NoopBehaviorHost);
+        assert_eq!(end.executed_nodes, ["first", "last"]);
+        assert_eq!(runtime.pending_count(), 0);
     }
 
     #[test]
