@@ -567,7 +567,7 @@ impl Mat4 {
 }
 
 #[cfg(not(feature = "rustv"))]
-fn transform_normal_with_matrix([[f32; 3]; 3] matrix, Vec3 normal) -> Vec3 {
+pub(crate) fn transform_normal_with_matrix([[f32; 3]; 3] matrix, Vec3 normal) -> Vec3 {
     Vec3::new(
         matrix[0][0] * normal.x + matrix[0][1] * normal.y + matrix[0][2] * normal.z,
         matrix[1][0] * normal.x + matrix[1][1] * normal.y + matrix[1][2] * normal.z,

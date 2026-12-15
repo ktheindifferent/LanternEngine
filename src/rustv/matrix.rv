@@ -134,9 +134,12 @@ export fn normal_matrix(Matrix m) -> Basis {
     return Basis(scale3(bc, inv), scale3(cross(c, a), inv), scale3(cross(a, b), inv));
 }
 
-export fn transform_normal(Matrix m, V3 v) -> V3 {
-    let basis = normal_matrix(m);
+fn normal_from_basis(Basis basis, V3 v) -> V3 {
     return normalize3(V3(dot3(basis.a, v), dot3(basis.b, v), dot3(basis.c, v)));
+}
+
+export fn transform_normal(Matrix m, V3 v) -> V3 {
+    return normal_from_basis(normal_matrix(m), v);
 }
 
 fn finite_row(Row row) -> bool { return finite3(xyz(row)) && math.finite(row.w); }

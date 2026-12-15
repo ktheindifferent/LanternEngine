@@ -70,7 +70,7 @@ fn island(u8 seed, i32 tide) -> Mesh {
 }
 
 // Separate side and cap vertices keep the tower's silhouette crisp.
-fn lighthouse() -> list<(Mesh, f32)> {
+fn lighthouse() -> Mesh {
     let coral = Color::rgb(250, 78, 43);
     let roof = Color::rgb(45, 57, 82);
     let mut parts = Vec::new();
@@ -84,10 +84,11 @@ fn lighthouse() -> list<(Mesh, f32)> {
         (0.105, 0.105, 0.13, GOLD),
         (0.16, 0.0, 0.14, coral),
     ] {
-        parts.push((Mesh::tapered_cylinder(16, bottom, top, height, color), y));
+        let offset = Mat4::translation(Vec3::new(0.0, y, 0.0));
+        parts.push((Mesh::tapered_cylinder(16, bottom, top, height, color), offset));
         y += height;
     }
-    parts
+    Mesh::combine(parts)
 }
 
 struct Relief {
@@ -95,7 +96,7 @@ struct Relief {
     Mesh land,
     Mesh base,
     Mesh pine,
-    list<(Mesh, f32)> beacon,
+    Mesh beacon,
     Mat4 foot,
     list<Mat4> trees,
     f32 yaw,
@@ -177,10 +178,7 @@ impl Relief {
             * Mat4::scale(Vec3::new(6.0, 0.274, 6.0));
         self.renderer.draw_mesh_material(frame, &self.base, slab, view, &sun);
         self.renderer.draw_mesh_material(frame, &self.land, Mat4::IDENTITY, view, &sun);
-        for (section, y) in &self.beacon {
-            let pose = self.foot * Mat4::translation(Vec3::new(0.0, *y, 0.0));
-            self.renderer.draw_mesh_material(frame, section, pose, view, &sun);
-        }
+        self.renderer.draw_mesh_material(frame, &self.beacon, self.foot, view, &sun);
         for transform in &self.trees {
             self.renderer.draw_mesh_material(frame, &self.pine, *transform, view, &sun);
         }

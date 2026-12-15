@@ -1121,6 +1121,38 @@ texture seam at U=1. Caps share positions with the sloped side and have
 their own flat normals. See the [lighthouse](../src/native/examples/rustv_relief.rv)
 for an example of stacking tapered sections.
 
+### Draw several parts as one mesh
+
+If the pieces share a material and always move together, combine them
+once when the scene loads. Give each part a local transform. Draw the
+result with a single world transform.
+
+```rust
+use rust native;
+use lantern_engine::{Color, Mat4, Mesh, Vec3};
+
+fn bollard() -> Mesh {
+    let post = Mesh::tapered_cylinder(12, 0.16, 0.14, 0.8, Color::rgb(47, 80, 87));
+    let cap = Mesh::cone(12, 0.20, 0.23, Color::rgb(249, 175, 77));
+    Mesh::combine([
+        (post, Mat4::IDENTITY),
+        (cap, Mat4::translation(Vec3::new(0.0, 0.8, 0.0))),
+    ])
+}
+```
+
+`Mesh::combine` preserves the order of the triangles, offsets their
+indices, transforms the positions and updates the bounds. For lighting
+it applies the inverse transpose of each part’s transform to its normals.
+A mirrored part keeps its index order, so a reflection reverses its
+visible side. Colors and UVs carry over unchanged. An empty sequence
+returns an empty mesh. Each part must contain complete triangles whose
+indices refer to its own vertices.
+
+In [Relief](../src/native/examples/rustv_relief.rv), the seven sections
+of the lighthouse share one mesh. The pine trees use separate transforms
+of a single mesh, so the scene can reposition them independently.
+
 ## Shape a colored landscape
 
 Use `Mesh::grid` for a single-color height field. Use `Mesh::grid_with`
@@ -1179,8 +1211,9 @@ current island. Escape closes the desktop window.
 
 The `--png` command renders the first view at 800 × 450 without a
 display. With a [Lantern SDK](#build-a-scene-with-the-lantern-sdk)
-that includes `Mesh::grid_with`, run `scripts/rustv-example.sh rustv_relief`
-and then `target/rustv/rustv_relief --png relief.png`.
+that includes both `Mesh::grid_with` and `Mesh::combine`, run
+`scripts/rustv-example.sh rustv_relief` and then
+`target/rustv/rustv_relief --png relief.png`.
 
 With [Emscripten set up](#run-ink-in-a-browser), build a single HTML file
 that opens offline.
