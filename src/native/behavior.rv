@@ -11,6 +11,17 @@ use std::fmt;
 
 use crate::{Vec3, World3D, WorldCommand, WorldRuntime};
 
+#[cfg(feature = "rustv")]
+use crate::rustv::rv_behavior_next_timer as next_timer;
+
+#[cfg(not(feature = "rustv"))]
+fn next_timer(f64 now, f64 due, f64 interval) -> f64 {
+    if due > now { return due; }
+    if due + interval > now { return due + interval; }
+    let next = now + (interval - now % interval);
+    if next > now { next } else { f64::from_bits(now.to_bits() + 1) }
+}
+
 pub const BEHAVIOR_ASSET_VERSION: u32 = 2;
 pub const BEHAVIOR_V1_HEADER: &str = "lantern_behavior 1";
 pub const BEHAVIOR_V2_HEADER: &str = "lantern_behavior 2";
@@ -1465,13 +1476,17 @@ impl BehaviorRuntime {
     }
 
     fn schedule_elapsed_timers(&mut self, &mut BehaviorStepReport report) {
-        let mut due = Vec::new();
-        for (node_id, deadline) in &self.timer_deadlines {
-            if *deadline <= self.time_seconds {
-                push(due, node_id.clone());
-            }
+        let mut due: list<_> = self.timer_deadlines.iter()
+            .filter(|(_, deadline)| **deadline <= self.time_seconds)
+            .map(|(id, &deadline)| (id.clone(), deadline))
+            .collect();
+        if len(due) > self.step_budget {
+            // Let overdue timers run before newly due ones. The ordered
+            // map supplies the same node ID tie-break as the ready queue.
+            due.sort_by(|left, right| left.1.total_cmp(&right.1));
+            report.budget_exhausted = true;
         }
-        for node_id in due.into_iter().take(self.step_budget) {
+        for (node_id, deadline) in due.into_iter().take(self.step_budget) {
             let some(BehaviorNode {
                 kind: BehaviorNodeKind::Timer { seconds },
                 ..
@@ -1480,12 +1495,9 @@ impl BehaviorRuntime {
                 continue;
             };
             let interval = f64::from(*seconds);
-            let mut deadline = *unwrap_or(self.timer_deadlines.get(&node_id), &interval);
             self.schedule(&node_id, "timer", deadline);
-            while deadline <= self.time_seconds {
-                deadline += interval;
-            }
-            self.timer_deadlines.insert(node_id, deadline);
+            let next = next_timer(self.time_seconds, deadline, interval);
+            self.timer_deadlines.insert(node_id, next);
         }
         if self
             .timer_deadlines
@@ -3035,6 +3047,65 @@ mod tests {
         assert!(report.trace.iter().any(|value| {
             value.node_id == "branch" && value.phase == BehaviorTracePhase::Condition
         }));
+    }
+
+    #[test]
+    fn timer_skips_missed_ticks_without_replaying_them_on_idle_frames() {
+        let graph = asset(
+            list![node("clock", BehaviorNodeKind::Timer { seconds: 0.25 })],
+            Vec::new(),
+        );
+        let mut runtime = BehaviorRuntime::new(graph.compile().unwrap());
+        let mut world = empty_runtime();
+        for (dt, calls) in [(0.125, 0), (0.125, 1), (10.125, 1), (0.0, 0), (0.125, 1), (0.0, 0)] {
+            let step = runtime.advance(dt, &mut world, &mut NoopBehaviorHost);
+            assert_eq!(step.executed_nodes.len(), calls);
+            assert!(step.errors.is_empty());
+            assert_eq!(runtime.pending_count(), 0);
+        }
+        assert_eq!(runtime.timer_deadlines["clock"], 10.75);
+    }
+
+    #[test]
+    fn a_tiny_timer_always_advances_past_the_current_timestamp() {
+        for seconds in [f32::from_bits(1), f32::MIN_POSITIVE, 1.0e-9, 0.25] {
+            let graph = asset(
+                list![node("clock", BehaviorNodeKind::Timer { seconds })],
+                Vec::new(),
+            );
+            let mut runtime = BehaviorRuntime::new(graph.compile().unwrap());
+            let mut world = empty_runtime();
+            for dt in [1.0, f32::MAX] {
+                let step = runtime.advance(dt, &mut world, &mut NoopBehaviorHost);
+                assert_eq!(step.executed_nodes, ["clock"]);
+                assert!(runtime.timer_deadlines["clock"] > runtime.time_seconds());
+                assert!(runtime.advance(0.0, &mut world, &mut NoopBehaviorHost).executed_nodes.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn an_overdue_timer_gets_a_turn_even_when_the_budget_is_one_step() {
+        let graph = asset(
+            list![
+                node("b", BehaviorNodeKind::Timer { seconds: 1.0 }),
+                node("a", BehaviorNodeKind::Timer { seconds: 1.0 }),
+            ],
+            Vec::new(),
+        );
+        let mut runtime = BehaviorRuntime::new(graph.compile().unwrap());
+        let mut world = empty_runtime();
+        runtime.set_step_budget(1);
+        for name in ["a", "b", "a", "b", "a", "b"] {
+            let step = runtime.advance(1.0, &mut world, &mut NoopBehaviorHost);
+            assert_eq!(step.executed_nodes, [name]);
+            assert!(step.budget_exhausted);
+            assert!(step.errors.is_empty());
+        }
+        let final_step = runtime.advance(0.0, &mut world, &mut NoopBehaviorHost);
+        assert_eq!(final_step.executed_nodes, ["a"]);
+        assert!(!final_step.budget_exhausted);
+        assert!(runtime.advance(0.0, &mut world, &mut NoopBehaviorHost).executed_nodes.is_empty());
     }
 
     #[test]

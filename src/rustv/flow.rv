@@ -1,6 +1,7 @@
 // Compact adjacency rows retain the authored port order followed by
 // edge ID order. Each node needs one cursor and one slot on the DFS stack.
 use native;
+use std math;
 
 // Return the edge which closes the first cycle, or the number of edges
 // for a DAG. An invalid table returns one past that sentinel. The caller
@@ -85,4 +86,19 @@ export fn behavior_flow(native.U32View rows, native.U32View targets,
         }
     }
     return cycle;
+}
+
+// Timers are anchored at time zero. Coalesce missed intervals into one
+// firing, even after a long pause. Advancing one interval at a time can
+// stall forever once the interval is smaller than the clock's spacing.
+export fn behavior_next_timer(f64 now, f64 due, f64 interval) -> f64 {
+    if due > now { return due; }
+    let following = due + interval;
+    if following > now { return following; }
+    let phase = math.rem_euclid64(now, interval);
+    let next = now + (interval - phase);
+    if next > now { return next; }
+    // Clocks are finite and nonnegative. Choose the next representable
+    // timestamp when the remaining fraction rounds back to now.
+    return math.from_bits64(math.bits64(now) + 1);
 }

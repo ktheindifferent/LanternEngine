@@ -256,6 +256,25 @@ that no event can reach. The [portable traversal](../src/rustv/flow.rv)
 checks both properties without a recursive call for each node. It walks
 outputs in declaration order, then follows each output's edges by ID.
 
+### Schedule a repeating behavior
+
+Replace `game_start` with `timer 2` in the graph above to start the
+sequence every two seconds. Timer nodes activate during `advance`.
+For this version, omit `dispatch` and the breakpoint. A `wait` node adds
+a delay each time it receives an input. A `timer` node keeps its own
+schedule from time zero.
+
+If a frame takes five seconds, a two-second timer fires once on that
+frame. Its next deadline is six seconds after the start. A zero-length
+update cannot replay the missed activations. Even when a very short
+interval no longer changes the clock's floating-point value, the next
+deadline advances to a later representable time.
+
+Use `runtime.set_step_budget(n)` to limit work per update. When more
+timers are ready than the budget allows, older deadlines run first, then
+node IDs break ties. Check `report.budget_exhausted` to see whether work
+remains for a later update.
+
 ## Choose a scene budget at startup
 
 Once `Engine::from_config` succeeds, `engine.graphics_backend()` tells you
