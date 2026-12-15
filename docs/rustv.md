@@ -285,9 +285,14 @@ the stopped node at the front. Call `runtime.step_once()` and then
 resume until the next breakpoint. `pending_count()` includes future
 waits. It can be positive while `budget_exhausted` is false.
 
-Set `runtime.set_trace_limit(0)` to disable history while keeping the
-current frame's `report.trace`. Use `runtime.reset()` to discard pending
-work and restart the graph clock.
+After `advance`, inspect `report.trace` for every event in the frame.
+For a debugger that spans frames, call `runtime.set_trace_limit(32)` and
+read `runtime.recent_trace()`. The history keeps the newest 32 events in
+execution order, even if one frame alone produces more. Reducing the
+limit trims the history immediately. Setting it to zero stops copying
+events into history and leaves the frame report intact.
+
+Use `runtime.reset()` to discard pending work and restart the graph clock.
 
 ## Choose a scene budget at startup
 

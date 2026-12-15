@@ -1490,7 +1490,7 @@ impl BehaviorRuntime {
                 trace
                     .inputs
                     .push(("flow".to_string(), scheduled.input_port.clone()));
-                self.record_trace(trace, &mut report);
+                push(report.trace, trace);
                 break;
             }
             if self.skip_breakpoint_once.as_deref() == some(&scheduled.node_id) {
@@ -1515,6 +1515,7 @@ impl BehaviorRuntime {
         if executed == self.step_budget && is_some(self.queue.ready(self.time_seconds)) {
             report.budget_exhausted = true;
         }
+        self.remember_trace(&report.trace);
         report.paused = self.paused;
         report
     }
@@ -1563,7 +1564,7 @@ impl BehaviorRuntime {
         &mut impl BehaviorHost host,
         &mut BehaviorStepReport report,
     ) {
-        let some(node) = self.program.node(&scheduled.node_id).cloned() else {
+        let some(node) = self.program.node(&scheduled.node_id) else {
             self.record_error(
                 &scheduled.node_id,
                 "scheduled node no longer exists",
@@ -1575,9 +1576,9 @@ impl BehaviorRuntime {
         enter
             .inputs
             .push(("flow".to_string(), scheduled.input_port.clone()));
-        self.record_trace(enter, report);
+        push(report.trace, enter);
 
-        let mut output_ports: list<&str> = Vec::new();
+        let mut output_port = none();
         let mut delay = 0.0;
         let result = match &node.kind {
             BehaviorNodeKind::GameStart
@@ -1589,35 +1590,35 @@ impl BehaviorRuntime {
             | BehaviorNodeKind::Sequence
             | BehaviorNodeKind::Parallel
             | BehaviorNodeKind::Reroute => {
-                push(output_ports, "out");
+                output_port = some("out");
                 ok(())
             }
             BehaviorNodeKind::Branch => match self.branch_value(&node.id, world) {
                 ok((value, reads)) => {
-                    push(output_ports, if value { "true" } else { "false" });
+                    output_port = some(if value { "true" } else { "false" });
                     let mut trace = self.trace_for(&node.id, BehaviorTracePhase::Condition);
                     trace.state_reads = reads;
                     trace
                         .outputs
                         .push(("condition".to_string(), value.to_string()));
-                    self.record_trace(trace, report);
+                    push(report.trace, trace);
                     ok(())
                 }
                 err(message) => err(message),
             },
             BehaviorNodeKind::Wait { seconds } => {
                 delay = f64::from(*seconds);
-                push(output_ports, "out");
+                output_port = some("out");
                 let mut trace = self.trace_for(&node.id, BehaviorTracePhase::Wait);
                 trace
                     .outputs
                     .push(("delay".to_string(), format_number(*seconds)));
-                self.record_trace(trace, report);
+                push(report.trace, trace);
                 ok(())
             }
             BehaviorNodeKind::Once { .. } => {
                 if self.once_nodes.insert(node.id.clone()) {
-                    push(output_ports, "out");
+                    output_port = some("out");
                 }
                 ok(())
             }
@@ -1628,9 +1629,9 @@ impl BehaviorRuntime {
                 trace
                     .outputs
                     .push(("open".to_string(), (actual == *open_when).to_string()));
-                self.record_trace(trace, report);
+                push(report.trace, trace);
                 if actual == *open_when {
-                    push(output_ports, "out");
+                    output_port = some("out");
                 }
                 ok(())
             }
@@ -1641,25 +1642,24 @@ impl BehaviorRuntime {
             | BehaviorNodeKind::EntityHasTag { .. }
             | BehaviorNodeKind::ReferenceExists { .. }) => match evaluate_condition(kind, world) {
                 ok((value, reads)) => {
-                    push(output_ports, if value { "true" } else { "false" });
+                    output_port = some(if value { "true" } else { "false" });
                     let mut trace = self.trace_for(&node.id, BehaviorTracePhase::Condition);
                     trace.state_reads = reads;
                     push(trace.outputs, ("value".to_string(), value.to_string()));
-                    self.record_trace(trace, report);
+                    push(report.trace, trace);
                     ok(())
                 }
                 err(message) => err(message),
             },
             BehaviorNodeKind::WorldAction(command) => {
-                let command = command.clone();
-                match world.apply_command(&command) {
+                match world.apply_command(command) {
                     ok(_) => {
                         push(report.world_commands, command.clone());
                         let mut trace = self.trace_for(&node.id, BehaviorTracePhase::Effect);
                         trace.effect = some(format!("{command:?}"));
-                        trace.state_writes = command_state_writes(&command, world);
-                        self.record_trace(trace, report);
-                        push(output_ports, "out");
+                        trace.state_writes = command_state_writes(command, world);
+                        push(report.trace, trace);
+                        output_port = some("out");
                         ok(())
                     }
                     err(message) => err(message),
@@ -1671,8 +1671,8 @@ impl BehaviorRuntime {
                         push(report.host_effects, effect.clone());
                         let mut trace = self.trace_for(&node.id, BehaviorTracePhase::Effect);
                         trace.effect = some(format!("{effect:?}"));
-                        self.record_trace(trace, report);
-                        push(output_ports, "out");
+                        push(report.trace, trace);
+                        output_port = some("out");
                         ok(())
                     }
                     err(message) => err(message),
@@ -1681,18 +1681,15 @@ impl BehaviorRuntime {
             BehaviorNodeKind::Comment { .. } => ok(()),
         };
         if let err(message) = result {
-            self.record_error(&node.id, &message, report);
+            self.record_error(&scheduled.node_id, &message, report);
             return;
         }
-        for port in &output_ports {
-            self.schedule_output(&node.id, port, self.time_seconds + delay);
+        let mut exit = self.trace_for(&scheduled.node_id, BehaviorTracePhase::Exit);
+        if let some(port) = output_port {
+            self.schedule_output(&scheduled.node_id, port, self.time_seconds + delay);
+            push(exit.outputs, ("flow".to_string(), port.to_string()));
         }
-        let mut exit = self.trace_for(&node.id, BehaviorTracePhase::Exit);
-        exit.outputs = output_ports
-            .into_iter()
-            .map(|port| ("flow".to_string(), port.to_string()))
-            .collect();
-        self.record_trace(exit, report);
+        push(report.trace, exit);
     }
 
     fn branch_value(
@@ -1732,7 +1729,7 @@ impl BehaviorRuntime {
         push(report.errors, message.clone());
         let mut trace = self.trace_for(node_id, BehaviorTracePhase::Error);
         trace.error = some(message);
-        self.record_trace(trace, report);
+        push(report.trace, trace);
         if self.break_on_error {
             self.paused = true;
         }
@@ -1748,12 +1745,14 @@ impl BehaviorRuntime {
         )
     }
 
-    fn record_trace(&mut self, BehaviorTraceEvent trace, &mut BehaviorStepReport report) {
-        if self.recent_trace_limit > 0 {
-            push(self.recent_trace, trace.clone());
-            trim_trace(&mut self.recent_trace, self.recent_trace_limit);
-        }
-        push(report.trace, trace);
+    // A report owns the complete step. Update the debugger's sliding
+    // window once, and only clone the suffix that can still be visible.
+    fn remember_trace(&mut self, &[BehaviorTraceEvent] events) {
+        let limit = self.recent_trace_limit;
+        if limit == 0 || events.is_empty() { return; }
+        let keep = len(events).min(limit);
+        trim_trace(&mut self.recent_trace, limit - keep);
+        self.recent_trace.extend_from_slice(&events[len(events) - keep..]);
     }
 }
 
@@ -3125,6 +3124,82 @@ mod tests {
         assert_eq!(final_step.executed_nodes, ["a"]);
         assert!(!final_step.budget_exhausted);
         assert!(runtime.advance(0.0, &mut world, &mut NoopBehaviorHost).executed_nodes.is_empty());
+    }
+
+    #[test]
+    fn trace_history_retains_the_exact_tail_across_frames() {
+        let graph = asset(
+            list![
+                node("start", BehaviorNodeKind::GameStart),
+                node("wait", BehaviorNodeKind::Wait { seconds: 0.5 }),
+                node("done", BehaviorNodeKind::Reroute),
+            ],
+            list![
+                edge("01", "start", "out", "wait", "in"),
+                edge("02", "wait", "out", "done", "in"),
+            ],
+        );
+        let mut runtime = BehaviorRuntime::new(graph.compile().unwrap());
+        let mut world = empty_runtime();
+        let mut recent = Vec::new();
+        for limit in [16_usize, 7, 2, 0, 1, 9, 5, 64, 3] {
+            runtime.set_trace_limit(limit);
+            while len(recent) > limit { recent.remove(0); }
+            assert_eq!(runtime.recent_trace(), recent);
+            for (step, dt) in [0.0, 0.25, 0.25].into_iter().enumerate() {
+                if step == 0 { runtime.dispatch(&BehaviorEvent::GameStart); }
+                let report = runtime.advance(dt, &mut world, &mut NoopBehaviorHost);
+                assert_eq!(report.trace.len(), [5, 0, 2][step]);
+                recent.extend(report.trace);
+                while len(recent) > limit { recent.remove(0); }
+                assert_eq!(runtime.recent_trace(), recent);
+            }
+        }
+        runtime.clear_trace();
+        assert!(runtime.recent_trace().is_empty());
+    }
+
+    #[test]
+    fn stopped_steps_keep_the_breakpoint_and_host_error_in_history() {
+        struct MissingUi;
+        impl BehaviorHost for MissingUi {
+            fn handle_behavior_effect(
+                &mut self,
+                &str _graph,
+                &str _id,
+                &BehaviorHostEffect _effect,
+            ) -> result<(), text> {
+                err("panel unavailable".to_string())
+            }
+        }
+        let panel = BehaviorHostEffect::ShowUi { id: "map".to_string() };
+        let graph = asset(
+            list![
+                node("start", BehaviorNodeKind::GameStart),
+                node("open", BehaviorNodeKind::HostEffect(panel)),
+            ],
+            list![edge("01", "start", "out", "open", "in")],
+        );
+        let mut runtime = BehaviorRuntime::new(graph.compile().unwrap());
+        let mut world = empty_runtime();
+        runtime.set_breakpoint("open", true);
+        runtime.set_break_on_error(true);
+        runtime.set_trace_limit(3);
+        runtime.dispatch(&BehaviorEvent::GameStart);
+        let paused = runtime.advance(0.0, &mut world, &mut MissingUi);
+        assert!(paused.paused);
+        assert_eq!(runtime.recent_trace(), paused.trace);
+        assert!(runtime.advance(0.0, &mut world, &mut MissingUi).trace.is_empty());
+        assert_eq!(runtime.recent_trace(), paused.trace);
+        runtime.continue_execution();
+        let failed = runtime.advance(0.0, &mut world, &mut MissingUi);
+        assert!(failed.paused);
+        assert_eq!(failed.errors, ["behavior node 'open': panel unavailable"]);
+        let history = runtime.recent_trace();
+        assert_eq!(history[0].phase, BehaviorTracePhase::Breakpoint);
+        assert_eq!(history[1..], failed.trace);
+        assert_eq!(history[2].phase, BehaviorTracePhase::Error);
+        assert_eq!(history[2].error.as_ref(), failed.errors.first());
     }
 
     #[test]
