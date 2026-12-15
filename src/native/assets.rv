@@ -243,6 +243,82 @@ impl TextureAsset {
         c00.mix(c10, tx).mix(c01.mix(c11, tx), ty)
     }
 
+    /// Reduce a texture by averaging the stored RGB and alpha bytes independently.
+    /// Whole source texels belong to one output box. Channel means round down.
+    /// Use for small previews or data maps. The renderer's mip chains apply
+    /// their own color-space and alpha rules.
+    pub fn downsample_box(&self, usize width, usize height) -> result<Self, text> {
+        if width == 0 || height == 0 || width > self.width || height > self.height {
+            return err("a box filter needs a nonempty size within the source texture".to_string());
+        }
+        let inputs = self.width.checked_mul(self.height)
+            .ok_or_else(|| "texture dimensions overflow".to_string())?;
+        if len(self.pixels) != inputs || (!is_empty(self.alpha) && len(self.alpha) != inputs) {
+            return err("texture planes must match the source dimensions".to_string());
+        }
+        if self.width > u32::MAX as usize || self.height > u32::MAX as usize
+            || inputs as int > u64::MAX / 255 {
+            return err("texture is too large for the box filter".to_string());
+        }
+        if self.width == width && self.height == height { return ok(self.clone()); }
+        // The result cannot exceed its validated source planes.
+        let count = width * height;
+        let mut target = Self {
+            width,
+            height,
+            pixels: list![Color::BLACK; count],
+            alpha: if is_empty(self.alpha) { Vec::new() } else { list![0; count] },
+        };
+        #[cfg(feature = "rustv")]
+        {
+            use crate::rustv::{rv_TextureExtent, rv_texture_box};
+            let src = rv_TextureExtent { p_width: self.width as int, p_height: self.height as int };
+            let dst = rv_TextureExtent { p_width: width as int, p_height: height as int };
+            // Color has C layout with three u8 fields. There is no padding,
+            // all byte patterns are valid, and the fresh output is disjoint.
+            const _: [(); 3] = [(); std::mem::size_of::<Color>()];
+            let input = unsafe {
+                std::slice::from_raw_parts(self.pixels.as_ptr().cast(), inputs * 3)
+            };
+            let output = unsafe {
+                std::slice::from_raw_parts_mut(target.pixels.as_mut_ptr().cast(), count * 3)
+            };
+            if !rv_texture_box(src, input, &self.alpha, dst, output, &mut target.alpha) {
+                return err("incorrect texture box filter buffers".to_string());
+            }
+        }
+        #[cfg(not(feature = "rustv"))]
+        self.filter_boxes(&mut target);
+        ok(target)
+    }
+
+    #[cfg(not(feature = "rustv"))]
+    fn filter_boxes(&self, &mut Self target) {
+        for y in 0..target.height {
+            let edge_y = |i: usize| (i as int * self.height as int / target.height as int) as usize;
+            for x in 0..target.width {
+                let edge_x = |i: usize| (i as int * self.width as int / target.width as int) as usize;
+                let mut channels = [0_u64; 4];
+                let mut samples = 0;
+                for row in edge_y(y)..edge_y(y + 1) {
+                    for column in edge_x(x)..edge_x(x + 1) {
+                        let i = row * self.width + column;
+                        let color = self.pixels[i];
+                        channels[0] += u64::from(color.r());
+                        channels[1] += u64::from(color.g());
+                        channels[2] += u64::from(color.b());
+                        if !is_empty(self.alpha) { channels[3] += u64::from(self.alpha[i]); }
+                        samples += 1;
+                    }
+                }
+                let [r, g, b, a] = channels.map(|sum| (sum / samples) as u8);
+                let index = y * target.width + x;
+                target.pixels[index] = Color::rgb(r, g, b);
+                if !is_empty(target.alpha) { target.alpha[index] = a; }
+            }
+        }
+    }
+
     pub fn has_alpha(&self) -> bool {
         len(self.alpha) == self.width * self.height && !is_empty(self.alpha)
     }
@@ -893,6 +969,107 @@ mod tests {
         let stem = path.file_stem().and_then(|value| value.to_str()).unwrap();
         let extension = path.extension().and_then(|value| value.to_str()).unwrap();
         directory.join(format!("{stem}-{}.{extension}", std::process::id()))
+    }
+
+    #[test]
+    fn box_reduction_keeps_color_separate_from_opacity() {
+        let source = TextureAsset::with_alpha(
+            2, 2,
+            list![Color::rgb(255, 0, 1), Color::rgb(0, 128, 7),
+                  Color::rgb(1, 0, 1), Color::rgb(2, 0, 255)],
+            list![0, 0, 128, 255],
+        ).unwrap();
+        let reduced = source.downsample_box(1, 1).unwrap();
+        assert_eq!(reduced.pixels, [Color::rgb(64, 32, 66)]);
+        assert_eq!(reduced.alpha, [95]);
+        assert_eq!(source.alpha, [0, 0, 128, 255]);
+        let mut duplicate = source.downsample_box(2, 2).unwrap();
+        duplicate.pixels[0] = Color::BLACK;
+        assert_eq!(source.pixels[0], Color::rgb(255, 0, 1));
+    }
+
+    #[test]
+    fn box_reduction_visits_each_texel_once_for_uneven_extents() {
+        for (w, h) in [(1, 17), (19, 1), (7, 13), (16, 8), (23, 17)] {
+            for alpha in [true, false] {
+                let source = TextureAsset {
+                    width: w, height: h,
+                    pixels: (0..w * h).map(|i| {
+                        Color::rgb((i * 71) as u8, (i * 97 + 13) as u8, (i * 47 + 100) as u8)
+                    }).collect(),
+                    alpha: if alpha { (0..w * h).map(|i| (19 * i + 5) as u8).collect() }
+                           else { Vec::new() },
+                };
+                for height in 1..=h {
+                    for width in 1..=w {
+                        // Assign each source sample to its destination instead of
+                        // walking the destination boxes as the filter does.
+                        let mut sums = list![[0_usize; 5]; width * height];
+                        for (i, pixel) in source.pixels.iter().enumerate() {
+                            let x = ((i % w + 1) * width - 1) / w;
+                            let y = ((i / w + 1) * height - 1) / h;
+                            let bin = &mut sums[y * width + x];
+                            bin[0] += usize::from(pixel.r());
+                            bin[1] += usize::from(pixel.g());
+                            bin[2] += usize::from(pixel.b());
+                            if alpha { bin[3] += usize::from(source.alpha[i]); }
+                            bin[4] += 1;
+                        }
+                        let actual = source.downsample_box(width, height).unwrap();
+                        assert_eq!((actual.width, actual.height), (width, height));
+                        assert_eq!(actual.pixels.len(), width * height);
+                        assert_eq!(actual.alpha.len(), if alpha { width * height } else { 0 });
+                        for (i, [r, g, b, a, n]) in sums.into_iter().enumerate() {
+                            assert_eq!(actual.pixels[i], Color::rgb(
+                                (r / n) as u8, (g / n) as u8, (b / n) as u8,
+                            ));
+                            if alpha { assert_eq!(actual.alpha[i], (a / n) as u8); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn box_reduction_validates_the_planes_before_allocating() {
+        let mut source = TextureAsset::checkerboard(3, 2, 1, Color::WHITE, Color::BLACK);
+        for (w, h) in [(0, 1), (1, 0), (4, 2), (3, 3), (usize::MAX, usize::MAX)] {
+            assert!(source.downsample_box(w, h).is_err());
+        }
+        source.alpha = list![0; 5];
+        assert!(source.downsample_box(3, 2).is_err());
+        source.alpha = list![255; 6];
+        assert_eq!(source.downsample_box(1, 1).unwrap().alpha, [255]);
+        source.pixels.pop();
+        assert!(source.downsample_box(1, 1).is_err());
+        source.width = usize::MAX;
+        assert!(source.downsample_box(1, 1).is_err());
+    }
+
+    #[cfg(feature = "rustv")]
+    #[test]
+    fn box_kernel_rejects_incomplete_buffers_without_writing() {
+        use crate::rustv::{rv_TextureExtent, rv_texture_box};
+        let size = |w, h| rv_TextureExtent { p_width: w, p_height: h };
+        let mut color = [9; 3];
+        let mut opacity = [7];
+        for (source, target, rgb, alpha, out, mask) in [
+            (size(1, 1), size(0, 1), 3, 1, 3, 1),
+            (size(1, 1), size(1, 2), 3, 1, 3, 1),
+            (size(2, 1), size(1, 1), 5, 2, 3, 1),
+            (size(2, 1), size(1, 1), 6, 1, 3, 1),
+            (size(2, 1), size(1, 1), 6, 2, 2, 1),
+            (size(2, 1), size(1, 1), 6, 2, 3, 0),
+            (size(2, 1), size(1, 1), 6, 0, 3, 1),
+            (size(u64::MAX, 1), size(1, 1), 6, 2, 3, 1),
+            (size(0xffffffff, 0xffffffff), size(1, 1), 6, 2, 3, 1),
+        ] {
+            assert!(!rv_texture_box(source, &[1; 6][..rgb], &[2; 2][..alpha],
+                                   target, &mut color[..out], &mut opacity[..mask]));
+            assert_eq!(color, [9; 3]);
+            assert_eq!(opacity, [7]);
+        }
     }
 
     #[test]

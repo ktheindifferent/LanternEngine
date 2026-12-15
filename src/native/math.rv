@@ -594,6 +594,7 @@ impl Mul for Mat4 {
     }
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Color {
     u8 r,

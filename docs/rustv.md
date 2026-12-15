@@ -509,6 +509,31 @@ node tests/web_storage.mjs "$examples" --queue
 LANTERN_BROWSER=firefox node tests/web_storage.mjs "$examples" --queue
 ```
 
+## Make a small texture preview
+
+`TextureAsset::downsample_box` returns a new texture. The source stays
+available for the full-size view. Choose nonzero output dimensions no
+larger than the original. This example halves each edge and keeps
+single-pixel rows or columns.
+
+```rustv
+use rust native;
+use lantern_engine::TextureAsset;
+
+fn preview(&TextureAsset source) -> result<TextureAsset, text> {
+    source.downsample_box((source.width / 2).max(1), (source.height / 2).max(1))
+}
+```
+
+The [filter](../src/rustv/texture.rv) reads each source texel once.
+A five-column image reduced to two columns groups the first two and
+the last three. Each group averages the stored red, green, blue and
+optional alpha bytes separately, rounding down. A fully transparent
+pixel still contributes its RGB bytes. An opaque image with no alpha
+plane stays compact. This works well for previews and packed data.
+For lit materials with cutouts, let the renderer generate mip levels
+with its color-space and alpha coverage rules.
+
 ## Embed a PNG in a game
 
 Use `TextureAsset::from_embedded_png(include_bytes!("tile.png"))` to
@@ -979,6 +1004,7 @@ SDL libraries in a separate directory for each architecture.
 | Pixel text, scaled bitmap cells and clipped drawing | [pixel.rv](../src/rustv/pixel.rv) and [text.rv](../src/native/text.rv) |
 | Proportional text, ordered fallback fonts, clip bounds and the glyph cache | [typeface.rv](../src/native/typeface.rv) |
 | Framebuffer colors, multiplication, shading and blending | [color.rv](../src/rustv/color.rv) |
+| Small previews and data textures | [texture.rv](../src/rustv/texture.rv) and [example](#make-a-small-texture-preview) |
 | Scaling, clipping and compositing images | [blit.rv](../src/rustv/blit.rv) |
 | Fade, grain, vignette, color grading, FXAA and separable Gaussian bloom | [post.rv](../src/rustv/post.rv) |
 
