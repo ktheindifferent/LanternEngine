@@ -969,6 +969,7 @@ SDL libraries in a separate directory for each architecture.
 | Orthographic 2D scene projection, picking and tile visibility | [viewport.rv](../src/rustv/viewport.rv) |
 | Software triangle drawing, depth and surface capture | [render3d.rv](../src/native/render3d.rv) |
 | Integer line drawing and clipping | [raster.rv](../src/rustv/raster.rv) |
+| Antialiased circles, strokes, curves and triangles | [shapes.rv](../src/rustv/shapes.rv) and the [Frame methods](../src/native/frame/shapes.rv) |
 | Ray intersections and axis-aligned boxes | [bounds.rv](../src/rustv/bounds.rv) |
 | View planes, culling and transformed bounds | [frustum.rv](../src/rustv/frustum.rv) |
 | Stick filtering, camera look, crouch clearance, acceleration and gravity | [controller.rv](../src/rustv/controller.rv) |
@@ -980,6 +981,55 @@ SDL libraries in a separate directory for each architecture.
 | Fade, grain, vignette, color grading, FXAA and separable Gaussian bloom | [post.rv](../src/rustv/post.rv) |
 
 The [frame adapter](../src/native/rustv/frame.rv) borrows ARGB pixels and reusable float arrays. Bloom works in two passes, adjusting its weights at the border. FXAA reads the original neighborhood while writing the next frame. The engine reuses the arrays on subsequent frames.
+
+## Draw a route marker
+
+Use `Frame` to draw straight into an image without opening a window.
+Save this scene as `route.rv`. Run `scripts/rustv-example.sh route.rv`
+with a Lantern-enabled SDK, then `target/rustv/route` to write `route.png`.
+
+```rust
+use rust native;
+use lantern_engine::{Color, Frame};
+
+fn main() -> result<(), text> {
+    let mut frame = Frame::new(720, 360);
+    frame.clear(Color::rgb(9, 21, 34));
+    let clip = frame.push_clip_rect(32, 32, 656, 296);
+    let blue = Color::rgb(25, 51, 72);
+    frame.vertical_gradient_rect(32, 32, 656, 296, blue, Color::rgb(11, 34, 52));
+    for y in (48..328).step_by(24) {
+        for x in (48..688).step_by(24) {
+            frame.filled_circle(x, y, 1.3, Color::rgb(48, 79, 102));
+        }
+    }
+    let route = Color::rgb(100, 228, 207);
+    let light = Color::rgb(255, 218, 141);
+    for r in [58.0, 100.0, 142.0, 184.0] {
+        frame.circle_outline(544, 114, r, 1.5, Color::rgb(49, 85, 105));
+    }
+    frame.cubic_bezier_thick(
+        (-24.0, 248.0), (196.0, 352.0), (344.0, 48.0), (544.0, 114.0), 5.0, route,
+    );
+    frame.filled_circle(544, 114, 22.0, blue);
+    frame.circle_outline(544, 114, 24.0, 4.0, light);
+    frame.filled_circle(544, 114, 10.0, light);
+    frame.restore_clip(clip);
+    frame.filled_triangle((272, 164), (316, 166), (290, 202), Color::WHITE);
+    frame.write_png("route.png")
+}
+```
+
+A clip limits both the pixels and the work done by the
+[shape renderer](../src/rustv/shapes.rv). Restore its token before
+drawing outside the panel. Circles and strokes use the center of each
+logical pixel. Triangles use four samples per pixel. Drawing into a
+transparent frame preserves partial coverage along their edges.
+
+Use `frame.set_logical_extent(720, 360)` to keep the same coordinates on
+a larger or smaller frame. The renderer maps each physical pixel back
+to its logical cell. It skips offscreen rows and cells with no visible
+pixels, even when a stroke starts far outside the frame.
 
 ## Scale an image into a frame
 
@@ -1651,7 +1701,7 @@ after playback resumes. Use `LANTERN_BROWSER=firefox` for Firefox.
 
 The [trace program](../src/native/examples/rustv_trace.rv) runs the public engine API over 4,096 deterministic scenes without opening a window. It covers signed zero, tiny and non-finite values, antipodal rotations, collapsed scales, parallel rays, empty viewports, mirrored models, mixed audio, analog movement and the order of game-supplied collision queries. The script compares the ordered output byte for byte and reports the first differing line. Finite floats use round-trippable representations. NaN payloads are ignored.
 
-The [frame trace](../src/native/examples/rustv_frames.rv) compares every pixel in 2,816 captures across 256 scenes, including empty frames, narrow rows, fractional display scaling, transparent input, clipped sprites and repeated passes.
+The [frame trace](../src/native/examples/rustv_frames.rv) compares every pixel in 4,096 captures across 256 scenes, including empty frames, narrow rows, fractional display scaling, transparent input, clipped sprites, circles, strokes, triangles, curves and repeated passes.
 
 For a closer look at a difference, save both runs and inspect the named records around the reported line.
 

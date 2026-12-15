@@ -788,7 +788,7 @@ fn jpeg_to_png(usize index, &[u8] bytes) -> result<list<u8>, GltfImportError> {
         jpeg_decoder::PixelFormat::RGB24 => (png::ColorType::Rgb, &decoded),
         jpeg_decoder::PixelFormat::CMYK32 => {
             converted.reserve(len(decoded) / 4 * 3);
-            for pixel in decoded.chunks_exact(4) {
+            for pixel in decoded.as_chunks::<4>().0 {
                 let key = u16::from(pixel[3]);
                 for component in &pixel[..3] {
                     let value = ((255 - u16::from(*component)) * (255 - key) + 127) / 255;
@@ -1165,7 +1165,7 @@ fn require_count(
 
 fn generated_normals(&[Vec3] positions, &[u32] indices) -> list<Vec3> {
     let mut normals = list![Vec3::ZERO; positions.len()];
-    for triangle in indices.chunks_exact(3) {
+    for triangle in indices.as_chunks::<3>().0 {
         let some((&a, &b, &c)) = triangle
             .first()
             .zip(triangle.get(1))
@@ -1229,7 +1229,7 @@ fn generated_tangents(
 ) -> list<[f32; 4]> {
     let mut tangent = list![Vec3::ZERO; positions.len()];
     let mut bitangent = list![Vec3::ZERO; positions.len()];
-    for triangle in indices.chunks_exact(3) {
+    for triangle in indices.as_chunks::<3>().0 {
         let [a, b, c] = [
             triangle[0] as usize,
             triangle[1] as usize,
@@ -1791,11 +1791,11 @@ mod tests {
         for index in [0_u16, 1, 2] {
             binary.extend_from_slice(&index.to_le_bytes());
         }
-        while len(binary) % 4 != 0 {
+        while !len(binary).is_multiple_of(4) {
             push(binary, 0);
         }
         let mut json = br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":68}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962},{"buffer":0,"byteOffset":36,"byteLength":24,"target":34962},{"buffer":0,"byteOffset":60,"byteLength":6,"target":34963}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"},{"bufferView":2,"componentType":5123,"count":3,"type":"SCALAR"}],"meshes":[{"name":"triangle","primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"indices":2}]}],"nodes":[{"name":"root","mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}"#.to_vec();
-        while len(json) % 4 != 0 {
+        while !len(json).is_multiple_of(4) {
             push(json, b' ');
         }
 
@@ -1847,7 +1847,7 @@ mod tests {
         }
         binary.extend_from_slice(image_bytes);
         let declared_binary_length = len(binary);
-        while len(binary) % 4 != 0 {
+        while !len(binary).is_multiple_of(4) {
             push(binary, 0);
         }
 
@@ -1889,7 +1889,7 @@ mod tests {
             texture = texture,
         )
         .into_bytes();
-        while len(json) % 4 != 0 {
+        while !len(json).is_multiple_of(4) {
             push(json, b' ');
         }
 

@@ -101,6 +101,38 @@ fn main() -> io::Result<()> {
         frame.line(x, y, w as i32 - 2, h as i32 + 1, tint);
         frame.filled_triangle((x, y), (w as i32, 1), (4, h as i32), tint);
         record("geometry", &frame)?;
+
+        // The additional captures must leave the random stream untouched.
+        // Include upsampling, downsampling, nested clips and both windings.
+        frame.blit_argb(0, 0, width, height, &input);
+        let outer = frame.push_clip_rect(0, 0, w as i32, h as i32);
+        let inner = frame.push_clip_rect(1, 1, w as i32 - 2, h as i32 - 2);
+        let radius = (case % 37 + 1) as f32 / 4.0;
+        let thickness = (case % 17 + 1) as f32 / 6.0;
+        let mid = ((w / 2) as i32, (h / 2) as i32);
+        let ink = Color::rgb(41, 238, 179);
+        frame.filled_circle(mid.0 + x, mid.1 + y, radius, tint);
+        record("disk", &frame)?;
+        frame.circle_outline(mid.0, mid.1, radius, thickness, ink);
+        record("ring", &frame)?;
+        frame.restore_clip(inner);
+        frame.line_thick(x, h as i32, w as i32 - 2, y, thickness, tint);
+        record("stroke", &frame)?;
+        let a = (x + 1, h as i32 - 2);
+        let b = (w as i32 + 2, mid.1);
+        let c = (mid.0, y);
+        if case % 2 == 0 {
+            frame.filled_triangle(a, b, c, ink);
+        } else {
+            frame.filled_triangle(c, b, a, ink);
+        }
+        record("triangle", &frame)?;
+        frame.restore_clip(outer);
+        frame.cubic_bezier_thick(
+            (x as f32, y as f32), (w as f32, 2.5), (1.5, h as f32),
+            (w as f32, h as f32), thickness, tint,
+        );
+        record("curve", &frame)?;
     }
     out.flush()
 }

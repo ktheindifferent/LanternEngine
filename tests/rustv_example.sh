@@ -12,7 +12,7 @@ cd "$tmp/test project"
 # Compile the program and tests via the SDK. No window or audio device.
 "$build" rustv_frames
 target/rustv/rustv_frames > frames.txt
-test "$(wc -l < frames.txt)" -eq 2816
+test "$(wc -l < frames.txt)" -eq 4096
 "$build" --test rustv_chimes
 target/rustv/rustv_chimes-tests --test-threads=1
 

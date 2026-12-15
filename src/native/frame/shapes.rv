@@ -1,0 +1,240 @@
+use rust native;
+//! Antialiased geometry in the logical coordinate system of a Frame.
+use super::*;
+#[cfg(feature = "rustv")]
+use crate::rustv::*;
+
+type Point = (i32, i32);
+
+impl Frame {
+    // Widen before expanding either endpoint. Visible cells lie in
+    // [0, i32::MAX) even if the caller's radius exceeds the entire frame.
+    fn shape_bounds(&self, Point a, Point b, f32 pad) -> option<FrameClip> {
+        let extent = i64::from(pad.ceil() as u32) + 1;
+        let edge = |p: i64| p.clamp(0, i64::from(i32::MAX)) as i32;
+        let x = edge(i64::from(a.0.min(b.0)) - extent);
+        let y = edge(i64::from(a.1.min(b.1)) - extent);
+        let w = edge(i64::from(a.0.max(b.0)) + extent + 1) - x;
+        let h = edge(i64::from(a.1.max(b.1)) + extent + 1) - y;
+        let (left, top, right, bottom) = self.logical_rect_bounds(x, y, w, h)?;
+        some(FrameClip { left, top, right, bottom })
+    }
+
+    #[cfg(feature = "rustv")]
+    fn shape_area(&self, FrameClip clip) -> rv_ShapeArea {
+        rv_ShapeArea {
+            p_physical: rv_Screen { p_width: self.width as int, p_height: self.height as int },
+            p_logical: rv_Screen {
+                p_width: self.logical_width as int, p_height: self.logical_height as int,
+            },
+            p_left: clip.left as int, p_top: clip.top as int,
+            p_right: clip.right as int, p_bottom: clip.bottom as int,
+        }
+    }
+
+    #[cfg(not(feature = "rustv"))]
+    fn shape_reference(
+        &mut self, FrameClip clip, Color color, impl Fn(f32, f32) -> u8 sample,
+    ) {
+        fn cell(i32 p, usize physical, usize logical) -> f32 {
+            (((p as u128 + 1) * logical as u128 - 1) / physical as u128) as f32
+        }
+        for py in clip.top..clip.bottom {
+            let y = cell(py, self.height, self.logical_height);
+            for px in clip.left..clip.right {
+                let x = cell(px, self.width, self.logical_width);
+                self.blend_pixel_physical(px, py, color, sample(x, y));
+            }
+        }
+    }
+
+    fn stroke(
+        &mut self, Point start, Point end, f32 radius, option<f32> outline, Color color,
+    ) {
+        let half_width = outline.unwrap_or(0.0);
+        let some(clip) = self.shape_bounds(start, end, radius + half_width) else { return; };
+        #[cfg(feature = "rustv")]
+        {
+            let point = |(x, y): Point| rv_V2 { p_x: x as f32, p_y: y as f32 };
+            let stroke = rv_RoundStroke {
+                p_start: point(start), p_end: point(end), p_radius: radius,
+                p_half_width: half_width, p_outline: outline.is_some(),
+            };
+            let area = self.shape_area(clip);
+            rv_frame_stroke(&mut self.pixels, area, stroke, color.argb().into());
+        }
+        #[cfg(not(feature = "rustv"))]
+        {
+            let (sx, sy) = (start.0 as f32, start.1 as f32);
+            let (dx, dy) = (end.0 as f32 - sx, end.1 as f32 - sy);
+            let squared = dx * dx + dy * dy;
+            self.shape_reference(clip, color, |x, y| {
+                let (px, py) = (x + 0.5, y + 0.5);
+                let t = if squared > 0.0 {
+                    (((px - sx) * dx + (py - sy) * dy) / squared).clamp(0.0, 1.0)
+                } else { 0.0 };
+                let distance = ((px - (sx + dx * t)).powi(2) + (py - (sy + dy * t)).powi(2)).sqrt();
+                let coverage = match outline {
+                    Some(width) => width + 0.5 - (distance - radius).abs(),
+                    None => radius + 0.5 - distance,
+                };
+                (coverage.clamp(0.0, 1.0) * 255.0).round() as u8
+            });
+        }
+    }
+
+    /// Draws an antialiased disk, sampling logical pixel centers.
+    pub fn filled_circle(&mut self, i32 center_x, i32 center_y, f32 radius, Color color) {
+        if radius.is_finite() && radius > 0.0 {
+            let center = (center_x, center_y);
+            self.stroke(center, center, radius, none(), color);
+        }
+    }
+
+    /// Draws an antialiased circular stroke in logical coordinates.
+    pub fn circle_outline(
+        &mut self, i32 center_x, i32 center_y, f32 radius, f32 thickness, Color color,
+    ) {
+        if radius.is_finite() && radius > 0.0 && thickness.is_finite() && thickness > 0.0 {
+            let center = (center_x, center_y);
+            self.stroke(center, center, radius, some(thickness * 0.5), color);
+        }
+    }
+
+    /// Draws a round-capped antialiased line. Use [`Self::line`] for an
+    /// exact one-pixel raster line without antialiasing.
+    pub fn line_thick(&mut self, i32 x0, i32 y0, i32 x1, i32 y1, f32 thickness, Color color) {
+        if !thickness.is_finite() || thickness <= 0.0 { return; }
+        let radius = thickness * 0.5;
+        if (x0, y0) == (x1, y1) {
+            self.filled_circle(x0, y0, radius, color);
+        } else {
+            self.stroke((x0, y0), (x1, y1), radius, none(), color);
+        }
+    }
+
+    /// Fills a triangle with four subpixel samples per logical pixel.
+    /// Both windings are accepted. Degenerate triangles are ignored.
+    pub fn filled_triangle(
+        &mut self, (i32, i32) a, (i32, i32) b, (i32, i32) c, Color color,
+    ) {
+        let low = (a.0.min(b.0).min(c.0), a.1.min(b.1).min(c.1));
+        let high = (a.0.max(b.0).max(c.0), a.1.max(b.1).max(c.1));
+        let some(clip) = self.shape_bounds(low, high, 0.0) else { return; };
+        #[cfg(feature = "rustv")]
+        {
+            let point = |(x, y): Point| rv_ShapePoint { p_x: x.into(), p_y: y.into() };
+            let area = self.shape_area(clip);
+            rv_frame_triangle(&mut self.pixels, area, point(a), point(b), point(c), color.argb().into());
+        }
+        #[cfg(not(feature = "rustv"))]
+        {
+            let diff = |x: i32, y: i32| (i64::from(x) - i64::from(y)) as f32;
+            let signed_area = diff(b.0, a.0) * diff(c.1, a.1) - diff(b.1, a.1) * diff(c.0, a.0);
+            if signed_area == 0.0 { return; }
+            let edge = |from: Point, to: Point, x: f32, y: f32| {
+                let side = (x - from.0 as f32) * diff(to.1, from.1)
+                    - (y - from.1 as f32) * diff(to.0, from.0);
+                side * signed_area.signum() <= 0.0
+            };
+            self.shape_reference(clip, color, |x, y| {
+                let mut count = 0;
+                for dy in [0.25, 0.75] {
+                    for dx in [0.25, 0.75] {
+                        let (px, py) = (x + dx, y + dy);
+                        if edge(a, b, px, py) && edge(b, c, px, py) && edge(c, a, px, py) {
+                            count += 1;
+                        }
+                    }
+                }
+                (count * 255 / 4) as u8
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene(&mut Frame f) {
+        let color = Color::rgb(234, 28, 12);
+        f.filled_circle(3, 4, 3.25, color);
+        f.circle_outline(7, 2, 4.0, 1.25, Color::WHITE);
+        f.line_thick(-4, 7, 15, 1, 2.0, color);
+        f.filled_triangle((1, 0), (8, 6), (-2, 4), Color::BLACK);
+    }
+
+    #[test]
+    fn physical_pixels_sample_their_logical_cell_after_nested_clips() {
+        let mut grid = Frame::new(9, 7);
+        scene(&mut grid);
+        for width in 1..=19 {
+            for height in 1..=15 {
+                let mut frame = Frame::new(width, height);
+                frame.set_logical_extent(9, 7);
+                frame.push_clip_rect(1, 0, 7, 6);
+                frame.push_clip_rect(-1, 1, 8, 7);
+                scene(&mut frame);
+                let mut expected = vec![0; width * height];
+                // Use the original forward cell mapping as an independent
+                // check on the inverse mapping in the raster loop.
+                for y in 1..6 {
+                    for x in 1..7 {
+                        for row in y * height / 7..(y + 1) * height / 7 {
+                            for col in x * width / 9..(x + 1) * width / 9 {
+                                expected[row * width + col] = grid.pixels()[y * 9 + x];
+                            }
+                        }
+                    }
+                }
+                assert_eq!(frame.pixels(), expected, "{width}x{height}");
+            }
+        }
+    }
+
+    #[test]
+    fn huge_coordinates_are_clipped_before_sampling() {
+        let mut f = Frame::new(3, 2);
+        f.set_logical_extent(1_000_000_000, 1_000_000_000);
+        f.push_clip_rect(0, 0, 700_000_000, 600_000_000);
+        f.filled_circle(i32::MIN, i32::MAX, f32::MAX, Color::WHITE);
+        assert_eq!(f.pixels(), &[u32::MAX, u32::MAX, 0, 0, 0, 0]);
+        f.circle_outline(i32::MIN, i32::MAX, f32::MAX, 2.0, Color::BLACK);
+        assert_eq!(f.pixels(), &[u32::MAX, u32::MAX, 0, 0, 0, 0]);
+        f.line_thick(i32::MAX, i32::MIN, i32::MIN, i32::MAX, f32::MAX, Color::BLACK);
+        assert_eq!(f.pixels(), &[Color::BLACK.argb(), Color::BLACK.argb(), 0, 0, 0, 0]);
+        f.filled_triangle(
+            (i32::MIN, i32::MIN), (i32::MAX, i32::MIN), (0, i32::MAX), Color::WHITE,
+        );
+        assert_eq!(f.pixels(), &[u32::MAX, u32::MAX, 0, 0, 0, 0]);
+        let mut empty = Frame::new(0, 1);
+        empty.filled_circle(0, 0, f32::MAX, Color::WHITE);
+        assert!(empty.pixels().is_empty());
+    }
+
+    #[test]
+    fn winding_does_not_change_triangle_coverage() {
+        let (a, b, c) = ((0, 0), (2, 0), (0, 2));
+        let mut forward = Frame::new(2, 2);
+        let mut reverse = Frame::new(2, 2);
+        forward.filled_triangle(a, b, c, Color::WHITE);
+        reverse.filled_triangle(c, b, a, Color::WHITE);
+        assert_eq!(forward.pixels(), reverse.pixels());
+        assert_eq!(forward.pixels(), &[0xffff_ffff, 0xbfff_ffff, 0xbfff_ffff, 0]);
+    }
+
+    #[test]
+    fn zero_length_strokes_match_disks_and_nonfinite_sizes_are_ignored() {
+        let mut disk = Frame::new(9, 9);
+        let mut line = Frame::new(9, 9);
+        disk.filled_circle(4, 4, 2.5, Color::WHITE);
+        line.line_thick(4, 4, 4, 4, 5.0, Color::WHITE);
+        for value in [-1.0, 0.0, f32::NAN, f32::INFINITY] {
+            line.filled_circle(4, 4, value, Color::BLACK);
+            line.circle_outline(4, 4, 3.0, value, Color::BLACK);
+            line.line_thick(0, 0, 8, 8, value, Color::BLACK);
+        }
+        assert_eq!(disk.pixels(), line.pixels());
+    }
+}
