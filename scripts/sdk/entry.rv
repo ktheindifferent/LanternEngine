@@ -1,0 +1,4 @@
+use rust native;
+pub(crate) fn rv_start() -> result<(), text> {
+    super::SceneExit::finish(main())
+}

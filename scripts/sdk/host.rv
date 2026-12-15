@@ -1,0 +1,19 @@
+use rust native;
+// The SDK generates the process entry point and calls host.start().
+// Keep a scene's private main function and tests inside its own module.
+#[path = "scene/main.rs"]
+mod host;
+
+trait SceneExit {
+    fn finish(self) -> result<(), text>;
+}
+
+impl SceneExit for () {
+    fn finish(self) -> result<(), text> { ok(()) }
+}
+
+impl<E: std::fmt::Display> SceneExit for result<(), E> {
+    fn finish(self) -> result<(), text> {
+        self.map_err(|reason| reason.to_string())
+    }
+}

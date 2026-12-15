@@ -1,0 +1,201 @@
+use rust native;
+use std::fs::{create_dir_all, read_dir, read_to_string, remove_file, write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::storage::StoragePaths;
+
+use super::{WorldRuntimeSnapshot, WorldSnapshotMigrationReport, WorldSnapshotMigrator};
+
+const SAVE_SLOT_VERSION: &str = "lantern_save_slot 1";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SaveSlot {
+    pub text id,
+    pub text label,
+    pub int created_at,
+    pub int updated_at,
+    pub text snapshot_text,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorldSaveStore {
+    PathBuf root,
+}
+
+impl SaveSlot {
+    pub fn snapshot(&self) -> result<WorldRuntimeSnapshot, text> {
+        WorldRuntimeSnapshot::from_text(&self.snapshot_text)
+    }
+
+    pub fn migrated_snapshot(
+        &self,
+        &WorldSnapshotMigrator migrator,
+    ) -> result<(WorldRuntimeSnapshot, WorldSnapshotMigrationReport), text> {
+        ok(migrator.migrate(self.snapshot()?))
+    }
+}
+
+impl WorldSaveStore {
+    pub fn for_app(impl Into<text> app_id) -> result<Self, text> {
+        ok(Self::new(StoragePaths::for_app(app_id)?.world_save_dir()))
+    }
+
+    pub fn new(impl Into<PathBuf> root) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn save_slot(
+        &self,
+        impl Into<text> id,
+        impl Into<text> label,
+        &WorldRuntimeSnapshot snapshot,
+    ) -> result<SaveSlot, text> {
+        let id = id.into();
+        validate_slot_id(&id)?;
+        create_dir_all(&self.root).map_err(|err| {
+            format!(
+                "failed to create save directory '{}': {err}",
+                self.root.display()
+            )
+        })?;
+        let path = self.slot_path(&id);
+        let created_at = if path.exists() {
+            self.load_slot(&id)
+                .map(|slot| slot.created_at)
+                .unwrap_or_else(|_| unix_time())
+        } else {
+            unix_time()
+        };
+        let updated_at = unix_time();
+        let slot = SaveSlot {
+            id,
+            label: label.into(),
+            created_at,
+            updated_at,
+            snapshot_text: snapshot.to_text(),
+        };
+        write(&path, slot_to_text(&slot))
+            .map_err(|err| format!("failed to write save slot '{}': {err}", path.display()))?;
+        ok(slot)
+    }
+
+    pub fn load_slot(&self, &str id) -> result<SaveSlot, text> {
+        validate_slot_id(id)?;
+        let path = self.slot_path(id);
+        let text = read_to_string(&path)
+            .map_err(|err| format!("failed to read save slot '{}': {err}", path.display()))?;
+        slot_from_text(&text)
+    }
+
+    pub fn list_slots(&self) -> result<list<SaveSlot>, text> {
+        if !self.root.exists() {
+            return ok(Vec::new());
+        }
+        let mut slots = Vec::new();
+        for entry in read_dir(&self.root).map_err(|err| {
+            format!(
+                "failed to read save directory '{}': {err}",
+                self.root.display()
+            )
+        })? {
+            let entry = entry.map_err(|err| err.to_string())?;
+            if entry.path().extension().and_then(|ext| ext.to_str()) != some("slot") {
+                continue;
+            }
+            let text = read_to_string(entry.path()).map_err(|err| err.to_string())?;
+            push(slots, slot_from_text(&text)?);
+        }
+        slots.sort_by(|a, b| a.id.cmp(&b.id));
+        ok(slots)
+    }
+
+    pub fn delete_slot(&self, &str id) -> result<bool, text> {
+        validate_slot_id(id)?;
+        let path = self.slot_path(id);
+        if !path.exists() {
+            return ok(false);
+        }
+        remove_file(&path)
+            .map_err(|err| format!("failed to delete save slot '{}': {err}", path.display()))?;
+        ok(true)
+    }
+
+    fn slot_path(&self, &str id) -> PathBuf {
+        self.root.join(format!("{id}.slot"))
+    }
+}
+
+fn slot_to_text(&SaveSlot slot) -> text {
+    format!(
+        "{SAVE_SLOT_VERSION}\nid {}\nlabel {}\ncreated_at {}\nupdated_at {}\nsnapshot\n{}",
+        slot.id, slot.label, slot.created_at, slot.updated_at, slot.snapshot_text
+    )
+}
+
+fn slot_from_text(&str text) -> result<SaveSlot, text> {
+    let mut lines = text.lines();
+    let version = lines.next().unwrap_or_default();
+    if version != SAVE_SLOT_VERSION {
+        return err("save slot has unsupported format".to_string());
+    }
+    let id = parse_meta_line(lines.next(), "id")?;
+    validate_slot_id(&id)?;
+    let label = parse_meta_line(lines.next(), "label")?;
+    let created_at = parse_meta_line(lines.next(), "created_at")?
+        .parse()
+        .map_err(|_| "save slot has invalid created_at".to_string())?;
+    let updated_at = parse_meta_line(lines.next(), "updated_at")?
+        .parse()
+        .map_err(|_| "save slot has invalid updated_at".to_string())?;
+    if lines.next() != some("snapshot") {
+        return err("save slot is missing snapshot body".to_string());
+    }
+    let snapshot_text = lines.collect::<list<_>>().join("\n");
+    let snapshot_text = if is_empty(snapshot_text) {
+        snapshot_text
+    } else {
+        format!("{snapshot_text}\n")
+    };
+    ok(SaveSlot {
+        id,
+        label,
+        created_at,
+        updated_at,
+        snapshot_text,
+    })
+}
+
+fn parse_meta_line(option<&str> line, &str key) -> result<text, text> {
+    let line = line.ok_or_else(|| format!("save slot is missing {key}"))?;
+    let prefix = format!("{key} ");
+    line.strip_prefix(&prefix)
+        .map(str::to_string)
+        .ok_or_else(|| format!("save slot is missing {key}"))
+}
+
+fn validate_slot_id(&str id) -> result<(), text> {
+    if is_empty(id) {
+        return err("save slot id cannot be empty".to_string());
+    }
+    if id
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        ok(())
+    } else {
+        err(format!(
+            "save slot id '{id}' contains unsupported characters"
+        ))
+    }
+}
+
+fn unix_time() -> int {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}

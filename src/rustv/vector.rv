@@ -1,0 +1,42 @@
+// Arithmetic shared by the renderer, camera and spatial queries.
+use std math;
+
+copy struct V2(f32 x, f32 y);
+copy struct V3(f32 x, f32 y, f32 z);
+
+export fn add2(V2 a, V2 b) -> V2 { return V2(a.x + b.x, a.y + b.y); }
+export fn sub2(V2 a, V2 b) -> V2 { return V2(a.x - b.x, a.y - b.y); }
+export fn scale2(V2 a, f32 s) -> V2 { return V2(a.x * s, a.y * s); }
+export fn div2(V2 a, f32 s) -> V2 { return V2(a.x / s, a.y / s); }
+export fn dot2(V2 a, V2 b) -> f32 { return a.x * b.x + a.y * b.y; }
+export fn length2(V2 a) -> f32 { return sqrt(dot2(a, a)); }
+export fn finite2(V2 a) -> bool { return math.finite(a.x) && math.finite(a.y); }
+
+export fn normalize2(V2 a) -> V2 {
+    let n = length2(a);
+    if n > 0.0001 { return scale2(a, 1.0 / n); }
+    return a;
+}
+
+export fn add3(V3 a, V3 b) -> V3 { return V3(a.x + b.x, a.y + b.y, a.z + b.z); }
+export fn sub3(V3 a, V3 b) -> V3 { return V3(a.x - b.x, a.y - b.y, a.z - b.z); }
+export fn scale3(V3 a, f32 s) -> V3 { return V3(a.x * s, a.y * s, a.z * s); }
+export fn div3(V3 a, f32 s) -> V3 { return V3(a.x / s, a.y / s, a.z / s); }
+export fn dot3(V3 a, V3 b) -> f32 { return a.x * b.x + a.y * b.y + a.z * b.z; }
+export fn length3(V3 a) -> f32 { return sqrt(dot3(a, a)); }
+
+export fn cross(V3 a, V3 b) -> V3 {
+    return V3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+}
+
+export fn finite3(V3 a) -> bool {
+    return math.finite(a.x) && math.finite(a.y) && math.finite(a.z);
+}
+
+// Preserve tiny vectors. Vec3 divides each component directly, whereas
+// Vec2 multiplies by the reciprocal. The rounding matters for replays.
+export fn normalize3(V3 a) -> V3 {
+    let n = length3(a);
+    if n > 0.0001 { return div3(a, n); }
+    return a;
+}

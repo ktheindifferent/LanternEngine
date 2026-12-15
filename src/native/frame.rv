@@ -1,0 +1,1809 @@
+use rust native;
+
+use crate::Color;
+
+mod blit;
+mod shapes;
+mod panels;
+
+#[cfg(feature = "rustv")]
+#[path = "rustv/frame.rs"]
+mod port;
+
+/// Configures a soft-threshold bloom pass. Radius is measured in pixels and is
+/// clamped to keep the software blur bounded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bloom {
+    pub f32 threshold,
+    pub f32 soft_knee,
+    pub f32 intensity,
+    pub usize radius,
+}
+
+impl Default for Bloom {
+    fn default() -> Self {
+        Self {
+            threshold: 0.65,
+            soft_knee: 0.1,
+            intensity: 0.35,
+            radius: 3,
+        }
+    }
+}
+
+/// Applies a compact display-space color grade after scene rendering.
+/// Exposure is measured in stops; the remaining scalar controls use `1.0` as
+/// their neutral value. Lift is an additive normalized-color offset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorGrade {
+    pub f32 exposure,
+    pub f32 contrast,
+    pub f32 saturation,
+    pub f32 lift,
+    pub Color tint,
+    pub f32 tint_strength,
+}
+
+/// Configures the fast approximate anti-aliasing pass.
+///
+/// The pass looks for high-contrast luminance discontinuities and blends only
+/// across the detected edge direction. It is intended to run after 3D scene
+/// post-processing and before crisp HUD/text drawing. Unlike a full-screen
+/// blur, flat regions and texture detail below the configured thresholds are
+/// left untouched.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fxaa {
+    /// Minimum absolute luminance range considered an edge.
+    pub f32 absolute_threshold,
+    /// Edge threshold relative to the brightest local sample.
+    pub f32 relative_threshold,
+    /// Maximum contribution from the cross-edge samples.
+    pub f32 blend_strength,
+}
+
+/// Opaque saved framebuffer clip state returned by [`Frame::push_clip_rect`].
+///
+/// Callers restore this token after drawing a nested surface. Keeping the
+/// physical bounds private prevents UI code from accidentally mixing logical
+/// and drawable coordinates on high-density displays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameClip {
+    i32 left,
+    i32 top,
+    i32 right,
+    i32 bottom,
+}
+
+/// Color and opacity used by alpha-blended framebuffer primitives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameBlend {
+    pub Color color,
+    pub u8 alpha,
+}
+
+impl FrameBlend {
+    pub const fn new(Color color, u8 alpha) -> Self {
+        Self { color, alpha }
+    }
+}
+
+/// Visual parameters for a compact rounded-rectangle drop shadow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoundedShadow {
+    pub i32 radius,
+    pub i32 spread,
+    pub Color color,
+    pub u8 peak_alpha,
+}
+
+impl RoundedShadow {
+    pub const fn new(i32 radius, i32 spread, Color color, u8 peak_alpha) -> Self {
+        Self {
+            radius,
+            spread,
+            color,
+            peak_alpha,
+        }
+    }
+}
+
+impl Default for Fxaa {
+    fn default() -> Self {
+        Self {
+            absolute_threshold: 0.0312,
+            relative_threshold: 0.125,
+            blend_strength: 0.75,
+        }
+    }
+}
+
+impl Default for ColorGrade {
+    fn default() -> Self {
+        Self {
+            exposure: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            lift: 0.0,
+            tint: Color::WHITE,
+            tint_strength: 0.0,
+        }
+    }
+}
+
+pub struct Frame {
+    usize width,
+    usize height,
+    usize logical_width,
+    usize logical_height,
+    list<i32> logical_x_edges,
+    list<i32> logical_y_edges,
+    list<u32> pixels,
+    list<[f32; 3]> bloom_extract,
+    list<[f32; 3]> bloom_blur,
+    list<u32> antialias_scratch,
+    #[cfg(feature = "rustv")]
+    list<u32> scaled_blit_x,
+    #[cfg(feature = "rustv")]
+    list<u32> scaled_blit_linear_rows,
+    option<FrameClip> clip,
+}
+
+#[cfg(any(not(feature = "rustv"), test))]
+#[derive(Clone, Copy, Debug, Default)]
+struct LinearBlitSample {
+    usize first,
+    usize second,
+    u16 blend,
+}
+
+impl Frame {
+    pub fn new(usize width, usize height) -> Self {
+        Self {
+            width,
+            height,
+            logical_width: width.max(1),
+            logical_height: height.max(1),
+            logical_x_edges: Vec::new(),
+            logical_y_edges: Vec::new(),
+            pixels: list![0; width * height],
+            bloom_extract: Vec::new(),
+            bloom_blur: Vec::new(),
+            antialias_scratch: Vec::new(),
+            #[cfg(feature = "rustv")]
+            scaled_blit_x: Vec::new(),
+            #[cfg(feature = "rustv")]
+            scaled_blit_linear_rows: Vec::new(),
+            clip: none(),
+        }
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// Sets the coordinate extent used by subsequent 2D drawing operations.
+    ///
+    /// The pixel storage and [`Self::width`] / [`Self::height`] remain at the
+    /// physical framebuffer extent. This lets high-density desktop tools lay
+    /// out controls in window coordinates while rasterizing them directly into
+    /// every drawable pixel. Newly created frames use an identity mapping.
+    pub fn set_logical_extent(&mut self, usize width, usize height) {
+        let width = width.max(1);
+        let height = height.max(1);
+        if self.logical_width != width || self.logical_height != height {
+            self.logical_width = width;
+            self.logical_height = height;
+            self.logical_x_edges = logical_axis_edges(self.width, width);
+            self.logical_y_edges = logical_axis_edges(self.height, height);
+        }
+        self.clip = none();
+    }
+
+    /// Returns the active logical 2D drawing extent.
+    pub fn logical_extent(&self) -> (usize, usize) {
+        (self.logical_width, self.logical_height)
+    }
+
+    /// Returns physical pixels per logical drawing unit on each axis.
+    pub fn coordinate_scale(&self) -> (f32, f32) {
+        (
+            self.width as f32 / self.logical_width as f32,
+            self.height as f32 / self.logical_height as f32,
+        )
+    }
+
+    /// Maps one logical point to the physical framebuffer.
+    pub fn logical_to_physical(&self, i32 x, i32 y) -> (i32, i32) {
+        (
+            cached_axis_edge(x, self.width, self.logical_width, &self.logical_x_edges),
+            cached_axis_edge(y, self.height, self.logical_height, &self.logical_y_edges),
+        )
+    }
+
+    /// Intersects subsequent 2D drawing with a logical rectangle and returns
+    /// the previous clip token for restoration.
+    ///
+    /// Clips nest by intersection, so a child surface can never escape its
+    /// parent's bounds. Full-frame passes such as [`Self::clear`] and bloom are
+    /// intentionally unaffected; shape, text, and blit primitives honor the
+    /// active clip.
+    pub fn push_clip_rect(&mut self, i32 x, i32 y, i32 width, i32 height) -> option<FrameClip> {
+        let previous = self.clip;
+        let (left, top) = self.logical_to_physical(x, y);
+        let (right, bottom) = self.logical_to_physical(
+            x.saturating_add(width.max(0)),
+            y.saturating_add(height.max(0)),
+        );
+        let mut next = FrameClip {
+            left: left.clamp(0, self.width as i32),
+            top: top.clamp(0, self.height as i32),
+            right: right.clamp(0, self.width as i32),
+            bottom: bottom.clamp(0, self.height as i32),
+        };
+        if let some(parent) = previous {
+            next.left = next.left.max(parent.left);
+            next.top = next.top.max(parent.top);
+            next.right = next.right.min(parent.right);
+            next.bottom = next.bottom.min(parent.bottom);
+        }
+        self.clip = some(next);
+        previous
+    }
+
+    /// Restores a clip token previously returned by [`Self::push_clip_rect`].
+    pub fn restore_clip(&mut self, option<FrameClip> clip) {
+        // A saved token may outlive a resize. Bound it before any fast
+        // path uses its edges to address pixels directly.
+        self.clip = clip.map(|saved| FrameClip {
+            right: saved.right.min(self.width.min(i32::MAX as usize) as i32),
+            bottom: saved.bottom.min(self.height.min(i32::MAX as usize) as i32),
+            ..saved
+        });
+    }
+
+    pub fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+
+    /// Copies every physical pixel from another frame with the same extent.
+    ///
+    /// Logical coordinates and scratch buffers remain owned by the destination.
+    /// This is useful for restoring a pre-rendered static UI surface without
+    /// rerunning its rasterization work.
+    pub fn copy_pixels_from(&mut self, &Self source) -> bool {
+        if (self.width, self.height) != (source.width, source.height) {
+            return false;
+        }
+        self.pixels.copy_from_slice(&source.pixels);
+        true
+    }
+
+    /// Restores a logical rectangle from a frame with identical physical and
+    /// logical extents. The destination's active clip is honored.
+    pub fn copy_rect_from(
+        &mut self,
+        &Self source,
+        i32 x,
+        i32 y,
+        i32 width,
+        i32 height,
+    ) -> bool {
+        if (
+            self.width,
+            self.height,
+            self.logical_width,
+            self.logical_height,
+        ) != (
+            source.width,
+            source.height,
+            source.logical_width,
+            source.logical_height,
+        ) {
+            return false;
+        }
+        let some((x0, y0, x1, y1)) = self.logical_rect_bounds(x, y, width, height) else {
+            return true;
+        };
+        for physical_y in y0 as usize..y1 as usize {
+            let start = physical_y * self.width + x0 as usize;
+            let end = physical_y * self.width + x1 as usize;
+            self.pixels[start..end].copy_from_slice(&source.pixels[start..end]);
+        }
+        true
+    }
+
+    pub fn write_ppm(&self, &str path) -> result<(), text> {
+        crate::write_frame_ppm(path, self).map_err(|error| error.to_string())
+    }
+
+    /// Save the software frame as a PNG, including pixel alpha.
+    pub fn write_png(&self, &str path) -> result<(), text> {
+        crate::FrameCapture::from_frame(self).write_png(path).map_err(|error| error.to_string())
+    }
+
+    pub fn clear(&mut self, Color color) {
+        self.pixels.fill(color.argb());
+    }
+
+    /// Clears every pixel to transparent black.
+    ///
+    /// Lantern stores frame pixels as straight-alpha `0xAARRGGBB`. This is
+    /// primarily useful for CPU-drawn overlays that are composited over a
+    /// native GPU scene; ordinary software frames should continue to use
+    /// [`Self::clear`] with an opaque color.
+    pub fn clear_transparent(&mut self) {
+        self.pixels.fill(0);
+    }
+
+    #[cfg(not(feature = "rustv"))]
+    pub fn fade(&mut self, Color color, f32 amount) {
+        let amount = amount.clamp(0.0, 1.0);
+        let tint = color.argb();
+        let tr = ((tint >> 16) & 0xff) as f32;
+        let tg = ((tint >> 8) & 0xff) as f32;
+        let tb = (tint & 0xff) as f32;
+        for pixel in &mut self.pixels {
+            let r = ((*pixel >> 16) & 0xff) as f32;
+            let g = ((*pixel >> 8) & 0xff) as f32;
+            let b = (*pixel & 0xff) as f32;
+            let nr = (r + (tr - r) * amount).clamp(0.0, 255.0) as u32;
+            let ng = (g + (tg - g) * amount).clamp(0.0, 255.0) as u32;
+            let nb = (b + (tb - b) * amount).clamp(0.0, 255.0) as u32;
+            *pixel = 0xff00_0000 | (nr << 16) | (ng << 8) | nb;
+        }
+    }
+
+    pub fn bloom(&mut self, f32 threshold, f32 intensity) {
+        self.apply_bloom(Bloom {
+            threshold,
+            intensity,
+            radius: 2,
+            ..Bloom::default()
+        });
+    }
+
+    /// Adds a separable Gaussian glow from a soft bright-pass. Unlike a box
+    /// blur, the contribution falls off smoothly and isolated highlights do
+    /// not get renormalized into square halos.
+    #[cfg(not(feature = "rustv"))]
+    pub fn apply_bloom(&mut self, Bloom config) {
+        let threshold = config.threshold.clamp(0.0, 1.0);
+        let soft_knee = config.soft_knee.clamp(0.0, 1.0);
+        let intensity = config.intensity.max(0.0);
+        let radius = config.radius.min(12);
+        if intensity <= 0.0 || radius == 0 || self.width == 0 || self.height == 0 {
+            return;
+        }
+
+        self.bloom_extract.resize(len(self.pixels), [0.0; 3]);
+        self.bloom_blur.resize(len(self.pixels), [0.0; 3]);
+        let knee = (threshold * soft_knee).max(0.0001);
+        for (index, pixel) in self.pixels.iter().copied().enumerate() {
+            let r = ((pixel >> 16) & 0xff) as f32;
+            let g = ((pixel >> 8) & 0xff) as f32;
+            let b = (pixel & 0xff) as f32;
+            let luma = (r * 0.2126 + g * 0.7152 + b * 0.0722) / 255.0;
+            let hard = (luma - threshold).max(0.0);
+            let soft = ((luma - threshold + knee) / (2.0 * knee)).clamp(0.0, 1.0);
+            let contribution = hard.max(soft * soft * knee) / luma.max(0.0001);
+            self.bloom_extract[index] = [r * contribution, g * contribution, b * contribution];
+        }
+
+        let kernel = gaussian_kernel(radius);
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let mut acc_r = 0.0;
+                let mut acc_g = 0.0;
+                let mut acc_b = 0.0;
+                let mut weight_sum = 0.0;
+                for offset in -(radius as i32)..=radius as i32 {
+                    let sx = x as i32 + offset;
+                    if sx < 0 || sx >= self.width as i32 {
+                        continue;
+                    }
+                    let weight = kernel[(offset + radius as i32) as usize];
+                    let sample = self.bloom_extract[y * self.width + sx as usize];
+                    acc_r += sample[0] * weight;
+                    acc_g += sample[1] * weight;
+                    acc_b += sample[2] * weight;
+                    weight_sum += weight;
+                }
+                self.bloom_blur[y * self.width + x] =
+                    [acc_r / weight_sum, acc_g / weight_sum, acc_b / weight_sum];
+            }
+        }
+
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let mut acc_r = 0.0;
+                let mut acc_g = 0.0;
+                let mut acc_b = 0.0;
+                let mut weight_sum = 0.0;
+                for offset in -(radius as i32)..=radius as i32 {
+                    let sy = y as i32 + offset;
+                    if sy < 0 || sy >= self.height as i32 {
+                        continue;
+                    }
+                    let weight = kernel[(offset + radius as i32) as usize];
+                    let sample = self.bloom_blur[sy as usize * self.width + x];
+                    acc_r += sample[0] * weight;
+                    acc_g += sample[1] * weight;
+                    acc_b += sample[2] * weight;
+                    weight_sum += weight;
+                }
+                let index = y * self.width + x;
+                let dst = self.pixels[index];
+                let r = ((dst >> 16) & 0xff) as f32;
+                let g = ((dst >> 8) & 0xff) as f32;
+                let b = (dst & 0xff) as f32;
+                let nr = (r + acc_r / weight_sum * intensity).clamp(0.0, 255.0) as u32;
+                let ng = (g + acc_g / weight_sum * intensity).clamp(0.0, 255.0) as u32;
+                let nb = (b + acc_b / weight_sum * intensity).clamp(0.0, 255.0) as u32;
+                self.pixels[index] = 0xff00_0000 | (nr << 16) | (ng << 8) | nb;
+            }
+        }
+    }
+
+    /// Applies exposure, contrast, saturation, lift, and normalized tint in a
+    /// single traversal. The default grade is pixel-identical to no pass.
+    #[cfg(not(feature = "rustv"))]
+    pub fn color_grade(&mut self, ColorGrade grade) {
+        if grade == ColorGrade::default() {
+            return;
+        }
+        let exposure = grade.exposure.clamp(-8.0, 8.0).exp2();
+        let contrast = grade.contrast.max(0.0);
+        let saturation = grade.saturation.max(0.0);
+        let tint_strength = grade.tint_strength.clamp(0.0, 1.0);
+        let tint = grade.tint.argb();
+        let tint_r = ((tint >> 16) & 0xff) as f32 / 255.0;
+        let tint_g = ((tint >> 8) & 0xff) as f32 / 255.0;
+        let tint_b = (tint & 0xff) as f32 / 255.0;
+        let tint_luma = (tint_r * 0.2126 + tint_g * 0.7152 + tint_b * 0.0722).max(0.001);
+        let tint_scale = [tint_r / tint_luma, tint_g / tint_luma, tint_b / tint_luma];
+
+        for pixel in &mut self.pixels {
+            let mut channels = [
+                ((*pixel >> 16) & 0xff) as f32 / 255.0,
+                ((*pixel >> 8) & 0xff) as f32 / 255.0,
+                (*pixel & 0xff) as f32 / 255.0,
+            ];
+            for channel in &mut channels {
+                *channel *= exposure;
+            }
+            let luma = channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+            for (channel, tint) in channels.iter_mut().zip(tint_scale) {
+                *channel = luma + (*channel - luma) * saturation;
+                *channel = (*channel - 0.5) * contrast + 0.5 + grade.lift;
+                *channel *= 1.0 + (tint - 1.0) * tint_strength;
+                *channel = (*channel).clamp(0.0, 1.0);
+            }
+            let r = (channels[0] * 255.0).round() as u32;
+            let g = (channels[1] * 255.0).round() as u32;
+            let b = (channels[2] * 255.0).round() as u32;
+            *pixel = 0xff00_0000 | (r << 16) | (g << 8) | b;
+        }
+    }
+
+    /// Applies a single-pass, edge-aware anti-aliasing filter.
+    ///
+    /// This is a software-friendly approximation of FXAA: it detects the
+    /// dominant local edge orientation from a 3x3 luminance neighborhood and
+    /// blends across that edge. Call it before drawing UI when text and HUD
+    /// geometry should remain perfectly sharp.
+    #[cfg(not(feature = "rustv"))]
+    pub fn apply_fxaa(&mut self, Fxaa config) {
+        if self.width < 3 || self.height < 3 {
+            return;
+        }
+        let absolute_threshold = config.absolute_threshold.clamp(0.0, 1.0);
+        let relative_threshold = config.relative_threshold.clamp(0.0, 1.0);
+        let blend_strength = config.blend_strength.clamp(0.0, 1.0);
+        if blend_strength <= 0.0 {
+            return;
+        }
+
+        self.antialias_scratch.resize(len(self.pixels), 0);
+        self.antialias_scratch.copy_from_slice(&self.pixels);
+
+        for y in 1..self.height - 1 {
+            for x in 1..self.width - 1 {
+                let center_index = y * self.width + x;
+                let center = self.pixels[center_index];
+                let north = self.pixels[(y - 1) * self.width + x];
+                let south = self.pixels[(y + 1) * self.width + x];
+                let west = self.pixels[y * self.width + x - 1];
+                let east = self.pixels[y * self.width + x + 1];
+                let north_west = self.pixels[(y - 1) * self.width + x - 1];
+                let north_east = self.pixels[(y - 1) * self.width + x + 1];
+                let south_west = self.pixels[(y + 1) * self.width + x - 1];
+                let south_east = self.pixels[(y + 1) * self.width + x + 1];
+
+                let luma_center = argb_luma(center);
+                let luma_north = argb_luma(north);
+                let luma_south = argb_luma(south);
+                let luma_west = argb_luma(west);
+                let luma_east = argb_luma(east);
+                let luma_min = luma_center
+                    .min(luma_north)
+                    .min(luma_south)
+                    .min(luma_west)
+                    .min(luma_east);
+                let luma_max = luma_center
+                    .max(luma_north)
+                    .max(luma_south)
+                    .max(luma_west)
+                    .max(luma_east);
+                let luma_range = luma_max - luma_min;
+                if luma_range < absolute_threshold.max(relative_threshold * luma_max.max(0.0001)) {
+                    continue;
+                }
+
+                let horizontal_edge = (luma_north + luma_south - 2.0 * luma_center).abs() * 2.0
+                    + (argb_luma(north_west) + argb_luma(south_west) - 2.0 * luma_west).abs()
+                    + (argb_luma(north_east) + argb_luma(south_east) - 2.0 * luma_east).abs();
+                let vertical_edge = (luma_west + luma_east - 2.0 * luma_center).abs() * 2.0
+                    + (argb_luma(north_west) + argb_luma(north_east) - 2.0 * luma_north).abs()
+                    + (argb_luma(south_west) + argb_luma(south_east) - 2.0 * luma_south).abs();
+
+                let (sample_a, sample_b, neighbor_luma) = if horizontal_edge >= vertical_edge {
+                    (north, south, (luma_north + luma_south) * 0.5)
+                } else {
+                    (west, east, (luma_west + luma_east) * 0.5)
+                };
+                let edge_contrast =
+                    ((luma_center - neighbor_luma).abs() / luma_range.max(0.0001)).clamp(0.0, 1.0);
+                let neighborhood_luma = (luma_north + luma_south + luma_west + luma_east) * 0.25;
+                let subpixel = ((neighborhood_luma - luma_center).abs() / luma_range.max(0.0001))
+                    .clamp(0.0, 1.0);
+                let blend = (edge_contrast * 0.65 + subpixel * subpixel * 0.35) * blend_strength;
+                if blend <= 0.0 {
+                    continue;
+                }
+                let across_edge = mix_argb(sample_a, sample_b, 0.5);
+                self.antialias_scratch[center_index] = mix_argb(center, across_edge, blend);
+            }
+        }
+
+        std::mem::swap(&mut self.pixels, &mut self.antialias_scratch);
+    }
+
+    #[cfg(not(feature = "rustv"))]
+    pub fn vignette(&mut self, Color color, f32 intensity) {
+        let intensity = intensity.clamp(0.0, 1.0);
+        if intensity <= 0.0 || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let tint = color.argb();
+        let tr = ((tint >> 16) & 0xff) as f32;
+        let tg = ((tint >> 8) & 0xff) as f32;
+        let tb = (tint & 0xff) as f32;
+        let cx = (self.width.saturating_sub(1)) as f32 * 0.5;
+        let cy = (self.height.saturating_sub(1)) as f32 * 0.5;
+        let max_dist = (cx * cx + cy * cy).sqrt().max(0.001);
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let edge = ((dx * dx + dy * dy).sqrt() / max_dist).powf(1.7);
+                let amount = (edge * intensity).clamp(0.0, 1.0);
+                if amount <= 0.0 {
+                    continue;
+                }
+                let index = y * self.width + x;
+                let pixel = self.pixels[index];
+                let r = ((pixel >> 16) & 0xff) as f32;
+                let g = ((pixel >> 8) & 0xff) as f32;
+                let b = (pixel & 0xff) as f32;
+                let nr = (r + (tr - r) * amount).clamp(0.0, 255.0) as u32;
+                let ng = (g + (tg - g) * amount).clamp(0.0, 255.0) as u32;
+                let nb = (b + (tb - b) * amount).clamp(0.0, 255.0) as u32;
+                self.pixels[index] = 0xff00_0000 | (nr << 16) | (ng << 8) | nb;
+            }
+        }
+    }
+
+    #[cfg(not(feature = "rustv"))]
+    pub fn grain(&mut self, u32 seed, f32 amount) {
+        let amount = amount.max(0.0);
+        if amount <= 0.0 {
+            return;
+        }
+        for (i, pixel) in self.pixels.iter_mut().enumerate() {
+            let noise = grain_noise(seed, i as u32) as f32 / 255.0 - 0.5;
+            let delta = noise * amount * 255.0;
+            let r = (((*pixel >> 16) & 0xff) as f32 + delta).clamp(0.0, 255.0) as u32;
+            let g = (((*pixel >> 8) & 0xff) as f32 + delta).clamp(0.0, 255.0) as u32;
+            let b = ((*pixel & 0xff) as f32 + delta).clamp(0.0, 255.0) as u32;
+            *pixel = 0xff00_0000 | (r << 16) | (g << 8) | b;
+        }
+    }
+
+    /// Copies packed ARGB pixels at one sample per logical pixel.
+    /// All four channels are written, including zero alpha.
+    pub fn blit_argb(&mut self, i32 x, i32 y, usize width, usize height, &[u32] pixels) {
+        self.draw_sprite(x, y, (width, height), pixels, false);
+    }
+
+    /// Scales an opaque ARGB source into a logical destination rectangle.
+    ///
+    /// Sampling and clipping happen directly in physical framebuffer space,
+    /// avoiding a logical-coordinate conversion for every source pixel. This
+    /// is intended for frequently updated surfaces such as decoded video and
+    /// remains gap-free on fractional high-density window scales.
+    pub fn blit_argb_scaled(
+        &mut self,
+        i32 x,
+        i32 y,
+        (usize, usize) destination_extent,
+        (usize, usize) source_extent,
+        &[u32] pixels,
+    ) {
+        self.scale_image(x, y, destination_extent, source_extent, pixels, blit::Filter::Nearest);
+    }
+
+    /// Scales an opaque ARGB source with pixel-center-aligned bilinear filtering.
+    ///
+    /// This is intended for a 3D scene rendered below the final presentation
+    /// resolution and composited before native-resolution HUD drawing. Sampling
+    /// happens directly in physical framebuffer space, and the horizontal
+    /// source coordinates are retained between calls so a recurring game frame
+    /// does not allocate. Use [`Self::blit_argb_scaled`] when crisp nearest-
+    /// neighbor enlargement is the authored look.
+    pub fn blit_argb_scaled_linear(
+        &mut self,
+        i32 x,
+        i32 y,
+        (usize, usize) destination_extent,
+        (usize, usize) source_extent,
+        &[u32] pixels,
+    ) {
+        self.scale_image(x, y, destination_extent, source_extent, pixels, blit::Filter::Linear);
+    }
+
+    /// Scales straight-alpha ARGB pixels into a logical destination rectangle.
+    ///
+    /// Sampling, clipping, and source-over composition happen directly in the
+    /// physical framebuffer. This avoids one logical-coordinate conversion per
+    /// thumbnail pixel while preserving transparent image edges.
+    pub fn blit_argb_alpha_scaled(
+        &mut self,
+        i32 x,
+        i32 y,
+        (usize, usize) destination_extent,
+        (usize, usize) source_extent,
+        &[u32] pixels,
+    ) {
+        self.scale_image(x, y, destination_extent, source_extent, pixels, blit::Filter::Alpha);
+    }
+
+    /// Blits straight-alpha `0xAARRGGBB` pixels using source-over blending.
+    ///
+    /// The destination alpha is preserved correctly, including when this
+    /// frame was initialized with [`Self::clear_transparent`] for native GPU
+    /// overlay composition.
+    pub fn blit_argb_alpha(&mut self, i32 x, i32 y, usize width, usize height, &[u32] pixels) {
+        self.draw_sprite(x, y, (width, height), pixels, true);
+    }
+
+    pub fn set(&mut self, i32 x, i32 y, Color color) {
+        let some((x0, y0, x1, y1)) = self.logical_pixel_bounds(x, y) else {
+            return;
+        };
+        for physical_y in y0..y1 {
+            let row = physical_y as usize * self.width;
+            for physical_x in x0..x1 {
+                self.pixels[row + physical_x as usize] = color.argb();
+            }
+        }
+    }
+
+    /// Writes one already-clipped physical framebuffer sample.
+    ///
+    /// 3D rasterizers derive coordinates from the physical frame extent and
+    /// perform their own rectangle clipping. Keeping that hot path separate
+    /// avoids remapping the same known-valid sample through the logical 2D
+    /// coordinate system for every shaded fragment.
+    #[inline]
+    pub(crate) fn set_physical_index(&mut self, usize index, Color color) {
+        debug_assert!(index < self.pixels.len());
+        self.pixels[index] = color.argb();
+    }
+
+    /// Blends one color onto a pixel using an 8-bit coverage value.
+    ///
+    /// Coverage is independent of [`Color`], which remains opaque throughout
+    /// Lantern. This is useful for antialiased vector edges and rasterized font
+    /// glyphs without requiring callers to read or rewrite the framebuffer.
+    pub fn blend_pixel(&mut self, i32 x, i32 y, Color color, u8 coverage) {
+        if coverage == 0 {
+            return;
+        }
+        let some((x0, y0, x1, y1)) = self.logical_pixel_bounds(x, y) else {
+            return;
+        };
+        let source = (u32::from(coverage) << 24) | (color.argb() & 0x00ff_ffff);
+        if coverage == u8::MAX {
+            for physical_y in y0..y1 {
+                let start = physical_y as usize * self.width + x0 as usize;
+                let end = physical_y as usize * self.width + x1 as usize;
+                self.pixels[start..end].fill(source);
+            }
+        } else {
+            for physical_y in y0..y1 {
+                let row = physical_y as usize * self.width;
+                for physical_x in x0..x1 {
+                    let index = row + physical_x as usize;
+                    self.pixels[index] = source_over_argb(source, self.pixels[index]);
+                }
+            }
+        }
+    }
+
+    pub fn set_argb(&mut self, i32 x, i32 y, u32 argb) {
+        let some((x0, y0, x1, y1)) = self.logical_pixel_bounds(x, y) else {
+            return;
+        };
+        for physical_y in y0..y1 {
+            let row = physical_y as usize * self.width;
+            for physical_x in x0..x1 {
+                self.pixels[row + physical_x as usize] = argb;
+            }
+        }
+    }
+
+    /// Blends a color over one pixel with straight alpha coverage.
+    ///
+    /// This preserves the destination alpha, which makes it suitable for
+    /// anti-aliased UI primitives drawn into transparent overlay frames.
+    pub fn blend(&mut self, i32 x, i32 y, Color color, u8 alpha) {
+        self.blend_pixel(x, y, color, alpha);
+    }
+
+    /// Alpha-blends one uniform logical rectangle in physical row spans.
+    ///
+    /// This is equivalent to calling [`Self::blend`] for every logical pixel,
+    /// but maps and clips the rectangle once. It keeps large translucent UI
+    /// panels inexpensive on fractional high-density framebuffers.
+    pub fn blend_rect(&mut self, i32 x, i32 y, i32 w, i32 h, FrameBlend blend) {
+        if blend.alpha == 0 {
+            return;
+        }
+        let some((x0, y0, x1, y1)) = self.logical_rect_bounds(x, y, w, h) else {
+            return;
+        };
+        let source = (u32::from(blend.alpha) << 24) | (blend.color.argb() & 0x00ff_ffff);
+        if blend.alpha == u8::MAX {
+            for physical_y in y0..y1 {
+                let start = physical_y as usize * self.width + x0 as usize;
+                let end = physical_y as usize * self.width + x1 as usize;
+                self.pixels[start..end].fill(source);
+            }
+        } else {
+            for physical_y in y0..y1 {
+                let row = physical_y as usize * self.width;
+                for physical_x in x0..x1 {
+                    let index = row + physical_x as usize;
+                    self.pixels[index] = source_over_argb(source, self.pixels[index]);
+                }
+            }
+        }
+    }
+
+    pub fn rect(&mut self, i32 x, i32 y, i32 w, i32 h, Color color) {
+        let some((x0, y0, x1, y1)) = self.logical_rect_bounds(x, y, w, h) else {
+            return;
+        };
+        for yy in y0..y1 {
+            let row = yy as usize * self.width;
+            for xx in x0..x1 {
+                self.pixels[row + xx as usize] = color.argb();
+            }
+        }
+    }
+
+    pub fn rect_outline(&mut self, i32 x, i32 y, i32 w, i32 h, Color color) {
+        let right = x.saturating_add(w.saturating_sub(1));
+        let bottom = y.saturating_add(h.saturating_sub(1));
+        self.line(x, y, right, y, color);
+        self.line(x, bottom, right, bottom, color);
+        self.line(x, y, x, bottom, color);
+        self.line(right, y, right, bottom, color);
+    }
+
+    /// Draws an antialiased cubic Bézier stroke in logical coordinates.
+    ///
+    /// The curve is adaptively divided from its control-polygon length and
+    /// rendered with round-capped logical strokes. This keeps editor graph
+    /// wires and motion paths crisp across drawable densities without exposing
+    /// backend-specific tessellation to applications.
+    pub fn cubic_bezier_thick(
+        &mut self,
+        (f32, f32) start,
+        (f32, f32) control_a,
+        (f32, f32) control_b,
+        (f32, f32) end,
+        f32 thickness,
+        Color color,
+    ) {
+        if !thickness.is_finite()
+            || thickness <= 0.0
+            || ![
+                start.0,
+                start.1,
+                control_a.0,
+                control_a.1,
+                control_b.0,
+                control_b.1,
+                end.0,
+                end.1,
+            ]
+            .into_iter()
+            .all(f32::is_finite)
+        {
+            return;
+        }
+        let distance = |from: (f32, f32), to: (f32, f32)| {
+            ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt()
+        };
+        let control_length =
+            distance(start, control_a) + distance(control_a, control_b) + distance(control_b, end);
+        let segments = (control_length / 7.0).ceil().clamp(8.0, 96.0) as usize;
+        let evaluate = |t: f32| {
+            let inverse = 1.0 - t;
+            let a = inverse * inverse * inverse;
+            let b = 3.0 * inverse * inverse * t;
+            let c = 3.0 * inverse * t * t;
+            let d = t * t * t;
+            (
+                start.0 * a + control_a.0 * b + control_b.0 * c + end.0 * d,
+                start.1 * a + control_a.1 * b + control_b.1 * c + end.1 * d,
+            )
+        };
+        let mut previous = start;
+        for segment in 1..=segments {
+            let current = evaluate(segment as f32 / segments as f32);
+            self.line_thick(
+                previous.0.round() as i32,
+                previous.1.round() as i32,
+                current.0.round() as i32,
+                current.1.round() as i32,
+                thickness,
+                color,
+            );
+            previous = current;
+        }
+    }
+
+    /// Draw an inclusive line in logical coordinates. The clip skips hidden
+    /// steps without changing Bresenham's tie-breaking at the first pixel.
+    pub fn line(&mut self, i32 x0, i32 y0, i32 x1, i32 y1, Color color) {
+        let direct = self.width == self.logical_width && self.height == self.logical_height;
+        let full = FrameClip {
+            left: 0, top: 0,
+            right: self.logical_width.min(i32::MAX as usize) as i32,
+            bottom: self.logical_height.min(i32::MAX as usize) as i32,
+        };
+        // Clips live in physical coordinates. At fractional density, clip
+        // the logical span here and each mapped pixel in set().
+        let bounds = if direct { self.clip.unwrap_or(full) } else { full };
+        #[cfg(feature = "rustv")]
+        self.draw_line(x0, y0, x1, y1, color, bounds);
+        #[cfg(not(feature = "rustv"))]
+        self.line_reference(x0, y0, x1, y1, color, bounds);
+    }
+
+    #[cfg(not(feature = "rustv"))]
+    fn line_reference(
+        &mut self, i32 x0, i32 y0, i32 x1, i32 y1, Color color, FrameClip bounds,
+    ) {
+        let dx = u64::from(x0.abs_diff(x1));
+        let dy = u64::from(y0.abs_diff(y1));
+        let steep = dy > dx;
+        let run = dx.max(dy).max(1);
+        let rise = dx.min(dy);
+        let (a, b, lo, hi) = if steep {
+            (y0, y1, bounds.top, bounds.bottom)
+        } else {
+            (x0, x1, bounds.left, bounds.right)
+        };
+        let low = a.min(b).max(lo);
+        let high = a.max(b).min(hi - 1);
+        let sign = if (steep && x0 > x1) || (!steep && y0 > y1) { -1 } else { 1 };
+        let (physical, logical) = if steep {
+            (self.height, self.logical_height)
+        } else {
+            (self.width, self.logical_width)
+        };
+        for pos in logical_axis_samples(low, high, physical, logical) {
+            let step = u64::from(pos.abs_diff(a));
+            let delta = ((step * rise + run / 2) / run) as i64 * sign;
+            if steep {
+                self.set((i64::from(x0) + delta) as i32, pos, color);
+            } else {
+                self.set(pos, (i64::from(y0) + delta) as i32, color);
+            }
+        }
+    }
+
+    pub(crate) fn blend_pixel_physical(&mut self, i32 x, i32 y, Color color, u8 coverage) {
+        if coverage == 0 || x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        if self.clip.is_some_and(|clip| {
+            x < clip.left || x >= clip.right || y < clip.top || y >= clip.bottom
+        }) {
+            return;
+        }
+        let index = y as usize * self.width + x as usize;
+        let source = (u32::from(coverage) << 24) | (color.argb() & 0x00ff_ffff);
+        self.pixels[index] = source_over_argb(source, self.pixels[index]);
+    }
+
+    #[cfg(any(not(feature = "rustv"), test))]
+    fn blend_argb(&mut self, i32 x, i32 y, u32 source) {
+        if source >> 24 == 0 {
+            return;
+        }
+        let some((x0, y0, x1, y1)) = self.logical_pixel_bounds(x, y) else {
+            return;
+        };
+        for physical_y in y0..y1 {
+            let row = physical_y as usize * self.width;
+            for physical_x in x0..x1 {
+                let index = row + physical_x as usize;
+                self.pixels[index] = source_over_argb(source, self.pixels[index]);
+            }
+        }
+    }
+
+    #[inline]
+    fn logical_pixel_bounds(&self, i32 x, i32 y) -> option<(i32, i32, i32, i32)> {
+        // Native overlays and most software frames already match their logical
+        // extent. Text calls this path once per covered glyph pixel, so avoid
+        // four signed divisions for the overwhelmingly common identity map.
+        if self.width == self.logical_width && self.height == self.logical_height {
+            if x < 0 || y < 0 || x as usize >= self.width || y as usize >= self.height {
+                return none();
+            }
+            if self.clip.is_some_and(|clip| {
+                x < clip.left || x >= clip.right || y < clip.top || y >= clip.bottom
+            }) {
+                return none();
+            }
+            return some((x, y, x + 1, y + 1));
+        }
+        self.logical_rect_bounds(x, y, 1, 1)
+    }
+
+    fn logical_rect_bounds(
+        &self,
+        i32 x,
+        i32 y,
+        i32 width,
+        i32 height,
+    ) -> option<(i32, i32, i32, i32)> {
+        if width <= 0 || height <= 0 || self.width == 0 || self.height == 0 {
+            return none();
+        }
+        let (mut x0, mut y0, mut x1, mut y1) =
+            if self.width == self.logical_width && self.height == self.logical_height {
+                (
+                    x.clamp(0, self.width as i32),
+                    y.clamp(0, self.height as i32),
+                    x.saturating_add(width).clamp(0, self.width as i32),
+                    y.saturating_add(height).clamp(0, self.height as i32),
+                )
+            } else {
+                (
+                    cached_axis_edge(x, self.width, self.logical_width, &self.logical_x_edges)
+                        .clamp(0, self.width as i32),
+                    cached_axis_edge(y, self.height, self.logical_height, &self.logical_y_edges)
+                        .clamp(0, self.height as i32),
+                    cached_axis_edge(
+                        x.saturating_add(width),
+                        self.width,
+                        self.logical_width,
+                        &self.logical_x_edges,
+                    )
+                    .clamp(0, self.width as i32),
+                    cached_axis_edge(
+                        y.saturating_add(height),
+                        self.height,
+                        self.logical_height,
+                        &self.logical_y_edges,
+                    )
+                    .clamp(0, self.height as i32),
+                )
+            };
+        if let some(clip) = self.clip {
+            x0 = x0.max(clip.left);
+            y0 = y0.max(clip.top);
+            x1 = x1.min(clip.right);
+            y1 = y1.min(clip.bottom);
+        }
+        (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+    }
+}
+
+// A logical cell i covers [floor(i * physical / logical),
+// floor((i + 1) * physical / logical)). When downsampling, each physical
+// pixel p therefore selects just ceil((p + 1) * logical / physical) - 1.
+// Callers pass an inclusive interval clipped to the logical frame.
+pub(crate) fn logical_axis_samples(
+    i32 lower, i32 upper, usize physical, usize logical,
+) -> impl Iterator<Item = i32> + Clone {
+    let sparse = physical < logical;
+    let after = upper.saturating_add(1);
+    let (first, past) = if sparse {
+        (map_axis(lower, physical, logical), map_axis(after, physical, logical))
+    } else {
+        (lower, after)
+    };
+    (first..past).map(move |p| {
+        if sparse {
+            // Empty drawables yield an empty range. Widen even on 32-bit
+            // targets so large logical extents can never wrap the product.
+            (((p as u128 + 1) * logical as u128 - 1) / physical as u128) as i32
+        } else {
+            p
+        }
+    })
+}
+
+fn map_axis(i32 value, usize physical, usize logical) -> i32 {
+    let physical = unwrap_or(i64::try_from(physical), i64::MAX);
+    let logical = unwrap_or(i64::try_from(logical.max(1)), i64::MAX);
+    let mapped = i64::from(value)
+        .saturating_mul(physical)
+        .div_euclid(logical);
+    mapped.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+const MAX_LOGICAL_EDGE_CACHE: usize = 65_536;
+
+fn logical_axis_edges(usize physical, usize logical) -> list<i32> {
+    if physical == logical || logical > MAX_LOGICAL_EDGE_CACHE {
+        return Vec::new();
+    }
+    (0..=logical)
+        .map(|value| map_axis(value as i32, physical, logical))
+        .collect()
+}
+
+#[inline]
+fn cached_axis_edge(i32 value, usize physical, usize logical, &[i32] edges) -> i32 {
+    usize::try_from(value)
+        .ok()
+        .and_then(|index| edges.get(index))
+        .copied()
+        .unwrap_or_else(|| map_axis(value, physical, logical))
+}
+
+#[cfg(any(not(feature = "rustv"), test))]
+fn linear_blit_sample(
+    i64 destination,
+    i64 destination_extent,
+    usize source_extent,
+) -> LinearBlitSample {
+    if source_extent <= 1 || destination_extent <= 0 {
+        return LinearBlitSample::default();
+    }
+    // Map destination pixel centers to source pixel centers. Eight fractional
+    // bits keep the recurring presentation path integer-only while making the
+    // interpolation error far smaller than one display channel value.
+    let source_extent_i64 = unwrap_or(i64::try_from(source_extent), i64::MAX);
+    let fixed = (destination.saturating_mul(2).saturating_add(1))
+        .saturating_mul(source_extent_i64)
+        .saturating_mul(128)
+        .saturating_add(destination_extent / 2)
+        .div_euclid(destination_extent)
+        .saturating_sub(128)
+        .clamp(0, source_extent_i64.saturating_sub(1).saturating_mul(256));
+    let first = fixed.div_euclid(256) as usize;
+    LinearBlitSample {
+        first,
+        second: (first + 1).min(source_extent - 1),
+        blend: fixed.rem_euclid(256) as u16,
+    }
+}
+
+#[cfg(any(not(feature = "rustv"), test))]
+#[inline]
+fn mix_argb_fixed(u32 first, u32 second, u16 blend) -> u32 {
+    if blend == 0 || first == second {
+        return first;
+    }
+    let blend = u32::from(blend.min(256));
+    let inverse = 256 - blend;
+    // Red and blue occupy independent 16-bit lanes and can be blended in one
+    // operation; green uses the middle byte. This opaque presenter path keeps
+    // alpha fixed and avoids twelve scalar channel blends per destination.
+    let red_blue =
+        (((first & 0x00ff_00ff) * inverse + (second & 0x00ff_00ff) * blend + 0x0080_0080) >> 8)
+            & 0x00ff_00ff;
+    let green = (((first & 0x0000_ff00) * inverse + (second & 0x0000_ff00) * blend + 0x0000_8000)
+        >> 8)
+        & 0x0000_ff00;
+    0xff00_0000 | red_blue | green
+}
+
+#[cfg(not(feature = "rustv"))]
+use self::source_over_reference as source_over_argb;
+
+#[cfg(feature = "rustv")]
+#[inline]
+fn source_over_argb(u32 source, u32 destination) -> u32 {
+    crate::rustv::rv_argb_over(source.into(), destination.into()) as u32
+}
+
+#[cfg(any(not(feature = "rustv"), test))]
+/// Composites two straight-alpha ARGB pixels with the Porter-Duff source-over
+/// operation. Integer arithmetic keeps transparent destinations from
+/// darkening the source color and makes the packing deterministic.
+fn source_over_reference(u32 source, u32 destination) -> u32 {
+    let source_alpha = u64::from((source >> 24) & 0xff);
+    if source_alpha == 0 {
+        return destination;
+    }
+    if source_alpha == 255 {
+        return source;
+    }
+
+    let destination_alpha = u64::from((destination >> 24) & 0xff);
+    if destination_alpha == 255 {
+        // Preserve the original software-frame blend exactly. In particular,
+        // its float-to-integer conversion truncates rather than rounds.
+        let amount = source_alpha as f32 / 255.0;
+        let blend_channel = |shift: u32| {
+            let source_channel = ((source >> shift) & 0xff) as f32;
+            let destination_channel = ((destination >> shift) & 0xff) as f32;
+            (destination_channel + (source_channel - destination_channel) * amount)
+                .clamp(0.0, 255.0) as u32
+        };
+        return 0xff00_0000
+            | (blend_channel(16) << 16)
+            | (blend_channel(8) << 8)
+            | blend_channel(0);
+    }
+    let inverse_source_alpha = 255 - source_alpha;
+    let alpha_numerator = source_alpha * 255 + destination_alpha * inverse_source_alpha;
+    if alpha_numerator == 0 {
+        return 0;
+    }
+
+    let channel = |shift: u32| {
+        let source_channel = u64::from((source >> shift) & 0xff);
+        let destination_channel = u64::from((destination >> shift) & 0xff);
+        let numerator = source_channel * source_alpha * 255
+            + destination_channel * destination_alpha * inverse_source_alpha;
+        ((numerator + alpha_numerator / 2) / alpha_numerator) as u32
+    };
+    let alpha = ((alpha_numerator + 127) / 255) as u32;
+    (alpha << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
+#[cfg(not(feature = "rustv"))]
+fn grain_noise(u32 seed, u32 index) -> u8 {
+    let mut v = seed ^ index.wrapping_mul(0x9e37_79b9);
+    v ^= v >> 16;
+    v = v.wrapping_mul(0x7feb_352d);
+    v ^= v >> 15;
+    (v >> 24) as u8
+}
+
+#[cfg(not(feature = "rustv"))]
+fn argb_luma(u32 pixel) -> f32 {
+    let r = ((pixel >> 16) & 0xff) as f32 / 255.0;
+    let g = ((pixel >> 8) & 0xff) as f32 / 255.0;
+    let b = (pixel & 0xff) as f32 / 255.0;
+    r * 0.2126 + g * 0.7152 + b * 0.0722
+}
+
+#[cfg(not(feature = "rustv"))]
+fn mix_argb(u32 a, u32 b, f32 amount) -> u32 {
+    let amount = amount.clamp(0.0, 1.0);
+    let ar = ((a >> 16) & 0xff) as f32;
+    let ag = ((a >> 8) & 0xff) as f32;
+    let ab = (a & 0xff) as f32;
+    let br = ((b >> 16) & 0xff) as f32;
+    let bg = ((b >> 8) & 0xff) as f32;
+    let bb = (b & 0xff) as f32;
+    let r = (ar + (br - ar) * amount).round().clamp(0.0, 255.0) as u32;
+    let g = (ag + (bg - ag) * amount).round().clamp(0.0, 255.0) as u32;
+    let b = (ab + (bb - ab) * amount).round().clamp(0.0, 255.0) as u32;
+    0xff00_0000 | (r << 16) | (g << 8) | b
+}
+
+#[cfg(not(feature = "rustv"))]
+fn gaussian_kernel(usize radius) -> list<f32> {
+    let sigma = (radius as f32 * 0.5).max(0.5);
+    let divisor = 2.0 * sigma * sigma;
+    (-(radius as i32)..=radius as i32)
+        .map(|offset| (-(offset * offset) as f32 / divisor).exp())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Bloom, ColorGrade, Frame, Fxaa, RoundedShadow};
+    use crate::Color;
+
+    // Keep a short, unbounded oracle independent of the clipped span.
+    fn walk(&mut Frame frame, mut i32 x, mut i32 y, i32 x1, i32 y1) {
+        let dx = (x1 - x).abs();
+        let dy = -(y1 - y).abs();
+        let sx = if x < x1 { 1 } else { -1 };
+        let sy = if y < y1 { 1 } else { -1 };
+        let mut error = dx + dy;
+        loop {
+            frame.set(x, y, Color::WHITE);
+            if x == x1 && y == y1 { break; }
+            let twice = 2 * error;
+            if twice >= dy { error += dy; x += sx; }
+            if twice <= dx { error += dx; y += sy; }
+        }
+    }
+
+    #[test]
+    fn visible_line_steps_match_the_full_walk_in_all_octants() {
+        for (width, height, clipped) in [(8, 6, false), (8, 6, true), (13, 11, true), (5, 3, false), (4, 5, true), (13, 2, false)] {
+            let mut actual = Frame::new(width, height);
+            let mut oracle = Frame::new(width, height);
+            for frame in [&mut actual, &mut oracle] {
+                frame.set_logical_extent(8, 6);
+                if clipped {
+                    frame.push_clip_rect(1, 0, 5, 6);
+                    frame.push_clip_rect(0, 1, 8, 4);
+                }
+            }
+            for a in -4..=11 {
+                for b in -3..=9 {
+                    for c in -4..=11 {
+                        for d in -3..=9 {
+                            actual.clear(Color::BLACK);
+                            oracle.clear(Color::BLACK);
+                            actual.line(a, b, c, d, Color::WHITE);
+                            walk(&mut oracle, a, b, c, d);
+                            assert_eq!(actual.pixels(), oracle.pixels(),
+                                       "{a},{b} to {c},{d} in {width} by {height}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn downsampling_selects_only_cells_with_physical_pixels() {
+        let mut frame = Frame::new(3, 3);
+        frame.set_logical_extent(1_000_000_000, 1_000_000_000);
+        frame.line(i32::MAX, i32::MAX, i32::MIN, i32::MIN, Color::WHITE);
+        for (i, &pixel) in frame.pixels().iter().enumerate() {
+            assert_eq!(pixel == Color::WHITE.argb(), i % 4 == 0);
+        }
+        let mut empty = Frame::new(0, 0);
+        empty.set_logical_extent(1_000_000_000, 1_000_000_000);
+        empty.line(i32::MIN, 1, i32::MAX, 1, Color::WHITE);
+        assert!(empty.pixels().is_empty());
+    }
+
+    #[test]
+    fn a_saved_clip_cannot_extend_past_a_smaller_drawable() {
+        let mut frame = Frame::new(16, 8);
+        frame.push_clip_rect(0, 0, 16, 8);
+        let token = frame.push_clip_rect(0, 0, 1, 1);
+        let mut small = Frame::new(3, 3);
+        small.restore_clip(token);
+        small.line(0, 0, 15, 0, Color::WHITE);
+        for (i, &pixel) in small.pixels().iter().enumerate() {
+            assert_eq!(pixel == Color::WHITE.argb(), i < 3);
+        }
+    }
+
+    #[test]
+    fn extreme_line_endpoints_skip_billions_of_invisible_steps() {
+        for (width, height) in [(7, 7), (12, 9)] {
+            let mut frame = Frame::new(width, height);
+            let mut expected = Frame::new(width, height);
+            for f in [&mut frame, &mut expected] {
+                f.set_logical_extent(7, 7);
+                f.clear(Color::BLACK);
+            }
+            frame.line(i32::MIN, i32::MIN, i32::MAX, i32::MAX, Color::WHITE);
+            frame.line(i32::MAX, 5, i32::MIN, 5, Color::WHITE);
+            frame.line(1, i32::MAX, 1, i32::MIN, Color::WHITE);
+            frame.rect_outline(i32::MAX - 2, 5, 20, 10, Color::BLACK);
+            for i in 0..7 {
+                expected.set(i, i, Color::WHITE);
+                expected.set(i, 5, Color::WHITE);
+                expected.set(1, i, Color::WHITE);
+            }
+            assert_eq!(frame.pixels(), expected.pixels());
+            frame.push_clip_rect(0, 0, 0, 0);
+            frame.line(0, 5, 7, 5, Color::BLACK);
+            assert_eq!(frame.pixels(), expected.pixels());
+        }
+    }
+
+    #[test]
+    fn logical_extent_rasterizes_shapes_at_physical_density() {
+        let mut frame = Frame::new(20, 10);
+        frame.set_logical_extent(10, 5);
+
+        assert_eq!(frame.logical_extent(), (10, 5));
+        assert_eq!(frame.coordinate_scale(), (2.0, 2.0));
+        assert_eq!(frame.logical_to_physical(3, 2), (6, 4));
+
+        frame.set(3, 2, Color::WHITE);
+        for y in 0..10 {
+            for x in 0..20 {
+                let expected = (6..8).contains(&x) && (4..6).contains(&y);
+                assert_eq!(frame.pixels()[y * 20 + x] == Color::WHITE.argb(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn logical_edge_cache_preserves_fractional_scale_mapping_and_blending() {
+        let mut frame = Frame::new(7, 5);
+        frame.set_logical_extent(4, 3);
+
+        assert_eq!(frame.logical_to_physical(0, 0), (0, 0));
+        assert_eq!(frame.logical_to_physical(1, 1), (1, 1));
+        assert_eq!(frame.logical_to_physical(3, 2), (5, 3));
+        assert_eq!(frame.logical_to_physical(4, 3), (7, 5));
+        assert_eq!(frame.logical_to_physical(-1, -1), (-2, -2));
+
+        frame.clear(Color::BLACK);
+        frame.blend_pixel(1, 1, Color::WHITE, 128);
+        for y in 0..5 {
+            for x in 0..7 {
+                let covered = (1..3).contains(&x) && (1..3).contains(&y);
+                let expected = if covered {
+                    0xff80_8080
+                } else {
+                    Color::BLACK.argb()
+                };
+                assert_eq!(frame.pixels()[y * 7 + x], expected);
+            }
+        }
+
+        frame.blend_pixel(3, 2, Color::rgb(20, 40, 60), u8::MAX);
+        for y in 3..5 {
+            for x in 5..7 {
+                assert_eq!(frame.pixels()[y * 7 + x], 0xff14_283c);
+            }
+        }
+    }
+
+    #[test]
+    fn physical_index_write_bypasses_logical_coordinate_mapping() {
+        let mut frame = Frame::new(8, 4);
+        frame.set_logical_extent(4, 2);
+
+        frame.set_physical_index(7, Color::rgb(12, 34, 56));
+
+        assert_eq!(frame.pixels()[7], Color::rgb(12, 34, 56).argb());
+        assert_eq!(
+            frame
+                .pixels()
+                .iter()
+                .enumerate()
+                .filter(|(index, pixel)| *index != 7 && **pixel != 0)
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn cached_frame_copies_support_full_and_logical_rect_restores() {
+        let mut source = Frame::new(8, 4);
+        source.set_logical_extent(4, 2);
+        source.clear(Color::rgb(12, 24, 36));
+        source.rect(1, 0, 1, 1, Color::WHITE);
+
+        let mut full = Frame::new(8, 4);
+        full.set_logical_extent(8, 4);
+        assert!(full.copy_pixels_from(&source));
+        assert_eq!(full.pixels(), source.pixels());
+        assert_eq!(full.logical_extent(), (8, 4));
+
+        let mut partial = Frame::new(8, 4);
+        partial.set_logical_extent(4, 2);
+        partial.clear(Color::BLACK);
+        assert!(partial.copy_rect_from(&source, 1, 0, 1, 1));
+        for y in 0..4 {
+            for x in 0..8 {
+                let expected = if y < 2 && (2..4).contains(&x) {
+                    Color::WHITE.argb()
+                } else {
+                    Color::BLACK.argb()
+                };
+                assert_eq!(partial.pixels()[y * 8 + x], expected);
+            }
+        }
+
+        assert!(!Frame::new(1, 1).copy_pixels_from(&source));
+        assert!(!Frame::new(8, 4).copy_rect_from(&source, 0, 0, 1, 1));
+    }
+
+    #[test]
+    fn logical_argb_blit_scales_without_gaps() {
+        let mut frame = Frame::new(7, 3);
+        frame.set_logical_extent(4, 2);
+        frame.blit_argb(
+            0,
+            0,
+            4,
+            1,
+            &[0xff11_0000, 0xff22_0000, 0xff33_0000, 0xff44_0000],
+        );
+
+        assert_eq!(
+            &frame.pixels()[..7],
+            &[
+                0xff11_0000,
+                0xff22_0000,
+                0xff22_0000,
+                0xff33_0000,
+                0xff33_0000,
+                0xff44_0000,
+                0xff44_0000
+            ]
+        );
+    }
+
+    #[test]
+    fn scaled_argb_blit_writes_directly_at_physical_density() {
+        let mut frame = Frame::new(8, 4);
+        frame.set_logical_extent(4, 2);
+        frame.blit_argb_scaled(0, 0, (4, 2), (2, 1), &[0xffff_0000, 0xff00_00ff]);
+
+        for row in frame.pixels().as_chunks::<8>().0 {
+            assert_eq!(&row[..4], &[0xffff_0000; 4]);
+            assert_eq!(&row[4..], &[0xff00_00ff; 4]);
+        }
+    }
+
+    #[test]
+    fn scaled_alpha_blit_composites_and_honors_fractional_logical_clips() {
+        let mut frame = Frame::new(8, 4);
+        frame.set_logical_extent(4, 2);
+        frame.clear(Color::BLACK);
+        let previous = frame.push_clip_rect(1, 0, 2, 2);
+        frame.blit_argb_alpha_scaled(0, 0, (4, 2), (2, 1), &[0x80ff_ffff, 0xffff_0000]);
+        frame.restore_clip(previous);
+
+        for row in frame.pixels().as_chunks::<8>().0 {
+            assert_eq!(&row[..2], &[Color::BLACK.argb(); 2]);
+            assert_eq!(&row[2..4], &[0xff80_8080; 2]);
+            assert_eq!(&row[4..6], &[0xffff_0000; 2]);
+            assert_eq!(&row[6..], &[Color::BLACK.argb(); 2]);
+        }
+    }
+
+    #[test]
+    fn linear_scaled_argb_blit_smooths_between_source_pixel_centers() {
+        let mut frame = Frame::new(3, 1);
+        frame.blit_argb_scaled_linear(0, 0, (3, 1), (2, 1), &[0xffff_0000, 0xff00_00ff]);
+
+        assert_eq!(frame.pixels()[0], 0xffff_0000);
+        assert_eq!(frame.pixels()[1], 0xff80_0080);
+        assert_eq!(frame.pixels()[2], 0xff00_00ff);
+    }
+
+    #[test]
+    fn linear_scaled_argb_blit_honors_logical_to_physical_density() {
+        let mut frame = Frame::new(6, 2);
+        frame.set_logical_extent(3, 1);
+        frame.blit_argb_scaled_linear(0, 0, (3, 1), (2, 1), &[0xff00_0000, 0xffff_ffff]);
+
+        let expected = [
+            0xff00_0000,
+            0xff00_0000,
+            0xff55_5555,
+            0xffaa_aaaa,
+            0xffff_ffff,
+            0xffff_ffff,
+        ];
+        for row in frame.pixels().as_chunks::<6>().0 {
+            assert_eq!(row, &expected);
+        }
+    }
+
+    #[test]
+    fn transparent_clear_and_argb_draws_preserve_overlay_alpha() {
+        let mut frame = Frame::new(2, 1);
+        frame.clear(Color::rgb(10, 20, 30));
+        frame.clear_transparent();
+        frame.set_argb(0, 0, 0x8040_2010);
+        frame.set(1, 0, Color::rgb(7, 8, 9));
+
+        assert_eq!(frame.pixels(), &[0x8040_2010, 0xff07_0809]);
+    }
+
+    #[test]
+    fn blend_pixel_applies_coverage_and_clips_to_the_frame() {
+        let mut frame = Frame::new(2, 1);
+        frame.clear(Color::BLACK);
+
+        frame.blend_pixel(0, 0, Color::WHITE, 128);
+        frame.blend_pixel(1, 0, Color::rgb(20, 40, 60), 255);
+        frame.blend_pixel(-1, 0, Color::WHITE, 255);
+
+        assert_eq!(frame.pixels()[0] & 0x00ff_ffff, 0x0080_8080);
+        assert_eq!(frame.pixels()[1], 0xff14_283c);
+    }
+
+    #[test]
+    fn nested_logical_clip_rects_bound_shapes_text_pixels_and_restore() {
+        let mut frame = Frame::new(20, 10);
+        frame.set_logical_extent(10, 5);
+        frame.clear(Color::BLACK);
+
+        let root = frame.push_clip_rect(2, 1, 6, 3);
+        frame.rect(0, 0, 10, 5, Color::WHITE);
+        let nested = frame.push_clip_rect(4, 0, 4, 5);
+        frame.blend_pixel(3, 2, Color::rgb(255, 0, 0), 255);
+        frame.blend_pixel(5, 2, Color::rgb(255, 0, 0), 255);
+        frame.restore_clip(nested);
+        frame.set(3, 2, Color::rgb(0, 255, 0));
+        frame.restore_clip(root);
+        frame.set(0, 0, Color::rgb(0, 0, 255));
+
+        assert_eq!(frame.pixels()[0], Color::rgb(0, 0, 255).argb());
+        assert_eq!(frame.pixels()[4 * 20 + 6], Color::rgb(0, 255, 0).argb());
+        assert_eq!(frame.pixels()[4 * 20 + 10], Color::rgb(255, 0, 0).argb());
+        assert_eq!(frame.pixels()[2 * 20 + 3], Color::BLACK.argb());
+        assert_eq!(frame.pixels()[8 * 20 + 16], Color::BLACK.argb());
+    }
+
+    #[test]
+    fn rounded_rect_preserves_corners_and_fills_center_at_logical_density() {
+        let mut frame = Frame::new(24, 16);
+        frame.set_logical_extent(12, 8);
+        frame.clear(Color::BLACK);
+
+        frame.rounded_rect(1, 1, 10, 6, 3, Color::WHITE);
+
+        assert_eq!(frame.pixels()[0], Color::BLACK.argb());
+        assert_eq!(frame.pixels()[2 * 24 + 2], Color::BLACK.argb());
+        assert_eq!(frame.pixels()[4 * 24 + 12], Color::WHITE.argb());
+        assert_eq!(frame.pixels()[12 * 24 + 10], Color::WHITE.argb());
+    }
+
+    #[test]
+    fn rounded_outline_and_shadow_leave_a_readable_layered_edge() {
+        let mut frame = Frame::new(20, 14);
+        frame.clear(Color::rgb(20, 24, 30));
+        frame.rounded_rect_shadow(4, 3, 12, 8, RoundedShadow::new(3, 2, Color::BLACK, 100));
+        let shadow = frame.pixels()[2 * 20 + 10];
+        assert_ne!(shadow, Color::rgb(20, 24, 30).argb());
+
+        frame.rounded_rect(4, 3, 12, 8, 3, Color::rgb(35, 45, 58));
+        frame.rounded_rect_outline(4, 3, 12, 8, 3, Color::WHITE);
+        assert_eq!(frame.pixels()[3 * 20 + 7], Color::WHITE.argb());
+        assert_eq!(frame.pixels()[6 * 20 + 10], Color::rgb(35, 45, 58).argb());
+    }
+
+    #[test]
+    fn vertical_gradient_reaches_both_end_colors() {
+        let mut frame = Frame::new(3, 5);
+        let top = Color::rgb(10, 20, 30);
+        let bottom = Color::rgb(90, 100, 110);
+
+        frame.vertical_gradient_rect(0, 0, 3, 5, top, bottom);
+
+        assert_eq!(frame.pixels()[1], top.argb());
+        assert_eq!(frame.pixels()[4 * 3 + 1], bottom.argb());
+        assert_ne!(frame.pixels()[2 * 3 + 1], top.argb());
+        assert_ne!(frame.pixels()[2 * 3 + 1], bottom.argb());
+    }
+
+    #[test]
+    fn antialiased_vector_strokes_fill_centers_soften_edges_and_honor_clips() {
+        let mut frame = Frame::new(32, 24);
+        frame.clear(Color::BLACK);
+        let clip = frame.push_clip_rect(4, 3, 22, 16);
+
+        frame.filled_circle(10, 10, 5.0, Color::WHITE);
+        frame.circle_outline(20, 10, 5.0, 2.0, Color::rgb(0, 255, 255));
+        frame.line_thick(2, 20, 29, 2, 3.0, Color::rgb(255, 170, 40));
+        frame.filled_triangle((17, 16), (21, 12), (25, 16), Color::rgb(80, 160, 240));
+        frame.cubic_bezier_thick(
+            (5.0, 4.0),
+            (7.0, 4.0),
+            (10.0, 7.0),
+            (12.0, 4.0),
+            2.0,
+            Color::rgb(220, 90, 180),
+        );
+        frame.restore_clip(clip);
+
+        assert_eq!(frame.pixels()[10 * 32 + 10], Color::WHITE.argb());
+        assert_eq!(frame.pixels()[10 * 32 + 20], Color::BLACK.argb());
+        assert_ne!(frame.pixels()[10 * 32 + 25], Color::BLACK.argb());
+        assert_ne!(frame.pixels()[9 * 32 + 11], Color::BLACK.argb());
+        assert_eq!(frame.pixels()[20 * 32 + 2], Color::BLACK.argb());
+        assert_ne!(frame.pixels()[8 * 32 + 22], Color::BLACK.argb());
+        assert_ne!(frame.pixels()[15 * 32 + 21], Color::BLACK.argb());
+        assert_ne!(frame.pixels()[4 * 32 + 5], Color::BLACK.argb());
+    }
+
+    #[test]
+    fn alpha_blit_uses_straight_source_over_on_transparent_and_opaque_pixels() {
+        let source = [0x8064_3219];
+        let mut transparent = Frame::new(1, 1);
+        transparent.clear_transparent();
+        transparent.blit_argb_alpha(0, 0, 1, 1, &source);
+        assert_eq!(transparent.pixels()[0], source[0]);
+
+        let mut opaque = Frame::new(1, 1);
+        opaque.clear(Color::rgb(20, 40, 80));
+        opaque.blit_argb_alpha(0, 0, 1, 1, &source);
+        let pixel = opaque.pixels()[0];
+        assert_eq!(pixel >> 24, 0xff);
+        assert_eq!((pixel >> 16) & 0xff, 60);
+        assert_eq!((pixel >> 8) & 0xff, 45);
+        assert_eq!(pixel & 0xff, 52);
+
+        let software_rounding_regression = [0x80fd_0000];
+        opaque.clear(Color::BLACK);
+        opaque.blit_argb_alpha(0, 0, 1, 1, &software_rounding_regression);
+        assert_eq!((opaque.pixels()[0] >> 16) & 0xff, 126);
+    }
+
+    #[test]
+    fn bloom_spreads_bright_pixels_to_neighbors() {
+        let mut frame = Frame::new(7, 7);
+        frame.clear(Color::BLACK);
+        frame.set(3, 3, Color::rgb(255, 220, 120));
+        let before = frame.pixels()[3 * 7 + 4];
+
+        frame.bloom(0.45, 0.55);
+
+        let after = frame.pixels()[3 * 7 + 4];
+        assert!(after > before, "neighbor pixel should receive bloom");
+    }
+
+    #[test]
+    fn bloom_ignores_dark_pixels_below_threshold() {
+        let mut frame = Frame::new(5, 5);
+        frame.clear(Color::BLACK);
+        frame.set(2, 2, Color::rgb(30, 30, 30));
+        let before = frame.pixels().to_vec();
+
+        frame.bloom(0.5, 0.8);
+
+        assert_eq!(frame.pixels(), before.as_slice());
+    }
+
+    #[test]
+    fn bloom_falls_off_smoothly_from_an_isolated_highlight() {
+        let mut frame = Frame::new(9, 9);
+        frame.clear(Color::BLACK);
+        frame.set(4, 4, Color::WHITE);
+
+        frame.apply_bloom(Bloom {
+            threshold: 0.5,
+            soft_knee: 0.1,
+            intensity: 1.0,
+            radius: 3,
+        });
+
+        let near = frame.pixels()[4 * 9 + 5] & 0xff;
+        let far = frame.pixels()[4 * 9 + 7] & 0xff;
+        assert!(near > far, "Gaussian glow should fade with distance");
+        assert!(far > 0, "configured radius should reach the outer sample");
+    }
+
+    #[test]
+    fn default_color_grade_is_pixel_identical() {
+        let mut frame = Frame::new(2, 1);
+        frame.set(0, 0, Color::rgb(18, 93, 207));
+        frame.set(1, 0, Color::rgb(240, 119, 7));
+        let before = frame.pixels().to_vec();
+
+        frame.color_grade(ColorGrade::default());
+
+        assert_eq!(frame.pixels(), before.as_slice());
+    }
+
+    #[test]
+    fn color_grade_controls_exposure_and_saturation() {
+        let mut exposed = Frame::new(1, 1);
+        exposed.set(0, 0, Color::rgb(40, 70, 100));
+        let before = exposed.pixels()[0] & 0xff;
+        exposed.color_grade(ColorGrade {
+            exposure: 0.5,
+            ..ColorGrade::default()
+        });
+        assert!((exposed.pixels()[0] & 0xff) > before);
+
+        let mut monochrome = Frame::new(1, 1);
+        monochrome.set(0, 0, Color::rgb(210, 80, 30));
+        monochrome.color_grade(ColorGrade {
+            saturation: 0.0,
+            ..ColorGrade::default()
+        });
+        let pixel = monochrome.pixels()[0];
+        assert_eq!((pixel >> 16) & 0xff, (pixel >> 8) & 0xff);
+        assert_eq!((pixel >> 8) & 0xff, pixel & 0xff);
+    }
+
+    #[test]
+    fn vignette_darkens_edges_more_than_center() {
+        let mut frame = Frame::new(9, 9);
+        frame.clear(Color::rgb(120, 120, 120));
+
+        frame.vignette(Color::BLACK, 0.7);
+
+        let center = frame.pixels()[4 * 9 + 4] & 0xff;
+        let corner = frame.pixels()[0] & 0xff;
+        assert!(corner < center);
+    }
+
+    #[test]
+    fn grain_is_deterministic_for_seed() {
+        let mut a = Frame::new(8, 8);
+        a.clear(Color::rgb(80, 80, 80));
+        let mut b = Frame::new(8, 8);
+        b.clear(Color::rgb(80, 80, 80));
+
+        a.grain(42, 0.08);
+        b.grain(42, 0.08);
+
+        assert_eq!(a.pixels(), b.pixels());
+    }
+
+    #[test]
+    fn fxaa_preserves_uniform_regions() {
+        let mut frame = Frame::new(9, 9);
+        frame.clear(Color::rgb(83, 117, 146));
+        let before = frame.pixels().to_vec();
+
+        frame.apply_fxaa(Fxaa::default());
+
+        assert_eq!(frame.pixels(), before.as_slice());
+    }
+
+    #[test]
+    fn fxaa_blends_a_jagged_high_contrast_edge_without_touching_frame_border() {
+        let mut frame = Frame::new(9, 9);
+        frame.clear(Color::BLACK);
+        for y in 0..9 {
+            for x in (y / 2 + 3)..9 {
+                frame.set(x, y, Color::WHITE);
+            }
+        }
+        let border_before = frame.pixels()[8];
+
+        frame.apply_fxaa(Fxaa::default());
+
+        assert_eq!(frame.pixels()[8], border_before);
+        assert!(frame.pixels().iter().any(|pixel| {
+            let value = pixel & 0xff;
+            value > 0 && value < 255
+        }));
+    }
+
+    #[test]
+    fn disabled_fxaa_is_pixel_identical() {
+        let mut frame = Frame::new(5, 5);
+        frame.clear(Color::BLACK);
+        frame.set(2, 2, Color::WHITE);
+        let before = frame.pixels().to_vec();
+
+        frame.apply_fxaa(Fxaa {
+            blend_strength: 0.0,
+            ..Fxaa::default()
+        });
+
+        assert_eq!(frame.pixels(), before.as_slice());
+    }
+}

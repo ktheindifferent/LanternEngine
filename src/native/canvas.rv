@@ -1,0 +1,150 @@
+use rust native;
+//! A budget for the drawing buffer of a responsive browser canvas.
+
+use crate::{DrawableExtent, WindowExtent};
+
+impl WindowExtent {
+    /// Map an SDL window position to a canvas stretched over the window.
+    /// Pass the authored dimensions of the overlay, independent of display
+    /// density. Outside positions stay outside so drags can leave a control.
+    pub fn map_to_canvas(self, (i32, i32) point, u32 width, u32 height) -> option<(i32, i32)> {
+        if self.is_empty() || width == 0 || height == 0 { return none(); }
+        fn axis(i32 coordinate, u32 source, u32 destination) -> i32 {
+            let scaled = (i64::from(coordinate) * i64::from(destination)).div_euclid(i64::from(source));
+            scaled.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        }
+        some((axis(point.0, self.width, width), axis(point.1, self.height, height)))
+    }
+}
+
+
+pub(crate) const MAX_BROWSER_DRAWABLE_EDGE: u32 = 8_192;
+
+/// Bounds for a drawing buffer measured in physical pixels. CSS layout
+/// and the size of the logical scene are independent from these limits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CanvasLimits {
+    /// Smallest usable drawing buffer. Each dimension rounds up to an even size.
+    pub DrawableExtent minimum,
+    /// Largest permitted drawing buffer. Each dimension rounds down to an even size.
+    pub DrawableExtent maximum,
+    /// Maximum device pixels per CSS pixel.
+    pub f64 max_pixel_ratio,
+}
+
+impl CanvasLimits {
+    /// Fit an observed CSS box inside the budget. Pass the dimensions of
+    /// a layout parent whose size does not depend on the drawing buffer.
+    /// Both axes share a scale before applying the minimum on each axis.
+    ///
+    /// Returns `None` for a hidden or invalid box or if the limits leave
+    /// no even size between 2 and 8,192 pixels. Keep the previous buffer
+    /// in that case. An unavailable device pixel ratio defaults to one.
+    pub fn fit(self, f64 width, f64 height, f64 device_pixel_ratio) -> option<DrawableExtent> {
+        let minimum = DrawableExtent::new(
+            self.minimum.width.max(2).checked_next_multiple_of(2)?,
+            self.minimum.height.max(2).checked_next_multiple_of(2)?,
+        );
+        let maximum = DrawableExtent::new(
+            self.maximum.width.min(MAX_BROWSER_DRAWABLE_EDGE) & !1,
+            self.maximum.height.min(MAX_BROWSER_DRAWABLE_EDGE) & !1,
+        );
+        if minimum.width > maximum.width || minimum.height > maximum.height
+            || !self.max_pixel_ratio.is_finite() || self.max_pixel_ratio <= 0.0
+            || !width.is_finite() || !height.is_finite() || width < 1.0 || height < 1.0
+        {
+            return none();
+        }
+        let ratio = if device_pixel_ratio.is_finite() && device_pixel_ratio > 0.0 {
+            device_pixel_ratio
+        } else {
+            1.0
+        };
+        let density = ratio.min(self.max_pixel_ratio);
+        #[cfg(feature = "rustv")]
+        {
+            let size = crate::rustv::rv_canvas_size(width, height, density,
+                minimum.width as int, minimum.height as int, maximum.width as int, maximum.height as int);
+            some(DrawableExtent::new(size.p_width as u32, size.p_height as u32))
+        }
+        #[cfg(not(feature = "rustv"))]
+        { some(reference_size(width, height, density, minimum, maximum)) }
+    }
+}
+
+#[cfg(any(test, not(feature = "rustv")))]
+fn reference_size(f64 width, f64 height, f64 density, DrawableExtent minimum,
+                  DrawableExtent maximum) -> DrawableExtent {
+    let scale = density.min(maximum.width as f64 / width).min(maximum.height as f64 / height);
+    let edge = |size: f64| (2.0 * (size * scale / 2.0).round()) as u32;
+    DrawableExtent::new(edge(width).clamp(minimum.width, maximum.width),
+                        edge(height).clamp(minimum.height, maximum.height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_positions_follow_the_authored_canvas_at_any_density() {
+        let window = WindowExtent::new(902, 507);
+        assert_eq!(window.map_to_canvas((251, 30), 640, 360), Some((178, 21)));
+        assert_eq!(window.map_to_canvas((451, 254), 640, 360), Some((320, 180)));
+        assert_eq!(window.map_to_canvas((901, 506), 640, 360), Some((639, 359)));
+        assert_eq!(window.map_to_canvas((-1, -1), 640, 360), Some((-1, -1)));
+        assert_eq!(window.map_to_canvas((902, 507), 640, 360), Some((640, 360)));
+        assert_eq!(WindowExtent::new(320, 180).map_to_canvas((160, 90), 640, 360), Some((320, 180)));
+        assert_eq!(WindowExtent::new(1, 1).map_to_canvas((i32::MIN, i32::MAX), u32::MAX, u32::MAX),
+                   Some((i32::MIN, i32::MAX)));
+        assert_eq!(WindowExtent::default().map_to_canvas((0, 0), 640, 360), None);
+        assert_eq!(window.map_to_canvas((0, 0), 640, 0), None);
+    }
+
+    const LIMITS: CanvasLimits = CanvasLimits {
+        minimum: DrawableExtent::new(320, 180),
+        maximum: DrawableExtent::new(1600, 900),
+        max_pixel_ratio: 2.0,
+    };
+
+    #[test]
+    fn canvas_limits_fit_fractional_layout_and_high_density() {
+        assert_eq!(LIMITS.fit(641.0, 361.0, 1.0), Some(DrawableExtent::new(642, 362)));
+        assert_eq!(LIMITS.fit(640.5, 360.5, 3.0), Some(DrawableExtent::new(1282, 722)));
+        assert_eq!(LIMITS.fit(2560.0, 1440.0, 1.0), Some(LIMITS.maximum));
+        assert_eq!(LIMITS.fit(100.0, 500.0, 2.0), Some(DrawableExtent::new(320, 900)));
+        for ratio in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(LIMITS.fit(480.0, 300.0, ratio), Some(DrawableExtent::new(480, 300)));
+        }
+    }
+
+    #[test]
+    fn canvas_limits_keep_hidden_and_impossible_sizes_out_of_sdl() {
+        for side in [0.0, 0.99, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(LIMITS.fit(side, 450.0, 2.0).is_none());
+            assert!(LIMITS.fit(800.0, side, 2.0).is_none());
+        }
+        let mut limits = LIMITS;
+        limits.maximum = DrawableExtent::new(u32::MAX, 901);
+        limits.minimum = DrawableExtent::new(321, 1);
+        assert_eq!(limits.fit(16_000.0, 10.0, 1.0), Some(DrawableExtent::new(8192, 6)));
+        assert_eq!(limits.fit(1.0, 16_000.0, 2.0), Some(DrawableExtent::new(322, 900)));
+        for w in [0, 1, 321] {
+            limits.maximum.width = w;
+            assert!(limits.fit(800.0, 450.0, 2.0).is_none());
+        }
+        limits.minimum.width = u32::MAX;
+        assert!(limits.fit(800.0, 450.0, 2.0).is_none());
+    }
+
+    #[test]
+    fn canvas_limits_match_browser_rounding_across_portrait_and_landscape() {
+        for i in 1..=4096 {
+            let w = 1.0 + ((i * 859) % 8192) as f64 * 0.5;
+            let h = 1.0 + ((i * 659) % 8192) as f64 * 0.375;
+            for ratio in [0.75f64, 1.0, 1.25, 1.5, 2.0, 3.5] {
+                let expected = reference_size(w, h, ratio.min(2.0), LIMITS.minimum, LIMITS.maximum);
+                assert_eq!(LIMITS.fit(w, h, ratio), Some(expected));
+            }
+        }
+    }
+}

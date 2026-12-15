@@ -1,0 +1,5 @@
+use host;
+
+fn main() -> result<unit> {
+    return host.start();
+}

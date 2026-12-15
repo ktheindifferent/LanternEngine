@@ -1,0 +1,173 @@
+use rust native;
+//! Record public, logical contact data. Backend IDs and pen caches stay
+//! private to the window that received the original events.
+use super::*;
+use std::fmt::Write;
+
+pub(crate) struct RecordedPointers {
+    rv_Focus focus,
+    list<rv_Contact> contacts,
+}
+
+impl From<PointerContact> for rv_Contact {
+    fn from(PointerContact c) -> Self {
+        Self {
+            p_id: c.id.into(),
+            p_tip: rv_Tip {
+                p_pen: c.pen,
+                p_eraser: c.eraser,
+                p_barrel: c.barrel,
+            },
+            p_pos: Vec2::new(c.x, c.y).into(),
+            p_delta: Vec2::new(c.dx, c.dy).into(),
+            p_axes: rv_Axes {
+                p_pressure: c.pressure,
+                p_tilt_x: c.tilt_x,
+                p_tilt_y: c.tilt_y,
+            },
+            p_edges: rv_Edges {
+                p_pressed: c.pressed,
+                p_released: c.released,
+                p_canceled: c.canceled,
+            },
+        }
+    }
+}
+
+impl Input {
+    /// Replace the entire contact list for one simulated update. Supply
+    /// logical coordinates in press order, including any releases. A quick
+    /// tap can be both pressed and released. Use an empty slice to clear.
+    ///
+    /// At most 16 distinct, nonzero IDs are allowed. Invalid coordinates,
+    /// axes or flags leave the previous contacts untouched. This is for
+    /// tests and custom replay sources, independent of physical devices.
+    pub fn set_contacts(&mut self, &[PointerContact] contacts) -> result<(), text> {
+        if len(contacts) > MAX_CONTACTS {
+            return err("too many pointer contacts".to_owned());
+        }
+        let mut frame = RecordedPointers {
+            focus: self.pointers.focus,
+            contacts: Vec::with_capacity(len(contacts)),
+        };
+        for contact in contacts {
+            frame.push_contact(*contact)?;
+        }
+        self.pointers.restore(some(&frame));
+        ok(())
+    }
+}
+
+impl Pointers {
+    pub(crate) fn capture(&self) -> option<RecordedPointers> {
+        let focus = self.focus;
+        if self.points.is_empty() && focus.p_focused && !focus.p_lost && !focus.p_gained {
+            return none();
+        }
+        some(RecordedPointers {
+            focus,
+            contacts: self.points.iter().map(|(_, c)| *c).collect(),
+        })
+    }
+
+    pub(crate) fn restore(&mut self, option<&RecordedPointers> frame) {
+        self.points.clear();
+        self.pens.clear();
+        if let some(frame) = frame {
+            self.focus = frame.focus;
+            self.points.extend(frame.contacts.iter().map(|c| (Source::Recorded, *c)));
+        } else {
+            self.focus = FOCUSED;
+        }
+    }
+}
+
+impl RecordedPointers {
+    fn push_contact(&mut self, PointerContact point) -> result<(), text> {
+        let contact: rv_Contact = point.into();
+        if !rv_contact_valid(contact, self.focus.p_focused) {
+            return err("invalid pointer contact".to_owned());
+        }
+        if self.contacts.iter().any(|c| c.p_id == contact.p_id) {
+            return err("duplicate pointer contact".to_owned());
+        }
+        push(self.contacts, contact);
+        ok(())
+    }
+
+    pub(crate) fn append(&self, &mut text output) {
+        let focus = u8::from(self.focus.p_focused)
+            | (u8::from(self.focus.p_lost) << 1)
+            | (u8::from(self.focus.p_gained) << 2);
+        write!(output, " | p1 {focus} {}", self.contacts.len()).unwrap();
+        for point in &self.contacts {
+            let c = PointerContact::from(*point);
+            let flags = u8::from(c.pen)
+                | (u8::from(c.eraser) << 1)
+                | (u8::from(c.barrel) << 2)
+                | (u8::from(c.pressed) << 3)
+                | (u8::from(c.released) << 4)
+                | (u8::from(c.canceled) << 5);
+            write!(
+                output,
+                " {} {flags} {} {} {} {} {} {} {}",
+                c.id, c.x, c.y, c.dx, c.dy, c.pressure, c.tilt_x, c.tilt_y
+            ).unwrap();
+        }
+    }
+
+    pub(crate) fn parse(&str data) -> result<Self, text> {
+        let mut fields = data.split_whitespace();
+        if fields.next() != some("p1") {
+            return err("unknown replay extension".to_owned());
+        }
+        let flags: u8 = field(&mut fields)?;
+        let count: usize = field(&mut fields)?;
+        if count > MAX_CONTACTS {
+            return err("too many pointer contacts".to_owned());
+        }
+        let focus = rv_Focus {
+            p_focused: flags & 1 != 0,
+            p_lost: flags & 2 != 0,
+            p_gained: flags & 4 != 0,
+        };
+        if flags > 7 || (focus.p_lost != focus.p_gained && focus.p_gained != focus.p_focused) {
+            return err("invalid window focus flags".to_owned());
+        }
+        let mut frame = Self { focus, contacts: Vec::with_capacity(count) };
+        for _ in 0..count {
+            let id = field(&mut fields)?;
+            let flags: u8 = field(&mut fields)?;
+            if flags > 63 {
+                return err("invalid pointer flags".to_owned());
+            }
+            frame.push_contact(PointerContact {
+                id,
+                pen: flags & 1 != 0,
+                eraser: flags & 2 != 0,
+                barrel: flags & 4 != 0,
+                pressed: flags & 8 != 0,
+                released: flags & 16 != 0,
+                canceled: flags & 32 != 0,
+                x: field(&mut fields)?,
+                y: field(&mut fields)?,
+                dx: field(&mut fields)?,
+                dy: field(&mut fields)?,
+                pressure: field(&mut fields)?,
+                tilt_x: field(&mut fields)?,
+                tilt_y: field(&mut fields)?,
+            })?;
+        }
+        if fields.next().is_some() {
+            return err("extra pointer fields".to_owned());
+        }
+        ok(frame)
+    }
+}
+
+fn field<T: std::str::FromStr>(&mut std::str::SplitWhitespace<'_> fields) -> result<T, text> {
+    fields
+        .next()
+        .and_then(|word| word.parse().ok())
+        .ok_or_else(|| "missing or invalid pointer field".to_owned())
+}

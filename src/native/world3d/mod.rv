@@ -1,0 +1,865 @@
+use rust native;
+use std::collections::{HashMap, HashSet};
+
+use crate::{
+    Aabb, AssetRegistry, Camera3D, FirstPersonController, MeshInstance, PointLight, Scene3D,
+    Transform3D, Vec3, VisualAssetCatalog, VisualMaterialCatalog, VisualRenderConfig,
+    build_visual_instance,
+};
+
+mod animation;
+mod authoring;
+mod bundle;
+mod clock;
+mod environment;
+mod flow;
+mod level;
+mod manifest;
+mod overlay;
+mod particles;
+mod picking;
+mod prefab;
+mod runtime;
+mod save;
+mod session;
+mod snapshot;
+mod state;
+#[cfg(test)]
+mod tests;
+
+pub use crate::storage::StoragePaths;
+pub use animation::{bob_transform, flicker_light, spin_transform};
+pub use authoring::{collider_for_entity, default_world_render_config, scatter_world_entities};
+pub use bundle::{WorldAssetBundle, WorldAssetBundlePaths, WorldAssetDependencyReport};
+pub use clock::{DayCycleSample, DayPhase, WorldClock, WorldClockConfig};
+pub use environment::WorldEnvironment;
+pub use flow::{WorldFlow, WorldFlowEvent, WorldTransitionState};
+pub use level::{
+    WorldLevel, WorldStaticGeometry, WorldStaticGeometryKind, WorldStaticMesh, WorldStaticVisual,
+    WorldTerrain, WorldTerrainHeight,
+};
+pub use overlay::{WorldDebugOverlayConfig, WorldDebugOverlayStats, draw_world_debug_overlay};
+pub use particles::{Particle3D, ParticleEmitter3D, ParticleSystem3D, WindField3D};
+pub use picking::{
+    build_world_selection_marker, camera_center_ray, raycast_world, raycast_world_colliders,
+    raycast_world_entities, selection_marker_transform,
+};
+pub use prefab::{WorldPrefab, WorldPrefabCatalog, WorldPrefabCollider, WorldPrefabInteractable};
+pub use runtime::{
+    player_world_bounds, player_world_bounds_for_eye_height, update_first_person_in_world,
+    world_position_blocked,
+};
+pub use save::{SaveSlot, WorldSaveStore};
+pub use session::{
+    LevelCatalog, LevelDescriptor, LevelId, LevelIdError, LevelLoadCommand, LevelSession,
+    LevelSessionCommand, LevelSessionError, LevelSwapCommand, LevelTransitionFade,
+    LevelTransitionFailure, LevelTransitionPhase, LevelTransitionState, LevelTransitionTicket,
+    LevelValidationIssue, PortalTransition, SpawnHandoff,
+};
+pub use snapshot::{
+    WORLD_RUNTIME_SNAPSHOT_VERSION, WorldRuntimeSnapshot, WorldSnapshotEntity, WorldSnapshotLight,
+    WorldSnapshotMigrationReport, WorldSnapshotMigrationStep, WorldSnapshotMigrator,
+    WorldSnapshotRestoreReport, WorldSnapshotSpawn,
+};
+pub use state::{WorldState, WorldStateValue};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldEntity {
+    pub text id,
+    pub text visual,
+    pub Transform3D transform,
+    pub list<text> tags,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldSpawn {
+    pub text id,
+    pub Vec3 position,
+    pub f32 yaw,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldCameraProfile {
+    pub text id,
+    pub text spawn,
+    pub f32 pitch,
+    pub f32 fov_y,
+    pub f32 near,
+    pub f32 far,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldControllerProfile {
+    pub text id,
+    pub WorldControllerConfig config,
+    pub f32 walk_speed,
+    pub f32 sprint_speed,
+    pub f32 jump_speed,
+    pub f32 gravity,
+    pub f32 mouse_sensitivity,
+    pub f32 eye_height,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldTransition {
+    pub text id,
+    pub WorldTransitionKind kind,
+    pub f32 duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorldTransitionKind {
+    Fade,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldSequence {
+    pub text id,
+    pub list<WorldSequenceStep> steps,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldSequenceStep {
+    pub f32 time,
+    pub WorldCommand command,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldLight {
+    pub text id,
+    pub PointLight light,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldCollider {
+    pub text id,
+    pub Aabb bounds,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorldCommand {
+    SetEntityVisible {
+        id: text,
+        visible: bool,
+    },
+    ToggleEntityVisible {
+        id: text,
+    },
+    SetEntityEnabled {
+        id: text,
+        enabled: bool,
+    },
+    ToggleEntityEnabled {
+        id: text,
+    },
+    SetEntityTransform {
+        id: text,
+        transform: Transform3D,
+    },
+    TranslateEntity {
+        id: text,
+        delta: Vec3,
+    },
+    MoveEntityToSpawn {
+        id: text,
+        spawn: text,
+    },
+    SetLightIntensity {
+        id: text,
+        intensity: f32,
+    },
+    SetSpawn {
+        id: text,
+        position: Vec3,
+        yaw: f32,
+    },
+    SetCameraProfile {
+        id: text,
+    },
+    SetControllerProfile {
+        id: text,
+    },
+    StartTransition {
+        id: text,
+    },
+    RunSequence {
+        id: text,
+    },
+    MovePlayerToSpawn {
+        spawn: text,
+    },
+    SetFlag {
+        key: text,
+        value: bool,
+    },
+    ToggleFlag {
+        key: text,
+    },
+    SetCounter {
+        key: text,
+        value: i32,
+    },
+    AddCounter {
+        key: text,
+        delta: i32,
+    },
+    IfFlag {
+        key: text,
+        value: bool,
+        command: Box<WorldCommand>,
+    },
+    IfCounterAtLeast {
+        key: text,
+        value: i32,
+        command: Box<WorldCommand>,
+    },
+    EmitSignal {
+        signal: text,
+    },
+    PlaySound {
+        id: text,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldInteractable {
+    pub text id,
+    pub text target,
+    pub f32 max_distance,
+    pub list<WorldCommand> commands,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldTrigger {
+    pub text id,
+    pub Aabb bounds,
+    pub bool once,
+    pub list<WorldCommand> commands,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WorldEventKind {
+    CommandApplied,
+    InteractionFired,
+    TriggerFired,
+    SequenceFired,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldEvent {
+    pub WorldEventKind kind,
+    pub text source,
+    pub WorldCommand command,
+}
+
+impl WorldInteractable {
+    pub fn new(
+        impl Into<text> id,
+        impl Into<text> target,
+        impl Into<list<WorldCommand>> commands,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            target: target.into(),
+            max_distance: 3.0,
+            commands: commands.into(),
+        }
+    }
+}
+
+impl WorldTrigger {
+    pub fn new(
+        impl Into<text> id,
+        Aabb bounds,
+        impl Into<list<WorldCommand>> commands,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            bounds,
+            once: false,
+            commands: commands.into(),
+        }
+    }
+}
+
+impl WorldCameraProfile {
+    pub fn camera_for_spawn(&self, &WorldSpawn spawn) -> Camera3D {
+        Camera3D {
+            pos: spawn.position,
+            yaw: spawn.yaw,
+            pitch: self.pitch,
+            fov_y: self.fov_y,
+            near: self.near,
+            far: self.far,
+        }
+    }
+}
+
+impl WorldControllerProfile {
+    pub fn first_person_controller(&self) -> FirstPersonController {
+        FirstPersonController {
+            walk_speed: self.walk_speed,
+            sprint_speed: self.sprint_speed,
+            jump_speed: self.jump_speed,
+            gravity: self.gravity,
+            mouse_sensitivity: self.mouse_sensitivity,
+            eye_height: self.eye_height,
+            standing_eye_height: self.eye_height,
+            crouch_eye_height: (self.eye_height - 0.60).max(self.eye_height * 0.62),
+            ..FirstPersonController::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct World3D {
+    list<WorldEntity> entities,
+    list<WorldSpawn> spawns,
+    list<WorldCameraProfile> camera_profiles,
+    list<WorldControllerProfile> controller_profiles,
+    list<WorldTransition> transitions,
+    list<WorldSequence> sequences,
+    list<WorldLight> lights,
+    list<WorldCollider> colliders,
+    list<WorldInteractable> interactables,
+    list<WorldTrigger> triggers,
+    HashMap<text, usize> index_by_entity_id,
+    HashMap<text, usize> index_by_spawn_id,
+    HashMap<text, usize> index_by_camera_profile_id,
+    HashMap<text, usize> index_by_controller_profile_id,
+    HashMap<text, usize> index_by_transition_id,
+    HashMap<text, usize> index_by_sequence_id,
+    HashMap<text, usize> index_by_light_id,
+    HashMap<text, usize> index_by_collider_id,
+    HashMap<text, usize> index_by_interactable_id,
+    HashMap<text, usize> index_by_trigger_id,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorldBuilder {
+    World3D world,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorldDiagnostics {
+    pub list<text> errors,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldRuntime {
+    World3D world,
+    WorldState state,
+    HashSet<text> hidden_entities,
+    HashSet<text> disabled_entities,
+    HashSet<text> fired_triggers,
+    HashMap<text, Aabb> entity_colliders,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldControllerConfig {
+    pub Vec3 body_size,
+    pub f32 ground_fallback,
+    pub f32 ground_clearance,
+}
+
+impl Default for WorldControllerConfig {
+    fn default() -> Self {
+        Self {
+            body_size: Vec3::new(0.6, 1.65, 0.6),
+            ground_fallback: 0.0,
+            ground_clearance: 0.05,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorldRayHitKind {
+    Entity,
+    Collider,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldRayHit {
+    pub text id,
+    pub WorldRayHitKind kind,
+    pub f32 distance,
+    pub Vec3 point,
+    pub Aabb bounds,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScatterArea {
+    pub f32 min_x,
+    pub f32 max_x,
+    pub f32 min_z,
+    pub f32 max_z,
+}
+
+impl ScatterArea {
+    pub const fn new(f32 min_x, f32 max_x, f32 min_z, f32 max_z) -> Self {
+        Self {
+            min_x,
+            max_x,
+            min_z,
+            max_z,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScatterConfig {
+    pub usize count,
+    pub ScatterArea area,
+    pub f32 min_scale,
+    pub f32 max_scale,
+    pub u32 seed,
+    pub bool align_to_ground,
+}
+
+impl ScatterConfig {
+    pub const fn new(usize count, ScatterArea area, u32 seed) -> Self {
+        Self {
+            count,
+            area,
+            min_scale: 1.0,
+            max_scale: 1.0,
+            seed,
+            align_to_ground: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BobAnimation {
+    pub f32 amplitude,
+    pub f32 frequency,
+    pub f32 phase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpinAnimation {
+    pub Vec3 axis,
+    pub f32 radians_per_second,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlickerAnimation {
+    pub f32 base_intensity,
+    pub f32 amplitude,
+    pub f32 frequency,
+    pub f32 phase,
+}
+
+impl WorldDiagnostics {
+    pub fn is_ok(&self) -> bool {
+        is_empty(self.errors)
+    }
+
+    pub fn require_ok(self) -> result<(), text> {
+        if is_empty(self.errors) {
+            ok(())
+        } else {
+            err(self.errors.join("\n"))
+        }
+    }
+}
+
+impl World3D {
+    pub fn builder() -> WorldBuilder {
+        WorldBuilder::new()
+    }
+
+    pub fn add_entity(&mut self, WorldEntity entity) {
+        if let some(&index) = self.index_by_entity_id.get(&entity.id) {
+            self.entities[index] = entity;
+        } else {
+            self.index_by_entity_id
+                .insert(entity.id.clone(), len(self.entities));
+            push(self.entities, entity);
+        }
+    }
+
+    pub fn add_spawn(&mut self, WorldSpawn spawn) {
+        if let some(&index) = self.index_by_spawn_id.get(&spawn.id) {
+            self.spawns[index] = spawn;
+        } else {
+            self.index_by_spawn_id
+                .insert(spawn.id.clone(), len(self.spawns));
+            push(self.spawns, spawn);
+        }
+    }
+
+    pub fn add_camera_profile(&mut self, WorldCameraProfile profile) {
+        if let some(&index) = self.index_by_camera_profile_id.get(&profile.id) {
+            self.camera_profiles[index] = profile;
+        } else {
+            self.index_by_camera_profile_id
+                .insert(profile.id.clone(), len(self.camera_profiles));
+            push(self.camera_profiles, profile);
+        }
+    }
+
+    pub fn add_controller_profile(&mut self, WorldControllerProfile profile) {
+        if let some(&index) = self.index_by_controller_profile_id.get(&profile.id) {
+            self.controller_profiles[index] = profile;
+        } else {
+            self.index_by_controller_profile_id
+                .insert(profile.id.clone(), len(self.controller_profiles));
+            push(self.controller_profiles, profile);
+        }
+    }
+
+    pub fn add_transition(&mut self, WorldTransition transition) {
+        if let some(&index) = self.index_by_transition_id.get(&transition.id) {
+            self.transitions[index] = transition;
+        } else {
+            self.index_by_transition_id
+                .insert(transition.id.clone(), len(self.transitions));
+            push(self.transitions, transition);
+        }
+    }
+
+    pub fn add_sequence(&mut self, mut WorldSequence sequence) {
+        sequence.steps.sort_by(|a, b| a.time.total_cmp(&b.time));
+        if let some(&index) = self.index_by_sequence_id.get(&sequence.id) {
+            self.sequences[index] = sequence;
+        } else {
+            self.index_by_sequence_id
+                .insert(sequence.id.clone(), len(self.sequences));
+            push(self.sequences, sequence);
+        }
+    }
+
+    pub fn add_sequence_step(&mut self, impl Into<text> id, WorldSequenceStep step) {
+        let id = id.into();
+        if let some(&index) = self.index_by_sequence_id.get(&id) {
+            push(self.sequences[index].steps, step);
+            self.sequences[index]
+                .steps
+                .sort_by(|a, b| a.time.total_cmp(&b.time));
+        } else {
+            self.index_by_sequence_id
+                .insert(id.clone(), len(self.sequences));
+            push(self.sequences, WorldSequence {
+                id,
+                steps: list![step],
+            });
+        }
+    }
+
+    pub fn add_light(&mut self, WorldLight light) {
+        if let some(&index) = self.index_by_light_id.get(&light.id) {
+            self.lights[index] = light;
+        } else {
+            self.index_by_light_id
+                .insert(light.id.clone(), len(self.lights));
+            push(self.lights, light);
+        }
+    }
+
+    pub fn add_collider(&mut self, WorldCollider collider) {
+        if let some(&index) = self.index_by_collider_id.get(&collider.id) {
+            self.colliders[index] = collider;
+        } else {
+            self.index_by_collider_id
+                .insert(collider.id.clone(), len(self.colliders));
+            push(self.colliders, collider);
+        }
+    }
+
+    pub fn add_interactable(&mut self, WorldInteractable interactable) {
+        if let some(&index) = self.index_by_interactable_id.get(&interactable.id) {
+            self.interactables[index].target = interactable.target;
+            self.interactables[index].max_distance = interactable.max_distance;
+            self.interactables[index]
+                .commands
+                .extend(interactable.commands);
+        } else {
+            self.index_by_interactable_id
+                .insert(interactable.id.clone(), len(self.interactables));
+            push(self.interactables, interactable);
+        }
+    }
+
+    pub fn add_trigger(&mut self, WorldTrigger trigger) {
+        if let some(&index) = self.index_by_trigger_id.get(&trigger.id) {
+            self.triggers[index].bounds = trigger.bounds;
+            self.triggers[index].once = trigger.once;
+            self.triggers[index].commands.extend(trigger.commands);
+        } else {
+            self.index_by_trigger_id
+                .insert(trigger.id.clone(), len(self.triggers));
+            push(self.triggers, trigger);
+        }
+    }
+
+    pub fn merge(&mut self, World3D other) {
+        for entity in other.entities {
+            self.add_entity(entity);
+        }
+        for spawn in other.spawns {
+            self.add_spawn(spawn);
+        }
+        for profile in other.camera_profiles {
+            self.add_camera_profile(profile);
+        }
+        for profile in other.controller_profiles {
+            self.add_controller_profile(profile);
+        }
+        for transition in other.transitions {
+            self.add_transition(transition);
+        }
+        for sequence in other.sequences {
+            self.add_sequence(sequence);
+        }
+        for light in other.lights {
+            self.add_light(light);
+        }
+        for collider in other.colliders {
+            self.add_collider(collider);
+        }
+        for interactable in other.interactables {
+            self.add_interactable(interactable);
+        }
+        for trigger in other.triggers {
+            self.add_trigger(trigger);
+        }
+    }
+
+    pub fn entities(&self) -> &[WorldEntity] {
+        &self.entities
+    }
+
+    pub fn spawns(&self) -> &[WorldSpawn] {
+        &self.spawns
+    }
+
+    pub fn camera_profiles(&self) -> &[WorldCameraProfile] {
+        &self.camera_profiles
+    }
+
+    pub fn controller_profiles(&self) -> &[WorldControllerProfile] {
+        &self.controller_profiles
+    }
+
+    pub fn transitions(&self) -> &[WorldTransition] {
+        &self.transitions
+    }
+
+    pub fn sequences(&self) -> &[WorldSequence] {
+        &self.sequences
+    }
+
+    pub fn lights(&self) -> &[WorldLight] {
+        &self.lights
+    }
+
+    pub fn colliders(&self) -> &[WorldCollider] {
+        &self.colliders
+    }
+
+    pub fn interactables(&self) -> &[WorldInteractable] {
+        &self.interactables
+    }
+
+    pub fn triggers(&self) -> &[WorldTrigger] {
+        &self.triggers
+    }
+
+    pub fn entity(&self, &str id) -> option<&WorldEntity> {
+        self.index_by_entity_id
+            .get(id)
+            .and_then(|&index| self.entities.get(index))
+    }
+
+    pub fn entity_mut(&mut self, &str id) -> option<&mut WorldEntity> {
+        self.index_by_entity_id
+            .get(id)
+            .and_then(|&index| self.entities.get_mut(index))
+    }
+
+    pub fn set_entity_tags(&mut self, &str id, impl Into<list<text>> tags) -> bool {
+        let some(entity) = self.entity_mut(id) else {
+            return false;
+        };
+        entity.tags = tags.into();
+        true
+    }
+
+    pub fn entity_has_tag(&self, &str id, &str tag) -> bool {
+        self.entity(id)
+            .is_some_and(|entity| entity.tags.iter().any(|entity_tag| entity_tag == tag))
+    }
+
+    pub fn entities_with_tag<'a>(&'a self, &'a str tag) -> impl Iterator<Item = &'a WorldEntity> {
+        self.entities
+            .iter()
+            .filter(move |entity| entity.tags.iter().any(|entity_tag| entity_tag == tag))
+    }
+
+    pub fn spawn(&self, &str id) -> option<&WorldSpawn> {
+        self.index_by_spawn_id
+            .get(id)
+            .and_then(|&index| self.spawns.get(index))
+    }
+
+    pub fn spawn_mut(&mut self, &str id) -> option<&mut WorldSpawn> {
+        self.index_by_spawn_id
+            .get(id)
+            .and_then(|&index| self.spawns.get_mut(index))
+    }
+
+    pub fn camera_profile(&self, &str id) -> option<&WorldCameraProfile> {
+        self.index_by_camera_profile_id
+            .get(id)
+            .and_then(|&index| self.camera_profiles.get(index))
+    }
+
+    pub fn controller_profile(&self, &str id) -> option<&WorldControllerProfile> {
+        self.index_by_controller_profile_id
+            .get(id)
+            .and_then(|&index| self.controller_profiles.get(index))
+    }
+
+    pub fn transition(&self, &str id) -> option<&WorldTransition> {
+        self.index_by_transition_id
+            .get(id)
+            .and_then(|&index| self.transitions.get(index))
+    }
+
+    pub fn sequence(&self, &str id) -> option<&WorldSequence> {
+        self.index_by_sequence_id
+            .get(id)
+            .and_then(|&index| self.sequences.get(index))
+    }
+
+    pub fn camera_for_profile(&self, &str id) -> result<Camera3D, text> {
+        let profile = self
+            .camera_profile(id)
+            .ok_or_else(|| format!("missing camera profile '{id}'"))?;
+        let spawn = self.spawn(&profile.spawn).ok_or_else(|| {
+            format!(
+                "camera profile '{}' references missing spawn '{}'",
+                profile.id, profile.spawn
+            )
+        })?;
+        ok(profile.camera_for_spawn(spawn))
+    }
+
+    pub fn light(&self, &str id) -> option<&WorldLight> {
+        self.index_by_light_id
+            .get(id)
+            .and_then(|&index| self.lights.get(index))
+    }
+
+    pub fn light_mut(&mut self, &str id) -> option<&mut WorldLight> {
+        self.index_by_light_id
+            .get(id)
+            .and_then(|&index| self.lights.get_mut(index))
+    }
+
+    pub fn collider(&self, &str id) -> option<&WorldCollider> {
+        self.index_by_collider_id
+            .get(id)
+            .and_then(|&index| self.colliders.get(index))
+    }
+
+    pub fn interactable(&self, &str id) -> option<&WorldInteractable> {
+        self.index_by_interactable_id
+            .get(id)
+            .and_then(|&index| self.interactables.get(index))
+    }
+
+    pub fn trigger(&self, &str id) -> option<&WorldTrigger> {
+        self.index_by_trigger_id
+            .get(id)
+            .and_then(|&index| self.triggers.get(index))
+    }
+
+    pub fn interactable_for_target(&self, &str target) -> option<&WorldInteractable> {
+        self.interactables
+            .iter()
+            .find(|interactable| interactable.target == target)
+    }
+
+    pub fn point_lights(&self) -> list<PointLight> {
+        self.lights.iter().map(|light| light.light).collect()
+    }
+
+    pub fn collider_bounds(&self) -> impl Iterator<Item = Aabb> + '_ {
+        self.colliders.iter().map(|collider| collider.bounds)
+    }
+
+    pub fn collides(&self, Aabb bounds) -> bool {
+        self.colliders
+            .iter()
+            .any(|collider| collider.bounds.intersects(bounds))
+    }
+
+    pub fn ground_height_at(&self, f32 x, f32 z, f32 fallback) -> f32 {
+        self.colliders
+            .iter()
+            .filter(|collider| {
+                x >= collider.bounds.min.x
+                    && x <= collider.bounds.max.x
+                    && z >= collider.bounds.min.z
+                    && z <= collider.bounds.max.z
+            })
+            .map(|collider| collider.bounds.max.y)
+            .fold(fallback, f32::max)
+    }
+
+    /// Returns the highest support that the player can actually step onto.
+    ///
+    /// The unrestricted ground query is useful for authoring and ray tests,
+    /// but a first-person controller must not reinterpret a wall or door jamb
+    /// as a floor merely because its X/Z footprint contains the next sample.
+    pub fn reachable_ground_height_at(
+        &self,
+        f32 x,
+        f32 z,
+        f32 current_feet_y,
+        f32 max_step_height,
+        f32 fallback,
+    ) -> f32 {
+        runtime::reachable_ground_height(
+            self.collider_bounds(),
+            x,
+            z,
+            current_feet_y,
+            max_step_height,
+            fallback,
+        )
+    }
+
+    pub fn build_scene<'a>(
+        &'a self,
+        &'a VisualAssetCatalog visuals,
+        &VisualMaterialCatalog materials,
+        &'a AssetRegistry textures,
+        VisualRenderConfig<'a> config,
+    ) -> result<Scene3D<'a>, text> {
+        let mut scene = Scene3D::new();
+        for entity in &self.entities {
+            scene.add(self.build_entity_instance(entity, visuals, materials, textures, config)?);
+        }
+        ok(scene)
+    }
+
+    pub fn build_entity_instance<'a>(
+        &'a self,
+        &WorldEntity entity,
+        &'a VisualAssetCatalog visuals,
+        &VisualMaterialCatalog materials,
+        &'a AssetRegistry textures,
+        VisualRenderConfig<'a> config,
+    ) -> result<MeshInstance<'a>, text> {
+        let asset = visuals.find(&entity.visual).ok_or_else(|| {
+            format!(
+                "entity '{}' references missing visual '{}'",
+                entity.id, entity.visual
+            )
+        })?;
+        build_visual_instance(asset, entity.transform, materials, textures, config)
+    }
+}

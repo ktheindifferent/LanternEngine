@@ -1,0 +1,149 @@
+// Rows multiply column vectors. Store each row inline so a transform
+// never allocates a list or needs mutable memory from the host.
+use std math;
+
+copy struct Row(f32 x, f32 y, f32 z, f32 w);
+copy struct Matrix(Row a, Row b, Row c, Row d);
+copy struct Basis(V3 a, V3 b, V3 c);
+
+fn affine(Row a, Row b, Row c) -> Matrix {
+    return Matrix(a, b, c, Row(0.0, 0.0, 0.0, 1.0));
+}
+
+export fn translation(V3 t) -> Matrix {
+    return affine(Row(1.0, 0.0, 0.0, t.x), Row(0.0, 1.0, 0.0, t.y), Row(0.0, 0.0, 1.0, t.z));
+}
+
+export fn scaling(V3 s) -> Matrix {
+    return affine(Row(s.x, 0.0, 0.0, 0.0), Row(0.0, s.y, 0.0, 0.0), Row(0.0, 0.0, s.z, 0.0));
+}
+
+export fn rotation_x(f32 angle) -> Matrix {
+    let s = math.sin(angle);
+    let c = math.cos(angle);
+    return affine(Row(1.0, 0.0, 0.0, 0.0), Row(0.0, c, -s, 0.0), Row(0.0, s, c, 0.0));
+}
+
+export fn rotation_y(f32 angle) -> Matrix {
+    let s = math.sin(angle);
+    let c = math.cos(angle);
+    return affine(Row(c, 0.0, s, 0.0), Row(0.0, 1.0, 0.0, 0.0), Row(-s, 0.0, c, 0.0));
+}
+
+export fn rotation_z(f32 angle) -> Matrix {
+    let s = math.sin(angle);
+    let c = math.cos(angle);
+    return affine(Row(c, -s, 0.0, 0.0), Row(s, c, 0.0, 0.0), Row(0.0, 0.0, 1.0, 0.0));
+}
+
+export fn rotation_quat(Quaternion value) -> Matrix {
+    let q = unit_quat(value);
+    let x = q.x;
+    let y = q.y;
+    let z = q.z;
+    let w = q.w;
+    return affine(
+        Row(1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w), 0.0),
+        Row(2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w), 0.0),
+        Row(2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y), 0.0));
+}
+
+fn product_row(Row a, Matrix b) -> Row {
+    return Row(
+        a.x * b.a.x + a.y * b.b.x + a.z * b.c.x + a.w * b.d.x,
+        a.x * b.a.y + a.y * b.b.y + a.z * b.c.y + a.w * b.d.y,
+        a.x * b.a.z + a.y * b.b.z + a.z * b.c.z + a.w * b.d.z,
+        a.x * b.a.w + a.y * b.b.w + a.z * b.c.w + a.w * b.d.w);
+}
+
+export fn mul_matrix(Matrix a, Matrix b) -> Matrix {
+    return Matrix(product_row(a.a, b), product_row(a.b, b), product_row(a.c, b), product_row(a.d, b));
+}
+
+export fn from_trs(V3 t, Quaternion r, V3 s) -> Matrix {
+    return mul_matrix(mul_matrix(translation(t), rotation_quat(r)), scaling(s));
+}
+
+// Expand T * yaw(Y) * pitch(X) * roll(Z) * S once per instance. Static
+// scenery often uses only yaw, or no rotation at all.
+export fn from_euler_trs(V3 t, V3 r, V3 s) -> Matrix {
+    if r.x == 0.0 && r.z == 0.0 {
+        if r.y == 0.0 {
+            return affine(Row(s.x, 0.0, 0.0, t.x), Row(0.0, s.y, 0.0, t.y), Row(0.0, 0.0, s.z, t.z));
+        }
+        let yaw_sin = math.sin(r.y);
+        let yaw_cos = math.cos(r.y);
+        return affine(
+            Row(yaw_cos * s.x, 0.0, yaw_sin * s.z, t.x),
+            Row(0.0, s.y, 0.0, t.y),
+            Row(-yaw_sin * s.x, 0.0, yaw_cos * s.z, t.z));
+    }
+    let sx = math.sin(r.x);
+    let cx = math.cos(r.x);
+    let sy = math.sin(r.y);
+    let cy = math.cos(r.y);
+    let sz = math.sin(r.z);
+    let cz = math.cos(r.z);
+    return affine(
+        Row((cy * cz + sy * sx * sz) * s.x, (-cy * sz + sy * sx * cz) * s.y, sy * cx * s.z, t.x),
+        Row(cx * sz * s.x, cx * cz * s.y, -sx * s.z, t.y),
+        Row((-sy * cz + cy * sx * sz) * s.x, (sy * sz + cy * sx * cz) * s.y, cy * cx * s.z, t.z));
+}
+
+export fn perspective(f32 fov_y, f32 aspect, f32 near, f32 far) -> Matrix {
+    let f = 1.0 / math.tan(fov_y * 0.5);
+    return Matrix(
+        Row(f / math.max(aspect, 0.001), 0.0, 0.0, 0.0),
+        Row(0.0, f, 0.0, 0.0),
+        Row(0.0, 0.0, (far + near) / (near - far), (2.0 * far * near) / (near - far)),
+        Row(0.0, 0.0, -1.0, 0.0));
+}
+
+export fn look_at(V3 eye, V3 target, V3 up) -> Matrix {
+    let f = normalize3(sub3(target, eye));
+    let s = normalize3(cross(f, normalize3(up)));
+    let u = cross(s, f);
+    return affine(
+        Row(s.x, s.y, s.z, -dot3(s, eye)),
+        Row(u.x, u.y, u.z, -dot3(u, eye)),
+        Row(-f.x, -f.y, -f.z, dot3(f, eye)));
+}
+
+fn linear(Row row, V3 v) -> f32 { return row.x * v.x + row.y * v.y + row.z * v.z; }
+
+export fn transform_point(Matrix m, V3 v) -> Row {
+    return Row(linear(m.a, v) + m.a.w, linear(m.b, v) + m.b.w, linear(m.c, v) + m.c.w, linear(m.d, v) + m.d.w);
+}
+
+export fn transform_vector(Matrix m, V3 v) -> V3 {
+    return V3(linear(m.a, v), linear(m.b, v), linear(m.c, v));
+}
+
+fn xyz(Row r) -> V3 { return V3(r.x, r.y, r.z); }
+
+// Inverse transpose for non-uniform scale. A flat instance has no
+// inverse, so keep its original linear part.
+export fn normal_matrix(Matrix m) -> Basis {
+    let a = xyz(m.a);
+    let b = xyz(m.b);
+    let c = xyz(m.c);
+    let bc = cross(b, c);
+    let determinant = a.x * bc.x - a.y * (b.x * c.z - b.z * c.x) + a.z * bc.z;
+    if math.abs(determinant) <= 1e-6 { return Basis(a, b, c); }
+    let inv = 1.0 / determinant;
+    return Basis(scale3(bc, inv), scale3(cross(c, a), inv), scale3(cross(a, b), inv));
+}
+
+fn normal_from_basis(Basis basis, V3 v) -> V3 {
+    return normalize3(V3(dot3(basis.a, v), dot3(basis.b, v), dot3(basis.c, v)));
+}
+
+export fn transform_normal(Matrix m, V3 v) -> V3 {
+    return normal_from_basis(normal_matrix(m), v);
+}
+
+fn finite_row(Row row) -> bool { return finite3(xyz(row)) && math.finite(row.w); }
+
+export fn finite_matrix(Matrix m) -> bool {
+    return finite_row(m.a) && finite_row(m.b) && finite_row(m.c) && finite_row(m.d);
+}

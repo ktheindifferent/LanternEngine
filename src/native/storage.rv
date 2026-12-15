@@ -1,0 +1,1633 @@
+use rust native;
+mod sdl;
+pub use sdl::SdlStorage;
+
+use std::collections::HashMap;
+use std::env;
+use std::fs::{create_dir_all, read, read_dir, remove_file, write};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const STORAGE_NS_SAVES: &str = "saves";
+pub const STORAGE_NS_NOTES: &str = "notes";
+pub const STORAGE_NS_APP_STATE: &str = "app_state";
+pub const STORAGE_NS_SETTINGS: &str = "settings";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageScope {
+    UserData,
+    UserConfig,
+    Cache,
+    SharedData,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoragePaths {
+    text app_id,
+    PathBuf data_dir,
+    PathBuf config_dir,
+    PathBuf cache_dir,
+    PathBuf shared_data_dir,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileStorage {
+    PathBuf root,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageNamespace {
+    text prefix,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalStorageBackend {
+    text prefix,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LanternApiMethod {
+    Get,
+    Put,
+    Delete,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanternApiRequest {
+    pub LanternApiMethod method,
+    pub text url,
+    pub option<text> bearer_token,
+    pub list<u8> body,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanternApiResponse {
+    pub u16 status,
+    pub list<u8> body,
+}
+
+#[derive(Clone, Debug)]
+pub struct LanternApiStorage<C> {
+    text base_url,
+    text app_id,
+    option<text> bearer_token,
+    C client,
+}
+
+#[derive(Clone, Debug)]
+pub enum StorageProvider<C> {
+    File(FileStorage),
+    LocalStorage(LocalStorageBackend),
+    LanternApi(LanternApiStorage<C>),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NoopLanternApiClient;
+
+#[derive(Clone, Debug)]
+pub struct BlockingHttpLanternApiClient {
+    Duration timeout,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StorageDocument {
+    list<(text, text)> entries,
+}
+
+pub trait StorageBackend {
+    fn write_bytes(&self, &str key, &[u8] bytes) -> result<(), text>;
+    fn read_bytes(&self, &str key) -> result<option<list<u8>>, text>;
+    fn delete(&self, &str key) -> result<bool, text>;
+    fn list_keys(&self, &str prefix) -> result<list<text>, text>;
+
+    fn write_string(&self, &str key, &str value) -> result<(), text> {
+        self.write_bytes(key, value.as_bytes())
+    }
+
+    fn read_string(&self, &str key) -> result<option<text>, text> {
+        self.read_bytes(key)?
+            .map(|bytes| String::from_utf8(bytes).map_err(|err| err.to_string()))
+            .transpose()
+    }
+}
+
+pub trait LanternApiClient {
+    fn send(&self, LanternApiRequest request) -> result<LanternApiResponse, text>;
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MemoryStorage {
+    Arc<Mutex<HashMap<text, list<u8>>>> entries,
+}
+
+impl StorageNamespace {
+    pub fn saves() -> Self {
+        Self::unchecked(STORAGE_NS_SAVES)
+    }
+
+    pub fn notes() -> Self {
+        Self::unchecked(STORAGE_NS_NOTES)
+    }
+
+    pub fn app_state() -> Self {
+        Self::unchecked(STORAGE_NS_APP_STATE)
+    }
+
+    pub fn settings() -> Self {
+        Self::unchecked(STORAGE_NS_SETTINGS)
+    }
+
+    pub fn custom(impl AsRef<Path> prefix) -> result<Self, text> {
+        ok(Self {
+            prefix: storage_key_string(prefix.as_ref().to_string_lossy().trim_end_matches(['/', '\\']))?,
+        })
+    }
+
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    pub fn key(&self, impl AsRef<Path> name) -> result<text, text> {
+        let name = storage_key_string(name.as_ref().to_string_lossy().as_ref())?;
+        ok(format!("{}/{name}", self.prefix))
+    }
+
+    fn unchecked(&str prefix) -> Self {
+        Self {
+            prefix: prefix.to_string(),
+        }
+    }
+}
+
+impl StorageDocument {
+    pub fn load(&impl StorageBackend storage, &str key) -> result<option<Self>, text> {
+        storage
+            .read_string(key)?
+            .map(|text| Self::parse(&text))
+            .transpose()
+    }
+
+    pub fn parse(&str text) -> result<Self, text> {
+        let mut document = Self::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if is_empty(line) || line.starts_with('#') {
+                continue;
+            }
+            let some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            document.set(key.trim(), value.trim());
+        }
+        ok(document)
+    }
+
+    pub fn to_text(&self) -> text {
+        let mut text = String::new();
+        for (key, value) in &self.entries {
+            text.push_str(key);
+            push(text, '=');
+            text.push_str(value);
+            push(text, '\n');
+        }
+        text
+    }
+
+    pub fn save(&self, &impl StorageBackend storage, &str key) -> result<(), text> {
+        storage.write_string(key, &self.to_text())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        is_empty(self.entries)
+    }
+
+    pub fn get(&self, &str key) -> option<&str> {
+        self.entries
+            .iter()
+            .find(|(entry, _)| entry == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub fn parse_value<T: std::str::FromStr>(&self, &str key, T fallback) -> T {
+        self.get(key)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(fallback)
+    }
+
+    pub fn set(&mut self, &str key, impl ToString value) {
+        let key = key.trim();
+        if is_empty(key) || key.contains('=') || key.chars().any(char::is_whitespace) {
+            return;
+        }
+        if let some((_, slot)) = self.entries.iter_mut().find(|(entry, _)| entry == key) {
+            *slot = value.to_string();
+        } else {
+            push(self.entries, (key.to_string(), value.to_string()));
+        }
+    }
+}
+
+impl StoragePaths {
+    pub fn for_app(impl Into<text> app_id) -> result<Self, text> {
+        let app_id = app_id.into();
+        validate_app_id(&app_id)?;
+        ok(Self {
+            data_dir: platform_dir(StorageScope::UserData, &app_id)?,
+            config_dir: platform_dir(StorageScope::UserConfig, &app_id)?,
+            cache_dir: platform_dir(StorageScope::Cache, &app_id)?,
+            shared_data_dir: platform_dir(StorageScope::SharedData, &app_id)?,
+            app_id,
+        })
+    }
+
+    pub fn with_data_dir(impl Into<text> app_id, impl Into<PathBuf> data_dir) -> Self {
+        let data_dir = data_dir.into();
+        Self {
+            app_id: app_id.into(),
+            config_dir: data_dir.join("config"),
+            cache_dir: data_dir.join("cache"),
+            shared_data_dir: data_dir.join("shared"),
+            data_dir,
+        }
+    }
+
+    pub fn with_dirs(
+        impl Into<text> app_id,
+        impl Into<PathBuf> data_dir,
+        impl Into<PathBuf> config_dir,
+        impl Into<PathBuf> cache_dir,
+        impl Into<PathBuf> shared_data_dir,
+    ) -> Self {
+        Self {
+            app_id: app_id.into(),
+            data_dir: data_dir.into(),
+            config_dir: config_dir.into(),
+            cache_dir: cache_dir.into(),
+            shared_data_dir: shared_data_dir.into(),
+        }
+    }
+
+    pub fn app_id(&self) -> &str {
+        &self.app_id
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    pub fn shared_data_dir(&self) -> &Path {
+        &self.shared_data_dir
+    }
+
+    pub fn dir(&self, StorageScope scope) -> &Path {
+        match scope {
+            StorageScope::UserData => &self.data_dir,
+            StorageScope::UserConfig => &self.config_dir,
+            StorageScope::Cache => &self.cache_dir,
+            StorageScope::SharedData => &self.shared_data_dir,
+        }
+    }
+
+    pub fn store(&self, StorageScope scope) -> FileStorage {
+        FileStorage::new(self.dir(scope))
+    }
+
+    pub fn data_store(&self) -> FileStorage {
+        self.store(StorageScope::UserData)
+    }
+
+    pub fn config_store(&self) -> FileStorage {
+        self.store(StorageScope::UserConfig)
+    }
+
+    pub fn cache_store(&self) -> FileStorage {
+        self.store(StorageScope::Cache)
+    }
+
+    pub fn shared_data_store(&self) -> FileStorage {
+        self.store(StorageScope::SharedData)
+    }
+
+    pub fn world_save_dir(&self) -> PathBuf {
+        self.data_dir.join("world_saves")
+    }
+}
+
+impl StorageProvider<NoopLanternApiClient> {
+    pub fn for_app(impl Into<text> app_id, StorageScope scope) -> result<Self, text> {
+        let app_id = app_id.into();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = scope;
+            ok(Self::LocalStorage(LocalStorageBackend::for_app(app_id)?))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            ok(Self::File(FileStorage::for_app(app_id, scope)?))
+        }
+    }
+
+    pub fn file_for_app(impl Into<text> app_id, StorageScope scope) -> result<Self, text> {
+        ok(Self::File(FileStorage::for_app(app_id, scope)?))
+    }
+}
+
+impl<C> StorageProvider<C> {
+    pub fn file(impl Into<PathBuf> root) -> Self {
+        Self::File(FileStorage::new(root))
+    }
+
+    pub fn local_storage(impl AsRef<str> app_id) -> result<Self, text> {
+        ok(Self::LocalStorage(LocalStorageBackend::for_app(app_id)?))
+    }
+
+    pub fn lantern_api(impl Into<text> base_url, impl Into<text> app_id, C client) -> Self {
+        Self::LanternApi(LanternApiStorage::new(base_url, app_id, client))
+    }
+}
+
+impl<C: LanternApiClient> StorageBackend for StorageProvider<C> {
+    fn write_bytes(&self, &str key, &[u8] bytes) -> result<(), text> {
+        match self {
+            Self::File(storage) => storage.write_bytes(key, bytes),
+            Self::LocalStorage(storage) => storage.write_bytes(key, bytes),
+            Self::LanternApi(storage) => storage.write_bytes(key, bytes),
+        }
+    }
+
+    fn read_bytes(&self, &str key) -> result<option<list<u8>>, text> {
+        match self {
+            Self::File(storage) => storage.read_bytes(key),
+            Self::LocalStorage(storage) => storage.read_bytes(key),
+            Self::LanternApi(storage) => storage.read_bytes(key),
+        }
+    }
+
+    fn delete(&self, &str key) -> result<bool, text> {
+        match self {
+            Self::File(storage) => StorageBackend::delete(storage, key),
+            Self::LocalStorage(storage) => storage.delete(key),
+            Self::LanternApi(storage) => storage.delete(key),
+        }
+    }
+
+    fn list_keys(&self, &str prefix) -> result<list<text>, text> {
+        match self {
+            Self::File(storage) => storage.list_keys(prefix),
+            Self::LocalStorage(storage) => storage.list_keys(prefix),
+            Self::LanternApi(storage) => storage.list_keys(prefix),
+        }
+    }
+}
+
+impl FileStorage {
+    pub fn for_app(impl Into<text> app_id, StorageScope scope) -> result<Self, text> {
+        ok(StoragePaths::for_app(app_id)?.store(scope))
+    }
+
+    pub fn new(impl Into<PathBuf> root) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn write(&self, impl AsRef<Path> key, &[u8] bytes) -> result<(), text> {
+        let path = self.key_path(key)?;
+        if let some(parent) = path.parent() {
+            create_dir_all(parent).map_err(|err| {
+                format!(
+                    "failed to create storage directory '{}': {err}",
+                    parent.display()
+                )
+            })?;
+        }
+        write(&path, bytes)
+            .map_err(|err| format!("failed to write storage key '{}': {err}", path.display()))
+    }
+
+    pub fn write_string(&self, impl AsRef<Path> key, &str value) -> result<(), text> {
+        self.write(key, value.as_bytes())
+    }
+
+    pub fn read(&self, impl AsRef<Path> key) -> result<option<list<u8>>, text> {
+        let path = self.key_path(key)?;
+        if !path.exists() {
+            return ok(none());
+        }
+        read(&path)
+            .map(Some)
+            .map_err(|err| format!("failed to read storage key '{}': {err}", path.display()))
+    }
+
+    pub fn read_string(&self, impl AsRef<Path> key) -> result<option<text>, text> {
+        self.read(key)?
+            .map(|bytes| String::from_utf8(bytes).map_err(|err| err.to_string()))
+            .transpose()
+    }
+
+    pub fn delete(&self, impl AsRef<Path> key) -> result<bool, text> {
+        let path = self.key_path(key)?;
+        if !path.exists() {
+            return ok(false);
+        }
+        remove_file(&path)
+            .map_err(|err| format!("failed to delete storage key '{}': {err}", path.display()))?;
+        ok(true)
+    }
+
+    pub fn list(&self, impl AsRef<Path> prefix) -> result<list<text>, text> {
+        let prefix = storage_prefix(prefix)?;
+        let root = self.root.join(&prefix);
+        if !root.exists() {
+            return ok(Vec::new());
+        }
+        let mut keys = Vec::new();
+        collect_keys(&root, &self.root, &mut keys)?;
+        keys.sort();
+        ok(keys)
+    }
+
+    fn key_path(&self, impl AsRef<Path> key) -> result<PathBuf, text> {
+        ok(self.root.join(storage_key(key)?))
+    }
+}
+
+impl StorageBackend for FileStorage {
+    fn write_bytes(&self, &str key, &[u8] bytes) -> result<(), text> {
+        self.write(storage_key_string(key)?, bytes)
+    }
+
+    fn read_bytes(&self, &str key) -> result<option<list<u8>>, text> {
+        self.read(storage_key_string(key)?)
+    }
+
+    fn delete(&self, &str key) -> result<bool, text> {
+        self.delete(storage_key_string(key)?)
+    }
+
+    fn list_keys(&self, &str prefix) -> result<list<text>, text> {
+        let prefix = storage_prefix_string(prefix)?;
+        let parent = prefix.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let mut keys = self.list(parent)?;
+        keys.retain(|key| key.starts_with(&prefix));
+        ok(keys)
+    }
+}
+
+impl MemoryStorage {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl StorageBackend for MemoryStorage {
+    fn write_bytes(&self, &str key, &[u8] bytes) -> result<(), text> {
+        let key = storage_key_string(key)?;
+        self.entries
+            .lock()
+            .map_err(|_| "memory storage lock is poisoned".to_string())?
+            .insert(key, bytes.to_vec());
+        ok(())
+    }
+
+    fn read_bytes(&self, &str key) -> result<option<list<u8>>, text> {
+        let key = storage_key_string(key)?;
+        ok(self
+            .entries
+            .lock()
+            .map_err(|_| "memory storage lock is poisoned".to_string())?
+            .get(&key)
+            .cloned())
+    }
+
+    fn delete(&self, &str key) -> result<bool, text> {
+        let key = storage_key_string(key)?;
+        ok(self
+            .entries
+            .lock()
+            .map_err(|_| "memory storage lock is poisoned".to_string())?
+            .remove(&key)
+            .is_some())
+    }
+
+    fn list_keys(&self, &str prefix) -> result<list<text>, text> {
+        let prefix = storage_prefix_string(prefix)?;
+        let mut keys = self
+            .entries
+            .lock()
+            .map_err(|_| "memory storage lock is poisoned".to_string())?
+            .keys()
+            .filter(|key| key.starts_with(&prefix))
+            .cloned()
+            .collect::<list<_>>();
+        keys.sort();
+        ok(keys)
+    }
+}
+
+impl LocalStorageBackend {
+    pub fn for_app(impl AsRef<str> app_id) -> result<Self, text> {
+        validate_app_id(app_id.as_ref())?;
+        ok(Self {
+            prefix: format!("lantern:{}:", app_id.as_ref()),
+        })
+    }
+
+    pub fn with_prefix(impl Into<text> prefix) -> Self {
+        Self {
+            prefix: prefix.into(),
+        }
+    }
+
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))]
+impl StorageBackend for LocalStorageBackend {
+    fn write_bytes(&self, &str key, &[u8] bytes) -> result<(), text> {
+        let key = storage_key_string(key)?;
+        web_local_storage()?
+            .set_item(&format!("{}{}", self.prefix, key), &encode_hex(bytes))
+            .map_err(|err| format!("{err:?}"))
+    }
+
+    fn read_bytes(&self, &str key) -> result<option<list<u8>>, text> {
+        let key = storage_key_string(key)?;
+        web_local_storage()?
+            .get_item(&format!("{}{}", self.prefix, key))
+            .map_err(|err| format!("{err:?}"))?
+            .map(|value| decode_hex(&value))
+            .transpose()
+    }
+
+    fn delete(&self, &str key) -> result<bool, text> {
+        let key = storage_key_string(key)?;
+        let storage = web_local_storage()?;
+        let key = format!("{}{}", self.prefix, key);
+        let existed = storage
+            .get_item(&key)
+            .map_err(|err| format!("{err:?}"))?
+            .is_some();
+        storage
+            .remove_item(&key)
+            .map_err(|err| format!("{err:?}"))?;
+        ok(existed)
+    }
+
+    fn list_keys(&self, &str prefix) -> result<list<text>, text> {
+        let prefix = storage_prefix_string(prefix)?;
+        let storage = web_local_storage()?;
+        let storage_prefix = format!("{}{}", self.prefix, prefix);
+        let mut keys = Vec::new();
+        for index in 0..storage.length().map_err(|err| format!("{err:?}"))? {
+            let some(key) = storage.key(index).map_err(|err| format!("{err:?}"))? else {
+                continue;
+            };
+            if let some(stripped) = key.strip_prefix(&storage_prefix) {
+                push(keys, format!("{prefix}{stripped}"));
+            }
+        }
+        keys.sort();
+        ok(keys)
+    }
+}
+
+#[cfg(target_os = "emscripten")]
+#[repr(i32)]
+enum BrowserStorageOp {
+    Write = 0,
+    Read = 1,
+    Delete = 2,
+    List = 3,
+}
+
+#[cfg(target_os = "emscripten")]
+impl LocalStorageBackend {
+    // Keep user input separate from the fixed script in browser_storage.js.
+    // Reads and listings can grow across calls when a second tab writes.
+    fn invoke(&self, BrowserStorageOp op, &str key, &str value) -> result<option<text>, text> {
+        unsafe extern "C" {
+            static lantern_storage_js: u8;
+            fn emscripten_asm_const_int(*const u8 code, *const std::ffi::c_char sig, ...) -> i32;
+        }
+
+        let op = op as i32;
+        let mut output = Vec::<u8>::new();
+        for _ in 0..3 {
+            // The callback runs synchronously. Each wasm32 argument occupies
+            // one i32 slot. It writes at most output.len() bytes and keeps
+            // no pointers after returning.
+            let n = unsafe {
+                emscripten_asm_const_int(
+                    &raw const lantern_storage_js, c"iiiiiiiii".as_ptr(),
+                    op, self.prefix.as_ptr(), len(self.prefix),
+                    key.as_ptr(), len(key), value.as_ptr(), len(value),
+                    output.as_mut_ptr(), len(output),
+                )
+            };
+            if n == -1 { return ok(none()); }
+            if n == -3 { return err("browser storage quota exceeded".to_string()); }
+            if n < 0 { return err("browser localStorage is unavailable".to_string()); }
+            let n = n as usize;
+            if n <= len(output) {
+                output.truncate(n);
+                return String::from_utf8(output).map(Some).map_err(|e| e.to_string());
+            }
+            output.resize(n, 0);
+        }
+        err("browser storage changed during read".to_string())
+    }
+}
+
+#[cfg(target_os = "emscripten")]
+impl StorageBackend for LocalStorageBackend {
+    fn write_bytes(&self, &str key, &[u8] bytes) -> result<(), text> {
+        let key = storage_key_string(key)?;
+        self.invoke(BrowserStorageOp::Write, &key, &encode_hex(bytes))?;
+        ok(())
+    }
+
+    fn read_bytes(&self, &str key) -> result<option<list<u8>>, text> {
+        let key = storage_key_string(key)?;
+        self.invoke(BrowserStorageOp::Read, &key, "")?.as_deref().map(decode_hex).transpose()
+    }
+
+    fn delete(&self, &str key) -> result<bool, text> {
+        let key = storage_key_string(key)?;
+        ok(self.invoke(BrowserStorageOp::Delete, &key, "")?.is_some())
+    }
+
+    fn list_keys(&self, &str prefix) -> result<list<text>, text> {
+        let prefix = storage_prefix_string(prefix)?;
+        let entries = self.invoke(BrowserStorageOp::List, &prefix, "")?.unwrap_or_default();
+        let mut keys = entries.split_terminator('\0').map(str::to_string).collect::<list<_>>();
+        keys.sort();
+        ok(keys)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StorageBackend for LocalStorageBackend {
+    fn write_bytes(&self, &str _key, &[u8] _bytes) -> result<(), text> {
+        err("localStorage is only available on wasm32 web targets".to_string())
+    }
+
+    fn read_bytes(&self, &str _key) -> result<option<list<u8>>, text> {
+        err("localStorage is only available on wasm32 web targets".to_string())
+    }
+
+    fn delete(&self, &str _key) -> result<bool, text> {
+        err("localStorage is only available on wasm32 web targets".to_string())
+    }
+
+    fn list_keys(&self, &str _prefix) -> result<list<text>, text> {
+        err("localStorage is only available on wasm32 web targets".to_string())
+    }
+}
+
+impl<C> LanternApiStorage<C> {
+    pub fn new(impl Into<text> base_url, impl Into<text> app_id, C client) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            app_id: app_id.into(),
+            bearer_token: none(),
+            client,
+        }
+    }
+
+    pub fn with_bearer_token(mut self, impl Into<text> token) -> Self {
+        self.bearer_token = some(token.into());
+        self
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn app_id(&self) -> &str {
+        &self.app_id
+    }
+
+    fn key_url(&self, &str key) -> result<text, text> {
+        ok(format!(
+            "{}/storage/{}/{}",
+            self.base_url,
+            url_encode(&self.app_id),
+            url_encode(&storage_key_string(key)?)
+        ))
+    }
+
+    fn list_url(&self, &str prefix) -> result<text, text> {
+        ok(format!(
+            "{}/storage/{}?prefix={}",
+            self.base_url,
+            url_encode(&self.app_id),
+            url_encode(&storage_prefix_string(prefix)?)
+        ))
+    }
+
+    fn request(&self, LanternApiMethod method, text url, list<u8> body) -> LanternApiRequest {
+        LanternApiRequest {
+            method,
+            url,
+            bearer_token: self.bearer_token.clone(),
+            body,
+        }
+    }
+}
+
+impl<C: LanternApiClient> StorageBackend for LanternApiStorage<C> {
+    fn write_bytes(&self, &str key, &[u8] bytes) -> result<(), text> {
+        let request = self.request(LanternApiMethod::Put, self.key_url(key)?, bytes.to_vec());
+        let response = self.client.send(request)?;
+        match response.status {
+            200 | 201 | 204 => ok(()),
+            status => err(format!("lantern-api write failed with status {status}")),
+        }
+    }
+
+    fn read_bytes(&self, &str key) -> result<option<list<u8>>, text> {
+        let request = self.request(LanternApiMethod::Get, self.key_url(key)?, Vec::new());
+        let response = self.client.send(request)?;
+        match response.status {
+            200 => ok(some(response.body)),
+            404 => ok(none()),
+            status => err(format!("lantern-api read failed with status {status}")),
+        }
+    }
+
+    fn delete(&self, &str key) -> result<bool, text> {
+        let request = self.request(LanternApiMethod::Delete, self.key_url(key)?, Vec::new());
+        let response = self.client.send(request)?;
+        match response.status {
+            200 | 204 => ok(true),
+            404 => ok(false),
+            status => err(format!("lantern-api delete failed with status {status}")),
+        }
+    }
+
+    fn list_keys(&self, &str prefix) -> result<list<text>, text> {
+        let request = self.request(LanternApiMethod::Get, self.list_url(prefix)?, Vec::new());
+        let response = self.client.send(request)?;
+        match response.status {
+            200 => {
+                let text = String::from_utf8(response.body).map_err(|err| err.to_string())?;
+                let mut keys = text
+                    .lines()
+                    .filter(|line| !is_empty(line.trim()))
+                    .map(str::trim)
+                    .map(str::to_string)
+                    .collect::<list<_>>();
+                keys.sort();
+                ok(keys)
+            }
+            404 => ok(Vec::new()),
+            status => err(format!("lantern-api list failed with status {status}")),
+        }
+    }
+}
+
+impl LanternApiClient for NoopLanternApiClient {
+    fn send(&self, LanternApiRequest _request) -> result<LanternApiResponse, text> {
+        err("lantern-api storage provider has no HTTP client".to_string())
+    }
+}
+
+impl Default for BlockingHttpLanternApiClient {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+impl BlockingHttpLanternApiClient {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_timeout(Duration timeout) -> Self {
+        Self { timeout }
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+}
+
+impl LanternApiClient for BlockingHttpLanternApiClient {
+    fn send(&self, LanternApiRequest request) -> result<LanternApiResponse, text> {
+        let url = parse_http_url(&request.url)?;
+        let mut stream = TcpStream::connect((&*url.host, url.port))
+            .map_err(|err| format!("failed to connect to lantern-api '{}': {err}", url.host))?;
+        stream
+            .set_read_timeout(some(self.timeout))
+            .map_err(|err| err.to_string())?;
+        stream
+            .set_write_timeout(some(self.timeout))
+            .map_err(|err| err.to_string())?;
+
+        let method = match request.method {
+            LanternApiMethod::Get => "GET",
+            LanternApiMethod::Put => "PUT",
+            LanternApiMethod::Delete => "DELETE",
+        };
+        let auth = request
+            .bearer_token
+            .as_deref()
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let http = format!(
+            "{method} {} HTTP/1.1\r\nHost: {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            url.path,
+            url.host_header(),
+            auth,
+            request.body.len()
+        );
+        stream
+            .write_all(http.as_bytes())
+            .and_then(|_| stream.write_all(&request.body))
+            .map_err(|err| format!("failed to write lantern-api request: {err}"))?;
+
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .map_err(|err| format!("failed to read lantern-api response: {err}"))?;
+        parse_http_response(&response)
+    }
+}
+
+#[cfg(any(test, not(feature = "rustv")))]
+fn reference_app_id(&str app_id) -> bool {
+    !is_empty(app_id) && app_id != "." && app_id != ".." &&
+        app_id.bytes().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-' | b'.'))
+}
+
+fn validate_app_id(&str app_id) -> result<(), text> {
+    if is_empty(app_id) {
+        return err("storage app id cannot be empty".to_string());
+    }
+    #[cfg(feature = "rustv")]
+    let valid = crate::rustv::rv_storage_app_id(app_id.as_bytes());
+    #[cfg(not(feature = "rustv"))]
+    let valid = reference_app_id(app_id);
+    if valid {
+        ok(())
+    } else {
+        err(format!("storage app id '{app_id}' contains unsupported characters"))
+    }
+}
+
+fn storage_key(impl AsRef<Path> key) -> result<PathBuf, text> {
+    let key = key.as_ref();
+    if is_empty(key.as_os_str()) {
+        return err("storage key cannot be empty".to_string());
+    }
+    // On Windows a path can reset the root or select a drive without
+    // qualifying as an absolute path. Neither belongs in a storage key.
+    if key.has_root() || matches!(key.components().next(), Some(Component::Prefix(_))) {
+        return err(format!(
+            "storage key '{}' must be relative",
+            key.to_string_lossy()
+        ));
+    }
+    for component in key.components() {
+        if !matches!(component, Component::Normal(_)) {
+            return err(format!(
+                "storage key '{}' contains unsupported path components",
+                key.to_string_lossy()
+            ));
+        }
+    }
+    ok(key.to_path_buf())
+}
+
+fn storage_prefix(impl AsRef<Path> prefix) -> result<PathBuf, text> {
+    let prefix = prefix.as_ref();
+    if is_empty(prefix.as_os_str()) {
+        return ok(PathBuf::new());
+    }
+    storage_key(prefix)
+}
+
+#[cfg(any(test, not(feature = "rustv")))]
+fn reference_key_status(&str key) -> int {
+    let bytes = key.as_bytes();
+    if is_empty(bytes) { return 1; }
+    if matches!(bytes[0], b'/' | b'\\') ||
+        (bytes[0].is_ascii_alphabetic() && bytes.get(1) == some(&b':')) {
+        return 2;
+    }
+    if key.ends_with(['/', '\\']) || key.contains('\0') || key.split(['/', '\\']).any(|component| matches!(component, "." | "..")) {
+        return 3;
+    }
+    0
+}
+
+#[cfg(any(not(feature = "rustv"), test))]
+fn reference_key_copy(&str key) -> text {
+    key.split(['/', '\\']).filter(|part| !is_empty(part)).collect::<list<_>>().join("/")
+}
+
+fn spelling(&str key) -> text {
+    #[cfg(feature = "rustv")]
+    {
+        let mut bytes = vec![0; key.len()];
+        let n = crate::rustv::rv_storage_key_copy(key.as_bytes(), &mut bytes);
+        bytes.truncate(n as usize);
+        String::from_utf8(bytes).expect("changing path separators preserves UTF-8")
+    }
+    #[cfg(not(feature = "rustv"))]
+    { reference_key_copy(key) }
+}
+
+// StorageBackend takes logical names, even when the backend uses files.
+// FileStorage's lower-level Path methods still accept native OS paths.
+fn storage_key_string(&str key) -> result<text, text> {
+    #[cfg(feature = "rustv")]
+    let status = crate::rustv::rv_storage_key_status(key.as_bytes());
+    #[cfg(not(feature = "rustv"))]
+    let status = reference_key_status(key);
+    match status {
+        0 => ok(spelling(key)),
+        1 => err("storage key cannot be empty".to_string()),
+        2 => err(format!("storage key '{key}' must be relative")),
+        _ => err(format!("storage key '{key}' contains unsupported path components")),
+    }
+}
+
+fn storage_prefix_string(&str prefix) -> result<text, text> {
+    if is_empty(prefix) { return ok(String::new()); }
+    let stem = prefix.trim_end_matches(['/', '\\']);
+    let mut normalized = storage_key_string(stem)?;
+    if len(stem) != len(prefix) { push(normalized, '/'); }
+    ok(normalized)
+}
+
+#[cfg(all(feature = "rustv", any(test, target_arch = "wasm32")))]
+fn encode_hex(&[u8] bytes) -> text {
+    let mut encoded = vec![0; bytes.len() * 2];
+    assert!(crate::rustv::rv_storage_hex(bytes, &mut encoded));
+    String::from_utf8(encoded).expect("hex digits are ASCII")
+}
+
+#[cfg(all(feature = "rustv", any(test, target_arch = "wasm32")))]
+fn decode_hex(&str value) -> result<list<u8>, text> {
+    if !len(value).is_multiple_of(2) {
+        return err("storage hex payload has odd length".to_string());
+    }
+    let mut decoded = vec![0; value.len() / 2];
+    if !crate::rustv::rv_storage_unhex(value.as_bytes(), &mut decoded) {
+        return err("storage hex payload contains invalid digits".to_string());
+    }
+    ok(decoded)
+}
+
+#[cfg(feature = "rustv")]
+fn url_encode(&str value) -> text {
+    let size = crate::rustv::rv_storage_url_size(value.as_bytes());
+    let mut encoded = vec![0; size as usize];
+    assert!(crate::rustv::rv_storage_url(value.as_bytes(), &mut encoded));
+    String::from_utf8(encoded).expect("escaped URL components are ASCII")
+}
+
+#[cfg(all(not(feature = "rustv"), any(test, target_arch = "wasm32")))]
+use self::{reference_decode_hex as decode_hex, reference_encode_hex as encode_hex};
+#[cfg(not(feature = "rustv"))]
+use self::reference_url_encode as url_encode;
+
+#[cfg(any(all(not(feature = "rustv"), target_arch = "wasm32"), test))]
+fn reference_encode_hex(&[u8] bytes) -> text {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(len(bytes) * 2);
+    for byte in bytes {
+        push(encoded, HEX[(byte >> 4) as usize] as char);
+        push(encoded, HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
+
+#[cfg(any(all(not(feature = "rustv"), target_arch = "wasm32"), test))]
+fn reference_decode_hex(&str value) -> result<list<u8>, text> {
+    if !len(value).is_multiple_of(2) {
+        return err("storage hex payload has odd length".to_string());
+    }
+    let mut bytes = Vec::with_capacity(len(value) / 2);
+    let mut chars = value.bytes();
+    while let some(high) = chars.next() {
+        let low = chars.next().unwrap_or_default();
+        push(bytes, (hex_value(high)? << 4) | hex_value(low)?);
+    }
+    ok(bytes)
+}
+
+#[cfg(any(all(not(feature = "rustv"), target_arch = "wasm32"), test))]
+fn hex_value(u8 byte) -> result<u8, text> {
+    match byte {
+        b'0'..=b'9' => ok(byte - b'0'),
+        b'a'..=b'f' => ok(byte - b'a' + 10),
+        b'A'..=b'F' => ok(byte - b'A' + 10),
+        _ => err("storage hex payload contains invalid digits".to_string()),
+    }
+}
+
+#[cfg(any(not(feature = "rustv"), test))]
+fn reference_url_encode(&str value) -> text {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            push(encoded, byte as char);
+        } else {
+            push(encoded, '%');
+            encoded.push_str(&format!("{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+struct ParsedHttpUrl {
+    text host,
+    u16 port,
+    text path,
+}
+
+impl ParsedHttpUrl {
+    fn host_header(&self) -> text {
+        if self.port == 80 {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+fn parse_http_url(&str url) -> result<ParsedHttpUrl, text> {
+    if url.starts_with("https://") {
+        return err("blocking lantern-api client only supports plain http:// URLs".to_string());
+    }
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "lantern-api URL must start with http://".to_string())?;
+    let (authority, path) = unwrap_or(rest.split_once('/'), (rest, ""));
+    if is_empty(authority) {
+        return err("lantern-api URL is missing host".to_string());
+    }
+    let (host, port) = if let some((host, port)) = authority.rsplit_once(':') {
+        let port = port
+            .parse()
+            .map_err(|_| "lantern-api URL has invalid port".to_string())?;
+        (host.to_string(), port)
+    } else {
+        (authority.to_string(), 80)
+    };
+    if is_empty(host) {
+        return err("lantern-api URL is missing host".to_string());
+    }
+    ok(ParsedHttpUrl {
+        host,
+        port,
+        path: format!("/{path}"),
+    })
+}
+
+fn parse_http_response(&[u8] response) -> result<LanternApiResponse, text> {
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| "lantern-api response is missing headers".to_string())?;
+    let header = std::str::from_utf8(&response[..split]).map_err(|err| err.to_string())?;
+    let status = header
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .ok_or_else(|| "lantern-api response is missing status".to_string())?
+        .parse()
+        .map_err(|_| "lantern-api response has invalid status".to_string())?;
+    ok(LanternApiResponse {
+        status,
+        body: response[split + 4..].to_vec(),
+    })
+}
+
+#[cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))]
+fn web_local_storage() -> result<web_sys::Storage, text> {
+    web_sys::window()
+        .ok_or_else(|| "web window is unavailable".to_string())?
+        .local_storage()
+        .map_err(|err| format!("{err:?}"))?
+        .ok_or_else(|| "web localStorage is unavailable".to_string())
+}
+
+fn collect_keys(&Path root, &Path base, &mut list<text> keys) -> result<(), text> {
+    if root.is_file() {
+        let key = root
+            .strip_prefix(base)
+            .map_err(|err| err.to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        push(keys, key);
+        return ok(());
+    }
+    for entry in read_dir(root).map_err(|err| {
+        format!(
+            "failed to list storage directory '{}': {err}",
+            root.display()
+        )
+    })? {
+        let entry = entry.map_err(|err| err.to_string())?;
+        collect_keys(&entry.path(), base, keys)?;
+    }
+    ok(())
+}
+
+fn platform_dir(StorageScope scope, &str app_id) -> result<PathBuf, text> {
+    #[cfg(target_os = "macos")]
+    {
+        return home_dir().map(|home| match scope {
+            StorageScope::UserData => home
+                .join("Library")
+                .join("Application Support")
+                .join(app_id),
+            StorageScope::UserConfig => home.join("Library").join("Preferences").join(app_id),
+            StorageScope::Cache => home.join("Library").join("Caches").join(app_id),
+            StorageScope::SharedData => PathBuf::from("/Library")
+                .join("Application Support")
+                .join(app_id),
+        });
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let var = match scope {
+            StorageScope::Cache => env::var_os("LOCALAPPDATA").or_else(|| env::var_os("APPDATA")),
+            StorageScope::SharedData => env::var_os("PROGRAMDATA"),
+            StorageScope::UserData | StorageScope::UserConfig => env::var_os("APPDATA"),
+        };
+        if let some(root) = var {
+            return ok(PathBuf::from(root).join(app_id));
+        }
+        return home_dir().map(|home| match scope {
+            StorageScope::Cache => home.join("AppData").join("Local").join(app_id),
+            StorageScope::SharedData => home.join("ProgramData").join(app_id),
+            StorageScope::UserData | StorageScope::UserConfig => {
+                home.join("AppData").join("Roaming").join(app_id)
+            }
+        });
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let root = match scope {
+            StorageScope::UserData => {
+                env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| {
+                    home_dir()
+                        .ok()
+                        .map(|home| home.join(".local").join("share"))
+                })
+            }
+            StorageScope::UserConfig => env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| home_dir().ok().map(|home| home.join(".config"))),
+            StorageScope::Cache => env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| home_dir().ok().map(|home| home.join(".cache"))),
+            StorageScope::SharedData => some(PathBuf::from("/var/lib")),
+        };
+        root.map(|root| root.join(app_id))
+            .ok_or_else(|| "could not resolve storage directory".to_string())
+    }
+}
+
+fn home_dir() -> result<PathBuf, text> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .ok_or_else(|| "could not resolve home directory".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logical_save_names_match_in_memory_and_on_disk() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("test-data")
+            .join(format!("logical-saves-{}", std::process::id()));
+        let disk = StorageProvider::<NoopLanternApiClient>::file(&root);
+        let memory = MemoryStorage::new();
+        for store in [&memory as &dyn StorageBackend, &disk as &dyn StorageBackend] {
+            store.write_bytes(r"saves\夜\slot-1", b"\x00\x01\xff").unwrap();
+            store.write_string("saves/夜/slot-2", "hello").unwrap();
+            store.write_string("saves/夜/.info", "two").unwrap();
+            store.write_string("saves/old", "old").unwrap();
+            assert_eq!(store.read_bytes("saves/夜/slot-1").unwrap().unwrap(), b"\x00\x01\xff");
+            assert_eq!(store.read_string(r"saves\夜\slot-2").unwrap().as_deref(), Some("hello"));
+            assert_eq!(store.list_keys(r"saves\夜\slot").unwrap(),
+                ["saves/夜/slot-1", "saves/夜/slot-2"]);
+            assert_eq!(store.list_keys("saves/夜/").unwrap(),
+                ["saves/夜/.info", "saves/夜/slot-1", "saves/夜/slot-2"]);
+            assert!(store.delete(r"saves\夜\slot-1").unwrap());
+            assert!(!store.delete("saves/夜/slot-1").unwrap());
+            assert_eq!(store.list_keys("").unwrap(),
+                ["saves/old", "saves/夜/.info", "saves/夜/slot-2"]);
+            for key in ["", ".", "..", "/app", r"\app", r"C:save", "a/../b", r"a\.\x", "a\0b"] {
+                assert!(store.write_bytes(key, b"x").is_err(), "{key}");
+                assert!(store.read_bytes(key).is_err(), "{key}");
+                assert!(store.delete(key).is_err(), "{key}");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn directory_prefixes_and_partial_names_are_distinct() {
+        let memory = MemoryStorage::new();
+        let saves = StorageNamespace::custom(r"player//saves\\").unwrap();
+        let slot = saves.key(r"day//1\\data").unwrap();
+        assert_eq!(slot, "player/saves/day/1/data");
+        memory.write_string(&slot, "first").unwrap();
+        memory.write_string("player/saves2/other", "last").unwrap();
+        memory.write_string(r"player//saves\\day/1/data", "second").unwrap();
+        assert_eq!(memory.list_keys("player/saves///").unwrap(), [slot.as_str()]);
+        assert_eq!(memory.list_keys("player/saves").unwrap().len(), 2);
+        assert_eq!(memory.read_string(&slot).unwrap().as_deref(), Some("second"));
+        assert!(memory.delete(r"player/saves/day/1/data\").is_err());
+        assert!(memory.read_bytes(&slot).unwrap().is_some());
+        assert!(memory.list_keys("/").is_err());
+        assert!(memory.list_keys(r"player\..\").is_err());
+    }
+
+    #[test]
+    fn logical_keys_and_application_names_are_portable() {
+        for name in ["", ".", "..", ".saves", "Save-Beta_1.2", "a/b", "ä", "test ID", r"a\b"] {
+            assert_eq!(validate_app_id(name).is_ok(), reference_app_id(name), "{name}");
+        }
+        for left in ["", "C:", ".", "..", "0:", "a", "é", "🤖", "a\0b", "part.."] {
+            for separator in ["", "/", "\\", "//", "\\/"] {
+                for right in ["", ".slot", "x", ".", "..", "a/b", "a/./b", r"a\..\b"] {
+                    let key = format!("{left}{separator}{right}");
+                    let status = reference_key_status(&key);
+                    assert_eq!(storage_key_string(&key).is_ok(), status == 0, "{key}");
+                    if status == 0 {
+                        assert_eq!(storage_key_string(&key).unwrap(), reference_key_copy(&key));
+                    }
+                    #[cfg(feature = "rustv")]
+                    assert_eq!(crate::rustv::rv_storage_key_status(key.as_bytes()), status, "{key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn browser_save_bytes_and_api_keys_match_the_reference() {
+        let data = (0..=255u8).collect::<list<_>>();
+        for n in 0..=data.len() {
+            let input = &data[..n];
+            let hex = encode_hex(input);
+            assert_eq!(hex, reference_encode_hex(input));
+            assert_eq!(decode_hex(&hex).unwrap(), input);
+            assert_eq!(decode_hex(&hex.to_ascii_uppercase()).unwrap(), input);
+        }
+        for malformed in ["x", "0x", "💿", "not-hex", "Ff01/2", "0\0"] {
+            assert_eq!(decode_hex(malformed), reference_decode_hex(malformed));
+        }
+        for value in ["", "aB-_.~", "a b/c#&?+%", "saves/Ópera/データ", "🌻"] {
+            assert_eq!(url_encode(value), reference_url_encode(value));
+        }
+        let ascii = (0..=127u8).map(char::from).collect::<String>();
+        assert_eq!(url_encode(&ascii), reference_url_encode(&ascii));
+    }
+
+    #[cfg(feature = "rustv")]
+    #[test]
+    fn storage_encoders_respect_output_boundaries() {
+        use crate::rustv::{rv_storage_hex, rv_storage_unhex, rv_storage_url};
+        let mut bytes = [91; 6];
+        assert_eq!(crate::rustv::rv_storage_key_copy(b"abc", &mut bytes[1..3]), 0);
+        assert_eq!(crate::rustv::rv_storage_key_copy(b"a//b", &mut bytes[1..4]), 3);
+        assert_eq!(bytes, *b"[a/b[[");
+        bytes.fill(91);
+        assert!(!rv_storage_hex(b"abc", &mut bytes[1..5]));
+        assert!(!rv_storage_unhex(b"F0AB", &mut bytes[1..2]));
+        assert!(!rv_storage_unhex(b"101", &mut bytes[1..5]));
+        assert!(!rv_storage_url(b"x/", &mut bytes[1..4]));
+        assert!(!rv_storage_url(b"xx", &mut bytes[1..2]));
+        assert!(rv_storage_url(b"x/", &mut bytes[1..5]));
+        assert_eq!(bytes, *b"[x%2F[");
+    }
+
+    #[test]
+    fn storage_paths_derive_scope_dirs_from_data_dir() {
+        let data_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-data")
+            .join("lantern-storage-paths");
+        let paths = StoragePaths::with_data_dir("LanternTest", &data_dir);
+
+        assert_eq!(paths.app_id(), "LanternTest");
+        assert_eq!(paths.world_save_dir(), data_dir.join("world_saves"));
+        assert_eq!(paths.config_dir(), data_dir.join("config"));
+        assert_eq!(paths.cache_dir(), data_dir.join("cache"));
+    }
+
+    #[test]
+    fn storage_namespace_builds_conventional_keys() {
+        let saves = StorageNamespace::saves();
+        let notes = StorageNamespace::notes();
+
+        assert_eq!(saves.key("slot1.sav").unwrap(), "saves/slot1.sav");
+        assert_eq!(
+            notes.key("journal/day1.txt").unwrap(),
+            "notes/journal/day1.txt"
+        );
+        assert!(StorageNamespace::custom("../bad").is_err());
+    }
+
+    #[test]
+    fn file_storage_writes_lists_reads_and_deletes_keys() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-data")
+            .join(format!("lantern-file-storage-{}", std::process::id()));
+        let store = FileStorage::new(&root);
+
+        store.write_string("saves/quick.txt", "snapshot").unwrap();
+        store.write_string("notes/todo.txt", "find key").unwrap();
+
+        assert_eq!(
+            store.read_string("saves/quick.txt").unwrap().as_deref(),
+            Some("snapshot")
+        );
+        assert_eq!(
+            store.list("saves").unwrap(),
+            vec!["saves/quick.txt".to_string()]
+        );
+        assert_eq!(
+            store.list("").unwrap(),
+            vec!["notes/todo.txt".to_string(), "saves/quick.txt".to_string()]
+        );
+        assert!(store.delete("saves/quick.txt").unwrap());
+        assert!(!store.delete("saves/quick.txt").unwrap());
+        assert!(store.read_string("saves/quick.txt").unwrap().is_none());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_storage_rejects_unsafe_keys() {
+        let store = FileStorage::new(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("test-data")
+                .join("lantern-storage-rejects"),
+        );
+
+        assert!(
+            store
+                .write_string("../bad", "x")
+                .unwrap_err()
+                .contains("unsupported")
+        );
+        assert!(
+            store
+                .write_string("/absolute/bad", "x")
+                .unwrap_err()
+                .contains("relative")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn storage_keys_cannot_select_a_windows_root_or_drive() {
+        for key in [r"\bad", r"C:\bad", r"C:bad", r"\\server\share\bad"] {
+            let error = super::storage_key(key).unwrap_err();
+            assert!(error.contains("relative"), "{key} returned {error}");
+        }
+        assert!(super::storage_key(r"saves\slot.txt").is_ok());
+    }
+
+    #[test]
+    fn memory_storage_round_trips_backend_data() {
+        let store = MemoryStorage::new();
+        let backend: &dyn StorageBackend = &store;
+
+        backend.write_string("app/state.txt", "running").unwrap();
+
+        assert_eq!(
+            backend.read_string("app/state.txt").unwrap().as_deref(),
+            Some("running")
+        );
+        assert_eq!(
+            backend.list_keys("app").unwrap(),
+            vec!["app/state.txt".to_string()]
+        );
+        assert_eq!(
+            backend.list_keys("").unwrap(),
+            vec!["app/state.txt".to_string()]
+        );
+        assert!(backend.delete("app/state.txt").unwrap());
+        assert!(backend.read_string("app/state.txt").unwrap().is_none());
+    }
+
+    #[test]
+    fn storage_document_parses_typed_values_and_writes_text() {
+        let mut document =
+            StorageDocument::parse("# comment\nfullscreen=true\nscale=4\nbad line\n").unwrap();
+
+        assert_eq!(document.get("fullscreen"), Some("true"));
+        assert_eq!(document.parse_value("scale", 1), 4);
+        assert_eq!(document.parse_value("missing", 7), 7);
+        document.set("scale", 5);
+        document.set("volume", format!("{:.2}", 0.75));
+
+        assert_eq!(
+            document.to_text(),
+            "fullscreen=true\nscale=5\nvolume=0.75\n"
+        );
+    }
+
+    #[test]
+    fn storage_document_load_and_save_use_backend_key() {
+        let storage = MemoryStorage::new();
+        let mut document = StorageDocument::default();
+        document.set("fullscreen", true);
+        document.set("scale", 3);
+        document.save(&storage, "settings/game.cfg").unwrap();
+
+        let loaded = StorageDocument::load(&storage, "settings/game.cfg")
+            .unwrap()
+            .unwrap();
+
+        assert!(loaded.parse_value("fullscreen", false));
+        assert_eq!(loaded.parse_value("scale", 1), 3);
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct FakeApiClient {
+        Arc<Mutex<list<LanternApiRequest>>> requests,
+    }
+
+    impl LanternApiClient for FakeApiClient {
+        fn send(&self, LanternApiRequest request) -> result<LanternApiResponse, text> {
+            let status = match request.method {
+                LanternApiMethod::Put | LanternApiMethod::Delete => 204,
+                LanternApiMethod::Get => 200,
+            };
+            let body = if request.url.contains("?prefix=") {
+                b"saves/quick.sav\nsettings/video.txt\n".to_vec()
+            } else {
+                b"payload".to_vec()
+            };
+            push(self.requests.lock().unwrap(), request);
+            ok(LanternApiResponse { status, body })
+        }
+    }
+
+    #[test]
+    fn lantern_api_storage_builds_transport_requests() {
+        let client = FakeApiClient::default();
+        let storage =
+            LanternApiStorage::new("https://api.example.test/", "Lantern.Test", client.clone())
+                .with_bearer_token("secret");
+
+        storage.write_string("saves/quick.sav", "payload").unwrap();
+        assert_eq!(
+            storage.read_string("saves/quick.sav").unwrap().as_deref(),
+            Some("payload")
+        );
+        assert_eq!(
+            storage.list_keys("saves").unwrap(),
+            vec![
+                "saves/quick.sav".to_string(),
+                "settings/video.txt".to_string()
+            ]
+        );
+        assert!(storage.delete("saves/quick.sav").unwrap());
+
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[0].method, LanternApiMethod::Put);
+        assert_eq!(
+            requests[0].url,
+            "https://api.example.test/storage/Lantern.Test/saves%2Fquick.sav"
+        );
+        assert_eq!(requests[0].bearer_token.as_deref(), Some("secret"));
+        assert_eq!(
+            requests[2].url,
+            "https://api.example.test/storage/Lantern.Test?prefix=saves"
+        );
+    }
+
+    #[test]
+    fn local_storage_backend_reports_platform_on_native() {
+        let storage = LocalStorageBackend::for_app("LanternTest").unwrap();
+
+        assert!(
+            storage
+                .write_string("saves/slot.sav", "x")
+                .unwrap_err()
+                .contains("wasm32")
+        );
+    }
+
+    #[test]
+    fn storage_provider_uses_file_storage_on_native() {
+        let storage = StorageProvider::for_app("LanternProviderTest", StorageScope::UserData)
+            .expect("provider should resolve");
+
+        match storage {
+            StorageProvider::File(file) => {
+                assert!(file.root().ends_with("LanternProviderTest"));
+            }
+            _ => panic!("native default provider should use file storage"),
+        }
+    }
+
+    #[test]
+    fn blocking_http_lantern_api_client_sends_requests() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 512];
+            loop {
+                let read = stream.read(&mut chunk).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                let some(header_end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if len(request) >= header_end + 4 + content_length {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&request).to_string();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            request
+        });
+
+        let client = BlockingHttpLanternApiClient::with_timeout(Duration::from_secs(2));
+        let response = client
+            .send(LanternApiRequest {
+                method: LanternApiMethod::Put,
+                url: format!("http://{addr}/storage/MrWane/saves%2Fquick.sav"),
+                bearer_token: some("token".to_string()),
+                body: b"save".to_vec(),
+            })
+            .unwrap();
+        let request = server.join().unwrap();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"ok");
+        assert!(request.starts_with("PUT /storage/MrWane/saves%2Fquick.sav HTTP/1.1"));
+        assert!(request.contains("Authorization: Bearer token"));
+        assert!(request.ends_with("save"));
+    }
+
+    #[test]
+    fn blocking_http_lantern_api_client_rejects_https_without_tls() {
+        let client = BlockingHttpLanternApiClient::new();
+        let err = client
+            .send(LanternApiRequest {
+                method: LanternApiMethod::Get,
+                url: "https://api.example.test/storage/app/key".to_string(),
+                bearer_token: none(),
+                body: Vec::new(),
+            })
+            .unwrap_err();
+
+        assert!(err.contains("plain http"));
+    }
+}

@@ -1,0 +1,2342 @@
+use rust native;
+//! Versioned, deterministic storage for offline-authored [`ModelAsset`] data.
+//!
+//! A pack contains the complete renderer-neutral model graph. Texture fields
+//! retain their asset IDs and UV channels; decoded image bytes remain owned by
+//! Lantern's texture asset pipeline rather than being duplicated in the model.
+
+use std::error::Error;
+use std::fmt::{Display, Formatter};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use crate::model::{
+    ModelAsset, ModelMeshAsset, ModelNodeAsset, ModelPrimitiveAsset, ModelVertex, MorphTargetAsset,
+    PbrAlphaMode, PbrMaterialAsset, PbrTextureRef, SkinAsset, TransformTrs,
+};
+use crate::model_animation::{
+    AnimationChannel, AnimationClip, AnimationInterpolation, MorphWeightAnimationTrack,
+    QuatAnimationTrack, Vec3AnimationTrack,
+};
+use crate::{Mat4, Quat, Vec2, Vec3};
+
+/// Current on-disk revision of Lantern's model asset pack.
+pub const MODEL_ASSET_PACK_VERSION: u32 = 1;
+
+/// Conventional filename extension for Lantern model asset packs.
+pub const MODEL_ASSET_PACK_EXTENSION: &str = "lmodel";
+
+const MAGIC: [u8; 8] = *b"LANTMODL";
+const HEADER_SIZE: usize = 32;
+const FLAGS: u32 = 0;
+const NONE_INDEX: u32 = u32::MAX;
+const FNV_OFFSET_BASIS: int = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: int = 0x0000_0100_0000_01b3;
+
+/// Defensive budgets applied before allocations while loading untrusted packs.
+///
+/// The defaults accommodate production character assets while bounding both
+/// encoded bytes and cumulative nested collection sizes. Applications may use
+/// a smaller value for known asset classes or a deliberately larger value for
+/// trusted offline conversion tools.
+///
+/// `max_string_bytes` is per string. `max_total_string_bytes` and every field
+/// named for nested data (primitives, vertices, indices, morph targets/deltas,
+/// skin joints, animation channels/keys, and morph weights) are cumulative
+/// across the whole model. Nodes, meshes, materials, skins, and animations are
+/// top-level collection limits. `max_pack_bytes` includes the 32-byte header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelAssetPackLimits {
+    pub usize max_pack_bytes,
+    pub usize max_string_bytes,
+    pub usize max_total_string_bytes,
+    pub usize max_nodes,
+    pub usize max_meshes,
+    pub usize max_primitives,
+    pub usize max_materials,
+    pub usize max_skins,
+    pub usize max_vertices,
+    pub usize max_indices,
+    pub usize max_morph_targets,
+    pub usize max_morph_deltas,
+    pub usize max_skin_joints,
+    pub usize max_animations,
+    pub usize max_animation_channels,
+    pub usize max_animation_keys,
+    pub usize max_morph_weight_values,
+}
+
+impl Default for ModelAssetPackLimits {
+    fn default() -> Self {
+        Self {
+            max_pack_bytes: 512 * 1024 * 1024,
+            max_string_bytes: 1024 * 1024,
+            max_total_string_bytes: 16 * 1024 * 1024,
+            max_nodes: 131_072,
+            max_meshes: 131_072,
+            max_primitives: 1_048_576,
+            max_materials: 65_536,
+            max_skins: 65_536,
+            max_vertices: 4_194_304,
+            max_indices: 16_777_216,
+            max_morph_targets: 1_048_576,
+            max_morph_deltas: 16_777_216,
+            max_skin_joints: 1_048_576,
+            max_animations: 65_536,
+            max_animation_channels: 1_048_576,
+            max_animation_keys: 16_777_216,
+            max_morph_weight_values: 67_108_864,
+        }
+    }
+}
+
+/// Failure produced while encoding, decoding, reading, or writing a model pack.
+#[derive(Debug)]
+pub enum ModelAssetPackError {
+    Io {
+        operation: &'static str,
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    InvalidMagic,
+    UnsupportedVersion {
+        found: u32,
+        supported: u32,
+    },
+    UnsupportedFlags {
+        flags: u32,
+    },
+    TruncatedHeader {
+        actual: usize,
+        required: usize,
+    },
+    PayloadLengthMismatch {
+        declared: int,
+        actual: usize,
+    },
+    ChecksumMismatch {
+        expected: int,
+        actual: int,
+    },
+    UnexpectedEnd {
+        context: text,
+        offset: usize,
+        needed: usize,
+        remaining: usize,
+    },
+    TrailingPayload {
+        offset: usize,
+        remaining: usize,
+    },
+    InvalidUtf8 {
+        context: text,
+        offset: usize,
+    },
+    InvalidTag {
+        context: text,
+        offset: usize,
+        value: u8,
+    },
+    IndexEncodingOverflow {
+        context: text,
+        value: usize,
+    },
+    LengthEncodingOverflow {
+        context: text,
+        value: usize,
+    },
+    LimitExceeded {
+        resource: &'static str,
+        actual: usize,
+        limit: usize,
+    },
+    ArithmeticOverflow {
+        context: &'static str,
+    },
+    AllocationFailed {
+        resource: text,
+        count: usize,
+    },
+    InvalidModel {
+        errors: list<text>,
+    },
+}
+
+impl ModelAssetPackError {
+    /// Returns model-validation diagnostics when a structurally decoded pack
+    /// contains invalid finite values, topology, hierarchy, or references.
+    pub fn validation_errors(&self) -> option<&[text]> {
+        match self {
+            Self::InvalidModel { errors } => some(errors),
+            _ => none(),
+        }
+    }
+}
+
+impl Display for ModelAssetPackError {
+    fn fmt(&self, &mut Formatter<'_> formatter) -> std::fmt::Result {
+        match self {
+            Self::Io {
+                operation,
+                path,
+                source,
+            } => write!(
+                formatter,
+                "could not {operation} model pack '{}': {source}",
+                path.display()
+            ),
+            Self::InvalidMagic => write!(formatter, "model pack has an invalid magic header"),
+            Self::UnsupportedVersion { found, supported } => write!(
+                formatter,
+                "model pack version {found} is unsupported; this Lantern build supports {supported}"
+            ),
+            Self::UnsupportedFlags { flags } => {
+                write!(formatter, "model pack uses unsupported flags 0x{flags:08x}")
+            }
+            Self::TruncatedHeader { actual, required } => write!(
+                formatter,
+                "model pack header is truncated: found {actual} bytes, need {required}"
+            ),
+            Self::PayloadLengthMismatch { declared, actual } => write!(
+                formatter,
+                "model pack declares {declared} payload bytes but contains {actual}"
+            ),
+            Self::ChecksumMismatch { expected, actual } => write!(
+                formatter,
+                "model pack payload checksum mismatch: expected {expected:016x}, computed {actual:016x}"
+            ),
+            Self::UnexpectedEnd {
+                context,
+                offset,
+                needed,
+                remaining,
+            } => write!(
+                formatter,
+                "model pack ended while reading {context} at payload byte {offset}: need {needed} bytes, have {remaining}"
+            ),
+            Self::TrailingPayload { offset, remaining } => write!(
+                formatter,
+                "model pack has {remaining} trailing payload bytes after byte {offset}"
+            ),
+            Self::InvalidUtf8 { context, offset } => write!(
+                formatter,
+                "model pack {context} at payload byte {offset} is not valid UTF-8"
+            ),
+            Self::InvalidTag {
+                context,
+                offset,
+                value,
+            } => write!(
+                formatter,
+                "model pack {context} at payload byte {offset} has unknown tag {value}"
+            ),
+            Self::IndexEncodingOverflow { context, value } => write!(
+                formatter,
+                "model pack {context} index {value} cannot be represented by the version-1 format"
+            ),
+            Self::LengthEncodingOverflow { context, value } => write!(
+                formatter,
+                "model pack {context} length {value} cannot be represented by the version-1 format"
+            ),
+            Self::LimitExceeded {
+                resource,
+                actual,
+                limit,
+            } => write!(
+                formatter,
+                "model pack {resource} count/size {actual} exceeds configured limit {limit}"
+            ),
+            Self::ArithmeticOverflow { context } => {
+                write!(
+                    formatter,
+                    "model pack {context} overflowed host size limits"
+                )
+            }
+            Self::AllocationFailed { resource, count } => write!(
+                formatter,
+                "model pack could not reserve storage for {count} {resource}"
+            ),
+            Self::InvalidModel { errors } => write!(
+                formatter,
+                "model pack contains an invalid model:\n{}",
+                errors.join("\n")
+            ),
+        }
+    }
+}
+
+impl Error for ModelAssetPackError {
+    fn source(&self) -> option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => some(source),
+            _ => none(),
+        }
+    }
+}
+
+/// Encodes a validated model using [`ModelAssetPackLimits::default`].
+pub fn encode_model_asset_pack(&ModelAsset model) -> result<list<u8>, ModelAssetPackError> {
+    encode_model_asset_pack_with_limits(model, ModelAssetPackLimits::default())
+}
+
+/// Encodes a validated model using deterministic little-endian version-1 data.
+pub fn encode_model_asset_pack_with_limits(
+    &ModelAsset model,
+    ModelAssetPackLimits limits,
+) -> result<list<u8>, ModelAssetPackError> {
+    enforce_model_limits(model, limits)?;
+    require_valid_model(model)?;
+    let payload = encode_payload(model, limits)?;
+    finish_pack(payload, limits)
+}
+
+/// Decodes and validates a model using [`ModelAssetPackLimits::default`].
+pub fn decode_model_asset_pack(&[u8] bytes) -> result<ModelAsset, ModelAssetPackError> {
+    decode_model_asset_pack_with_limits(bytes, ModelAssetPackLimits::default())
+}
+
+/// Decodes a model pack while applying allocation budgets before every nested
+/// collection is allocated. The returned model has passed [`ModelAsset::validate`].
+pub fn decode_model_asset_pack_with_limits(
+    &[u8] bytes,
+    ModelAssetPackLimits limits,
+) -> result<ModelAsset, ModelAssetPackError> {
+    check_limit("pack bytes", len(bytes), limits.max_pack_bytes)?;
+    if len(bytes) < HEADER_SIZE {
+        return err(ModelAssetPackError::TruncatedHeader {
+            actual: len(bytes),
+            required: HEADER_SIZE,
+        });
+    }
+    if bytes[..len(MAGIC)] != MAGIC {
+        return err(ModelAssetPackError::InvalidMagic);
+    }
+    let version = header_u32(bytes, 8);
+    if version != MODEL_ASSET_PACK_VERSION {
+        return err(ModelAssetPackError::UnsupportedVersion {
+            found: version,
+            supported: MODEL_ASSET_PACK_VERSION,
+        });
+    }
+    let flags = header_u32(bytes, 12);
+    if flags != FLAGS {
+        return err(ModelAssetPackError::UnsupportedFlags { flags });
+    }
+    let declared = header_u64(bytes, 16);
+    let payload = &bytes[HEADER_SIZE..];
+    if declared != len(payload) as int {
+        return err(ModelAssetPackError::PayloadLengthMismatch {
+            declared,
+            actual: len(payload),
+        });
+    }
+    let expected_checksum = header_u64(bytes, 24);
+    let actual_checksum = checksum(payload);
+    if expected_checksum != actual_checksum {
+        return err(ModelAssetPackError::ChecksumMismatch {
+            expected: expected_checksum,
+            actual: actual_checksum,
+        });
+    }
+
+    let mut reader = PayloadReader::new(payload, limits);
+    let model = reader.model()?;
+    if reader.remaining() != 0 {
+        return err(ModelAssetPackError::TrailingPayload {
+            offset: reader.offset,
+            remaining: reader.remaining(),
+        });
+    }
+    require_valid_model(&model)?;
+    ok(model)
+}
+
+/// Writes a deterministic pack to disk using default defensive limits.
+///
+/// This creates/truncates `path` directly. Offline tools that require atomic
+/// replacement should write a staging file and rename it after this succeeds.
+pub fn write_model_asset_pack(
+    impl AsRef<Path> path,
+    &ModelAsset model,
+) -> result<(), ModelAssetPackError> {
+    write_model_asset_pack_with_limits(path, model, ModelAssetPackLimits::default())
+}
+
+/// Writes a deterministic pack to disk using caller-supplied limits.
+pub fn write_model_asset_pack_with_limits(
+    impl AsRef<Path> path,
+    &ModelAsset model,
+    ModelAssetPackLimits limits,
+) -> result<(), ModelAssetPackError> {
+    let bytes = encode_model_asset_pack_with_limits(model, limits)?;
+    let path = path.as_ref();
+    let mut file = File::create(path).map_err(|source| ModelAssetPackError::Io {
+        operation: "create",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    file.write_all(&bytes)
+        .map_err(|source| ModelAssetPackError::Io {
+            operation: "write",
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+/// Loads and validates a pack from disk using default defensive limits.
+///
+/// Browser/wasm asset transports should use [`decode_model_asset_pack`] on
+/// their fetched bytes instead of relying on a native filesystem.
+pub fn load_model_asset_pack(impl AsRef<Path> path) -> result<ModelAsset, ModelAssetPackError> {
+    load_model_asset_pack_with_limits(path, ModelAssetPackLimits::default())
+}
+
+/// Loads a pack without ever reading more than `max_pack_bytes + 1` bytes.
+pub fn load_model_asset_pack_with_limits(
+    impl AsRef<Path> path,
+    ModelAssetPackLimits limits,
+) -> result<ModelAsset, ModelAssetPackError> {
+    let path = path.as_ref();
+    let file = File::open(path).map_err(|source| ModelAssetPackError::Io {
+        operation: "open",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let hinted_length = file
+        .metadata()
+        .map_err(|source| ModelAssetPackError::Io {
+            operation: "inspect",
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    if hinted_length > limits.max_pack_bytes as int {
+        return err(ModelAssetPackError::LimitExceeded {
+            resource: "pack bytes",
+            actual: unwrap_or(usize::try_from(hinted_length), usize::MAX),
+            limit: limits.max_pack_bytes,
+        });
+    }
+
+    let read_limit = limits.max_pack_bytes.saturating_add(1) as int;
+    let mut bytes = reserved_vec("pack bytes", hinted_length as usize)?;
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(|source| ModelAssetPackError::Io {
+            operation: "read",
+            path: path.to_path_buf(),
+            source,
+        })?;
+    check_limit("pack bytes", len(bytes), limits.max_pack_bytes)?;
+    decode_model_asset_pack_with_limits(&bytes, limits)
+}
+
+fn require_valid_model(&ModelAsset model) -> result<(), ModelAssetPackError> {
+    let diagnostics = model.validate();
+    if is_ok(diagnostics) {
+        ok(())
+    } else {
+        err(ModelAssetPackError::InvalidModel {
+            errors: diagnostics.errors,
+        })
+    }
+}
+
+fn check_limit(
+    &'static str resource,
+    usize actual,
+    usize limit,
+) -> result<(), ModelAssetPackError> {
+    if actual > limit {
+        err(ModelAssetPackError::LimitExceeded {
+            resource,
+            actual,
+            limit,
+        })
+    } else {
+        ok(())
+    }
+}
+
+fn checked_charge(
+    &'static str resource,
+    &mut usize total,
+    usize amount,
+    usize limit,
+) -> result<(), ModelAssetPackError> {
+    let actual = total
+        .checked_add(amount)
+        .ok_or(ModelAssetPackError::ArithmeticOverflow { context: resource })?;
+    check_limit(resource, actual, limit)?;
+    *total = actual;
+    ok(())
+}
+
+fn header_u32(&[u8] bytes, usize offset) -> u32 {
+    u32::from_le_bytes(
+        bytes[offset..offset + 4]
+            .try_into()
+            .expect("checked header"),
+    )
+}
+
+fn header_u64(&[u8] bytes, usize offset) -> int {
+    u64::from_le_bytes(
+        bytes[offset..offset + 8]
+            .try_into()
+            .expect("checked header"),
+    )
+}
+
+fn checksum(&[u8] bytes) -> int {
+    bytes.iter().fold(FNV_OFFSET_BASIS, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
+    })
+}
+
+fn finish_pack(
+    list<u8> payload,
+    ModelAssetPackLimits limits,
+) -> result<list<u8>, ModelAssetPackError> {
+    let total =
+        HEADER_SIZE
+            .checked_add(len(payload))
+            .ok_or(ModelAssetPackError::ArithmeticOverflow {
+                context: "encoded byte count",
+            })?;
+    check_limit("pack bytes", total, limits.max_pack_bytes)?;
+    let payload_len =
+        u64::try_from(len(payload)).map_err(|_| ModelAssetPackError::ArithmeticOverflow {
+            context: "payload byte count",
+        })?;
+    let mut bytes = reserved_vec("encoded pack bytes", total)?;
+    bytes.extend_from_slice(&MAGIC);
+    bytes.extend_from_slice(&MODEL_ASSET_PACK_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&FLAGS.to_le_bytes());
+    bytes.extend_from_slice(&payload_len.to_le_bytes());
+    bytes.extend_from_slice(&checksum(&payload).to_le_bytes());
+    bytes.extend_from_slice(&payload);
+    ok(bytes)
+}
+
+#[derive(Default)]
+struct PackTotals {
+    usize string_bytes,
+    usize primitives,
+    usize vertices,
+    usize indices,
+    usize morph_targets,
+    usize morph_deltas,
+    usize skin_joints,
+    usize inverse_bind_matrices,
+    usize animation_channels,
+    usize animation_keys,
+    usize morph_weight_values,
+}
+
+fn reserved_vec<T>(&str resource, usize count) -> result<list<T>, ModelAssetPackError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| ModelAssetPackError::AllocationFailed {
+            resource: resource.to_string(),
+            count,
+        })?;
+    ok(values)
+}
+
+fn enforce_model_limits(
+    &ModelAsset model,
+    ModelAssetPackLimits limits,
+) -> result<(), ModelAssetPackError> {
+    if limits.max_pack_bytes < HEADER_SIZE {
+        return err(ModelAssetPackError::LimitExceeded {
+            resource: "pack bytes",
+            actual: HEADER_SIZE,
+            limit: limits.max_pack_bytes,
+        });
+    }
+    check_limit("nodes", len(model.nodes), limits.max_nodes)?;
+    check_limit("meshes", len(model.meshes), limits.max_meshes)?;
+    check_limit("materials", len(model.materials), limits.max_materials)?;
+    check_limit("skins", len(model.skins), limits.max_skins)?;
+    check_limit("animations", len(model.animations), limits.max_animations)?;
+
+    let mut totals = PackTotals::default();
+    charge_string(&mut totals, &model.name, limits)?;
+    for node in &model.nodes {
+        charge_string(&mut totals, &node.name, limits)?;
+        checked_charge(
+            "morph weight values",
+            &mut totals.morph_weight_values,
+            len(node.morph_weights),
+            limits.max_morph_weight_values,
+        )?;
+    }
+    for mesh in &model.meshes {
+        charge_string(&mut totals, &mesh.name, limits)?;
+        checked_charge(
+            "primitives",
+            &mut totals.primitives,
+            len(mesh.primitives),
+            limits.max_primitives,
+        )?;
+        for primitive in &mesh.primitives {
+            checked_charge(
+                "vertices",
+                &mut totals.vertices,
+                len(primitive.vertices),
+                limits.max_vertices,
+            )?;
+            checked_charge(
+                "indices",
+                &mut totals.indices,
+                len(primitive.indices),
+                limits.max_indices,
+            )?;
+            checked_charge(
+                "morph targets",
+                &mut totals.morph_targets,
+                len(primitive.morph_targets),
+                limits.max_morph_targets,
+            )?;
+            for target in &primitive.morph_targets {
+                charge_string(&mut totals, &target.name, limits)?;
+                for deltas in [
+                    &target.position_deltas,
+                    &target.normal_deltas,
+                    &target.tangent_deltas,
+                ] {
+                    checked_charge(
+                        "morph deltas",
+                        &mut totals.morph_deltas,
+                        len(deltas),
+                        limits.max_morph_deltas,
+                    )?;
+                }
+            }
+        }
+    }
+    for material in &model.materials {
+        charge_string(&mut totals, &material.name, limits)?;
+        for texture in material_textures(material).into_iter().flatten() {
+            charge_string(&mut totals, &texture.asset_id, limits)?;
+        }
+    }
+    for skin in &model.skins {
+        charge_string(&mut totals, &skin.name, limits)?;
+        checked_charge(
+            "skin joints",
+            &mut totals.skin_joints,
+            len(skin.joints),
+            limits.max_skin_joints,
+        )?;
+        check_limit(
+            "inverse bind matrices",
+            len(skin.inverse_bind_matrices),
+            limits.max_skin_joints,
+        )?;
+        checked_charge(
+            "inverse bind matrices",
+            &mut totals.inverse_bind_matrices,
+            len(skin.inverse_bind_matrices),
+            limits.max_skin_joints,
+        )?;
+    }
+    for animation in &model.animations {
+        charge_string(&mut totals, &animation.name, limits)?;
+        checked_charge(
+            "animation channels",
+            &mut totals.animation_channels,
+            len(animation.channels),
+            limits.max_animation_channels,
+        )?;
+        for channel in &animation.channels {
+            match channel {
+                AnimationChannel::Translation { track, .. }
+                | AnimationChannel::Scale { track, .. } => charge_animation_keys(
+                    &mut totals,
+                    len(track.times),
+                    len(track.values),
+                    limits,
+                )?,
+                AnimationChannel::Rotation { track, .. } => charge_animation_keys(
+                    &mut totals,
+                    len(track.times),
+                    len(track.values),
+                    limits,
+                )?,
+                AnimationChannel::MorphWeights { track, .. } => {
+                    charge_animation_keys(
+                        &mut totals,
+                        len(track.times),
+                        len(track.values),
+                        limits,
+                    )?;
+                    for weights in &track.values {
+                        checked_charge(
+                            "morph weight values",
+                            &mut totals.morph_weight_values,
+                            len(weights),
+                            limits.max_morph_weight_values,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    ok(())
+}
+
+fn charge_string(
+    &mut PackTotals totals,
+    &str value,
+    ModelAssetPackLimits limits,
+) -> result<(), ModelAssetPackError> {
+    check_limit("single string bytes", len(value), limits.max_string_bytes)?;
+    checked_charge(
+        "total string bytes",
+        &mut totals.string_bytes,
+        len(value),
+        limits.max_total_string_bytes,
+    )
+}
+
+fn charge_animation_keys(
+    &mut PackTotals totals,
+    usize time_count,
+    usize value_count,
+    ModelAssetPackLimits limits,
+) -> result<(), ModelAssetPackError> {
+    check_limit("animation key times", time_count, limits.max_animation_keys)?;
+    check_limit(
+        "animation key values",
+        value_count,
+        limits.max_animation_keys,
+    )?;
+    checked_charge(
+        "animation keys",
+        &mut totals.animation_keys,
+        time_count.max(value_count),
+        limits.max_animation_keys,
+    )
+}
+
+fn material_textures(&PbrMaterialAsset material) -> [option<&PbrTextureRef>; 5] {
+    [
+        material.base_color_texture.as_ref(),
+        material.metallic_roughness_texture.as_ref(),
+        material.normal_texture.as_ref(),
+        material.occlusion_texture.as_ref(),
+        material.emissive_texture.as_ref(),
+    ]
+}
+
+fn encode_payload(
+    &ModelAsset model,
+    ModelAssetPackLimits limits,
+) -> result<list<u8>, ModelAssetPackError> {
+    let mut writer = PayloadWriter::new(limits)?;
+    writer.model(model)?;
+    ok(writer.bytes)
+}
+
+struct PayloadWriter {
+    list<u8> bytes,
+    usize max_payload_bytes,
+}
+
+struct PayloadReader<'a> {
+    &'a [u8] bytes,
+    usize offset,
+    ModelAssetPackLimits limits,
+    PackTotals totals,
+}
+
+impl<'a> PayloadReader<'a> {
+    fn new(&'a [u8] bytes, ModelAssetPackLimits limits) -> Self {
+        Self {
+            bytes,
+            offset: 0,
+            limits,
+            totals: PackTotals::default(),
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        len(self.bytes).saturating_sub(self.offset)
+    }
+
+    fn raw(&mut self, &str context, usize length) -> result<&'a [u8], ModelAssetPackError> {
+        let remaining = self.remaining();
+        if length > remaining {
+            return err(ModelAssetPackError::UnexpectedEnd {
+                context: context.to_string(),
+                offset: self.offset,
+                needed: length,
+                remaining,
+            });
+        }
+        let start = self.offset;
+        self.offset += length;
+        ok(&self.bytes[start..self.offset])
+    }
+
+    fn u8(&mut self, &str context) -> result<u8, ModelAssetPackError> {
+        ok(self.raw(context, 1)?[0])
+    }
+
+    fn boolean(&mut self, &str context) -> result<bool, ModelAssetPackError> {
+        let offset = self.offset;
+        match self.u8(context)? {
+            0 => ok(false),
+            1 => ok(true),
+            value => err(ModelAssetPackError::InvalidTag {
+                context: context.to_string(),
+                offset,
+                value,
+            }),
+        }
+    }
+
+    fn u16(&mut self, &str context) -> result<u16, ModelAssetPackError> {
+        ok(u16::from_le_bytes(
+            self.raw(context, 2)?.try_into().expect("checked payload"),
+        ))
+    }
+
+    fn u32(&mut self, &str context) -> result<u32, ModelAssetPackError> {
+        ok(u32::from_le_bytes(
+            self.raw(context, 4)?.try_into().expect("checked payload"),
+        ))
+    }
+
+    fn f32(&mut self, &str context) -> result<f32, ModelAssetPackError> {
+        ok(f32::from_bits(self.u32(context)?))
+    }
+
+    fn count(
+        &mut self,
+        &str context,
+        &'static str resource,
+        usize limit,
+    ) -> result<usize, ModelAssetPackError> {
+        let count = self.u32(context)? as usize;
+        check_limit(resource, count, limit)?;
+        ok(count)
+    }
+
+    fn ensure_minimum_bytes(
+        &self,
+        &str context,
+        usize count,
+        usize bytes_per_item,
+    ) -> result<(), ModelAssetPackError> {
+        let needed =
+            count
+                .checked_mul(bytes_per_item)
+                .ok_or(ModelAssetPackError::ArithmeticOverflow {
+                    context: "declared collection byte count",
+                })?;
+        let remaining = self.remaining();
+        if needed > remaining {
+            err(ModelAssetPackError::UnexpectedEnd {
+                context: format!("{context} minimum encoded data"),
+                offset: self.offset,
+                needed,
+                remaining,
+            })
+        } else {
+            ok(())
+        }
+    }
+
+    fn cumulative_count(
+        &mut self,
+        &str context,
+        &'static str resource,
+        fn(&mut PackTotals) -> &mut usize total,
+        usize limit,
+    ) -> result<usize, ModelAssetPackError> {
+        let count = self.u32(context)? as usize;
+        checked_charge(resource, total(&mut self.totals), count, limit)?;
+        ok(count)
+    }
+
+    fn index(&mut self, &str context) -> result<usize, ModelAssetPackError> {
+        ok(self.u32(context)? as usize)
+    }
+
+    fn optional_index(&mut self, &str context) -> result<option<usize>, ModelAssetPackError> {
+        let value = self.u32(context)?;
+        ok((value != NONE_INDEX).then_some(value as usize))
+    }
+
+    fn string(&mut self, &str context) -> result<text, ModelAssetPackError> {
+        let length = self.count(
+            &format!("{context} length"),
+            "single string bytes",
+            self.limits.max_string_bytes,
+        )?;
+        checked_charge(
+            "total string bytes",
+            &mut self.totals.string_bytes,
+            length,
+            self.limits.max_total_string_bytes,
+        )?;
+        let offset = self.offset;
+        let bytes = self.raw(context, length)?;
+        let text = std::str::from_utf8(bytes).map_err(|_| ModelAssetPackError::InvalidUtf8 {
+            context: context.to_string(),
+            offset,
+        })?;
+        let mut owned = String::new();
+        owned
+            .try_reserve_exact(length)
+            .map_err(|_| ModelAssetPackError::AllocationFailed {
+                resource: context.to_string(),
+                count: length,
+            })?;
+        owned.push_str(text);
+        ok(owned)
+    }
+
+    fn vec2(&mut self, &str context) -> result<Vec2, ModelAssetPackError> {
+        ok(Vec2::new(self.f32(context)?, self.f32(context)?))
+    }
+
+    fn vec3(&mut self, &str context) -> result<Vec3, ModelAssetPackError> {
+        ok(Vec3::new(
+            self.f32(context)?,
+            self.f32(context)?,
+            self.f32(context)?,
+        ))
+    }
+
+    fn quat(&mut self, &str context) -> result<Quat, ModelAssetPackError> {
+        ok(Quat::new(
+            self.f32(context)?,
+            self.f32(context)?,
+            self.f32(context)?,
+            self.f32(context)?,
+        ))
+    }
+
+    fn mat4(&mut self, &str context) -> result<Mat4, ModelAssetPackError> {
+        let mut matrix = [[0.0; 4]; 4];
+        for row in &mut matrix {
+            for value in row {
+                *value = self.f32(context)?;
+            }
+        }
+        ok(Mat4 { m: matrix })
+    }
+
+    fn trs(&mut self, &str context) -> result<TransformTrs, ModelAssetPackError> {
+        ok(TransformTrs {
+            translation: self.vec3(context)?,
+            rotation: self.quat(context)?,
+            scale: self.vec3(context)?,
+        })
+    }
+
+    fn interpolation(
+        &mut self,
+        &str context,
+    ) -> result<AnimationInterpolation, ModelAssetPackError> {
+        let offset = self.offset;
+        match self.u8(context)? {
+            0 => ok(AnimationInterpolation::Step),
+            1 => ok(AnimationInterpolation::Linear),
+            value => err(ModelAssetPackError::InvalidTag {
+                context: context.to_string(),
+                offset,
+                value,
+            }),
+        }
+    }
+
+    fn animation_times(&mut self, &str context) -> result<list<f32>, ModelAssetPackError> {
+        let count = self.cumulative_count(
+            &format!("{context} count"),
+            "animation keys",
+            |totals| &mut totals.animation_keys,
+            self.limits.max_animation_keys,
+        )?;
+        self.ensure_minimum_bytes(context, count, 4)?;
+        let mut values = reserved_vec("animation key times", count)?;
+        for _ in 0..count {
+            push(values, self.f32(context)?);
+        }
+        ok(values)
+    }
+
+    fn vec3_values(
+        &mut self,
+        &str context,
+        usize count,
+    ) -> result<list<Vec3>, ModelAssetPackError> {
+        self.ensure_minimum_bytes(context, count, 12)?;
+        let mut values = reserved_vec(context, count)?;
+        for _ in 0..count {
+            push(values, self.vec3(context)?);
+        }
+        ok(values)
+    }
+
+    fn morph_deltas(&mut self, &str context) -> result<list<Vec3>, ModelAssetPackError> {
+        let count = self.cumulative_count(
+            &format!("{context} count"),
+            "morph deltas",
+            |totals| &mut totals.morph_deltas,
+            self.limits.max_morph_deltas,
+        )?;
+        self.vec3_values(context, count)
+    }
+
+    fn texture(&mut self, &str context) -> result<option<PbrTextureRef>, ModelAssetPackError> {
+        let offset = self.offset;
+        match self.u8(&format!("{context} presence"))? {
+            0 => ok(none()),
+            1 => ok(some(PbrTextureRef {
+                asset_id: self.string(&format!("{context} asset id"))?,
+                tex_coord: self.u8(&format!("{context} UV channel"))?,
+            })),
+            value => err(ModelAssetPackError::InvalidTag {
+                context: format!("{context} presence"),
+                offset,
+                value,
+            }),
+        }
+    }
+
+    fn model(&mut self) -> result<ModelAsset, ModelAssetPackError> {
+        let name = self.string("model name")?;
+        let node_count = self.count("node count", "nodes", self.limits.max_nodes)?;
+        self.ensure_minimum_bytes("nodes", node_count, 60)?;
+        let mut nodes = reserved_vec("nodes", node_count)?;
+        for index in 0..node_count {
+            push(nodes, self.node(index)?);
+        }
+        let mesh_count = self.count("mesh count", "meshes", self.limits.max_meshes)?;
+        self.ensure_minimum_bytes("meshes", mesh_count, 8)?;
+        let mut meshes = reserved_vec("meshes", mesh_count)?;
+        for index in 0..mesh_count {
+            push(meshes, self.mesh(index)?);
+        }
+        let material_count =
+            self.count("material count", "materials", self.limits.max_materials)?;
+        self.ensure_minimum_bytes("materials", material_count, 59)?;
+        let mut materials = reserved_vec("materials", material_count)?;
+        for index in 0..material_count {
+            push(materials, self.material(index)?);
+        }
+        let skin_count = self.count("skin count", "skins", self.limits.max_skins)?;
+        self.ensure_minimum_bytes("skins", skin_count, 16)?;
+        let mut skins = reserved_vec("skins", skin_count)?;
+        for index in 0..skin_count {
+            push(skins, self.skin(index)?);
+        }
+        let animation_count =
+            self.count("animation count", "animations", self.limits.max_animations)?;
+        self.ensure_minimum_bytes("animations", animation_count, 12)?;
+        let mut animations = reserved_vec("animations", animation_count)?;
+        for index in 0..animation_count {
+            push(animations, self.animation(index)?);
+        }
+        ok(ModelAsset {
+            name,
+            nodes,
+            meshes,
+            materials,
+            skins,
+            animations,
+        })
+    }
+
+    fn node(&mut self, usize index) -> result<ModelNodeAsset, ModelAssetPackError> {
+        let label = format!("node {index}");
+        ok(ModelNodeAsset {
+            name: self.string(&format!("{label} name"))?,
+            parent: self.optional_index(&format!("{label} parent"))?,
+            local_transform: self.trs(&format!("{label} local transform"))?,
+            mesh: self.optional_index(&format!("{label} mesh"))?,
+            skin: self.optional_index(&format!("{label} skin"))?,
+            morph_weights: {
+                let count = self.cumulative_count(
+                    &format!("{label} morph weight count"),
+                    "morph weight values",
+                    |totals| &mut totals.morph_weight_values,
+                    self.limits.max_morph_weight_values,
+                )?;
+                self.ensure_minimum_bytes("node morph weights", count, 4)?;
+                let mut weights = reserved_vec("node morph weights", count)?;
+                for _ in 0..count {
+                    push(weights, self.f32(&label)?);
+                }
+                weights
+            },
+        })
+    }
+
+    fn mesh(&mut self, usize index) -> result<ModelMeshAsset, ModelAssetPackError> {
+        let label = format!("mesh {index}");
+        let name = self.string(&format!("{label} name"))?;
+        let count = self.cumulative_count(
+            &format!("{label} primitive count"),
+            "primitives",
+            |totals| &mut totals.primitives,
+            self.limits.max_primitives,
+        )?;
+        self.ensure_minimum_bytes("mesh primitives", count, 16)?;
+        let mut primitives = reserved_vec("mesh primitives", count)?;
+        for primitive in 0..count {
+            push(primitives, self.primitive(index, primitive)?);
+        }
+        ok(ModelMeshAsset { name, primitives })
+    }
+
+    fn primitive(
+        &mut self,
+        usize mesh,
+        usize primitive,
+    ) -> result<ModelPrimitiveAsset, ModelAssetPackError> {
+        let label = format!("mesh {mesh} primitive {primitive}");
+        let vertex_count = self.cumulative_count(
+            &format!("{label} vertex count"),
+            "vertices",
+            |totals| &mut totals.vertices,
+            self.limits.max_vertices,
+        )?;
+        self.ensure_minimum_bytes("vertices", vertex_count, 96)?;
+        let mut vertices = reserved_vec("vertices", vertex_count)?;
+        for _ in 0..vertex_count {
+            push(vertices, self.vertex(&label)?);
+        }
+        let index_count = self.cumulative_count(
+            &format!("{label} index count"),
+            "indices",
+            |totals| &mut totals.indices,
+            self.limits.max_indices,
+        )?;
+        self.ensure_minimum_bytes("indices", index_count, 4)?;
+        let mut indices = reserved_vec("indices", index_count)?;
+        for _ in 0..index_count {
+            push(indices, self.u32(&label)?);
+        }
+        let material = self.optional_index(&format!("{label} material"))?;
+        let target_count = self.cumulative_count(
+            &format!("{label} morph target count"),
+            "morph targets",
+            |totals| &mut totals.morph_targets,
+            self.limits.max_morph_targets,
+        )?;
+        self.ensure_minimum_bytes("morph targets", target_count, 16)?;
+        let mut morph_targets = reserved_vec("morph targets", target_count)?;
+        for _ in 0..target_count {
+            push(morph_targets, self.morph_target(&label)?);
+        }
+        ok(ModelPrimitiveAsset {
+            vertices,
+            indices,
+            material,
+            morph_targets,
+        })
+    }
+
+    fn vertex(&mut self, &str label) -> result<ModelVertex, ModelAssetPackError> {
+        let position = self.vec3(label)?;
+        let normal = self.vec3(label)?;
+        let mut tangent = [0.0; 4];
+        for value in &mut tangent {
+            *value = self.f32(label)?;
+        }
+        let tex_coord_0 = self.vec2(label)?;
+        let tex_coord_1 = self.vec2(label)?;
+        let mut color = [0.0; 4];
+        for value in &mut color {
+            *value = self.f32(label)?;
+        }
+        let mut joints = [0; 4];
+        for value in &mut joints {
+            *value = self.u16(label)?;
+        }
+        let mut weights = [0.0; 4];
+        for value in &mut weights {
+            *value = self.f32(label)?;
+        }
+        ok(ModelVertex {
+            position,
+            normal,
+            tangent,
+            tex_coord_0,
+            tex_coord_1,
+            color,
+            joints,
+            weights,
+        })
+    }
+
+    fn morph_target(&mut self, &str label) -> result<MorphTargetAsset, ModelAssetPackError> {
+        ok(MorphTargetAsset {
+            name: self.string(&format!("{label} name"))?,
+            position_deltas: self.morph_deltas(&format!("{label} position deltas"))?,
+            normal_deltas: self.morph_deltas(&format!("{label} normal deltas"))?,
+            tangent_deltas: self.morph_deltas(&format!("{label} tangent deltas"))?,
+        })
+    }
+
+    fn material(&mut self, usize index) -> result<PbrMaterialAsset, ModelAssetPackError> {
+        let label = format!("material {index}");
+        let name = self.string(&format!("{label} name"))?;
+        let mut base_color_factor = [0.0; 4];
+        for (index, value) in base_color_factor.iter_mut().enumerate() {
+            *value = self.f32(&format!("{label} base color factor {index}"))?;
+        }
+        let base_color_texture = self.texture(&format!("{label} base color texture"))?;
+        let metallic_factor = self.f32(&format!("{label} metallic factor"))?;
+        let roughness_factor = self.f32(&format!("{label} roughness factor"))?;
+        let metallic_roughness_texture =
+            self.texture(&format!("{label} metallic roughness texture"))?;
+        let normal_texture = self.texture(&format!("{label} normal texture"))?;
+        let normal_scale = self.f32(&format!("{label} normal scale"))?;
+        let occlusion_texture = self.texture(&format!("{label} occlusion texture"))?;
+        let occlusion_strength = self.f32(&format!("{label} occlusion strength"))?;
+        let emissive_factor = self.vec3(&format!("{label} emissive factor"))?;
+        let emissive_texture = self.texture(&format!("{label} emissive texture"))?;
+        let emissive_strength = self.f32(&format!("{label} emissive strength"))?;
+        let alpha_offset = self.offset;
+        let alpha_mode = match self.u8(&format!("{label} alpha mode"))? {
+            0 => PbrAlphaMode::Opaque,
+            1 => PbrAlphaMode::Mask {
+                cutoff: self.f32(&format!("{label} alpha cutoff"))?,
+            },
+            2 => PbrAlphaMode::Blend,
+            value => {
+                return err(ModelAssetPackError::InvalidTag {
+                    context: format!("{label} alpha mode"),
+                    offset: alpha_offset,
+                    value,
+                });
+            }
+        };
+        let double_sided = self.boolean(&format!("{label} double sided"))?;
+        ok(PbrMaterialAsset {
+            name,
+            base_color_factor,
+            base_color_texture,
+            metallic_factor,
+            roughness_factor,
+            metallic_roughness_texture,
+            normal_texture,
+            normal_scale,
+            occlusion_texture,
+            occlusion_strength,
+            emissive_factor,
+            emissive_texture,
+            emissive_strength,
+            alpha_mode,
+            double_sided,
+        })
+    }
+
+    fn skin(&mut self, usize index) -> result<SkinAsset, ModelAssetPackError> {
+        let label = format!("skin {index}");
+        let name = self.string(&format!("{label} name"))?;
+        let skeleton_root = self.optional_index(&format!("{label} skeleton root"))?;
+        let joint_count = self.cumulative_count(
+            &format!("{label} joint count"),
+            "skin joints",
+            |totals| &mut totals.skin_joints,
+            self.limits.max_skin_joints,
+        )?;
+        self.ensure_minimum_bytes("skin joints", joint_count, 4)?;
+        let mut joints = reserved_vec("skin joints", joint_count)?;
+        for _ in 0..joint_count {
+            push(joints, self.index(&label)?);
+        }
+        let matrix_count = self.cumulative_count(
+            &format!("{label} inverse bind matrix count"),
+            "inverse bind matrices",
+            |totals| &mut totals.inverse_bind_matrices,
+            self.limits.max_skin_joints,
+        )?;
+        self.ensure_minimum_bytes("inverse bind matrices", matrix_count, 64)?;
+        let mut inverse_bind_matrices = reserved_vec("inverse bind matrices", matrix_count)?;
+        for _ in 0..matrix_count {
+            push(inverse_bind_matrices, self.mat4(&label)?);
+        }
+        ok(SkinAsset {
+            name,
+            skeleton_root,
+            joints,
+            inverse_bind_matrices,
+        })
+    }
+
+    fn animation(&mut self, usize index) -> result<AnimationClip, ModelAssetPackError> {
+        let label = format!("animation {index}");
+        let name = self.string(&format!("{label} name"))?;
+        let duration = self.f32(&format!("{label} duration"))?;
+        let count = self.cumulative_count(
+            &format!("{label} channel count"),
+            "animation channels",
+            |totals| &mut totals.animation_channels,
+            self.limits.max_animation_channels,
+        )?;
+        self.ensure_minimum_bytes("animation channels", count, 14)?;
+        let mut channels = reserved_vec("animation channels", count)?;
+        for _ in 0..count {
+            push(channels, self.animation_channel(&label)?);
+        }
+        ok(AnimationClip {
+            name,
+            duration,
+            channels,
+        })
+    }
+
+    fn animation_channel(&mut self, &str label) -> result<AnimationChannel, ModelAssetPackError> {
+        let offset = self.offset;
+        let tag = self.u8(&format!("{label} type"))?;
+        if tag > 3 {
+            return err(ModelAssetPackError::InvalidTag {
+                context: format!("{label} type"),
+                offset,
+                value: tag,
+            });
+        }
+        let node = self.index(&format!("{label} node"))?;
+        match tag {
+            0 => ok(AnimationChannel::Translation {
+                node,
+                track: self.vec3_track(&format!("{label} translation"))?,
+            }),
+            1 => ok(AnimationChannel::Rotation {
+                node,
+                track: self.quat_track(&format!("{label} rotation"))?,
+            }),
+            2 => ok(AnimationChannel::Scale {
+                node,
+                track: self.vec3_track(&format!("{label} scale"))?,
+            }),
+            3 => ok(AnimationChannel::MorphWeights {
+                node,
+                track: self.morph_track(&format!("{label} morph weights"))?,
+            }),
+            _ => unreachable!("animation channel tag was range checked"),
+        }
+    }
+
+    fn vec3_track(&mut self, &str label) -> result<Vec3AnimationTrack, ModelAssetPackError> {
+        let times = self.animation_times(&format!("{label} key times"))?;
+        let value_count = self.count(
+            &format!("{label} key value count"),
+            "animation key values",
+            self.limits.max_animation_keys,
+        )?;
+        checked_charge(
+            "animation keys",
+            &mut self.totals.animation_keys,
+            value_count.saturating_sub(len(times)),
+            self.limits.max_animation_keys,
+        )?;
+        self.ensure_minimum_bytes("animation vec3 values", value_count, 12)?;
+        let values = self.vec3_values(&format!("{label} key value"), value_count)?;
+        let interpolation = self.interpolation(&format!("{label} interpolation"))?;
+        ok(Vec3AnimationTrack {
+            times,
+            values,
+            interpolation,
+        })
+    }
+
+    fn quat_track(&mut self, &str label) -> result<QuatAnimationTrack, ModelAssetPackError> {
+        let times = self.animation_times(&format!("{label} key times"))?;
+        let count = self.count(
+            &format!("{label} key value count"),
+            "animation key values",
+            self.limits.max_animation_keys,
+        )?;
+        checked_charge(
+            "animation keys",
+            &mut self.totals.animation_keys,
+            count.saturating_sub(len(times)),
+            self.limits.max_animation_keys,
+        )?;
+        self.ensure_minimum_bytes("animation quaternion values", count, 16)?;
+        let mut values = reserved_vec("rotation key values", count)?;
+        for _ in 0..count {
+            push(values, self.quat(label)?);
+        }
+        let interpolation = self.interpolation(&format!("{label} interpolation"))?;
+        ok(QuatAnimationTrack {
+            times,
+            values,
+            interpolation,
+        })
+    }
+
+    fn morph_track(
+        &mut self,
+        &str label,
+    ) -> result<MorphWeightAnimationTrack, ModelAssetPackError> {
+        let times = self.animation_times(&format!("{label} key times"))?;
+        let row_count = self.count(
+            &format!("{label} key row count"),
+            "morph key rows",
+            self.limits.max_animation_keys,
+        )?;
+        checked_charge(
+            "animation keys",
+            &mut self.totals.animation_keys,
+            row_count.saturating_sub(len(times)),
+            self.limits.max_animation_keys,
+        )?;
+        self.ensure_minimum_bytes("morph key rows", row_count, 4)?;
+        let mut values = reserved_vec("morph key rows", row_count)?;
+        for _ in 0..row_count {
+            let count = self.cumulative_count(
+                label,
+                "morph weight values",
+                |totals| &mut totals.morph_weight_values,
+                self.limits.max_morph_weight_values,
+            )?;
+            self.ensure_minimum_bytes("morph key weights", count, 4)?;
+            let mut weights = reserved_vec("morph key weights", count)?;
+            for _ in 0..count {
+                push(weights, self.f32(label)?);
+            }
+            push(values, weights);
+        }
+        let interpolation = self.interpolation(&format!("{label} interpolation"))?;
+        ok(MorphWeightAnimationTrack {
+            times,
+            values,
+            interpolation,
+        })
+    }
+}
+
+impl PayloadWriter {
+    fn new(ModelAssetPackLimits limits) -> result<Self, ModelAssetPackError> {
+        let max_payload_bytes = ok_or(limits.max_pack_bytes.checked_sub(HEADER_SIZE),
+            ModelAssetPackError::LimitExceeded {
+                resource: "pack bytes",
+                actual: HEADER_SIZE,
+                limit: limits.max_pack_bytes,
+            },
+        )?;
+        ok(Self {
+            bytes: Vec::new(),
+            max_payload_bytes,
+        })
+    }
+
+    fn reserve(&mut self, usize additional) -> result<(), ModelAssetPackError> {
+        let actual = ok_or(len(self.bytes).checked_add(additional),
+            ModelAssetPackError::ArithmeticOverflow {
+                context: "payload byte count",
+            },
+        )?;
+        check_limit("pack payload bytes", actual, self.max_payload_bytes)?;
+        self.bytes
+            .try_reserve(additional)
+            .map_err(|_| ModelAssetPackError::AllocationFailed {
+                resource: "encoded payload bytes".to_string(),
+                count: actual,
+            })
+    }
+
+    fn raw(&mut self, &[u8] bytes) -> result<(), ModelAssetPackError> {
+        self.reserve(len(bytes))?;
+        self.bytes.extend_from_slice(bytes);
+        ok(())
+    }
+
+    fn u8(&mut self, u8 value) -> result<(), ModelAssetPackError> {
+        self.raw(&[value])
+    }
+
+    fn u16(&mut self, u16 value) -> result<(), ModelAssetPackError> {
+        self.raw(&value.to_le_bytes())
+    }
+
+    fn u32(&mut self, u32 value) -> result<(), ModelAssetPackError> {
+        self.raw(&value.to_le_bytes())
+    }
+
+    fn f32(&mut self, f32 value) -> result<(), ModelAssetPackError> {
+        self.u32(value.to_bits())
+    }
+
+    fn count(&mut self, &str context, usize value) -> result<(), ModelAssetPackError> {
+        let value =
+            u32::try_from(value).map_err(|_| ModelAssetPackError::LengthEncodingOverflow {
+                context: context.to_string(),
+                value,
+            })?;
+        self.u32(value)
+    }
+
+    fn index(&mut self, &str context, usize value) -> result<(), ModelAssetPackError> {
+        let value =
+            u32::try_from(value).map_err(|_| ModelAssetPackError::IndexEncodingOverflow {
+                context: context.to_string(),
+                value,
+            })?;
+        if value == NONE_INDEX {
+            return err(ModelAssetPackError::IndexEncodingOverflow {
+                context: context.to_string(),
+                value: value as usize,
+            });
+        }
+        self.u32(value)
+    }
+
+    fn optional_index(
+        &mut self,
+        &str context,
+        option<usize> value,
+    ) -> result<(), ModelAssetPackError> {
+        match value {
+            some(value) => self.index(context, value),
+            none() => self.u32(NONE_INDEX),
+        }
+    }
+
+    fn string(&mut self, &str context, &str value) -> result<(), ModelAssetPackError> {
+        self.count(context, len(value))?;
+        self.raw(value.as_bytes())
+    }
+
+    fn vec2(&mut self, Vec2 value) -> result<(), ModelAssetPackError> {
+        self.f32(value.x)?;
+        self.f32(value.y)
+    }
+
+    fn vec3(&mut self, Vec3 value) -> result<(), ModelAssetPackError> {
+        self.f32(value.x)?;
+        self.f32(value.y)?;
+        self.f32(value.z)
+    }
+
+    fn quat(&mut self, Quat value) -> result<(), ModelAssetPackError> {
+        self.f32(value.x)?;
+        self.f32(value.y)?;
+        self.f32(value.z)?;
+        self.f32(value.w)
+    }
+
+    fn mat4(&mut self, Mat4 value) -> result<(), ModelAssetPackError> {
+        for component in value.m.into_iter().flatten() {
+            self.f32(component)?;
+        }
+        ok(())
+    }
+
+    fn trs(&mut self, TransformTrs value) -> result<(), ModelAssetPackError> {
+        self.vec3(value.translation)?;
+        self.quat(value.rotation)?;
+        self.vec3(value.scale)
+    }
+
+    fn interpolation(&mut self, AnimationInterpolation value) -> result<(), ModelAssetPackError> {
+        self.u8(match value {
+            AnimationInterpolation::Step => 0,
+            AnimationInterpolation::Linear => 1,
+        })
+    }
+
+    fn f32_slice(&mut self, &str context, &[f32] values) -> result<(), ModelAssetPackError> {
+        self.count(context, len(values))?;
+        for value in values {
+            self.f32(*value)?;
+        }
+        ok(())
+    }
+
+    fn vec3_slice(&mut self, &str context, &[Vec3] values) -> result<(), ModelAssetPackError> {
+        self.count(context, len(values))?;
+        for value in values {
+            self.vec3(*value)?;
+        }
+        ok(())
+    }
+
+    fn texture(
+        &mut self,
+        &str context,
+        option<&PbrTextureRef> texture,
+    ) -> result<(), ModelAssetPackError> {
+        match texture {
+            none() => self.u8(0),
+            some(texture) => {
+                self.u8(1)?;
+                self.string(&format!("{context} asset id"), &texture.asset_id)?;
+                self.u8(texture.tex_coord)
+            }
+        }
+    }
+
+    fn model(&mut self, &ModelAsset model) -> result<(), ModelAssetPackError> {
+        self.string("model name", &model.name)?;
+        self.count("nodes", len(model.nodes))?;
+        for node in &model.nodes {
+            self.node(node)?;
+        }
+        self.count("meshes", len(model.meshes))?;
+        for mesh in &model.meshes {
+            self.mesh(mesh)?;
+        }
+        self.count("materials", len(model.materials))?;
+        for material in &model.materials {
+            self.material(material)?;
+        }
+        self.count("skins", len(model.skins))?;
+        for skin in &model.skins {
+            self.skin(skin)?;
+        }
+        self.count("animations", len(model.animations))?;
+        for animation in &model.animations {
+            self.animation(animation)?;
+        }
+        ok(())
+    }
+
+    fn node(&mut self, &ModelNodeAsset node) -> result<(), ModelAssetPackError> {
+        self.string("node name", &node.name)?;
+        self.optional_index("node parent", node.parent)?;
+        self.trs(node.local_transform)?;
+        self.optional_index("node mesh", node.mesh)?;
+        self.optional_index("node skin", node.skin)?;
+        self.f32_slice("node morph weights", &node.morph_weights)
+    }
+
+    fn mesh(&mut self, &ModelMeshAsset mesh) -> result<(), ModelAssetPackError> {
+        self.string("mesh name", &mesh.name)?;
+        self.count("mesh primitives", len(mesh.primitives))?;
+        for primitive in &mesh.primitives {
+            self.primitive(primitive)?;
+        }
+        ok(())
+    }
+
+    fn primitive(&mut self, &ModelPrimitiveAsset primitive) -> result<(), ModelAssetPackError> {
+        self.count("primitive vertices", len(primitive.vertices))?;
+        for vertex in &primitive.vertices {
+            self.vertex(*vertex)?;
+        }
+        self.count("primitive indices", len(primitive.indices))?;
+        for index in &primitive.indices {
+            self.u32(*index)?;
+        }
+        self.optional_index("primitive material", primitive.material)?;
+        self.count("primitive morph targets", len(primitive.morph_targets))?;
+        for target in &primitive.morph_targets {
+            self.morph_target(target)?;
+        }
+        ok(())
+    }
+
+    fn vertex(&mut self, ModelVertex vertex) -> result<(), ModelAssetPackError> {
+        self.vec3(vertex.position)?;
+        self.vec3(vertex.normal)?;
+        for value in vertex.tangent {
+            self.f32(value)?;
+        }
+        self.vec2(vertex.tex_coord_0)?;
+        self.vec2(vertex.tex_coord_1)?;
+        for value in vertex.color {
+            self.f32(value)?;
+        }
+        for joint in vertex.joints {
+            self.u16(joint)?;
+        }
+        for weight in vertex.weights {
+            self.f32(weight)?;
+        }
+        ok(())
+    }
+
+    fn morph_target(&mut self, &MorphTargetAsset target) -> result<(), ModelAssetPackError> {
+        self.string("morph target name", &target.name)?;
+        self.vec3_slice("morph position deltas", &target.position_deltas)?;
+        self.vec3_slice("morph normal deltas", &target.normal_deltas)?;
+        self.vec3_slice("morph tangent deltas", &target.tangent_deltas)
+    }
+
+    fn material(&mut self, &PbrMaterialAsset material) -> result<(), ModelAssetPackError> {
+        self.string("material name", &material.name)?;
+        for value in material.base_color_factor {
+            self.f32(value)?;
+        }
+        self.texture("base color texture", material.base_color_texture.as_ref())?;
+        self.f32(material.metallic_factor)?;
+        self.f32(material.roughness_factor)?;
+        self.texture(
+            "metallic roughness texture",
+            material.metallic_roughness_texture.as_ref(),
+        )?;
+        self.texture("normal texture", material.normal_texture.as_ref())?;
+        self.f32(material.normal_scale)?;
+        self.texture("occlusion texture", material.occlusion_texture.as_ref())?;
+        self.f32(material.occlusion_strength)?;
+        self.vec3(material.emissive_factor)?;
+        self.texture("emissive texture", material.emissive_texture.as_ref())?;
+        self.f32(material.emissive_strength)?;
+        match material.alpha_mode {
+            PbrAlphaMode::Opaque => self.u8(0)?,
+            PbrAlphaMode::Mask { cutoff } => {
+                self.u8(1)?;
+                self.f32(cutoff)?;
+            }
+            PbrAlphaMode::Blend => self.u8(2)?,
+        }
+        self.u8(u8::from(material.double_sided))
+    }
+
+    fn skin(&mut self, &SkinAsset skin) -> result<(), ModelAssetPackError> {
+        self.string("skin name", &skin.name)?;
+        self.optional_index("skin skeleton root", skin.skeleton_root)?;
+        self.count("skin joints", len(skin.joints))?;
+        for joint in &skin.joints {
+            self.index("skin joint", *joint)?;
+        }
+        self.count(
+            "skin inverse bind matrices",
+            len(skin.inverse_bind_matrices),
+        )?;
+        for matrix in &skin.inverse_bind_matrices {
+            self.mat4(*matrix)?;
+        }
+        ok(())
+    }
+
+    fn animation(&mut self, &AnimationClip animation) -> result<(), ModelAssetPackError> {
+        self.string("animation name", &animation.name)?;
+        self.f32(animation.duration)?;
+        self.count("animation channels", len(animation.channels))?;
+        for channel in &animation.channels {
+            self.animation_channel(channel)?;
+        }
+        ok(())
+    }
+
+    fn animation_channel(&mut self, &AnimationChannel channel) -> result<(), ModelAssetPackError> {
+        match channel {
+            AnimationChannel::Translation { node, track } => {
+                self.u8(0)?;
+                self.index("translation channel node", *node)?;
+                self.vec3_track("translation", track)
+            }
+            AnimationChannel::Rotation { node, track } => {
+                self.u8(1)?;
+                self.index("rotation channel node", *node)?;
+                self.quat_track(track)
+            }
+            AnimationChannel::Scale { node, track } => {
+                self.u8(2)?;
+                self.index("scale channel node", *node)?;
+                self.vec3_track("scale", track)
+            }
+            AnimationChannel::MorphWeights { node, track } => {
+                self.u8(3)?;
+                self.index("morph channel node", *node)?;
+                self.morph_track(track)
+            }
+        }
+    }
+
+    fn vec3_track(
+        &mut self,
+        &str context,
+        &Vec3AnimationTrack track,
+    ) -> result<(), ModelAssetPackError> {
+        self.f32_slice(&format!("{context} key times"), &track.times)?;
+        self.vec3_slice(&format!("{context} key values"), &track.values)?;
+        self.interpolation(track.interpolation)
+    }
+
+    fn quat_track(&mut self, &QuatAnimationTrack track) -> result<(), ModelAssetPackError> {
+        self.f32_slice("rotation key times", &track.times)?;
+        self.count("rotation key values", len(track.values))?;
+        for value in &track.values {
+            self.quat(*value)?;
+        }
+        self.interpolation(track.interpolation)
+    }
+
+    fn morph_track(
+        &mut self,
+        &MorphWeightAnimationTrack track,
+    ) -> result<(), ModelAssetPackError> {
+        self.f32_slice("morph key times", &track.times)?;
+        self.count("morph key rows", len(track.values))?;
+        for weights in &track.values {
+            self.f32_slice("morph key weights", weights)?;
+        }
+        self.interpolation(track.interpolation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static TEST_FILE_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn texture(&str asset_id, u8 tex_coord) -> PbrTextureRef {
+        PbrTextureRef::new(asset_id).with_tex_coord(tex_coord)
+    }
+
+    fn material(&str name, PbrAlphaMode alpha_mode) -> PbrMaterialAsset {
+        PbrMaterialAsset {
+            name: name.to_string(),
+            base_color_factor: [0.72, 0.54, 0.41, 0.88],
+            base_color_texture: some(texture(&format!("textures/{name}_base"), 0)),
+            metallic_factor: 0.21,
+            roughness_factor: 0.63,
+            metallic_roughness_texture: some(texture(&format!("textures/{name}_orm"), 1)),
+            normal_texture: some(texture(&format!("textures/{name}_normal"), 0)),
+            normal_scale: 0.74,
+            occlusion_texture: some(texture(&format!("textures/{name}_ao"), 1)),
+            occlusion_strength: 0.81,
+            emissive_factor: Vec3::new(0.03, 0.07, 0.11),
+            emissive_texture: some(texture(&format!("textures/{name}_emissive"), 1)),
+            emissive_strength: 1.75,
+            alpha_mode,
+            double_sided: true,
+        }
+    }
+
+    fn vertex(Vec3 position, Vec2 uv0, Vec2 uv1) -> ModelVertex {
+        ModelVertex {
+            position,
+            normal: Vec3::Z,
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            tex_coord_0: uv0,
+            tex_coord_1: uv1,
+            color: [0.9, 0.8, 0.7, 1.0],
+            joints: [0, 1, 0, 0],
+            weights: [0.75, 0.25, 0.0, 0.0],
+        }
+    }
+
+    fn primitive(usize material) -> ModelPrimitiveAsset {
+        let mut seam = vertex(Vec3::ZERO, Vec2::new(1.0, 0.5), Vec2::new(0.8, 0.7));
+        seam.tangent = [-1.0, 0.0, 0.0, -1.0];
+        ModelPrimitiveAsset {
+            // Vertices zero and three intentionally share a position but have
+            // different UVs/tangent handedness: this is an authored UV seam.
+            vertices: list![
+                vertex(Vec3::ZERO, Vec2::new(0.0, 0.5), Vec2::new(0.1, 0.2)),
+                vertex(Vec3::X, Vec2::new(0.5, 0.0), Vec2::new(0.4, 0.2)),
+                vertex(Vec3::Y, Vec2::new(0.5, 1.0), Vec2::new(0.4, 0.9)),
+                seam,
+            ],
+            indices: list![0, 1, 2, 3, 2, 1],
+            material: some(material),
+            morph_targets: list![
+                MorphTargetAsset {
+                    name: "concealed".to_string(),
+                    position_deltas: vec![Vec3::new(0.01, -0.02, 0.03); 4],
+                    normal_deltas: vec![Vec3::new(0.02, 0.01, -0.01); 4],
+                    tangent_deltas: vec![Vec3::new(-0.01, 0.03, 0.02); 4],
+                },
+                MorphTargetAsset {
+                    name: "true_form".to_string(),
+                    position_deltas: vec![Vec3::new(-0.04, 0.02, 0.01); 4],
+                    normal_deltas: Vec::new(),
+                    tangent_deltas: Vec::new(),
+                },
+            ],
+        }
+    }
+
+    fn rich_model() -> ModelAsset {
+        let times = list![0.0, 1.0, 2.0];
+        ModelAsset {
+            name: "offline skinwalker hero".to_string(),
+            nodes: list![
+                ModelNodeAsset {
+                    name: "body".to_string(),
+                    parent: None,
+                    local_transform: TransformTrs {
+                        translation: Vec3::new(1.0, 2.0, -3.0),
+                        rotation: Quat::from_axis_angle(Vec3::Y, 0.37),
+                        scale: Vec3::new(1.1, 0.9, 1.2),
+                    },
+                    mesh: Some(0),
+                    skin: Some(0),
+                    morph_weights: vec![0.25, 0.75],
+                },
+                ModelNodeAsset {
+                    name: "spine".to_string(),
+                    parent: Some(0),
+                    local_transform: TransformTrs {
+                        translation: Vec3::new(0.0, 0.8, 0.0),
+                        rotation: Quat::from_axis_angle(Vec3::X, -0.14),
+                        scale: Vec3::new(1.0, 1.0, 1.0),
+                    },
+                    ..ModelNodeAsset::default()
+                },
+                ModelNodeAsset {
+                    name: "neck".to_string(),
+                    parent: Some(1),
+                    local_transform: TransformTrs {
+                        translation: Vec3::new(0.0, 0.55, 0.02),
+                        rotation: Quat::from_axis_angle(Vec3::Z, 0.09),
+                        scale: Vec3::new(0.95, 1.05, 0.95),
+                    },
+                    ..ModelNodeAsset::default()
+                },
+            ],
+            meshes: list![ModelMeshAsset {
+                name: "seam_split_body".to_string(),
+                primitives: vec![primitive(0), primitive(1), primitive(2)],
+            }],
+            materials: list![
+                material("skin_opaque", PbrAlphaMode::Opaque),
+                material("skin_masked", PbrAlphaMode::Mask { cutoff: 0.43 }),
+                material("skin_blended", PbrAlphaMode::Blend),
+            ],
+            skins: list![SkinAsset {
+                name: "hero_rig".to_string(),
+                skeleton_root: Some(1),
+                joints: vec![1, 2],
+                inverse_bind_matrices: vec![
+                    Mat4::translation(Vec3::new(0.0, -0.8, 0.0)),
+                    Mat4::translation(Vec3::new(0.0, -1.35, -0.02)),
+                ],
+            }],
+            animations: list![
+                AnimationClip {
+                    name: "reveal".to_string(),
+                    duration: 2.0,
+                    channels: vec![
+                        AnimationChannel::Translation {
+                            node: 0,
+                            track: Vec3AnimationTrack {
+                                times: times.clone(),
+                                values: vec![
+                                    Vec3::new(1.0, 2.0, -3.0),
+                                    Vec3::new(1.0, 2.1, -2.9),
+                                    Vec3::new(1.0, 2.25, -2.7),
+                                ],
+                                interpolation: AnimationInterpolation::Step,
+                            },
+                        },
+                        AnimationChannel::Rotation {
+                            node: 1,
+                            track: QuatAnimationTrack {
+                                times: times.clone(),
+                                values: vec![
+                                    Quat::IDENTITY,
+                                    Quat::from_axis_angle(Vec3::X, 0.2),
+                                    Quat::from_axis_angle(Vec3::X, 0.4),
+                                ],
+                                interpolation: AnimationInterpolation::Linear,
+                            },
+                        },
+                        AnimationChannel::Scale {
+                            node: 2,
+                            track: Vec3AnimationTrack {
+                                times: times.clone(),
+                                values: vec![
+                                    Vec3::new(0.95, 1.05, 0.95),
+                                    Vec3::new(0.98, 1.1, 0.98),
+                                    Vec3::new(1.0, 1.14, 1.0),
+                                ],
+                                interpolation: AnimationInterpolation::Step,
+                            },
+                        },
+                        AnimationChannel::MorphWeights {
+                            node: 0,
+                            track: MorphWeightAnimationTrack {
+                                times: times.clone(),
+                                values: vec![vec![1.0, 0.0], vec![0.5, 0.5], vec![0.0, 1.0]],
+                                interpolation: AnimationInterpolation::Linear,
+                            },
+                        },
+                    ],
+                },
+                AnimationClip {
+                    name: "listen".to_string(),
+                    duration: 2.0,
+                    channels: vec![AnimationChannel::Translation {
+                        node: 1,
+                        track: Vec3AnimationTrack {
+                            times,
+                            values: vec![Vec3::ZERO, Vec3::new(0.01, 0.02, 0.0), Vec3::ZERO],
+                            interpolation: AnimationInterpolation::Linear,
+                        },
+                    }],
+                },
+            ],
+        }
+    }
+
+    fn repack(list<u8> payload) -> list<u8> {
+        finish_pack(payload, ModelAssetPackLimits::default()).unwrap()
+    }
+
+    fn payload(&[u8] pack) -> list<u8> {
+        pack[HEADER_SIZE..].to_vec()
+    }
+
+    fn sparse_optional_model() -> ModelAsset {
+        let mut first = ModelVertex::new(
+            Vec3::new(-0.0, 0.0, f32::from_bits(1)),
+            Vec3::Z,
+            Vec2::new(f32::from_bits(1), -0.0),
+        );
+        first.tex_coord_1 = Vec2::new(-0.0, f32::from_bits(2));
+        ModelAsset {
+            name: "sparse".to_string(),
+            nodes: list![
+                ModelNodeAsset {
+                    mesh: Some(0),
+                    ..ModelNodeAsset::default()
+                },
+                ModelNodeAsset {
+                    name: "unused joint".to_string(),
+                    ..ModelNodeAsset::default()
+                },
+            ],
+            meshes: list![ModelMeshAsset {
+                primitives: vec![ModelPrimitiveAsset {
+                    vertices: vec![
+                        first,
+                        ModelVertex::new(Vec3::X, Vec3::Z, Vec2::new(1.0, 0.0)),
+                        ModelVertex::new(Vec3::Y, Vec3::Z, Vec2::new(0.0, 1.0)),
+                    ],
+                    indices: Vec::new(),
+                    material: None,
+                    morph_targets: Vec::new(),
+                }],
+                ..ModelMeshAsset::default()
+            }],
+            materials: list![PbrMaterialAsset::default()],
+            skins: list![SkinAsset {
+                skeleton_root: None,
+                joints: vec![1],
+                inverse_bind_matrices: vec![Mat4::IDENTITY],
+                ..SkinAsset::default()
+            }],
+            animations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn complete_model_round_trips_bit_exactly_and_deterministically() {
+        let model = rich_model();
+        assert!(model.validate().is_ok(), "{:?}", model.validate().errors);
+
+        let first = encode_model_asset_pack(&model).unwrap();
+        let second = encode_model_asset_pack(&model).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(&first[..8], &MAGIC);
+        assert_eq!(header_u32(&first, 8), MODEL_ASSET_PACK_VERSION);
+
+        let decoded = decode_model_asset_pack(&first).unwrap();
+        assert_eq!(decoded, model);
+        assert_eq!(encode_model_asset_pack(&decoded).unwrap(), first);
+
+        let primitive = &decoded.meshes[0].primitives[0];
+        assert_eq!(
+            primitive.vertices[0].position,
+            primitive.vertices[3].position
+        );
+        assert_ne!(
+            primitive.vertices[0].tex_coord_0,
+            primitive.vertices[3].tex_coord_0
+        );
+        assert_ne!(primitive.vertices[0].tangent, primitive.vertices[3].tangent);
+        assert!(!primitive.morph_targets[0].tangent_deltas.is_empty());
+    }
+
+    #[test]
+    fn absent_optional_fields_non_indexed_geometry_and_float_bits_round_trip() {
+        let model = sparse_optional_model();
+        assert!(model.validate().is_ok(), "{:?}", model.validate().errors);
+
+        let decoded = decode_model_asset_pack(&encode_model_asset_pack(&model).unwrap()).unwrap();
+
+        assert_eq!(decoded, model);
+        let primitive = &decoded.meshes[0].primitives[0];
+        assert!(primitive.indices.is_empty());
+        assert_eq!(primitive.material, None);
+        assert_eq!(decoded.skins[0].skeleton_root, None);
+        assert!(!decoded.materials[0].double_sided);
+        assert!(
+            material_textures(&decoded.materials[0])
+                .iter()
+                .all(Option::is_none)
+        );
+        assert_eq!(
+            primitive.vertices[0].position.x.to_bits(),
+            (-0.0_f32).to_bits()
+        );
+        assert_eq!(primitive.vertices[0].position.z.to_bits(), 1);
+        assert_eq!(primitive.vertices[0].tex_coord_0.x.to_bits(), 1);
+        assert_eq!(
+            primitive.vertices[0].tex_coord_1.x.to_bits(),
+            (-0.0_f32).to_bits()
+        );
+    }
+
+    #[test]
+    fn filesystem_api_uses_the_same_pack_and_loads_a_valid_model() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("model_asset_pack_tests");
+        fs::create_dir_all(&directory).unwrap();
+        let id = TEST_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!("model-pack-{}-{id}.lmodel", std::process::id()));
+        let model = rich_model();
+
+        write_model_asset_pack(&path, &model).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            encode_model_asset_pack(&model).unwrap()
+        );
+        assert_eq!(load_model_asset_pack(&path).unwrap(), model);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn header_and_checksum_corruption_are_reported_before_payload_allocation() {
+        let encoded = encode_model_asset_pack(&rich_model()).unwrap();
+
+        assert!(matches!(
+            decode_model_asset_pack(&encoded[..12]),
+            Err(ModelAssetPackError::TruncatedHeader { .. })
+        ));
+
+        let mut invalid_magic = encoded.clone();
+        invalid_magic[0] ^= 0xff;
+        assert!(matches!(
+            decode_model_asset_pack(&invalid_magic),
+            Err(ModelAssetPackError::InvalidMagic)
+        ));
+
+        let mut invalid_version = encoded.clone();
+        invalid_version[8..12].copy_from_slice(&(MODEL_ASSET_PACK_VERSION + 1).to_le_bytes());
+        assert!(matches!(
+            decode_model_asset_pack(&invalid_version),
+            Err(ModelAssetPackError::UnsupportedVersion { .. })
+        ));
+
+        let mut invalid_flags = encoded.clone();
+        invalid_flags[12..16].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(matches!(
+            decode_model_asset_pack(&invalid_flags),
+            Err(ModelAssetPackError::UnsupportedFlags { flags: 1 })
+        ));
+
+        let mut invalid_length = encoded.clone();
+        invalid_length[16..24].copy_from_slice(&1_u64.to_le_bytes());
+        assert!(matches!(
+            decode_model_asset_pack(&invalid_length),
+            Err(ModelAssetPackError::PayloadLengthMismatch { .. })
+        ));
+
+        let mut invalid_checksum = encoded;
+        *invalid_checksum.last_mut().unwrap() ^= 1;
+        assert!(matches!(
+            decode_model_asset_pack(&invalid_checksum),
+            Err(ModelAssetPackError::ChecksumMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn payload_corruption_reports_utf8_tags_truncation_and_trailing_bytes() {
+        let encoded = encode_model_asset_pack(&rich_model()).unwrap();
+
+        let mut invalid_utf8 = payload(&encoded);
+        invalid_utf8[4] = 0xff;
+        assert!(matches!(
+            decode_model_asset_pack(&repack(invalid_utf8)),
+            Err(ModelAssetPackError::InvalidUtf8 { .. })
+        ));
+
+        // The final byte is the interpolation tag of the final animation.
+        let mut invalid_tag = payload(&encoded);
+        *invalid_tag.last_mut().unwrap() = 17;
+        assert!(matches!(
+            decode_model_asset_pack(&repack(invalid_tag)),
+            Err(ModelAssetPackError::InvalidTag { .. })
+        ));
+
+        let mut truncated = payload(&encoded);
+        pop(truncated);
+        assert!(matches!(
+            decode_model_asset_pack(&repack(truncated)),
+            Err(ModelAssetPackError::UnexpectedEnd { .. })
+        ));
+
+        let mut trailing = payload(&encoded);
+        push(trailing, 0);
+        assert!(matches!(
+            decode_model_asset_pack(&repack(trailing)),
+            Err(ModelAssetPackError::TrailingPayload { remaining: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn encoder_and_decoder_reject_invalid_finite_values_and_cross_references() {
+        let mut invalid = rich_model();
+        invalid.nodes[0].mesh = some(99);
+        invalid.materials[0].normal_scale = f32::NAN;
+
+        let encode_error = encode_model_asset_pack(&invalid).unwrap_err();
+        let errors = encode_error.validation_errors().unwrap();
+        assert!(errors.iter().any(|error| error.contains("missing mesh")));
+        assert!(errors.iter().any(|error| error.contains("normal scale")));
+
+        // Build an internally checksummed payload to exercise post-decode
+        // semantic validation independently of the public writer.
+        let encoded_invalid =
+            repack(encode_payload(&invalid, ModelAssetPackLimits::default()).unwrap());
+        let decode_error = decode_model_asset_pack(&encoded_invalid).unwrap_err();
+        let errors = decode_error.validation_errors().unwrap();
+        assert!(errors.iter().any(|error| error.contains("missing mesh")));
+        assert!(errors.iter().any(|error| error.contains("normal scale")));
+    }
+
+    #[test]
+    fn configurable_limits_apply_to_encoding_and_before_decode_allocations() {
+        let model = rich_model();
+        let encoded = encode_model_asset_pack(&model).unwrap();
+        let limits = ModelAssetPackLimits {
+            max_vertices: 11,
+            ..ModelAssetPackLimits::default()
+        };
+
+        assert!(matches!(
+            encode_model_asset_pack_with_limits(&model, limits),
+            Err(ModelAssetPackError::LimitExceeded {
+                resource: "vertices",
+                actual: 12,
+                limit: 11
+            })
+        ));
+        assert!(matches!(
+            decode_model_asset_pack_with_limits(&encoded, limits),
+            Err(ModelAssetPackError::LimitExceeded {
+                resource: "vertices",
+                actual: 12,
+                limit: 11
+            })
+        ));
+
+        let mut oversized_count = payload(&encoded);
+        let model_name_length = u32::from_le_bytes(oversized_count[..4].try_into().unwrap());
+        let node_count_offset = 4 + model_name_length as usize;
+        oversized_count[node_count_offset..node_count_offset + 4]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_model_asset_pack(&repack(oversized_count)),
+            Err(ModelAssetPackError::LimitExceeded {
+                resource: "nodes",
+                ..
+            })
+        ));
+
+        let byte_limits = ModelAssetPackLimits {
+            max_pack_bytes: len(encoded) - 1,
+            ..ModelAssetPackLimits::default()
+        };
+        assert!(matches!(
+            decode_model_asset_pack_with_limits(&encoded, byte_limits),
+            Err(ModelAssetPackError::LimitExceeded {
+                resource: "pack bytes",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn malformed_cumulative_nested_counts_cannot_bypass_budgets() {
+        let model = rich_model();
+        let encoded = encode_model_asset_pack(&model).unwrap();
+        let limits = ModelAssetPackLimits {
+            max_total_string_bytes: len(model.name),
+            ..ModelAssetPackLimits::default()
+        };
+
+        assert!(matches!(
+            decode_model_asset_pack_with_limits(&encoded, limits),
+            Err(ModelAssetPackError::LimitExceeded {
+                resource: "total string bytes",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn plausible_huge_counts_are_rejected_before_collection_reservation() {
+        let mut malicious = Vec::new();
+        malicious.extend_from_slice(&0_u32.to_le_bytes()); // model name
+        malicious
+            .extend_from_slice(&(ModelAssetPackLimits::default().max_nodes as u32).to_le_bytes());
+
+        assert!(matches!(
+            decode_model_asset_pack(&repack(malicious)),
+            Err(ModelAssetPackError::UnexpectedEnd { context, .. })
+                if context.contains("nodes minimum encoded data")
+        ));
+    }
+
+    #[test]
+    fn unknown_animation_channel_tag_wins_before_its_node_is_read() {
+        let mut malicious = Vec::new();
+        malicious.extend_from_slice(&0_u32.to_le_bytes()); // model name
+        malicious.extend_from_slice(&0_u32.to_le_bytes()); // nodes
+        malicious.extend_from_slice(&0_u32.to_le_bytes()); // meshes
+        malicious.extend_from_slice(&0_u32.to_le_bytes()); // materials
+        malicious.extend_from_slice(&0_u32.to_le_bytes()); // skins
+        malicious.extend_from_slice(&1_u32.to_le_bytes()); // animations
+        malicious.extend_from_slice(&0_u32.to_le_bytes()); // animation name
+        malicious.extend_from_slice(&1.0_f32.to_le_bytes());
+        malicious.extend_from_slice(&1_u32.to_le_bytes()); // channels
+        push(malicious, 99); // invalid channel type
+        malicious.extend_from_slice(&[0; 13]); // satisfies outer minimum preflight
+
+        assert!(matches!(
+            decode_model_asset_pack(&repack(malicious)),
+            Err(ModelAssetPackError::InvalidTag { value: 99, .. })
+        ));
+    }
+
+    #[test]
+    fn invalid_model_diagnostics_are_bounded() {
+        let mut model = sparse_optional_model();
+        model.meshes[0].primitives[0].vertices = list![
+            ModelVertex {
+                position: Vec3::new(f32::NAN, 0.0, 0.0),
+                normal: Vec3::ZERO,
+                tangent: [0.0; 4],
+                tex_coord_0: Vec2::new(f32::NAN, 0.0),
+                color: [2.0; 4],
+                weights: [f32::NAN; 4],
+                ..ModelVertex::default()
+            };
+            10_000
+        ];
+        // Keep the non-indexed element count a triangle list.
+        model.meshes[0].primitives[0].vertices.truncate(9_999);
+        let encoded = repack(encode_payload(&model, ModelAssetPackLimits::default()).unwrap());
+
+        let error = decode_model_asset_pack(&encoded).unwrap_err();
+        let errors = error.validation_errors().unwrap();
+        assert!(!errors.is_empty());
+        assert!(errors.len() <= crate::MODEL_VALIDATION_ERROR_LIMIT);
+    }
+}

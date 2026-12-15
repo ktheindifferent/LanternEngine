@@ -1,0 +1,142 @@
+use rust native;
+use super::*;
+use crate::{Color, Frame, Mat4};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldDebugOverlayConfig {
+    pub bool show_colliders,
+    pub bool show_entity_colliders,
+    pub bool show_triggers,
+    pub bool show_picked,
+    pub Color collider_color,
+    pub Color entity_collider_color,
+    pub Color trigger_color,
+    pub Color picked_color,
+}
+
+impl Default for WorldDebugOverlayConfig {
+    fn default() -> Self {
+        Self {
+            show_colliders: true,
+            show_entity_colliders: true,
+            show_triggers: true,
+            show_picked: true,
+            collider_color: Color::rgb(90, 190, 255),
+            entity_collider_color: Color::rgb(255, 190, 80),
+            trigger_color: Color::rgb(120, 255, 140),
+            picked_color: Color::rgb(255, 245, 90),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorldDebugOverlayStats {
+    pub usize boxes,
+    pub usize lines,
+}
+
+pub fn draw_world_debug_overlay(
+    &mut Frame frame,
+    &WorldRuntime runtime,
+    Mat4 view_projection,
+    option<&WorldRayHit> picked,
+    WorldDebugOverlayConfig config,
+) -> WorldDebugOverlayStats {
+    let mut stats = WorldDebugOverlayStats::default();
+    if config.show_colliders {
+        for collider in runtime.world().colliders() {
+            stats += draw_projected_aabb(
+                frame,
+                collider.bounds,
+                view_projection,
+                config.collider_color,
+            );
+        }
+    }
+    if config.show_entity_colliders {
+        for entity in runtime.active_entities() {
+            if let some(bounds) = runtime.entity_collider_bounds(&entity.id) {
+                stats += draw_projected_aabb(
+                    frame,
+                    bounds,
+                    view_projection,
+                    config.entity_collider_color,
+                );
+            }
+        }
+    }
+    if config.show_triggers {
+        for trigger in runtime.world().triggers() {
+            stats +=
+                draw_projected_aabb(frame, trigger.bounds, view_projection, config.trigger_color);
+        }
+    }
+    if config.show_picked
+        && let some(hit) = picked
+    {
+        stats += draw_projected_aabb(frame, hit.bounds, view_projection, config.picked_color);
+    }
+    stats
+}
+
+fn draw_projected_aabb(
+    &mut Frame frame,
+    Aabb bounds,
+    Mat4 view_projection,
+    Color color,
+) -> WorldDebugOverlayStats {
+    let corners = bounds.corners();
+    let projected = corners.map(|corner| project_point(corner, view_projection, frame));
+    let mut lines = 0;
+    for (a, b) in AABB_EDGES {
+        if let (some(a), some(b)) = (projected[a], projected[b]) {
+            frame.line(a.0, a.1, b.0, b.1, color);
+            lines += 1;
+        }
+    }
+    WorldDebugOverlayStats {
+        boxes: usize::from(lines > 0),
+        lines,
+    }
+}
+
+fn project_point(Vec3 point, Mat4 view_projection, &Frame frame) -> option<(i32, i32)> {
+    let clip = view_projection.transform_point(point);
+    if clip[3] <= 0.001 {
+        return none();
+    }
+    let ndc_x = clip[0] / clip[3];
+    let ndc_y = clip[1] / clip[3];
+    let ndc_z = clip[2] / clip[3];
+    if !(-1.2..=1.2).contains(&ndc_x)
+        || !(-1.2..=1.2).contains(&ndc_y)
+        || !(-1.0..=1.0).contains(&ndc_z)
+    {
+        return none();
+    }
+    let x = ((ndc_x * 0.5 + 0.5) * frame.width() as f32).round() as i32;
+    let y = ((0.5 - ndc_y * 0.5) * frame.height() as f32).round() as i32;
+    some((x, y))
+}
+
+const AABB_EDGES: [(usize, usize); 12] = [
+    (0, 1),
+    (1, 3),
+    (3, 2),
+    (2, 0),
+    (4, 5),
+    (5, 7),
+    (7, 6),
+    (6, 4),
+    (0, 4),
+    (1, 5),
+    (2, 6),
+    (3, 7),
+];
+
+impl std::ops::AddAssign for WorldDebugOverlayStats {
+    fn add_assign(&mut self, Self rhs) {
+        self.boxes += rhs.boxes;
+        self.lines += rhs.lines;
+    }
+}

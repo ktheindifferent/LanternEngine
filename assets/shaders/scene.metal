@@ -103,6 +103,7 @@ struct LanternSceneVaryings {
     float4 color;
     float view_depth;
     float4 shadow_position;
+    float2 second_uv;
 };
 
 struct LanternShadingResult {
@@ -371,6 +372,7 @@ vertex LanternSceneVaryings lantern_scene_vertex(
     output.tangent_sign = 1.0;
     // Lantern TextureAsset and SDL GPU both use top-left texture coordinates.
     output.uv = input.uv * draw.pbr_factors.zw;
+    output.second_uv = output.uv;
     output.color = input.color;
     // Perspective-correct interpolation reconstructs the software renderer's
     // positive clip-w view depth for fog.
@@ -412,6 +414,7 @@ vertex LanternSceneVaryings lantern_scene_instanced_vertex(
     output.world_tangent = float3(0.0);
     output.tangent_sign = 1.0;
     output.uv = input.uv * draw.pbr_factors.zw;
+    output.second_uv = output.uv;
     output.color = input.color;
     output.view_depth = clip_position.w;
     output.shadow_position = frame.shadow_view_projection * world_position;
@@ -708,6 +711,11 @@ fragment float4 lantern_scene_fragment(
     return result.color;
 }
 
+// Bit positions are fixed by PbrTextureSlot in model_graphics.rv.
+float2 lantern_model_uv(LanternSceneVaryings input, uint mask, uint bit) {
+    return (mask & bit) != 0u ? input.second_uv : input.uv;
+}
+
 // Imported metallic-roughness models may author occlusion as an independent
 // texture. Their dedicated fragment entry composes glTF-style G/B metallic-
 // roughness with occlusion R before entering the shared PBR implementation.
@@ -726,18 +734,21 @@ fragment float4 lantern_model_fragment(
     sampler emissive_sampler [[sampler(3)]],
     sampler occlusion_sampler [[sampler(4)]],
     bool front_facing [[front_facing]]) {
+    uint mask = uint(draw.model_parameters.z);
+    LanternSceneVaryings shading = input;
+    shading.uv = lantern_model_uv(input, mask, 4u);
     float3 metallic_roughness = metallic_roughness_texture.sample(
-        metallic_roughness_sampler, input.uv).rgb;
+        metallic_roughness_sampler, lantern_model_uv(input, mask, 2u)).rgb;
     float occlusion = occlusion_texture.sample(
-        occlusion_sampler, input.uv).r;
+        occlusion_sampler, lantern_model_uv(input, mask, 8u)).r;
     LanternShadingResult result = lantern_shade_scene(
-        input,
+        shading,
         frame,
         draw,
-        base_color_texture.sample(base_color_sampler, input.uv),
-        normal_texture.sample(normal_sampler, input.uv).rgb,
+        base_color_texture.sample(base_color_sampler, lantern_model_uv(input, mask, 1u)),
+        normal_texture.sample(normal_sampler, shading.uv).rgb,
         float3(occlusion, metallic_roughness.g, metallic_roughness.b),
-        emissive_texture.sample(emissive_sampler, input.uv).rgb,
+        emissive_texture.sample(emissive_sampler, lantern_model_uv(input, mask, 16u)).rgb,
         1.0,
         front_facing);
     if (result.discarded) {
@@ -801,18 +812,21 @@ fragment float4 lantern_model_shadow_fragment(
     bool front_facing [[front_facing]]) {
     float visibility = lantern_shadow_visibility(
         input, frame, shadow_texture, shadow_sampler);
+    uint mask = uint(draw.model_parameters.z);
+    LanternSceneVaryings shading = input;
+    shading.uv = lantern_model_uv(input, mask, 4u);
     float3 metallic_roughness = metallic_roughness_texture.sample(
-        metallic_roughness_sampler, input.uv).rgb;
+        metallic_roughness_sampler, lantern_model_uv(input, mask, 2u)).rgb;
     float occlusion = occlusion_texture.sample(
-        occlusion_sampler, input.uv).r;
+        occlusion_sampler, lantern_model_uv(input, mask, 8u)).r;
     LanternShadingResult result = lantern_shade_scene(
-        input,
+        shading,
         frame,
         draw,
-        base_color_texture.sample(base_color_sampler, input.uv),
-        normal_texture.sample(normal_sampler, input.uv).rgb,
+        base_color_texture.sample(base_color_sampler, lantern_model_uv(input, mask, 1u)),
+        normal_texture.sample(normal_sampler, shading.uv).rgb,
         float3(occlusion, metallic_roughness.g, metallic_roughness.b),
-        emissive_texture.sample(emissive_sampler, input.uv).rgb,
+        emissive_texture.sample(emissive_sampler, lantern_model_uv(input, mask, 16u)).rgb,
         visibility,
         front_facing);
     if (result.discarded) {

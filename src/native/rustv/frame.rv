@@ -1,0 +1,183 @@
+use rust native;
+//! Borrow the frame's existing storage for each RustV software pass.
+use super::*;
+use crate::rustv::*;
+
+impl Frame {
+    fn screen(&self) -> rv_Screen {
+        rv_Screen {
+            p_width: self.width as int,
+            p_height: self.height as int,
+        }
+    }
+
+    /// Convert each logical cell boundary once. Mapping the shared edges
+    /// also keeps glyphs contiguous at fractional display scales.
+    pub(crate) fn draw_pixel_glyph(
+        &mut self,
+        i32 x,
+        i32 y,
+        i32 scale,
+        &[u32; 7] rows,
+        Color color,
+    ) {
+        let some((left, top, right, bottom)) = self.logical_rect_bounds(
+            x, y, scale.saturating_mul(5), scale.saturating_mul(7),
+        ) else {
+            return;
+        };
+        let xs: [u32; 6] = std::array::from_fn(|i| {
+            let pos = x.saturating_add((i as i32).saturating_mul(scale));
+            let edge = if self.width == self.logical_width {
+                pos
+            } else {
+                cached_axis_edge(pos, self.width, self.logical_width, &self.logical_x_edges)
+            };
+            edge.clamp(left, right) as u32
+        });
+        let ys: [u32; 8] = std::array::from_fn(|i| {
+            let pos = y.saturating_add((i as i32).saturating_mul(scale));
+            let edge = if self.height == self.logical_height {
+                pos
+            } else {
+                cached_axis_edge(pos, self.height, self.logical_height, &self.logical_y_edges)
+            };
+            edge.clamp(top, bottom) as u32
+        });
+        rv_frame_glyph(&mut self.pixels, self.width as int, &xs, &ys, rows, color.argb().into());
+    }
+
+    pub(super) fn draw_line(
+        &mut self, i32 x0, i32 y0, i32 x1, i32 y1, Color color, FrameClip bounds,
+    ) {
+        let clip = rv_RasterClip {
+            p_left: bounds.left.into(),
+            p_top: bounds.top.into(),
+            p_right: bounds.right.into(),
+            p_bottom: bounds.bottom.into(),
+        };
+        let line = rv_raster_line(x0.into(), y0.into(), x1.into(), y1.into(), clip);
+        if line.p_count == 0 {
+            return;
+        }
+        if self.width == self.logical_width && self.height == self.logical_height {
+            rv_frame_line(&mut self.pixels, self.width as int, line, clip, color.argb().into());
+            return;
+        }
+
+        let (physical, logical, start, step) = if line.p_steep {
+            (self.height, self.logical_height, line.p_y, line.p_sy)
+        } else {
+            (self.width, self.logical_width, line.p_x, line.p_sx)
+        };
+        if physical < logical {
+            let end = start + step * (line.p_count as i64 - 1);
+            let positions = logical_axis_samples(
+                start.min(end) as i32, start.max(end) as i32, physical, logical,
+            );
+            for pos in positions {
+                let point = rv_raster_sample(line, start.abs_diff(i64::from(pos)));
+                self.set(point.p_x as i32, point.p_y as i32, color);
+            }
+            return;
+        }
+
+        // Use the same RustV phase on a density-scaled frame. set() owns
+        // the logical edge cache and physical clip for each covered cell.
+        let (mut x, mut y, mut phase) = (line.p_x, line.p_y, line.p_phase);
+        for _ in 0..line.p_count {
+            self.set(x as i32, y as i32, color);
+            phase += line.p_rise;
+            if line.p_steep {
+                y += line.p_sy;
+            } else {
+                x += line.p_sx;
+            }
+            if phase >= line.p_run {
+                phase -= line.p_run;
+                if line.p_steep {
+                    x += line.p_sx;
+                } else {
+                    y += line.p_sy;
+                }
+            }
+        }
+    }
+
+    pub fn fade(&mut self, Color color, f32 amount) {
+        rv_frame_fade(&mut self.pixels, color.argb().into(), amount);
+    }
+
+    /// Adds a separable Gaussian glow from a soft bright-pass.
+    pub fn apply_bloom(&mut self, Bloom config) {
+        if config.intensity.max(0.0) == 0.0 || config.radius == 0 || is_empty(self.pixels) {
+            return;
+        }
+        let screen = self.screen();
+        self.bloom_extract.resize(len(self.pixels), [0.0; 3]);
+        self.bloom_blur.resize(len(self.pixels), [0.0; 3]);
+        let mut weights = [0.0; 25];
+        rv_frame_bloom(
+            &mut self.pixels,
+            screen,
+            rv_Glow {
+                p_threshold: config.threshold,
+                p_knee: config.soft_knee,
+                p_intensity: config.intensity,
+                p_radius: config.radius as int,
+            },
+            self.bloom_extract.as_flattened_mut(),
+            self.bloom_blur.as_flattened_mut(),
+            &mut weights,
+        );
+    }
+
+    /// Applies exposure, contrast, saturation, lift, and normalized tint in a
+    /// single traversal. The default grade is pixel-identical to no pass.
+    pub fn color_grade(&mut self, ColorGrade grade) {
+        if grade != ColorGrade::default() {
+            rv_frame_grade(
+                &mut self.pixels,
+                rv_Grade {
+                    // Keep f32::exp2 for a bit-exact conversion from stops.
+                    p_exposure: grade.exposure.clamp(-8.0, 8.0).exp2(),
+                    p_contrast: grade.contrast,
+                    p_saturation: grade.saturation,
+                    p_lift: grade.lift,
+                    p_tint: grade.tint.argb().into(),
+                    p_strength: grade.tint_strength,
+                },
+            );
+        }
+    }
+
+    /// Applies a single-pass, edge-aware anti-aliasing filter. Call before
+    /// drawing text or other HUD elements that need sharp edges.
+    pub fn apply_fxaa(&mut self, Fxaa config) {
+        if self.width < 3 || self.height < 3 || config.blend_strength <= 0.0 {
+            return;
+        }
+        let screen = self.screen();
+        self.antialias_scratch.clone_from(&self.pixels);
+        rv_frame_fxaa(
+            &self.pixels,
+            &mut self.antialias_scratch,
+            screen,
+            rv_AntiAlias {
+                p_absolute: config.absolute_threshold,
+                p_relative: config.relative_threshold,
+                p_strength: config.blend_strength,
+            },
+        );
+        std::mem::swap(&mut self.pixels, &mut self.antialias_scratch);
+    }
+
+    pub fn vignette(&mut self, Color color, f32 intensity) {
+        let screen = self.screen();
+        rv_frame_vignette(&mut self.pixels, screen, color.argb().into(), intensity);
+    }
+
+    pub fn grain(&mut self, u32 seed, f32 amount) {
+        rv_frame_grain(&mut self.pixels, seed.into(), amount);
+    }
+}

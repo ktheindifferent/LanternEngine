@@ -1,0 +1,139 @@
+// Portable save keys and wire formats. Backends own files, web storage
+// and request lifetimes. The routines here only borrow the caller's bytes.
+use native;
+
+fn storage_letter(int ch) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
+}
+
+fn storage_digit(int ch) -> bool {
+    return ch >= 48 && ch <= 57;
+}
+
+fn storage_separator(int ch) -> bool {
+    return ch == 47 || ch == 92;
+}
+
+fn storage_dot(native.View raw, int start, int end) -> bool {
+    let n = end - start;
+    if n == 0 || n > 2 { return false; }
+    return native.u8(raw, start) == 46 && (n == 1 || native.u8(raw, start + 1) == 46);
+}
+
+// An app id is a single directory name on every host.
+export fn storage_app_id(native.View raw) -> bool {
+    let n = native.length(raw);
+    if n == 0 || storage_dot(raw, 0, n) { return false; }
+    for at in 0..n {
+        let c = native.u8(raw, at);
+        if !storage_digit(c) && !storage_letter(c) && c != 45 && c != 46 && c != 95 {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Logical keys use the same rules for each backend, including on Unix
+// when opening saves written on Windows. 0 accepts, 1 is empty, 2 is
+// rooted and 3 indicates a component that cannot be used in a key.
+export fn storage_key_status(native.View raw) -> int {
+    let n = native.length(raw);
+    if n == 0 { return 1; }
+    let first = native.u8(raw, 0);
+    if storage_separator(first) ||
+       (storage_letter(first) && n >= 2 && native.u8(raw, 1) == 58) { return 2; }
+    let mut start = 0;
+    for at in 0..n {
+        let c = native.u8(raw, at);
+        if c == 0 { return 3; }
+        if storage_separator(c) {
+            if storage_dot(raw, start, at) { return 3; }
+            start = at + 1;
+        }
+    }
+    if start == n || storage_dot(raw, start, n) { return 3; }
+    return 0;
+}
+
+// Copy a validated key. Consecutive separators form a single slash,
+// as they would in a file path. Zero signals an undersized output.
+export fn storage_key_copy(native.View raw, native.Buffer output) -> int {
+    let mut used = 0;
+    let mut after_separator = false;
+    for at in 0..native.length(raw) {
+        let c = native.u8(raw, at);
+        let separator = storage_separator(c);
+        if separator && after_separator { continue; }
+        if used == native.capacity(output) { return 0; }
+        if separator { native.put_u8(output, used, 47); }
+        else { native.put_u8(output, used, c); }
+        used += 1;
+        after_separator = separator;
+    }
+    return used;
+}
+
+fn storage_nibble(int ch) -> int {
+    if storage_digit(ch) { return ch - 48; }
+    if ch >= 65 && ch <= 70 { return ch - 55; }
+    if ch >= 97 && ch <= 102 { return ch - 87; }
+    return 16;
+}
+
+// Browser saves use two lowercase digits per byte. Accept uppercase
+// digits on read as well, including payloads written by older games.
+export fn storage_hex(native.View input, native.Buffer output) -> bool {
+    if native.length(input) > native.capacity(output) / 2 { return false; }
+    let digits = b"0123456789abcdef";
+    for at in 0..native.length(input) {
+        let byte = native.u8(input, at);
+        native.put_u8(output, at * 2, native.u8(digits, byte >> 4));
+        native.put_u8(output, at * 2 + 1, native.u8(digits, byte & 15));
+    }
+    return true;
+}
+
+export fn storage_unhex(native.View input, native.Buffer output) -> bool {
+    let n = native.length(input);
+    if n % 2 != 0 || n / 2 > native.capacity(output) { return false; }
+    for at in 0..(n / 2) {
+        let high = storage_nibble(native.u8(input, at * 2));
+        let low = storage_nibble(native.u8(input, at * 2 + 1));
+        if high == 16 || low == 16 { return false; }
+        native.put_u8(output, at, (high << 4) | low);
+    }
+    return true;
+}
+
+fn storage_unreserved(int ch) -> bool {
+    return storage_digit(ch) || storage_letter(ch) || ch == 45 || ch == 46 || ch == 95 || ch == 126;
+}
+
+// A key occupies one URL component, so encode the separators too.
+export fn storage_url_size(native.View input) -> int {
+    let mut n = native.length(input);
+    for at in 0..native.length(input) {
+        if !storage_unreserved(native.u8(input, at)) { n += 2; }
+    }
+    return n;
+}
+
+export fn storage_url(native.View input, native.Buffer output) -> bool {
+    let digits = b"0123456789ABCDEF";
+    let mut write = 0;
+    for at in 0..native.length(input) {
+        let ch = native.u8(input, at);
+        if storage_unreserved(ch) {
+            if write == native.capacity(output) { return false; }
+            native.put_u8(output, write, ch);
+            write += 1;
+        } else {
+            if native.capacity(output) - write < 3 { return false; }
+            native.put_u8(output, write, 37);
+            native.put_u8(output, write + 1, native.u8(digits, ch >> 4));
+            native.put_u8(output, write + 2, native.u8(digits, ch & 15));
+            write += 3;
+        }
+    }
+    return true;
+}

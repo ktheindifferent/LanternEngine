@@ -1,6 +1,6 @@
 # Lantern Engine
 
-Lantern is a dependency-light Rust game engine used by Mr Wane.
+Lantern is a RustV game engine with a Cargo-compatible API, used by Mr Wane.
 
 It includes SDL-backed window/audio/input plumbing, a software framebuffer,
 2D helpers, and a growing 3D renderer with meshes, materials, culling,
@@ -11,6 +11,51 @@ It also includes small reusable diagnostics primitives such as fixed-size visit
 counters for route pressure and repeated-area telemetry.
 
 Lantern uses SDL3 for native window, audio, and input plumbing.
+[Save game progress](docs/rustv.md#save-and-reopen-a-game) in memory,
+on disk, in browser storage or in [an SDL container](docs/rustv.md#use-sdl-storage).
+[Queue local images and sounds](docs/rustv.md#load-images-and-sounds-during-a-game)
+and collect them during later updates.
+You can [synthesize a clip](docs/rustv.md#make-a-sound-without-an-audio-device)
+and [load or save WAVE bytes](docs/rustv.md#load-and-save-a-wav-file) in RustV
+without a window or speaker.
+
+With a [Lantern-enabled RustV SDK](docs/rustv.md#build-a-scene-with-the-lantern-sdk),
+run `scripts/rustv-example.sh rustv_ink` and open `target/rustv/rustv_ink`.
+The SDK links its own engine and SDL. You can also pass a single native
+RustV scene to the same command. Use [`--logic`](docs/rustv.md#share-portable-logic-with-a-native-scene)
+to call portable RustV functions from a native scene and its tests.
+
+Building the engine uses the [RustV 0.0.2 tools](docs/rustv.md) alongside Rust
+and Cargo. Set `RUSTV_COMPILER` to the absolute path of `rustv1` with
+`rustv-import` next to it, or put both on `PATH`. Run `cargo test --locked`
+to build the engine and `scripts/check-rustv.sh` to compare the portable
+implementations against the reference calculations.
+
+Try [Lantern Ink](docs/rustv.md#draw-and-replay-with-lantern-ink) with
+`cargo run --locked --example rustv_ink`. The same RustV example draws
+and replays pressure-sensitive strokes on the desktop and in a browser.
+
+Play [Lantern Chimes](docs/rustv.md#play-lantern-chimes) with
+`cargo run --locked --example rustv_chimes`. Try a chord with two fingers
+or either [gamepad](docs/rustv.md#read-a-gamepad) trigger. Export the demo
+to a stereo WAV file with `-- --wav chimes.wav`.
+
+An optional [direct SDL build](docs/rustv.md#build-with-a-local-rustv-sdl-checkout)
+uses a local RustV-SDL checkout to build the platform library from RustV.
+
+The [Android guide](docs/rustv.md#android-from-linux) covers RustV application
+entry points, arm64 and x86-64 SDLActivity builds and renderer diagnostics. See the
+[external SDL guide](docs/rustv.md#cross-compiling-with-an-external-sdl) for
+Windows cross-compilation.
+
+[Fallback fonts](docs/rustv.md#use-a-fallback-font) let a label draw characters
+from up to eight faces while keeping the primary baseline and line spacing.
+Use `TrueTypeFont::from_faces` through Cargo or `lantern.font_stack` in a
+Lantern SDK built with this engine.
+
+[Input replay](docs/rustv.md#replay-a-touch-session) preserves multi-touch
+gestures, focus changes and pen strokes across fixed updates. Use
+`InputReplay::record_input` and `play_next` to reproduce a session in memory.
 
 Desktop tools can set a minimum resize extent and an RGBA platform icon through
 `Engine::set_minimum_window_extent` and `Engine::set_window_icon_rgba`.
@@ -27,11 +72,15 @@ are normal SDL window operations and complement the existing fullscreen API.
 
 On x86_64 and aarch64 GNU/Linux, Lantern builds and statically links the SDL
 3.4.14 source release matched to its Rust bindings. Standalone builds require
-CMake, pkg-config, the usual Wayland/X11 development headers, and a
-Vulkan-capable GPU driver; they do not load a system `libSDL3.so` at runtime.
+CMake, pkg-config, Wayland and X11 development headers, and a Vulkan-capable
+GPU driver. On Debian and Ubuntu, install `libxss-dev` for the XScreenSaver
+headers. See the [Linux CI setup](.github/workflows/ci.yml) for the full list.
+The executable does not load a system `libSDL3.so` at runtime.
 The checked-in Cargo configuration disables SDL's unused XTest input-injection
 extension without disabling its normal X11 input backend. macOS and Windows
-retain the system-SDL link path and require SDL3 development files.
+retain the system-SDL link path and require SDL3 development files. For a
+cross-build or a local SDL build, point `LANTERN_SDL3_LIB_DIR` at the
+absolute path to the target's [link libraries](docs/rustv.md#cross-compiling-with-an-external-sdl).
 
 ## Graphics backends and scene packets
 
@@ -39,6 +88,11 @@ retain the system-SDL link path and require SDL3 development files.
 `SdlGpu`, `WebGl`, or `Software`. `Auto` is the normal desktop application setting: it allows
 Lantern to prefer the SDL GPU renderer while retaining the software path for
 unsupported machines and deterministic headless tests.
+
+Use [`Engine::play`](docs/rustv.md#start-a-game-on-desktop-and-in-a-browser)
+to start an owned game. The same entry point runs the native loop or hands
+the game to the browser. `GraphicsBackendKind::gpu()` explicitly requests
+SDL GPU on native platforms or WebGL 2 on Emscripten.
 
 Emscripten games can explicitly select `WebGl`. Lantern creates a WebGL 2 /
 OpenGL ES 3 context and consumes the same validated `ScenePacket`, revisioned
@@ -49,7 +103,10 @@ at its configured refresh interval and composited after depth-tested 3D. The app
 still owns asset LOD selection and can keep the software backend as a separate
 fallback. `texture_anisotropy` is clamped to the browser extension limit, and
 `native_multisampling` controls the WebGL default framebuffer request as well as
-the SDL GPU scene target.
+the SDL GPU scene target. On [low-power WebGL](docs/rustv.md#keep-webgl-input-responsive),
+Lantern polls the last draw without blocking input or simulation.
+If the browser restores a lost context, Lantern [rebuilds the scene](docs/rustv.md#recover-after-a-graphics-reset)
+on the next frame. The game keeps its state and receives input during the interruption.
 
 Software-authored frames preserve their configured aspect ratio by default. Choose
 `SoftwarePresentation::Stretch` to scale the configured logical framebuffer
@@ -115,19 +172,19 @@ The native backend is deliberately low-level. SDL_GPU supplies the device,
 swapchain, and command submission API, while Lantern owns its shader assets,
 binding layouts, pipelines, uploads, and render passes. It does not depend on
 wgpu or runtime WGSL translation. Lantern selects handwritten MSL source on
-macOS and checked-in SPIR-V binaries on Linux, causing SDL_GPU to select Metal
-or Vulkan respectively. Both packs cover software-frame presentation, static
+macOS and checked-in SPIR-V binaries on Linux, Windows and Android. SDL_GPU uses
+Metal for MSL and Vulkan for SPIR-V. Both packs cover software-frame presentation, static
 and animated PBR scenes, shadow depth, and HDR post-processing. On platforms
 for which Lantern does not yet ship a matching native shader pack, `Auto` falls
 back to the software presenter and an explicit `SdlGpu` request fails with a
 diagnostic.
 
-Native shader sources live under `assets/shaders/`. Linux GLSL and its checked-in
+Native shader sources live under `assets/shaders/`. Vulkan GLSL and its checked-in
 SPIR-V binaries live in `assets/shaders/spirv/`; regenerate and validate the
 binaries with `scripts/compile_spirv.sh` after editing GLSL (the script requires
 `glslc` and `spirv-val`). Keep entry-point names and SDL resource sets/slots
-synchronized with the Rust ABI declarations. Packaged Linux builds load SPIR-V
-directly and do not require a shader compiler.
+synchronized with the RustV ABI declarations. Linux, Windows and Android load
+the precompiled SPIR-V directly.
 
 The native static-mesh path combines compatible consecutive opaque/cutout
 draws into indexed GPU instances without reordering the scene packet.
@@ -224,9 +281,10 @@ primitive/morph buffers by `ModelHandle` and revision, applies every authored
 morph target, then performs four-influence skinning in the selected native
 shader pack.
 Base-color, normal, metallic-roughness, occlusion, and emissive model textures
-feed the shared PBR lighting path. All populated textures on one primitive must
-currently select the same UV set (0 or 1); mixed per-slot UV sets fail with a
-diagnostic instead of rendering incorrectly.
+feed the PBR lighting path. On SDL GPU and WebGL 2, each slot can use
+UV0 or UV1. Set `PbrTextureRef::with_tex_coord(1)` to use a vertex's
+second set. Alpha cutout shadows use the base color's coordinates.
+See [material slots and the pixel comparison](docs/rustv.md#choose-texture-coordinates-per-material-slot).
 
 Animated-model materials honor `PbrMaterialAsset::double_sided` in both the
 native color and shadow passes. Single-sided materials cull back faces, while
@@ -243,6 +301,8 @@ cargo run --release --example native_model
 
 The example explicitly requests 4x native multisampling, exercising the same
 resolved color/depth path for its skinned, morphed, shadowed model.
+Run [Wind Study](docs/rustv.md#animate-a-model-in-webgl-2) in a browser
+to inspect the same banner, switch its fabric and step through its poses.
 
 Games opt into direct indexed drawing by implementing
 `Game::graphics_submission` and returning a `GraphicsSubmission` that pairs a
@@ -250,8 +310,9 @@ packet with its resource registry. The default returns `None`, so existing
 games stay source-compatible. Software/headless runs continue through
 `Game::render`.
 
-Native submissions can render bounded auxiliary camera packets into materials
-without GPU readback. Register a normal `TextureAsset` as the deterministic
+SDL GPU and WebGL 2 can render auxiliary camera views into materials
+without GPU readback. Try [Lookout](docs/rustv.md#show-a-live-camera-on-a-surface)
+to see the two kinds of panel side by side. Register a normal `TextureAsset` as the deterministic
 fallback, reference its `TextureHandle` from a base-color or emissive material,
 then construct the frame with `GraphicsSubmission::with_render_textures` and a
 `GraphicsRenderTexture` for each active camera. Lantern renders those packets
@@ -293,14 +354,17 @@ with their final CPU overlay into a temporary sampleable target and read back,
 while software games retain their existing `Frame` capture path. Games and
 tests that need pixels instead call `EngineControl::capture_frame_pixels` and
 receive an owned `FrameCapture` through `Game::frame_captured`. Its bytes are
-tightly packed, top-left RGBA8 encoded display output; it can also write a PPM
-directly. Native readback resources, texture copies, fences, and CPU waits are
-absent from ordinary frames and created only after a capture is requested.
+tightly packed RGBA8, starting at the top left. Use
+[`FrameCapture::encode_png`](docs/rustv.md#save-a-frame-as-png) to get
+the bytes of a PNG in memory. Use `write_png` or `write_ppm` to save a file.
+Native readback resources, texture copies, fences, and CPU waits are
+created only after a capture is requested.
 
 Automation that needs the first presented frame can set
 `EngineConfig::startup_capture_path` before constructing the engine. Lantern
-writes that frame as a PPM and exits the run loop; applications remain free to
-map their own command-line option or environment variable into the setting:
+writes that frame and exits the run loop. Both startup captures and
+`capture_frame` save RGBA to `.png` paths and binary PPM to all other paths.
+Applications choose their own command-line option or environment variable.
 
 ```rust
 let mut config = EngineConfig::new("My Game", 640, 360);
@@ -422,7 +486,9 @@ Run the one-frame SDL3 smoke test with:
 scripts/sdl3_smoke.sh
 ```
 
-Texture manifests can reference `.ppm` or `.png` files.
+Texture manifests can reference `.ppm` or `.png` files. For a single
+executable or browser page, [embed a PNG](docs/rustv.md#embed-a-png-in-a-game)
+and pass its bytes to `TextureAsset::from_embedded_png`.
 
 Lantern includes reusable renderer-neutral model and animation assets.
 `ModelAsset` owns indexed PBR primitives, node hierarchies, morph targets,
@@ -457,10 +523,11 @@ Its MSL is handwritten in `assets/shaders/model.metal`, with the corresponding
 Linux GLSL compiled to SPIR-V; this path does not use WGSL or a runtime shader
 translator.
 
-Lantern also includes reusable rigid-part animation primitives. `TransformRig`
+For [rigid-part animation](docs/rustv.md#animate-a-hinged-lamp), `TransformRig`
 validates a named, parent-first joint hierarchy, `TransformPose` stores its
 local transforms, and pose composition produces model matrices beneath an
-arbitrary character or prop root. Pose blending takes the shortest path around
+arbitrary character or prop root. Portable RustV handles timers, pulses,
+pose blending and smoothing. Pose blending takes the shortest path around
 Euler rotation axes, while exponential pose smoothing remains stable across
 different frame rates. These APIs support procedural articulated characters
 and compatibility fallbacks beside the skinned model path.

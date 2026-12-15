@@ -1,0 +1,241 @@
+use rust native;
+//! Skinned, rigid and morphed primitives share one color pipeline and
+//! a matching alpha-tested shadow pass. Static-only games never create it.
+
+use std::collections::HashMap;
+
+use glow::HasContext;
+
+use super::model_shaders::{MODEL_SHADOW_FRAGMENT_SHADER, MODEL_VERTEX_SHADER};
+use super::primitive::{Primitive, PrimitiveKey, data_texture, upload_records};
+use super::{SCENE_FRAGMENT_SHADER, SceneUniforms, WebGlContext, compile_program, matrix_columns};
+use crate::gpu_shader::{GpuDrawUniform, mirrored_model};
+use crate::webgl_stream::Poses;
+use crate::{
+    GraphicsResources, Mat4, PbrAlphaMode, PbrTextureBinding, SceneModelDraw, ScenePacket,
+};
+
+struct Program {
+    glow::NativeProgram id,
+    SceneUniforms uniforms,
+    option<glow::UniformLocation> model,
+    option<glow::UniformLocation> pose,
+    option<glow::UniformLocation> channels,
+    option<glow::UniformLocation> occlusion_uv,
+    option<glow::UniformLocation> blend,
+}
+
+impl Program {
+    fn new(&glow::Context gl, &str fragment, bool low_power) -> result<Self, text> {
+        unsafe {
+            let id = compile_program(gl, MODEL_VERTEX_SHADER, fragment)?;
+            let uniforms = SceneUniforms::new(gl, id);
+            uniforms.configure(gl, id, low_power);
+            let location = |name| gl.get_uniform_location(id, name);
+            for (name, unit) in [("u_occlusion_texture", 5), ("u_poses", 6), ("u_deltas", 7)] {
+                gl.uniform_1_i32(location(name).as_ref(), unit);
+            }
+            ok(Self {
+                id, uniforms,
+                model: location("u_model"),
+                pose: location("u_pose"),
+                channels: location("u_model_uv"),
+                occlusion_uv: location("u_occlusion_uv"),
+                blend: location("u_blend"),
+            })
+        }
+    }
+}
+
+pub(super) struct Renderer {
+    Program color,
+    Program depth,
+    HashMap<PrimitiveKey, Primitive> geometry,
+    Poses poses,
+    glow::NativeTexture atlas,
+    (i32, i32) extent,
+    i32 limit,
+}
+
+impl Renderer {
+    fn new(&glow::Context gl, bool low_power) -> result<Self, text> {
+        let fragment = SCENE_FRAGMENT_SHADER.replacen(
+            "#version 300 es", "#version 300 es\n#define LANTERN_MODEL", 1,
+        );
+        let color = Program::new(gl, &fragment, low_power)?;
+        unsafe {
+            let depth = Program::new(gl, MODEL_SHADOW_FRAGMENT_SHADER, low_power)
+                .inspect_err(|_| gl.delete_program(color.id))?;
+            gl.active_texture(glow::TEXTURE6);
+            let atlas = data_texture(gl).inspect_err(|_| {
+                gl.delete_program(depth.id);
+                gl.delete_program(color.id);
+            })?;
+            ok(Self {
+                color, depth, geometry: HashMap::new(), poses: Poses::default(),
+                atlas, extent: (0, 0), limit: gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE),
+            })
+        }
+    }
+
+    pub(super) fn prune(&mut self, &glow::Context gl, &GraphicsResources resources) {
+        self.geometry.retain(|key, primitive| {
+            let live = resources.model_revision(key.handle) == some(key.revision);
+            if !live { primitive.destroy(gl); }
+            live
+        });
+    }
+
+    pub(super) fn destroy(&self, &glow::Context gl) {
+        for primitive in self.geometry.values() { primitive.destroy(gl); }
+        unsafe {
+            gl.delete_texture(self.atlas);
+            gl.delete_program(self.color.id);
+            gl.delete_program(self.depth.id);
+        }
+    }
+}
+
+fn uv(option<PbrTextureBinding> binding) -> i32 {
+    binding.map_or(0, |b| i32::from(b.tex_coord))
+}
+
+impl WebGlContext {
+    pub(super) fn prepare_models(
+        &mut self,
+        &ScenePacket packet,
+        &GraphicsResources resources,
+    ) -> result<(), text> {
+        let draws = packet.model_draws();
+        if is_empty(draws) { return ok(()); }
+        let gl = &self.gl;
+        if is_none(self.models) {
+            self.models = some(Renderer::new(gl, self.low_power_adapter)?);
+        }
+        let renderer = self.models.as_mut().expect("model programs initialized");
+        let extent = renderer.poses.prepare(draws, renderer.limit)?;
+        unsafe { gl.active_texture(glow::TEXTURE6); }
+        upload_records(gl, renderer.atlas, extent, &renderer.poses.records, renderer.extent == extent);
+        renderer.extent = extent;
+        self.uploaded_poses = true;
+        for draw in draws {
+            let key = PrimitiveKey::from(draw);
+            if let std::collections::hash_map::Entry::Vacant(entry) = renderer.geometry.entry(key) {
+                let primitive = resources.model(key.handle)
+                    .and_then(|model| model.meshes.get(key.mesh))
+                    .and_then(|mesh| mesh.primitives.get(key.primitive))
+                    .ok_or_else(|| format!("WebGL cannot find model primitive {key:?}"))?;
+                entry.insert(Primitive::new(gl, primitive, renderer.limit)?);
+            }
+        }
+        ok(())
+    }
+
+    pub(super) fn model_color_program(&self) -> (glow::NativeProgram, &SceneUniforms) {
+        let program = &self.models.as_ref().expect("prepared models").color;
+        (program.id, &program.uniforms)
+    }
+
+    pub(super) fn set_model_shadow_view(&self, Mat4 view) {
+        let program = &self.models.as_ref().expect("prepared models").depth;
+        unsafe {
+            self.gl.use_program(some(program.id));
+            self.gl.uniform_matrix_4_f32_slice(
+                program.uniforms.view_projection.as_ref(), false, &matrix_columns(view),
+            );
+        }
+    }
+
+    pub(super) fn draw_model(
+        &mut self,
+        &SceneModelDraw draw,
+        usize index,
+        &GraphicsResources resources,
+        bool shadow,
+    ) -> result<(), text> {
+        let model = resources.model(draw.model)
+            .ok_or_else(|| format!("WebGL cannot find model {}", draw.model))?;
+        let material = draw.material.and_then(|slot| model.materials.get(slot));
+        let blend = material.is_some_and(|m| matches!(m.alpha_mode, PbrAlphaMode::Blend));
+        if shadow && blend { return ok(()); }
+        let double_sided = material.is_some_and(|m| m.double_sided);
+        let factors = GpuDrawUniform::from_model_draw(draw, material, false);
+        let maps = draw.material_binding;
+        let base = self.bind_scene_texture(0, maps.base_color.map(|b| b.texture), self.white_texture, resources)?;
+        let mut normal = 0;
+        let mut orm = 0;
+        let mut emission = 0;
+        let mut occlusion_uv = -1;
+        if !shadow {
+            let detail = !self.low_power_adapter;
+            normal = self.bind_scene_texture(
+                1, maps.normal.filter(|_| detail).map(|b| b.texture),
+                self.flat_normal_texture, resources,
+            )?;
+            orm = self.bind_scene_texture(
+                2, maps.metallic_roughness.filter(|_| detail).map(|b| b.texture),
+                self.neutral_orm_texture, resources,
+            )?;
+            emission = self.bind_scene_texture(
+                3, maps.emissive.map(|b| b.texture), self.black_texture, resources,
+            )?;
+            let ao = maps.occlusion.filter(|_| detail);
+            self.bind_scene_texture(5, ao.map(|b| b.texture), self.white_texture, resources)?;
+            occlusion_uv = ao.map_or(-1, |b| i32::from(b.tex_coord));
+        }
+
+        let renderer = self.models.as_ref().expect("models were prepared before drawing");
+        let primitive = &renderer.geometry[&PrimitiveKey::from(draw)];
+        let program = if shadow { &renderer.depth } else { &renderer.color };
+        let uniforms = &program.uniforms;
+        let gl = &self.gl;
+        unsafe {
+            gl.use_program(some(program.id));
+            gl.uniform_matrix_4_f32_slice(program.model.as_ref(), false, &matrix_columns(draw.transform));
+            gl.uniform_4_i32(
+                program.pose.as_ref(), renderer.poses.offsets[index],
+                draw.skin_palette.as_deref().map_or(0, |p| len(p) as i32),
+                len(draw.morph_weights) as i32, primitive.vertex_count,
+            );
+            gl.uniform_4_i32(
+                program.channels.as_ref(), uv(maps.base_color), uv(maps.normal),
+                uv(maps.metallic_roughness), uv(maps.emissive),
+            );
+            gl.uniform_1_i32(uniforms.albedo_source.as_ref(), base);
+            gl.uniform_4_f32_slice(uniforms.albedo_factor.as_ref(), &factors.base_color);
+            gl.uniform_4_f32(
+                uniforms.material_params.as_ref(), factors.roughness_texture_flags[0],
+                factors.roughness_texture_flags[3], factors.surface_parameters[0],
+                factors.surface_parameters[1],
+            );
+            if !shadow {
+                gl.uniform_4_f32_slice(uniforms.emissive_factor.as_ref(), &factors.emissive_color_intensity);
+                gl.uniform_1_i32(uniforms.emissive_source.as_ref(), emission);
+                gl.uniform_1_i32(uniforms.has_normal.as_ref(), normal);
+                gl.uniform_1_i32(uniforms.has_orm.as_ref(), orm);
+                gl.uniform_1_i32(program.occlusion_uv.as_ref(), occlusion_uv);
+                gl.uniform_1_f32(uniforms.normal_scale.as_ref(), factors.pbr_factors[0]);
+                gl.uniform_1_f32(uniforms.occlusion_strength.as_ref(), factors.pbr_factors[1]);
+                gl.uniform_1_i32(program.blend.as_ref(), i32::from(blend));
+                if blend {
+                    gl.enable(glow::BLEND);
+                    gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                } else {
+                    gl.disable(glow::BLEND);
+                }
+                gl.depth_mask(!blend);
+            }
+
+            gl.front_face(if mirrored_model(draw.transform) { glow::CW } else { glow::CCW });
+            if double_sided { gl.disable(glow::CULL_FACE); }
+            gl.cull_face(glow::BACK);
+            primitive.draw(gl, renderer.atlas);
+
+            // Static runs can follow this primitive in either pass.
+            gl.front_face(glow::CCW);
+            if double_sided { gl.enable(glow::CULL_FACE); }
+            if shadow { gl.cull_face(glow::FRONT); }
+        }
+        ok(())
+    }
+}

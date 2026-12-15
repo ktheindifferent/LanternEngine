@@ -117,6 +117,7 @@ layout(location = 4) out vec2 lantern_uv;
 layout(location = 5) out vec4 lantern_color;
 layout(location = 6) out float lantern_view_depth;
 layout(location = 7) out vec4 lantern_shadow_position;
+layout(location = 8) out vec2 lantern_second_uv;
 #endif
 
 bool lantern_is_finite(float value) {
@@ -242,8 +243,8 @@ void main() {
     lantern_tangent_sign = lantern_tangent.w
         * deformed.tangent_orientation
         * lantern_model_orientation_sign(model_direction);
-    lantern_uv = (deformation.counts.w == 1 ? lantern_uv1 : lantern_uv0)
-        * draw.pbr_factors.zw;
+    lantern_uv = lantern_uv0 * draw.pbr_factors.zw;
+    lantern_second_uv = lantern_uv1 * draw.pbr_factors.zw;
     lantern_color = lantern_color_in;
     lantern_view_depth = clip_position.w;
     lantern_shadow_position = frame.shadow_view_projection * world_position;

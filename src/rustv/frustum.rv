@@ -1,0 +1,73 @@
+use std math;
+
+copy struct Plane(V3 normal, f32 d);
+copy struct Planes(Plane left, Plane right, Plane bottom, Plane top, Plane near, Plane far);
+
+export fn plane(f32 a, f32 b, f32 c, f32 d) -> Plane {
+    let v = V3(a, b, c);
+    let n = length3(v);
+    if n > 0.0001 { return Plane(div3(v, n), d / n); }
+    return Plane(v, d);
+}
+
+export fn plane_distance(Plane p, V3 v) -> f32 { return dot3(p.normal, v) + p.d; }
+
+fn positive(Row w, Row axis) -> Plane {
+    return plane(w.x + axis.x, w.y + axis.y, w.z + axis.z, w.w + axis.w);
+}
+
+fn negative(Row w, Row axis) -> Plane {
+    return plane(w.x - axis.x, w.y - axis.y, w.z - axis.z, w.w - axis.w);
+}
+
+export fn frustum(Matrix m) -> Planes {
+    return Planes(positive(m.d, m.a), negative(m.d, m.a),
+                  positive(m.d, m.b), negative(m.d, m.b),
+                  positive(m.d, m.c), negative(m.d, m.c));
+}
+
+// Only reject a box if its farthest corner lies outside a plane. This
+// keeps touching bounds visible and handles NaNs like the Rust renderer.
+fn outside(Plane p, Bounds b) -> bool {
+    let n = p.normal;
+    let v = V3(if n.x >= 0.0 { b.max.x } else { b.min.x },
+               if n.y >= 0.0 { b.max.y } else { b.min.y },
+               if n.z >= 0.0 { b.max.z } else { b.min.z });
+    return plane_distance(p, v) < 0.0;
+}
+
+export fn visible(Planes p, Bounds b) -> bool {
+    return !(outside(p.left, b) || outside(p.right, b) || outside(p.bottom, b) ||
+             outside(p.top, b) || outside(p.near, b) || outside(p.far, b));
+}
+
+fn project(Matrix m, V3 v) -> V3 {
+    let q = transform_point(m, v);
+    if math.abs(q.w) > 0.0001 { return div3(xyz(q), q.w); }
+    return xyz(q);
+}
+
+fn extent(Row row, V3 half) -> f32 {
+    return math.abs(row.x) * half.x + math.abs(row.y) * half.y + math.abs(row.z) * half.z;
+}
+
+export fn transform_bounds(Bounds b, Matrix m) -> Bounds {
+    // Affine transforms only need the center and the projected extents.
+    if m.d.x == 0.0 && m.d.y == 0.0 && m.d.z == 0.0 && m.d.w == 1.0 {
+        let mid = project(m, center(b));
+        let half = scale3(size(b), 0.5);
+        let e = V3(extent(m.a, half), extent(m.b, half), extent(m.c, half));
+        return Bounds(sub3(mid, e), add3(mid, e));
+    }
+    let first = project(m, b.min);
+    let mut result = Bounds(first, first);
+    for i in 1..8 {
+        let p = project(m, corner(b, i));
+        result = Bounds(lower(result.min, p), upper(result.max, p));
+    }
+    return result;
+}
+
+export fn visible_transformed(Planes p, Bounds b, Matrix m) -> bool {
+    return visible(p, transform_bounds(b, m));
+}

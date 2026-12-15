@@ -1,0 +1,144 @@
+use rust native;
+use std::ffi::{CStr, CString};
+use std::path::PathBuf;
+
+/// Returns a writable, application-specific data directory created by SDL.
+///
+/// This is available after [`crate::Engine`] initialization. On Android it is
+/// private internal storage; desktop platforms use their conventional per-user
+/// application data location.
+pub fn application_data_path(&str organization, &str application) -> result<PathBuf, text> {
+    let organization = CString::new(organization)
+        .map_err(|_| "application organization contains a null byte".to_string())?;
+    let application = CString::new(application)
+        .map_err(|_| "application name contains a null byte".to_string())?;
+    let raw = unsafe {
+        sdl3_sys::filesystem::SDL_GetPrefPath(organization.as_ptr(), application.as_ptr())
+    };
+    if raw.is_null() {
+        return err(format!(
+            "SDL could not resolve the application data path: {}",
+            sdl_error()
+        ));
+    }
+    let path = unsafe { CStr::from_ptr(raw) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { sdl3_sys::stdinc::SDL_free(raw.cast()) };
+    ok(PathBuf::from(path))
+}
+
+/// Returns Android's writable, app-specific external-storage directory.
+///
+/// Files here remain device-local but can be inspected through Android's file
+/// tooling without requesting broad access to the user's media collection.
+#[cfg(target_os = "android")]
+pub fn android_external_storage_path() -> result<PathBuf, text> {
+    let state = unsafe { sdl3_sys::system::SDL_GetAndroidExternalStorageState() };
+    if state & sdl3_sys::system::SDL_ANDROID_EXTERNAL_STORAGE_WRITE == 0 {
+        return err("Android external storage is not currently writable".to_string());
+    }
+    let raw = unsafe { sdl3_sys::system::SDL_GetAndroidExternalStoragePath() };
+    if raw.is_null() {
+        return err(format!(
+            "SDL could not resolve Android external storage: {}",
+            sdl_error()
+        ));
+    }
+    ok(PathBuf::from(
+        unsafe { CStr::from_ptr(raw) }
+            .to_string_lossy()
+            .into_owned(),
+    ))
+}
+
+pub(crate) fn sdl_error() -> text {
+    let raw = sdl3_sys::error::SDL_GetError();
+    if raw.is_null() {
+        "unknown SDL error".to_string()
+    } else {
+        unsafe { CStr::from_ptr(raw) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_CONTEXT: std::sync::OnceLock<jni::objects::GlobalRef> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub(crate) fn initialize_android_context() -> result<(), text> {
+    if is_some(ANDROID_CONTEXT.get()) {
+        return ok(());
+    }
+
+    let raw_environment = unsafe { sdl3_sys::system::SDL_GetAndroidJNIEnv() };
+    if raw_environment.is_null() {
+        return err(format!(
+            "SDL did not provide the Android JNI environment: {}",
+            sdl_error()
+        ));
+    }
+    let mut environment = unsafe { jni::JNIEnv::from_raw(raw_environment.cast()) }
+        .map_err(|error| format!("invalid Android JNI environment: {error}"))?;
+    let raw_activity = unsafe { sdl3_sys::system::SDL_GetAndroidActivity() };
+    if raw_activity.is_null() {
+        return err(format!(
+            "SDL did not provide the Android activity: {}",
+            sdl_error()
+        ));
+    }
+
+    // SDL hands us a JNI local reference. Release both locals on every
+    // return path. Holding the Activity globally would pin its views and
+    // obsolete window across configuration changes in the same process.
+    let activity = environment.auto_local(unsafe {
+        jni::objects::JObject::from_raw(raw_activity.cast())
+    });
+    let application = environment
+        .call_method(
+            &*activity,
+            "getApplicationContext",
+            "()Landroid/content/Context;",
+            &[],
+        )
+        .and_then(|value| value.l())
+        .map_err(|error| format!("failed to resolve the Android application context: {error}"))?;
+    if application.is_null() {
+        return err("Android returned a null application context".to_string());
+    }
+    let local = environment.auto_local(application);
+    let global = environment
+        .new_global_ref(&*local)
+        .map_err(|error| format!("failed to retain the Android application context: {error}"))?;
+    let java_vm = environment
+        .get_java_vm()
+        .map_err(|error| format!("failed to resolve the Android Java VM: {error}"))?;
+
+    // ndk-context requires one initialization. The VM and the retained
+    // application reference remain valid across every SDL_main invocation.
+    ANDROID_CONTEXT.get_or_init(move || {
+        unsafe {
+            ndk_context::initialize_android_context(
+                java_vm.get_java_vm_pointer().cast(),
+                global.as_obj().as_raw().cast(),
+            )
+        };
+        global
+    });
+    ok(())
+}
+
+/// Call the Android entry point with the policy selected by android_main!.
+#[cfg(target_os = "android")]
+#[doc(hidden)]
+pub fn run_android(fn() -> result<(), text> run, bool recreate) -> result<(), text> {
+    if recreate {
+        use sdl3_sys::hints::{SDL_HINT_ANDROID_ALLOW_RECREATE_ACTIVITY, SDL_SetHint};
+        if !unsafe { SDL_SetHint(SDL_HINT_ANDROID_ALLOW_RECREATE_ACTIVITY, c"1".as_ptr()) } {
+            return err(format!("SDL refused Android activity recreation: {}", sdl_error()));
+        }
+    }
+    initialize_android_context()?;
+    run()
+}

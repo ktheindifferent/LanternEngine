@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wind Study · RustV</title>
+  <link rel="icon" href="data:,">
+  <style>
+    * { box-sizing: border-box; }
+    body { background: #071419; color: #eaf5f3; font: 16px/1.45 system-ui, sans-serif;
+           margin: 0; min-height: 100dvh; display: grid; place-items: center; }
+    main { width: min(92vw, 1120px); }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1em; }
+    h1 { margin: 0; font-size: 1.2rem; letter-spacing: -.02em; }
+    span { font: 700 .75rem monospace; letter-spacing: .08em; color: #f4ce78; }
+    canvas { display: block; width: 100% !important; height: auto !important; aspect-ratio: 16 / 9;
+             border-radius: 12px; touch-action: none; cursor: pointer; box-shadow: 0 0 0 1px #254247; }
+    canvas:focus-visible { outline: 2px solid #f4ce78; }
+    footer { color: #b6d0cb; margin-top: 1em; }
+    strong { color: #fbe29c; }
+    @media (max-height: 520px) and (orientation: landscape) {
+      header, footer { display: none; }
+      main { width: min(100vw, 177.77dvh); }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header><h1>LanternEngine</h1><span>RUSTV / MODELS</span></header>
+    <p id="status" role="status">Loading Wind Study…</p>
+    <canvas id="canvas" tabindex="0" width="640" height="360" aria-label="Animated woven banner" aria-describedby="help"></canvas>
+    <footer id="help">Drag the timeline to freeze a wave. Use <strong>←</strong> or <strong>→</strong> to step a quarter second.
+      <strong>P</strong> pauses or plays and <strong>R</strong> reverses the wind.
+      Tap the banner or press <strong>Space</strong> to compare poses.
+      <strong>F</strong> mirrors the banner and <strong>T</strong> swaps the cloth.</footer>
+  </main>
+  <script>
+    const surface = document.getElementById("canvas");
+    const message = document.getElementById("status");
+    function failed() {
+      message.textContent = "Wind Study needs a WebGL 2 browser. Check the console for details.";
+      message.hidden = false;
+    }
+    surface.addEventListener("pointerdown", () => surface.focus({ preventScroll: true }));
+    window.Module = {
+      canvas: surface,
+      onRuntimeInitialized() {
+        const compact = new URLSearchParams(location.search).get("low") === "1";
+        if (window.Module._lantern_browser_configure?.(compact ? 1 : 0) !== 1) {
+          throw new Error("Build with _lantern_browser_configure exported");
+        }
+        message.hidden = true;
+        surface.focus({ preventScroll: true });
+      },
+      onAbort: failed,
+    };
+  </script>
+  <script src="native_model.js" onerror="failed()"></script>
+</body>
+</html>

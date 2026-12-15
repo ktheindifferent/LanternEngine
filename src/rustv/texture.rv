@@ -1,0 +1,57 @@
+// Borrow contiguous RGB triplets and the optional, independent alpha plane.
+// Partition both axes at floor(i * source / target). Each source texel is
+// visited exactly once, even when neither dimension divides evenly.
+use native;
+
+copy struct TextureExtent(int width, int height);
+
+export fn texture_box(TextureExtent source, native.View rgb, native.View alpha,
+                      TextureExtent target, native.Buffer colors, native.Buffer opacity) -> bool {
+    // With 32-bit edges, the scaled positions fit in an unsigned RustV int.
+    if source.width > 0xffffffff || source.height > 0xffffffff ||
+       target.width == 0 || target.width > source.width ||
+       target.height == 0 || target.height > source.height { return false; }
+    let inputs = source.width * source.height;
+    let outputs = target.width * target.height;
+    // The largest possible sum of one channel is 255 * inputs.
+    if inputs > 0x0101010101010101 || native.length(rgb) != inputs * 3 ||
+       native.capacity(colors) != outputs * 3 { return false; }
+    let transparent = native.length(alpha) != 0;
+    if transparent {
+        if native.length(alpha) != inputs || native.capacity(opacity) != outputs { return false; }
+    } else if native.capacity(opacity) != 0 { return false; }
+
+    let mut top = 0;
+    let mut out = 0;
+    for y in 0..target.height {
+        let bottom = (y + 1) * source.height / target.height;
+        let mut left = 0;
+        for x in 0..target.width {
+            let right = (x + 1) * source.width / target.width;
+            let samples = (bottom - top) * (right - left);
+            let mut r = 0;
+            let mut g = 0;
+            let mut b = 0;
+            let mut a = 0;
+            for row in top..bottom {
+                let start = row * source.width;
+                for column in left..right {
+                    let pixel = start + column;
+                    let offset = pixel * 3;
+                    r += native.u8(rgb, offset);
+                    g += native.u8(rgb, offset + 1);
+                    b += native.u8(rgb, offset + 2);
+                    if transparent { a += native.u8(alpha, pixel); }
+                }
+            }
+            native.put_u8(colors, out * 3, r / samples);
+            native.put_u8(colors, out * 3 + 1, g / samples);
+            native.put_u8(colors, out * 3 + 2, b / samples);
+            if transparent { native.put_u8(opacity, out, a / samples); }
+            left = right;
+            out += 1;
+        }
+        top = bottom;
+    }
+    return true;
+}

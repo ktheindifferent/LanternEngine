@@ -1,0 +1,728 @@
+use rust native;
+use std::fmt::Write;
+use std::fs::read_to_string;
+#[cfg(feature = "rustv")]
+use crate::rustv::pointer::RecordedPointers;
+
+use crate::{GAMEPAD_AXIS_COUNT, GAMEPAD_BUTTON_COUNT, GamepadLayout, GamepadMotion, Input, KEY_COUNT, Key};
+
+#[derive(Clone, Copy, Default)]
+pub struct InputFrame {
+    pub f32 mouse_dx,
+    pub f32 mouse_dy,
+    pub i32 mouse_wheel_x,
+    pub i32 mouse_wheel_y,
+    pub f32 mouse_wheel_precise_x,
+    pub f32 mouse_wheel_precise_y,
+    pub i32 mouse_x,
+    pub i32 mouse_y,
+    pub bool quit,
+    pub int keys,
+    pub int pressed,
+    pub u16 mouse_buttons,
+    pub u16 mouse_pressed,
+    pub bool gamepad_connected,
+    pub [f32; GAMEPAD_AXIS_COUNT] gamepad_axes,
+    pub u32 gamepad_buttons,
+    pub u32 gamepad_pressed,
+}
+
+impl InputFrame {
+    pub fn capture(&Input input, &[Key] keys) -> Self {
+        let mut frame = Self {
+            mouse_dx: input.mouse_dx,
+            mouse_dy: input.mouse_dy,
+            mouse_wheel_x: input.mouse_wheel_x,
+            mouse_wheel_y: input.mouse_wheel_y,
+            mouse_wheel_precise_x: input.mouse_wheel_precise_x,
+            mouse_wheel_precise_y: input.mouse_wheel_precise_y,
+            mouse_x: input.mouse_x,
+            mouse_y: input.mouse_y,
+            quit: input.quit,
+            keys: 0,
+            pressed: 0,
+            mouse_buttons: 0,
+            mouse_pressed: 0,
+            gamepad_connected: input.gamepad_connected(),
+            gamepad_axes: input.gamepad_axes,
+            gamepad_buttons: 0,
+            gamepad_pressed: 0,
+        };
+        for (i, key) in keys.iter().take(64).enumerate() {
+            if input.down(*key) {
+                frame.keys |= 1 << i;
+            }
+            if input.pressed(*key) {
+                frame.pressed |= 1 << i;
+            }
+        }
+        for i in 0..crate::MOUSE_BUTTON_COUNT.min(16) {
+            if input.mouse_buttons[i] {
+                frame.mouse_buttons |= 1 << i;
+            }
+            if input.mouse_pressed[i] {
+                frame.mouse_pressed |= 1 << i;
+            }
+        }
+        for i in 0..GAMEPAD_BUTTON_COUNT.min(32) {
+            if input.gamepad_buttons[i] {
+                frame.gamepad_buttons |= 1 << i;
+            }
+            if input.gamepad_pressed[i] {
+                frame.gamepad_pressed |= 1 << i;
+            }
+        }
+        frame
+    }
+
+    pub fn apply(self, &mut Input input, &[Key] keys) {
+        self.apply_devices(input, keys, GamepadMotion::default(), GamepadLayout::Unknown);
+    }
+
+    fn apply_devices(self, &mut Input input, &[Key] keys, GamepadMotion motion, GamepadLayout layout) {
+        input.begin_frame();
+        input.mouse_dx = self.mouse_dx;
+        input.mouse_dy = self.mouse_dy;
+        input.mouse_wheel_x = self.mouse_wheel_x;
+        input.mouse_wheel_y = self.mouse_wheel_y;
+        input.mouse_wheel_precise_x = self.mouse_wheel_precise_x;
+        input.mouse_wheel_precise_y = self.mouse_wheel_precise_y;
+        input.mouse_x = self.mouse_x;
+        input.mouse_y = self.mouse_y;
+        input.quit = self.quit;
+        for (i, key) in keys.iter().take(64).enumerate() {
+            let index = *key as usize;
+            if index < KEY_COUNT {
+                input.keys[index] = (self.keys & (1 << i)) != 0;
+                input.pressed[index] = (self.pressed & (1 << i)) != 0;
+            }
+        }
+        for i in 0..crate::MOUSE_BUTTON_COUNT.min(16) {
+            input.mouse_buttons[i] = (self.mouse_buttons & (1 << i)) != 0;
+            input.mouse_pressed[i] = (self.mouse_pressed & (1 << i)) != 0;
+        }
+        let mut gamepad_buttons = [false; GAMEPAD_BUTTON_COUNT];
+        let mut gamepad_pressed = [false; GAMEPAD_BUTTON_COUNT];
+        let mut gamepad_released = [false; GAMEPAD_BUTTON_COUNT];
+        for i in 0..GAMEPAD_BUTTON_COUNT.min(32) {
+            gamepad_buttons[i] = (self.gamepad_buttons & (1 << i)) != 0;
+            gamepad_pressed[i] = (self.gamepad_pressed & (1 << i)) != 0;
+            // A tap can begin and end in the same update. Existing replay
+            // records already carry its press and final held state.
+            gamepad_released[i] = gamepad_pressed[i] && !gamepad_buttons[i];
+        }
+        input.sync_gamepad_state(
+            self.gamepad_connected,
+            self.gamepad_connected.then_some("REPLAY GAMEPAD"),
+            self.gamepad_axes,
+            gamepad_buttons,
+            gamepad_pressed,
+            gamepad_released,
+        );
+        input.set_gamepad_motion(motion);
+        input.set_gamepad_layout(layout);
+    }
+}
+
+#[derive(Default)]
+pub struct InputReplay {
+    list<InputFrame> frames,
+    list<GamepadLayout> layouts,
+    std::collections::BTreeMap<usize, GamepadMotion> motion,
+    #[cfg(feature = "rustv")]
+    std::collections::BTreeMap<usize, RecordedPointers> pointers,
+    usize cursor,
+}
+
+impl InputReplay {
+    /// Store one simulation update with active gamepad labels, sensors, logical
+    /// contacts and focus changes visible to the game. Use the same key order for playback.
+    pub fn record_input(&mut self, &Input input, &[Key] keys) {
+        #[cfg(feature = "rustv")]
+        if let some(points) = input.pointers.capture() {
+            self.pointers.insert(self.frames.len(), points);
+        }
+        let motion = input.gamepad_motion();
+        if motion != GamepadMotion::default() {
+            self.motion.insert(self.frames.len(), motion);
+        }
+        self.record_with_layout(InputFrame::capture(input, keys), input.gamepad_layout());
+    }
+
+    /// Apply one simulation update, including contacts when enabled.
+    /// Returns false at the end without modifying the destination.
+    pub fn play_next(&mut self, &mut Input input, &[Key] keys) -> bool {
+        let some(frame) = self.frames.get(self.cursor) else {
+            return false;
+        };
+        let motion = self.motion.get(&self.cursor).copied().unwrap_or_default();
+        frame.apply_devices(input, keys, motion, self.layouts[self.cursor]);
+        #[cfg(feature = "rustv")]
+        input.pointers.restore(self.pointers.get(&self.cursor));
+        self.cursor += 1;
+        true
+    }
+
+    /// Store only the keyboard, mouse and gamepad frame.
+    pub fn record(&mut self, InputFrame frame) {
+        self.record_with_layout(frame, GamepadLayout::Unknown);
+    }
+
+    fn record_with_layout(&mut self, InputFrame frame, GamepadLayout layout) {
+        push(self.frames, frame);
+        push(self.layouts, layout);
+    }
+
+    /// Return the base frame. Use play_next to restore labels, motion, contacts and focus.
+    pub fn next_frame(&mut self) -> option<InputFrame> {
+        let frame = self.frames.get(self.cursor).copied();
+        if is_some(frame) {
+            self.cursor += 1;
+        }
+        frame
+    }
+
+    pub fn rewind(&mut self) {
+        self.cursor = 0;
+    }
+
+    /// Keyboard, mouse and gamepad frames in recording order.
+    pub fn frames(&self) -> &[InputFrame] {
+        &self.frames
+    }
+
+    pub fn save(&self, &str path) -> result<(), text> {
+        std::fs::write(path, self.to_text()).map_err(|err| err.to_string())
+    }
+
+    /// Encode a recording without filesystem access.
+    pub fn to_text(&self) -> text {
+        let mut output = String::new();
+        for i in 0..self.frames.len() {
+            self.append_frame(i, &mut output);
+        }
+        output
+    }
+
+    fn append_frame(&self, usize index, &mut text output) {
+        let frame = &self.frames[index];
+        write!(
+            output,
+            "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            frame.mouse_dx,
+            frame.mouse_dy,
+            frame.mouse_wheel_x,
+            frame.mouse_wheel_y,
+            frame.mouse_wheel_precise_x,
+            frame.mouse_wheel_precise_y,
+            frame.mouse_x,
+            frame.mouse_y,
+            if frame.quit { 1 } else { 0 },
+            frame.keys,
+            frame.pressed,
+            frame.mouse_buttons,
+            frame.mouse_pressed,
+            if frame.gamepad_connected { 1 } else { 0 },
+            frame.gamepad_axes[0],
+            frame.gamepad_axes[1],
+            frame.gamepad_axes[2],
+            frame.gamepad_axes[3],
+            frame.gamepad_axes[4],
+            frame.gamepad_axes[5],
+            frame.gamepad_buttons,
+            frame.gamepad_pressed
+        )
+        .unwrap();
+        #[cfg(feature = "rustv")]
+        if let some(points) = self.pointers.get(&index) {
+            points.append(output);
+        }
+        if let some(motion) = self.motion.get(&index) {
+            let mask = u8::from(motion.acceleration.is_some())
+                | (u8::from(motion.angular_velocity.is_some()) << 1);
+            write!(output, " | m1 {mask}").unwrap();
+            for [x, y, z] in [motion.acceleration, motion.angular_velocity].into_iter().flatten() {
+                write!(output, " {x} {y} {z}").unwrap();
+            }
+        }
+        output.push_str(match self.layouts[index] {
+            GamepadLayout::Unknown => "",
+            GamepadLayout::Abxy => " | l1 abxy",
+            GamepadLayout::Axby => " | l1 axby",
+            GamepadLayout::Bayx => " | l1 bayx",
+            GamepadLayout::Symbols => " | l1 symbols",
+        });
+        output.push('\n');
+    }
+
+    pub fn load(&str path) -> result<Self, text> {
+        Self::from_text(&read_to_string(path).map_err(|err| err.to_string())?)
+    }
+
+    /// Decode a recording. The five earlier frame layouts remain supported.
+    pub fn from_text(&str text) -> result<Self, text> {
+        let mut replay = Self::default();
+        for (line_number, line) in text.lines().enumerate() {
+            let mut sections = line.split('|');
+            let base = sections.next().unwrap_or_default();
+            let parts: list<_> = base.split_whitespace().collect();
+            if len(parts) != 5
+                && len(parts) != 9
+                && len(parts) != 11
+                && len(parts) != 13
+                && len(parts) != 22
+            {
+                return err(format!(
+                    "replay line {} has wrong field count",
+                    line_number + 1
+                ));
+            }
+            let frame = if len(parts) == 5 {
+                InputFrame {
+                    mouse_dx: parts[0].parse().map_err(|_| "invalid replay mouse_dx")?,
+                    mouse_dy: parts[1].parse().map_err(|_| "invalid replay mouse_dy")?,
+                    quit: parts[2] == "1",
+                    keys: parts[3].parse().map_err(|_| "invalid replay keys")?,
+                    pressed: parts[4].parse().map_err(|_| "invalid replay pressed")?,
+                    ..InputFrame::default()
+                }
+            } else if len(parts) == 9 {
+                InputFrame {
+                    mouse_dx: parts[0].parse().map_err(|_| "invalid replay mouse_dx")?,
+                    mouse_dy: parts[1].parse().map_err(|_| "invalid replay mouse_dy")?,
+                    mouse_x: parts[2].parse().map_err(|_| "invalid replay mouse_x")?,
+                    mouse_y: parts[3].parse().map_err(|_| "invalid replay mouse_y")?,
+                    quit: parts[4] == "1",
+                    keys: parts[5].parse().map_err(|_| "invalid replay keys")?,
+                    pressed: parts[6].parse().map_err(|_| "invalid replay pressed")?,
+                    mouse_buttons: parts[7]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_buttons")?,
+                    mouse_pressed: parts[8]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_pressed")?,
+                    ..InputFrame::default()
+                }
+            } else if len(parts) == 11 {
+                InputFrame {
+                    mouse_dx: parts[0].parse().map_err(|_| "invalid replay mouse_dx")?,
+                    mouse_dy: parts[1].parse().map_err(|_| "invalid replay mouse_dy")?,
+                    mouse_wheel_x: parts[2]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_wheel_x")?,
+                    mouse_wheel_y: parts[3]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_wheel_y")?,
+                    mouse_x: parts[4].parse().map_err(|_| "invalid replay mouse_x")?,
+                    mouse_y: parts[5].parse().map_err(|_| "invalid replay mouse_y")?,
+                    quit: parts[6] == "1",
+                    keys: parts[7].parse().map_err(|_| "invalid replay keys")?,
+                    pressed: parts[8].parse().map_err(|_| "invalid replay pressed")?,
+                    mouse_buttons: parts[9]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_buttons")?,
+                    mouse_pressed: parts[10]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_pressed")?,
+                    ..InputFrame::default()
+                }
+            } else if len(parts) == 13 {
+                InputFrame {
+                    mouse_dx: parts[0].parse().map_err(|_| "invalid replay mouse_dx")?,
+                    mouse_dy: parts[1].parse().map_err(|_| "invalid replay mouse_dy")?,
+                    mouse_wheel_x: parts[2]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_wheel_x")?,
+                    mouse_wheel_y: parts[3]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_wheel_y")?,
+                    mouse_wheel_precise_x: parts[4]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_wheel_precise_x")?,
+                    mouse_wheel_precise_y: parts[5]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_wheel_precise_y")?,
+                    mouse_x: parts[6].parse().map_err(|_| "invalid replay mouse_x")?,
+                    mouse_y: parts[7].parse().map_err(|_| "invalid replay mouse_y")?,
+                    quit: parts[8] == "1",
+                    keys: parts[9].parse().map_err(|_| "invalid replay keys")?,
+                    pressed: parts[10].parse().map_err(|_| "invalid replay pressed")?,
+                    mouse_buttons: parts[11]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_buttons")?,
+                    mouse_pressed: parts[12]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_pressed")?,
+                    ..InputFrame::default()
+                }
+            } else {
+                InputFrame {
+                    mouse_dx: parts[0].parse().map_err(|_| "invalid replay mouse_dx")?,
+                    mouse_dy: parts[1].parse().map_err(|_| "invalid replay mouse_dy")?,
+                    mouse_wheel_x: parts[2]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_wheel_x")?,
+                    mouse_wheel_y: parts[3]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_wheel_y")?,
+                    mouse_wheel_precise_x: parts[4]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_wheel_precise_x")?,
+                    mouse_wheel_precise_y: parts[5]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_wheel_precise_y")?,
+                    mouse_x: parts[6].parse().map_err(|_| "invalid replay mouse_x")?,
+                    mouse_y: parts[7].parse().map_err(|_| "invalid replay mouse_y")?,
+                    quit: parts[8] == "1",
+                    keys: parts[9].parse().map_err(|_| "invalid replay keys")?,
+                    pressed: parts[10].parse().map_err(|_| "invalid replay pressed")?,
+                    mouse_buttons: parts[11]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_buttons")?,
+                    mouse_pressed: parts[12]
+                        .parse()
+                        .map_err(|_| "invalid replay mouse_pressed")?,
+                    gamepad_connected: parts[13] == "1",
+                    gamepad_axes: [
+                        parts[14]
+                            .parse()
+                            .map_err(|_| "invalid replay gamepad_left_x")?,
+                        parts[15]
+                            .parse()
+                            .map_err(|_| "invalid replay gamepad_left_y")?,
+                        parts[16]
+                            .parse()
+                            .map_err(|_| "invalid replay gamepad_right_x")?,
+                        parts[17]
+                            .parse()
+                            .map_err(|_| "invalid replay gamepad_right_y")?,
+                        parts[18]
+                            .parse()
+                            .map_err(|_| "invalid replay gamepad_left_trigger")?,
+                        parts[19]
+                            .parse()
+                            .map_err(|_| "invalid replay gamepad_right_trigger")?,
+                    ],
+                    gamepad_buttons: parts[20]
+                        .parse()
+                        .map_err(|_| "invalid replay gamepad_buttons")?,
+                    gamepad_pressed: parts[21]
+                        .parse()
+                        .map_err(|_| "invalid replay gamepad_pressed")?,
+                }
+            };
+            let mut layout = GamepadLayout::Unknown;
+            for data in sections {
+                if data.split_whitespace().next() == some("l1") {
+                    if !frame.gamepad_connected || layout != GamepadLayout::Unknown {
+                        return err(format!("replay line {} has unexpected controller labels", line_number + 1));
+                    }
+                    let mut fields = data.split_whitespace().skip(1);
+                    layout = match (fields.next(), fields.next()) {
+                        (some("abxy"), none()) => GamepadLayout::Abxy,
+                        (some("axby"), none()) => GamepadLayout::Axby,
+                        (some("bayx"), none()) => GamepadLayout::Bayx,
+                        (some("symbols"), none()) => GamepadLayout::Symbols,
+                        _ => return err(format!("replay line {} has invalid controller labels", line_number + 1)),
+                    };
+                    continue;
+                }
+                let index = replay.frames.len();
+                if data.split_whitespace().next() == some("m1") {
+                    if !frame.gamepad_connected || replay.motion.contains_key(&index) {
+                        return err(format!("replay line {} has unexpected motion", line_number + 1));
+                    }
+                    let motion = parse_motion(data)
+                        .map_err(|err| format!("replay line {}: {err}", line_number + 1))?;
+                    replay.motion.insert(index, motion);
+                    continue;
+                }
+                #[cfg(feature = "rustv")]
+                {
+                    if replay.pointers.contains_key(&index) {
+                        return err(format!("replay line {} has duplicate contacts", line_number + 1));
+                    }
+                    let points = RecordedPointers::parse(data)
+                        .map_err(|err| format!("replay line {}: {err}", line_number + 1))?;
+                    replay.pointers.insert(index, points);
+                }
+                #[cfg(not(feature = "rustv"))]
+                return err(format!("replay line {} requires RustV contact support", line_number + 1));
+            }
+            replay.record_with_layout(frame, layout);
+        }
+        ok(replay)
+    }
+}
+
+fn parse_motion(&str data) -> result<GamepadMotion, &'static str> {
+    let mut fields = data.split_whitespace().skip(1);
+    let mask = match fields.next() {
+        some("1") => 1,
+        some("2") => 2,
+        some("3") => 3,
+        _ => return err("invalid sensor mask"),
+    };
+    let mut axes = |bit| -> result<option<[f32; 3]>, &'static str> {
+        if mask & bit == 0 { return ok(none()); }
+        let mut value = [0.0; 3];
+        for axis in &mut value {
+            *axis = fields.next().and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite()).ok_or("invalid sensor value")?;
+        }
+        ok(some(value))
+    };
+    let motion = GamepadMotion { acceleration: axes(1)?, angular_velocity: axes(2)? };
+    if fields.next().is_some() { return err("extra sensor data"); }
+    ok(motion)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{InputFrame, InputReplay};
+    use crate::{GamepadAxis, GamepadButton, Input};
+
+    #[test]
+    fn replay_records_layout_without_a_controller_identifier() {
+        use crate::{GamepadLayout, GamepadMotion};
+        let mut input = Input::default();
+        let mut replay = InputReplay::default();
+        input.set_gamepad_connected(true, some("local pad name"));
+        input.set_gamepad_button_down(GamepadButton::South, true);
+        input.set_gamepad_motion(GamepadMotion {
+            angular_velocity: some([0.5, 0.0, 1.0]), ..Default::default()
+        });
+        for layout in [GamepadLayout::Abxy, GamepadLayout::Axby, GamepadLayout::Bayx, GamepadLayout::Symbols] {
+            input.set_gamepad_layout(layout);
+            replay.record_input(&input, &[]);
+        }
+        replay.record(InputFrame::capture(&input, &[]));
+        input.set_gamepad_connected(false, none());
+        replay.record_input(&input, &[]);
+        let text = replay.to_text();
+        assert_eq!(text.matches(" | l1 ").count(), 4);
+        assert!(!text.contains("local pad name"));
+        let mut played = InputReplay::from_text(&text).unwrap();
+        assert_eq!(played.to_text(), text);
+        for label in ["B", "X", "A", "Circle"] {
+            assert!(played.play_next(&mut input, &[]));
+            assert_eq!(input.gamepad_button_label(GamepadButton::East), Some(label));
+            assert!(input.gamepad_motion().angular_velocity.is_some());
+            assert!(input.gamepad_down(GamepadButton::South));
+        }
+        assert!(played.play_next(&mut input, &[]));
+        assert!(input.gamepad_connected());
+        assert_eq!(input.gamepad_layout(), GamepadLayout::Unknown);
+        assert!(played.play_next(&mut input, &[]));
+        assert!(!input.gamepad_connected());
+        input.set_gamepad_layout(GamepadLayout::Symbols);
+        replay.frames()[0].apply(&mut input, &[]);
+        assert_eq!(input.gamepad_layout(), GamepadLayout::Unknown);
+        let base = text.split_once('|').unwrap().0;
+        for data in ["l1", "l1 aba", "l1 abxy bayx", "l1 abxy | l1 abxy"] {
+            assert!(InputReplay::from_text(&format!("{base}| {data}")).is_err());
+        }
+        assert!(InputReplay::from_text("0 0 0 0 0 | l1 symbols").is_err());
+    }
+
+    #[test]
+    fn motion_replay_preserves_missing_axes_changes_and_legacy_frames() {
+        use crate::GamepadMotion;
+        let mut input = Input::default();
+        let mut replay = InputReplay::default();
+        let gravity = [1.125, 9.805, -0.001];
+        let turn = [0.0, -0.75, 2.25];
+        input.set_gamepad_motion(GamepadMotion { acceleration: some(gravity), angular_velocity: some([f32::NAN; 3]) });
+        assert!(input.gamepad_connected() && input.has_frame_activity());
+        let acceleration = input.gamepad_motion();
+        assert_eq!(acceleration.angular_velocity, None);
+        replay.record_input(&input, &[]);
+        input.consume_transient();
+        assert!(!input.has_frame_activity());
+        let both = GamepadMotion { acceleration: some(gravity), angular_velocity: some(turn) };
+        input.set_gamepad_motion(both);
+        replay.record_input(&input, &[]);
+        input.consume_transient();
+        assert_eq!(input.gamepad_motion(), both);
+        input.set_gamepad_motion(both);
+        assert!(!input.has_frame_activity());
+        replay.record_input(&input, &[]);
+        input.set_gamepad_motion(GamepadMotion { acceleration: some([f32::INFINITY; 3]), angular_velocity: some(turn) });
+        replay.record_input(&input, &[]);
+        input.set_gamepad_connected(false, none());
+        assert!(input.has_frame_activity());
+        assert_eq!(input.gamepad_motion(), GamepadMotion::default());
+        replay.record_input(&input, &[]);
+        let encoded = replay.to_text();
+        assert_eq!(encoded.matches(" | m1 ").count(), 4);
+        let mut loaded = InputReplay::from_text(&encoded).unwrap();
+        assert_eq!(loaded.to_text(), encoded);
+        for _ in 0..2 {
+            loaded.rewind();
+            assert!(loaded.play_next(&mut input, &[]));
+            assert_eq!(input.gamepad_motion(), acceleration);
+            assert!(loaded.play_next(&mut input, &[]) && input.has_frame_activity());
+            assert_eq!(input.gamepad_motion(), both);
+            assert!(loaded.play_next(&mut input, &[]) && !input.has_frame_activity());
+            assert_eq!(input.gamepad_motion(), both);
+            assert!(loaded.play_next(&mut input, &[]));
+            assert_eq!(input.gamepad_motion().acceleration, None);
+            assert_eq!(input.gamepad_motion().angular_velocity, Some(turn));
+            assert!(loaded.play_next(&mut input, &[]));
+            assert_eq!(input.gamepad_motion(), GamepadMotion::default());
+            assert!(!input.gamepad_connected());
+        }
+        input.set_gamepad_motion(both);
+        replay.frames()[0].apply(&mut input, &[]);
+        assert_eq!(input.gamepad_motion(), GamepadMotion::default());
+        let base = encoded.split_once('|').unwrap().0;
+        for extra in ["m1 0", "m1 3 1 2 3", "m1 4 1 2 3", "m1 1 1 2 NaN", "m1 2 1 2 3 4",
+                      "m1 1 1 2 3 | m1 2 0 0 0", "m1 1 0 0 inf"] {
+            assert!(InputReplay::from_text(&format!("{base}| {extra}")).is_err());
+        }
+        assert!(InputReplay::from_text("0 0 0 0 0 | m1 2 0 0 0").is_err());
+        #[cfg(feature = "rustv")]
+        {
+            let combined = format!("{base}| p1 0 0 | m1 1 2 3 4\n");
+            let mut restored = InputReplay::from_text(&combined).unwrap();
+            assert_eq!(restored.to_text(), combined);
+            assert!(restored.play_next(&mut input, &[]));
+            assert!(!input.window_focused());
+            assert_eq!(input.gamepad_motion().acceleration, Some([2.0, 3.0, 4.0]));
+            assert!(InputReplay::from_text(&format!("{base}| p1 0 0 | p1 0 0")).is_err());
+        }
+    }
+
+    fn test_path(&str name) -> PathBuf {
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-data")
+            .join("replay");
+        std::fs::create_dir_all(&directory).unwrap();
+        directory.join(format!("{name}-{}.txt", std::process::id()))
+    }
+
+    #[test]
+    fn replay_advances_and_rewinds() {
+        let mut replay = InputReplay::default();
+        replay.record(InputFrame {
+            mouse_dx: 3.0,
+            ..InputFrame::default()
+        });
+        assert_eq!(replay.next_frame().unwrap().mouse_dx, 3.0);
+        assert!(replay.next_frame().is_none());
+        replay.rewind();
+        assert_eq!(replay.next_frame().unwrap().mouse_dx, 3.0);
+    }
+
+    #[test]
+    fn replay_saves_and_loads_text_format() {
+        let path = test_path("lantern-replay");
+        let mut replay = InputReplay::default();
+        replay.record(InputFrame {
+            mouse_dx: 4.0,
+            mouse_dy: -2.0,
+            mouse_wheel_x: 1,
+            mouse_wheel_y: -3,
+            mouse_wheel_precise_x: 0.25,
+            mouse_wheel_precise_y: -1.75,
+            mouse_x: 30,
+            mouse_y: 22,
+            keys: 7,
+            pressed: 2,
+            mouse_buttons: 2,
+            mouse_pressed: 2,
+            gamepad_connected: true,
+            gamepad_axes: [0.5, -0.75, 0.25, -0.125, 0.4, 0.9],
+            gamepad_buttons: 5,
+            gamepad_pressed: 4,
+            quit: true,
+        });
+
+        replay.save(&path.to_string_lossy()).unwrap();
+        let loaded = InputReplay::load(&path.to_string_lossy()).unwrap();
+
+        assert_eq!(loaded.frames()[0].mouse_dx, 4.0);
+        assert_eq!(loaded.frames()[0].mouse_dy, -2.0);
+        assert_eq!(loaded.frames()[0].mouse_wheel_x, 1);
+        assert_eq!(loaded.frames()[0].mouse_wheel_y, -3);
+        assert_eq!(loaded.frames()[0].mouse_wheel_precise_x, 0.25);
+        assert_eq!(loaded.frames()[0].mouse_wheel_precise_y, -1.75);
+        assert_eq!(loaded.frames()[0].mouse_x, 30);
+        assert_eq!(loaded.frames()[0].mouse_y, 22);
+        assert_eq!(loaded.frames()[0].keys, 7);
+        assert_eq!(loaded.frames()[0].pressed, 2);
+        assert_eq!(loaded.frames()[0].mouse_buttons, 2);
+        assert_eq!(loaded.frames()[0].mouse_pressed, 2);
+        assert!(loaded.frames()[0].gamepad_connected);
+        assert_eq!(
+            loaded.frames()[0].gamepad_axes,
+            [0.5, -0.75, 0.25, -0.125, 0.4, 0.9]
+        );
+        assert_eq!(loaded.frames()[0].gamepad_buttons, 5);
+        assert_eq!(loaded.frames()[0].gamepad_pressed, 4);
+        assert!(loaded.frames()[0].quit);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn replay_applies_sanitized_gamepad_axes_buttons_and_edges() {
+        let mut input = Input::default();
+        InputFrame {
+            gamepad_connected: true,
+            gamepad_axes: [2.0, -2.0, f32::NAN, 0.25, -1.0, 0.75],
+            gamepad_buttons: 1 << GamepadButton::South as usize,
+            gamepad_pressed: 1 << GamepadButton::South as usize,
+            ..InputFrame::default()
+        }
+        .apply(&mut input, &[]);
+
+        assert_eq!(input.gamepad_name(), Some("REPLAY GAMEPAD"));
+        assert_eq!(input.gamepad_axis(GamepadAxis::LeftX), 1.0);
+        assert_eq!(input.gamepad_axis(GamepadAxis::LeftY), -1.0);
+        assert_eq!(input.gamepad_axis(GamepadAxis::RightX), 0.0);
+        assert_eq!(input.gamepad_axis(GamepadAxis::LeftTrigger), 0.0);
+        assert_eq!(input.gamepad_axis(GamepadAxis::RightTrigger), 0.75);
+        assert!(input.gamepad_down(GamepadButton::South));
+        assert!(input.gamepad_pressed(GamepadButton::South));
+        assert!(input.gamepad_down(GamepadButton::RightTrigger));
+    }
+
+    #[test]
+    fn replay_loads_legacy_text_format() {
+        let path = test_path("lantern-replay-legacy");
+        std::fs::write(&path, "4 -2 1 7 2\n").unwrap();
+
+        let loaded = InputReplay::load(&path.to_string_lossy()).unwrap();
+
+        assert_eq!(loaded.frames()[0].mouse_dx, 4.0);
+        assert_eq!(loaded.frames()[0].mouse_dy, -2.0);
+        assert!(loaded.frames()[0].quit);
+        assert_eq!(loaded.frames()[0].keys, 7);
+        assert_eq!(loaded.frames()[0].pressed, 2);
+        assert_eq!(loaded.frames()[0].mouse_buttons, 0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn neutral_input_keeps_the_existing_layout_and_old_files_advance_normally() {
+        let mut replay = InputReplay::default();
+        replay.record_input(&Input::default(), &[]);
+        let line = "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
+        assert_eq!(replay.to_text(), line);
+        let mut old = InputReplay::from_text("1 2 0 0 0\n").unwrap();
+        let mut input = Input::default();
+        assert!(old.play_next(&mut input, &[]));
+        assert_eq!((input.mouse_dx, input.mouse_dy), (1.0, 2.0));
+        assert!(!old.play_next(&mut input, &[]));
+    }
+
+    #[cfg(not(feature = "rustv"))]
+    #[test]
+    fn a_build_without_contacts_refuses_to_drop_them() {
+        let data = "0 0 0 0 0 | p1 1 1 9 8 10 20 0 0 0.5 0 0\n";
+        assert!(InputReplay::from_text(data).is_err());
+    }
+}

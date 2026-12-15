@@ -1,0 +1,228 @@
+// Software post-processing. Pixel and scratch windows are borrowed for
+// one pass. No frame-sized buffers are allocated or copied at the boundary.
+use native;
+use std math;
+
+copy struct Screen(int width, int height);
+copy struct Grade(f32 exposure, f32 contrast, f32 saturation, f32 lift, int tint, f32 strength);
+copy struct AntiAlias(f32 absolute, f32 relative, f32 strength);
+copy struct Glow(f32 threshold, f32 knee, f32 intensity, int radius);
+
+fn frame_fits(Screen size, int length) -> bool {
+    return size.width > 0 && size.height > 0 && size.height <= length / size.width;
+}
+
+fn pixel_rgb(int p) -> V3 {
+    return V3(math.from_int((p >> 16) & 255), math.from_int((p >> 8) & 255), math.from_int(p & 255));
+}
+
+fn pixel_pack(V3 c) -> int {
+    return argb(channel(c.x), channel(c.y), channel(c.z));
+}
+
+fn pixel_round(V3 c) -> int {
+    return argb(channel(math.round(c.x)), channel(math.round(c.y)), channel(math.round(c.z)));
+}
+
+fn luminance(V3 c) -> f32 {
+    return c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722;
+}
+
+fn pixel_luma(int p) -> f32 { return luminance(div3(pixel_rgb(p), 255.0)); }
+
+export fn frame_fade(native.U32Buffer pixels, int tint, f32 amount) -> unit {
+    let src = native.u32_view(pixels);
+    let t = clamp(amount, 0.0, 1.0);
+    for i in 0..native.u32_length(src) {
+        native.u32_set(pixels, i, color_mix(native.u32_get(src, i), tint, t));
+    }
+}
+
+fn grade_channel(f32 value, f32 luma, f32 tint, Grade g) -> f32 {
+    let saturated = luma + (value - luma) * g.saturation;
+    let lifted = (saturated - 0.5) * g.contrast + 0.5 + g.lift;
+    return clamp(lifted * (1.0 + (tint - 1.0) * g.strength), 0.0, 1.0);
+}
+
+export fn frame_grade(native.U32Buffer pixels, Grade input) -> unit {
+    let src = native.u32_view(pixels);
+    let g = Grade(input.exposure, math.max(input.contrast, 0.0), math.max(input.saturation, 0.0),
+                  input.lift, input.tint, clamp(input.strength, 0.0, 1.0));
+    let tint = div3(pixel_rgb(g.tint), 255.0);
+    let scale = div3(tint, math.max(luminance(tint), 0.001));
+    for i in 0..native.u32_length(src) {
+        let c = scale3(div3(pixel_rgb(native.u32_get(src, i)), 255.0), g.exposure);
+        let luma = luminance(c);
+        let result = V3(grade_channel(c.x, luma, scale.x, g),
+                        grade_channel(c.y, luma, scale.y, g),
+                        grade_channel(c.z, luma, scale.z, g));
+        native.u32_set(pixels, i, pixel_round(scale3(result, 255.0)));
+    }
+}
+
+export fn frame_vignette(native.U32Buffer pixels, Screen size, int tint, f32 strength) -> unit {
+    let src = native.u32_view(pixels);
+    let intensity = clamp(strength, 0.0, 1.0);
+    if intensity <= 0.0 || !frame_fits(size, native.u32_length(src)) { return; }
+    let cx = math.from_int(size.width - 1) * 0.5;
+    let cy = math.from_int(size.height - 1) * 0.5;
+    let radius = math.max(sqrt(cx * cx + cy * cy), 0.001);
+    for y in 0..size.height {
+        let dy = math.from_int(y) - cy;
+        for x in 0..size.width {
+            let dx = math.from_int(x) - cx;
+            let edge = math.pow(sqrt(dx * dx + dy * dy) / radius, 1.7);
+            let amount = clamp(edge * intensity, 0.0, 1.0);
+            if amount <= 0.0 { continue; }
+            let i = y * size.width + x;
+            native.u32_set(pixels, i, color_mix(native.u32_get(src, i), tint, amount));
+        }
+    }
+}
+
+fn grain_byte(int seed, int index) -> int {
+    let v = (seed ^ (index * 0x9e3779b9)) & 0xffffffff;
+    let mixed = ((v ^ (v >> 16)) * 0x7feb352d) & 0xffffffff;
+    return (mixed ^ (mixed >> 15)) >> 24;
+}
+
+export fn frame_grain(native.U32Buffer pixels, int seed, f32 amount) -> unit {
+    let strength = math.max(amount, 0.0);
+    if strength <= 0.0 { return; }
+    let src = native.u32_view(pixels);
+    for i in 0..native.u32_length(src) {
+        let noise = math.from_int(grain_byte(seed, i)) / 255.0 - 0.5;
+        let delta = noise * strength * 255.0;
+        let c = pixel_rgb(native.u32_get(src, i));
+        native.u32_set(pixels, i, pixel_pack(add3(c, V3(delta, delta, delta))));
+    }
+}
+
+fn mix_round(int a, int b, f32 amount) -> int {
+    let from = pixel_rgb(a);
+    let delta = sub3(pixel_rgb(b), from);
+    return pixel_round(add3(from, scale3(delta, clamp(amount, 0.0, 1.0))));
+}
+
+fn second_difference(f32 a, f32 center, f32 b) -> f32 {
+    return math.abs(a + b - 2.0 * center);
+}
+
+// The caller supplies a copy in dst. The border and low-contrast pixels
+// therefore keep their original alpha as well as their RGB channels.
+export fn frame_fxaa(native.U32View src, native.U32Buffer dst, Screen size, AntiAlias config) -> unit {
+    let w = size.width;
+    let h = size.height;
+    if w < 3 || h < 3 || !frame_fits(size, native.u32_length(src)) ||
+       !frame_fits(size, native.u32_length(native.u32_view(dst))) { return; }
+    let absolute = clamp(config.absolute, 0.0, 1.0);
+    let relative = clamp(config.relative, 0.0, 1.0);
+    let strength = clamp(config.strength, 0.0, 1.0);
+    if strength <= 0.0 { return; }
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let i = y * w + x;
+            let pixel = native.u32_get(src, i);
+            let c = pixel_luma(pixel);
+            let n = pixel_luma(native.u32_get(src, i - w));
+            let s = pixel_luma(native.u32_get(src, i + w));
+            let left = pixel_luma(native.u32_get(src, i - 1));
+            let right = pixel_luma(native.u32_get(src, i + 1));
+            let low = math.min(c, math.min(math.min(n, s), math.min(left, right)));
+            let high = math.max(c, math.max(math.max(n, s), math.max(left, right)));
+            let range = high - low;
+            if range < math.max(absolute, relative * math.max(high, 0.0001)) { continue; }
+
+            let nw = pixel_luma(native.u32_get(src, i - w - 1));
+            let ne = pixel_luma(native.u32_get(src, i - w + 1));
+            let sw = pixel_luma(native.u32_get(src, i + w - 1));
+            let se = pixel_luma(native.u32_get(src, i + w + 1));
+            let horizontal = second_difference(n, c, s) * 2.0 +
+                             second_difference(nw, left, sw) + second_difference(ne, right, se);
+            let vertical = second_difference(left, c, right) * 2.0 +
+                           second_difference(nw, n, ne) + second_difference(sw, s, se);
+            let step = if horizontal >= vertical { w } else { 1 };
+            let pair = if horizontal >= vertical { n + s } else { left + right };
+            let divisor = math.max(range, 0.0001);
+            let edge = clamp(math.abs(c - pair * 0.5) / divisor, 0.0, 1.0);
+            let average = (n + s + left + right) * 0.25;
+            let subpixel = clamp(math.abs(average - c) / divisor, 0.0, 1.0);
+            let amount = (edge * 0.65 + subpixel * subpixel * 0.35) * strength;
+            if amount <= 0.0 { continue; }
+            let across = mix_round(native.u32_get(src, i - step), native.u32_get(src, i + step), 0.5);
+            native.u32_set(dst, i, mix_round(pixel, across, amount));
+        }
+    }
+}
+
+// Bloom stores floating-point RGB triples in two reusable scratch arrays.
+// Renormalize the truncated kernel at each screen boundary.
+fn bloom_write(native.F32Buffer dst, int i, V3 c) -> unit {
+    native.f32_set(dst, 3 * i, c.x);
+    native.f32_set(dst, 3 * i + 1, c.y);
+    native.f32_set(dst, 3 * i + 2, c.z);
+}
+
+fn bloom_sample(native.F32View src, int i) -> V3 {
+    return V3(native.f32_get(src, 3 * i), native.f32_get(src, 3 * i + 1),
+              native.f32_get(src, 3 * i + 2));
+}
+
+fn bloom_pass(native.F32View src, native.F32View weights, int radius,
+              int base, int stride, int at, int length) -> V3 {
+    let first = if at < radius { radius - at } else { 0 };
+    let last = if length - at > radius { radius * 2 + 1 } else { radius + length - at };
+    let mut sum = V3(0.0, 0.0, 0.0);
+    let mut total = 0.0;
+    for tap in first..last {
+        let weight = native.f32_get(weights, tap);
+        let sample = bloom_sample(src, base + (at + tap - radius) * stride);
+        sum = add3(sum, scale3(sample, weight));
+        total += weight;
+    }
+    return div3(sum, total);
+}
+
+export fn frame_bloom(native.U32Buffer pixels, Screen size, Glow config, native.F32Buffer extract,
+                      native.F32Buffer blur, native.F32Buffer kernel) -> unit {
+    let src = native.u32_view(pixels);
+    let bright = native.f32_view(extract);
+    let horizontal = native.f32_view(blur);
+    let weights = native.f32_view(kernel);
+    let radius = if config.radius > 12 { 12 } else { config.radius };
+    let intensity = math.max(config.intensity, 0.0);
+    if intensity <= 0.0 || radius == 0 || !frame_fits(size, native.u32_length(src)) ||
+       !frame_fits(size, native.f32_length(bright) / 3) ||
+       !frame_fits(size, native.f32_length(horizontal) / 3) ||
+       native.f32_length(weights) < 2 * radius + 1 { return; }
+    let threshold = clamp(config.threshold, 0.0, 1.0);
+    let knee = math.max(threshold * clamp(config.knee, 0.0, 1.0), 0.0001);
+    for i in 0..(size.width * size.height) {
+        let rgb = pixel_rgb(native.u32_get(src, i));
+        let luma = luminance(rgb) / 255.0;
+        let hard = math.max(luma - threshold, 0.0);
+        let soft = clamp((luma - threshold + knee) / (2.0 * knee), 0.0, 1.0);
+        let weight = math.max(hard, soft * soft * knee) / math.max(luma, 0.0001);
+        bloom_write(extract, i, scale3(rgb, weight));
+    }
+    let sigma = math.max(math.from_int(radius) * 0.5, 0.5);
+    let divisor = 2.0 * sigma * sigma;
+    for i in 0..(radius * 2 + 1) {
+        let d = math.from_int(i) - math.from_int(radius);
+        native.f32_set(kernel, i, math.exp(-(d * d) / divisor));
+    }
+    for y in 0..size.height {
+        let row = y * size.width;
+        for x in 0..size.width {
+            bloom_write(blur, row + x, bloom_pass(bright, weights, radius, row, 1, x, size.width));
+        }
+    }
+    for y in 0..size.height {
+        for x in 0..size.width {
+            let i = y * size.width + x;
+            let c = pixel_rgb(native.u32_get(src, i));
+            let glow = bloom_pass(horizontal, weights, radius, x, size.width, y, size.height);
+            native.u32_set(pixels, i, pixel_pack(add3(c, scale3(glow, intensity))));
+        }
+    }
+}

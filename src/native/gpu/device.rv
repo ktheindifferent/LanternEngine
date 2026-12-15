@@ -1,0 +1,90 @@
+use rust native;
+//! SDL 3.4 device properties. All strings are copied while initializing
+//! the device so no public value borrows a driver-owned buffer.
+
+use std::ffi::{CStr, c_char};
+use std::ptr::null;
+use sdl3_sys::everything::*;
+
+/// Optional native GPU and driver names. Some SDL devices omit one or
+/// more properties. A missing name says nothing about hardware support.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GpuDeviceInfo {
+    /// Adapter name as reported by the graphics API.
+    pub option<text> name,
+    /// Driver name, when SDL can query one.
+    pub option<text> driver,
+    /// Driver version as supplied by SDL.
+    pub option<text> driver_version,
+}
+
+impl GpuDeviceInfo {
+    /// A conservative hint for choosing an initial scene budget.
+    /// A false value includes unknown drivers. Never use this to decide
+    /// whether a GPU feature is supported.
+    pub fn is_software_renderer(&self) -> bool {
+        self.name.iter().chain(&self.driver).any(|name| {
+            let name = name.to_ascii_lowercase();
+            ["swiftshader", "llvmpipe", "lavapipe", "softpipe", "microsoft basic render driver"]
+                .iter().any(|hint| name.contains(hint))
+        })
+    }
+
+    // SAFETY: called immediately after creating the SDL GPU device,
+    // before the context is shared or its properties can change.
+    pub(super) unsafe fn query(*mut SDL_GPUDevice device) -> Self {
+        let properties = unsafe { SDL_GetGPUDeviceProperties(device) };
+        if properties.0 == 0 { return Self::default(); }
+        let read = |key: *const c_char| {
+            // SDL owns both the properties and the returned nul-terminated
+            // value. The keys below are constants from the SDL bindings.
+            let raw = unsafe { SDL_GetStringProperty(properties, key, null()) };
+            if raw.is_null() { return none(); }
+            let value = unsafe { CStr::from_ptr(raw) }.to_string_lossy();
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        };
+        Self {
+            name: read(SDL_PROP_GPU_DEVICE_NAME_STRING),
+            driver: read(SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING),
+            driver_version: read(SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_cpu_drivers_even_when_the_adapter_is_virtualized() {
+        let mut info = GpuDeviceInfo::default();
+        for label in [
+            "Android Emulator Vulkan (SwiftShader Device (Subzero))",
+            "llvmpipe (LLVM 19.1.0, 256 bits)", "Lavapipe", "softpipe",
+            "Microsoft Basic Render Driver",
+        ] {
+            info.name = some(label.to_string());
+            assert!(info.is_software_renderer(), "{label}");
+        }
+        info.name = some("Virtual Vulkan Device".to_string());
+        info.driver = some("sWiFtShAdEr".to_string());
+        assert!(info.is_software_renderer());
+    }
+
+    #[test]
+    fn unknown_integrated_and_virtual_adapters_keep_the_normal_budget() {
+        let mut info = GpuDeviceInfo::default();
+        assert!(!info.is_software_renderer());
+        info.driver = some("Mesa".to_string());
+        info.driver_version = some("SwiftShader".to_string());
+        for label in [
+            "Intel(R) UHD Graphics", "AMD Radeon", "Apple M1",
+            "Mali-G78", "Adreno (TM) 740", "Android Emulator Vulkan (Virtio-GPU)",
+        ] {
+            info.name = some(label.to_string());
+            assert!(!info.is_software_renderer(), "{label}");
+        }
+    }
+}

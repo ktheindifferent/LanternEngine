@@ -1,0 +1,517 @@
+use rust native;
+use lantern_engine::prelude::*;
+
+// Both waves repeat after ten and seventeen complete cycles.
+const LOOP_SECONDS: f32 = std::f32::consts::TAU * 10.0;
+const TRACK_X: i32 = 178;
+const TRACK_WIDTH: i32 = 310;
+const BAR_HEIGHT: i32 = 42;
+const BUTTON_WIDTH: i32 = 128;
+
+#[derive(Clone, Copy)]
+enum Motion {
+    Wave,
+    Rest,
+    Joint,
+    Morph,
+}
+
+struct NativeModelDemo {
+    Motion motion,
+    TextureHandle cloth,
+    bool swap_pattern,
+    bool forked,
+    bool mirror,
+    GraphicsResources resources,
+    ModelHandle model,
+    ModelGraphicsBindings bindings,
+    ModelPose pose,
+    MeshHandle floor,
+    MaterialHandle floor_material,
+    AnimationPlayer clock,
+    bool scrubbing,
+}
+
+impl NativeModelDemo {
+    fn new() -> result<Self, text> {
+        let mut resources = GraphicsResources::new();
+        let cloth = resources.insert_texture(pattern(false)).map_err(|error| error.to_string())?;
+        let model = resources
+            .insert_model(animated_banner(false))
+            .map_err(|error| error.to_string())?;
+        let bindings = ModelGraphicsBindings::resolve(
+            resources.model(model).expect("newly registered model"),
+            &resources,
+            |name| (name == "cloth").then_some(cloth),
+        )
+        .map_err(|error| error.to_string())?;
+        let mut pose = ModelPose::from_bind_pose(resources.model(model).expect("registered model"));
+        let mut clock = AnimationPlayer::new(PlaybackMode::Loop);
+        clock.seek(0.8, LOOP_SECONDS);
+        let time = clock.time();
+        pose.local_mut(2).expect("tip joint").rotation =
+            Quat::from_axis_angle(Vec3::Z, time.sin() * 0.55);
+        pose.morph_weights_mut(0).expect("banner morph")[0] = (time * 1.7).sin() * 0.5 + 0.5;
+        let floor = resources
+            .insert_mesh(Mesh::plane(1.0, Color::WHITE))
+            .map_err(|error| error.to_string())?;
+        let floor_material = resources
+            .insert_material(GraphicsMaterial {
+                albedo: Color::rgb(62, 68, 75),
+                roughness: 0.92,
+                ..GraphicsMaterial::default()
+            })
+            .map_err(|error| error.to_string())?;
+        ok(Self {
+            motion: Motion::Wave,
+            cloth,
+            swap_pattern: false,
+            forked: false,
+            mirror: false,
+            resources,
+            model,
+            bindings,
+            pose,
+            floor,
+            floor_material,
+            clock,
+            scrubbing: false,
+        })
+    }
+
+    fn seek_track(&mut self, i32 x) {
+        let tick = (x.clamp(TRACK_X, TRACK_X + TRACK_WIDTH) - TRACK_X) as f32;
+        self.motion = Motion::Wave;
+        self.clock.pause();
+        self.clock.seek(tick / TRACK_WIDTH as f32 * LOOP_SECONDS, LOOP_SECONDS);
+    }
+
+    fn animate(&mut self, &Input input, WindowExtent window, f32 dt) {
+        let canvas = |point| window.map_to_canvas(point, 640, 360);
+        let mut action = none();
+        if let some((x, y)) = input.mouse_pressed_position(MouseButton::Left).and_then(canvas) {
+            self.scrubbing = (0..BAR_HEIGHT).contains(&y)
+                && (TRACK_X - 12..=TRACK_X + TRACK_WIDTH + 12).contains(&x);
+            if self.scrubbing {
+                self.seek_track(x);
+            } else if (0..640).contains(&x) && (360 - BAR_HEIGHT..360).contains(&y) {
+                action = some(x / BUTTON_WIDTH);
+            } else if (0..BAR_HEIGHT).contains(&y) && x > TRACK_X + TRACK_WIDTH {
+                action = some(1);
+            } else {
+                action = some(0);
+            }
+        }
+        // A drag stays on the timeline even if the pointer leaves the bar.
+        if self.scrubbing {
+            let held = input.mouse_down(MouseButton::Left);
+            let pointer = input.mouse_released_position(MouseButton::Left)
+                .or_else(|| held.then_some((input.mouse_x, input.mouse_y)));
+            if let some((x, _)) = pointer.and_then(canvas) {
+                self.seek_track(x);
+            }
+            self.scrubbing = held;
+        }
+        if input.pressed(Key::Space) || action == some(0) {
+            self.motion = match self.motion {
+                Motion::Wave => Motion::Rest,
+                Motion::Rest => Motion::Joint,
+                Motion::Joint => Motion::Morph,
+                Motion::Morph => Motion::Wave,
+            };
+        }
+        if input.pressed(Key::P) || action == some(1) {
+            if matches!(self.motion, Motion::Wave) && self.clock.is_playing() {
+                self.clock.pause();
+            } else {
+                self.motion = Motion::Wave;
+                self.clock.play();
+            }
+        }
+        if input.pressed(Key::R) || action == some(2) {
+            self.motion = Motion::Wave;
+            self.clock.set_speed(-self.clock.speed());
+            self.clock.play();
+        }
+        let step = i32::from(input.pressed_or_repeated(Key::Right))
+            - i32::from(input.pressed_or_repeated(Key::Left));
+        if step != 0 {
+            self.motion = Motion::Wave;
+            self.clock.pause();
+            let time = (self.clock.time() + step as f32 * 0.25).rem_euclid(LOOP_SECONDS);
+            self.clock.seek(time, LOOP_SECONDS);
+        }
+        if input.pressed(Key::F) || action == some(3) { self.mirror = !self.mirror; }
+        if input.pressed(Key::T) || action == some(4) { self.swap_pattern = true; }
+        let (bend, width) = match self.motion {
+            Motion::Wave => {
+                self.clock.advance(dt, LOOP_SECONDS);
+                let t = self.clock.time();
+                (t.sin() * 0.55, (t * 1.7).sin() * 0.5 + 0.5)
+            }
+            Motion::Rest => (0.0, 0.0),
+            Motion::Joint => (0.68, 0.0),
+            Motion::Morph => (0.0, 1.0),
+        };
+        self.pose.local_mut(2).expect("tip joint").rotation = Quat::from_axis_angle(Vec3::Z, bend);
+        self.pose.morph_weights_mut(0).expect("banner morph")[0] = width;
+    }
+
+    // Replace both assets under their original handles. Refresh the
+    // bindings before asking the encoder to validate the next packet.
+    fn change_pattern(&mut self) -> result<(), text> {
+        self.forked = !self.forked;
+        self.resources.replace_texture(self.cloth, pattern(self.forked))
+            .map_err(|error| error.to_string())?;
+        self.resources.replace_model(self.model, animated_banner(self.forked))
+            .map_err(|error| error.to_string())?;
+        self.bindings = ModelGraphicsBindings::resolve(
+            self.resources.model(self.model).expect("registered model"),
+            &self.resources,
+            |name| (name == "cloth").then_some(self.cloth),
+        ).map_err(|error| error.to_string())?;
+        self.swap_pattern = false;
+        ok(())
+    }
+
+    fn scene_packet(&self) -> result<ScenePacket, text> {
+        let eye = Vec3::new(0.0, 0.35, 4.2);
+        let view = Mat4::look_at(eye, Vec3::new(0.0, 0.0, 0.0), Vec3::Y);
+        let projection = Mat4::perspective(55.0_f32.to_radians(), 16.0 / 9.0, 0.05, 40.0);
+        let light_view =
+            Mat4::look_at(Vec3::new(-3.0, 5.0, 3.0), Vec3::new(0.0, 0.0, 0.0), Vec3::Y);
+        let light_projection = Mat4::perspective(50.0_f32.to_radians(), 1.0, 0.1, 16.0);
+        let mut shadow = SceneShadow::directional(light_projection * light_view);
+        if cfg!(target_os = "emscripten") { shadow.settings.resolution = 512; }
+        let mut encoder = SceneEncoder::new(&self.resources);
+        encoder
+            .set_view(projection * view, some(eye))
+            .set_clear_color(Color::rgb(8, 11, 16))
+            .set_directional_light(some(DirectionalLight {
+                direction: Vec3::new(-0.45, -1.0, -0.35).normalized(),
+                color: Color::rgb(235, 224, 205),
+                intensity: 2.2,
+            }))
+            .set_ambient_light(some(HemisphereLight {
+                sky_color: Color::rgb(75, 92, 128),
+                ground_color: Color::rgb(25, 20, 24),
+                intensity: 0.72,
+            }))
+            .set_shadow(some(shadow))
+            .draw(
+                self.floor,
+                self.floor_material,
+                Mat4::translation(Vec3::new(0.0, -1.02, 0.0))
+                    * Mat4::scale(Vec3::new(7.0, 1.0, 7.0)),
+            );
+        encoder
+            .draw_model(
+                self.model,
+                &self.bindings,
+                &self.pose,
+                Mat4::translation(Vec3::new(0.0, -1.0, 0.0))
+                    * Mat4::scale(Vec3::new(if self.mirror { -1.0 } else { 1.0 }, 1.0, 1.0)),
+            )
+            .map_err(|error| error.to_string())?;
+        // This second mesh shares its material with the floor, but must
+        // remain after the model in both the color and shadow passes.
+        encoder.draw(self.floor, self.floor_material,
+            Mat4::translation(Vec3::new(0.0, -1.0, 0.0)) * Mat4::scale(Vec3::new(2.0, 1.0, 0.6)));
+        encoder.finish().map_err(|error| error.to_string())
+    }
+}
+
+impl Game for NativeModelDemo {
+    fn update(&mut self, &Input input, &mut Audio _audio, &mut EngineControl control, f32 dt) {
+        self.animate(input, control.window_extent(), dt);
+        if input.pressed(Key::Escape) {
+            control.quit();
+        }
+    }
+
+    fn render(&mut self, &mut Frame frame) {
+        frame.clear(Color::rgb(8, 11, 16));
+    }
+
+    fn render_graphics_overlay(&mut self, &mut Frame frame) {
+        let label = match self.motion {
+            Motion::Wave if !self.clock.is_playing() => "PAUSED",
+            Motion::Wave if self.clock.speed() < 0.0 => "REWIND",
+            Motion::Wave => "WAVE",
+            Motion::Rest => "REST",
+            Motion::Joint => "JOINT",
+            Motion::Morph => "MORPH",
+        };
+        let paper = Color::rgb(252, 239, 193);
+        let ground = Color::rgb(13, 31, 41);
+        let mint = Color::rgb(136, 226, 209);
+        let track = Color::rgb(52, 91, 104);
+        frame.rect(0, 0, 640, BAR_HEIGHT, ground);
+        frame.rect(0, 360 - BAR_HEIGHT, 640, BAR_HEIGHT, ground);
+        draw_text_scaled(frame, 18, 14, 2, "WIND STUDY", paper);
+        draw_text_scaled(frame, 532, 14, 2, label, mint);
+
+        let fill = (self.clock.time() / LOOP_SECONDS * TRACK_WIDTH as f32).round() as i32;
+        frame.rect(TRACK_X, 19, TRACK_WIDTH, 4, track);
+        frame.rect(TRACK_X, 19, fill, 4, mint);
+        for tick in 0..=10 {
+            let x = TRACK_X + tick * TRACK_WIDTH / 10;
+            frame.rect(x, 27, 1, if tick % 5 == 0 { 5 } else { 2 }, track);
+        }
+        frame.filled_circle(TRACK_X + fill, 21, 6.0, paper);
+        let moving = matches!(self.motion, Motion::Wave) && self.clock.is_playing();
+        let play = if moving { "P  PAUSE" } else { "P  PLAY" };
+        let direction = if self.clock.speed() > 0.0 { "R  REVERSE" } else { "R  FORWARD" };
+        for (i, label) in ["SPACE  POSE", play, direction, "F  MIRROR", "T  CLOTH"].into_iter().enumerate() {
+            let x = i as i32 * BUTTON_WIDTH;
+            if i != 0 { frame.rect(x, 330, 1, 18, track); }
+            let left = x + (BUTTON_WIDTH - label.len() as i32 * 6) / 2;
+            draw_text_scaled(frame, left, 335, 1, label, if i == 1 || i == 2 { mint } else { paper });
+        }
+    }
+
+    fn graphics_submission(&mut self) -> result<option<GraphicsSubmission<'_>>, text> {
+        if self.swap_pattern { self.change_pattern()?; }
+        let packet = self.scene_packet()?;
+        GraphicsSubmission::new(&self.resources, packet)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+}
+
+// A woven stripe and a star on a warm field. A cutout in the alternate
+// design also tests alpha coverage in the shadow pass.
+fn pattern(bool forked) -> TextureAsset {
+    let ink = if forked { Color::rgb(21, 137, 181) } else { Color::rgb(218, 63, 42) };
+    let edge = if forked { Color::rgb(8, 74, 108) } else { Color::rgb(156, 36, 26) };
+    let gold = Color::rgb(255, 223, 121);
+    let mut cloth = TextureAsset::solid(128, 160, ink);
+    if forked { cloth.alpha = list![255; 128 * 160]; }
+    for y in 0_i32..160 {
+        for x in 0_i32..128 {
+            let index = (y * 128 + x) as usize;
+            let dx = (x - 64).abs();
+            let dy = (y - 76).abs();
+            let diamond = dx + dy;
+            if dx > 56 || !(7..=151).contains(&y) {
+                cloth.pixels[index] = edge;
+            }
+            if (55..=56).contains(&dx) || (8..=10).contains(&y) || (148..=150).contains(&y)
+                || (40..=43).contains(&diamond) || 2 * dx + dy <= 29 || dx + 2 * dy <= 26
+                || (x - 22).abs() + (y - 22).abs() < 7
+            {
+                cloth.pixels[index] = gold;
+            }
+            if forked && y < 44 - dx { cloth.alpha[index] = 0; }
+        }
+    }
+    cloth
+}
+
+fn animated_banner(bool forked) -> ModelAsset {
+    let mut vertices = list![
+        ModelVertex::new(Vec3::new(-0.72, 0.0, 0.0), Vec3::Z, Vec2::new(0.0, 1.0)),
+        ModelVertex::new(Vec3::new(0.72, 0.0, 0.0), Vec3::Z, Vec2::new(1.0, 1.0)),
+        ModelVertex::new(Vec3::new(-0.72, 2.0, 0.0), Vec3::Z, Vec2::new(0.0, 0.0)),
+        ModelVertex::new(Vec3::new(0.72, 2.0, 0.0), Vec3::Z, Vec2::new(1.0, 0.0)),
+    ];
+    vertices[0].joints = [0, 1, 0, 0];
+    vertices[0].weights = [1.0, 0.0, 0.0, 0.0];
+    vertices[1].joints = [0, 1, 0, 0];
+    vertices[1].weights = [1.0, 0.0, 0.0, 0.0];
+    vertices[2].joints = [0, 1, 0, 0];
+    vertices[2].weights = [0.15, 0.85, 0.0, 0.0];
+    vertices[3].joints = [0, 1, 0, 0];
+    vertices[3].weights = [0.15, 0.85, 0.0, 0.0];
+    for vertex in &mut vertices {
+        // UV1 covers the print. UV0 samples one swatch of the plain fabric
+        // so the alternate design glows evenly underneath the gold pattern.
+        vertex.tex_coord_1 = vertex.tex_coord_0;
+        vertex.tex_coord_0 = Vec2::new(0.25, 0.8);
+    }
+    let mut indices = vec![0, 1, 2, 2, 1, 3];
+    let mut deltas = vec![
+        Vec3::ZERO, Vec3::ZERO,
+        Vec3::new(-0.28, 0.0, 0.38), Vec3::new(0.28, 0.0, 0.38),
+    ];
+    if forked {
+        // The same two triangles can also be supplied without an index buffer.
+        vertices = indices.iter().map(|i| vertices[*i as usize]).collect();
+        deltas = indices.iter().map(|i| deltas[*i as usize]).collect();
+        clear(indices);
+    }
+    ModelAsset {
+        name: "native animated banner".to_string(),
+        nodes: list![
+            ModelNodeAsset {
+                mesh: Some(0),
+                skin: Some(0),
+                morph_weights: vec![0.0],
+                ..ModelNodeAsset::default()
+            },
+            ModelNodeAsset {
+                name: "root joint".to_string(),
+                ..ModelNodeAsset::default()
+            },
+            ModelNodeAsset {
+                name: "tip joint".to_string(),
+                parent: Some(1),
+                local_transform: TransformTrs {
+                    translation: Vec3::Y,
+                    ..TransformTrs::default()
+                },
+                ..ModelNodeAsset::default()
+            },
+        ],
+        meshes: list![ModelMeshAsset {
+            name: "banner".to_string(),
+            primitives: vec![ModelPrimitiveAsset {
+                vertices,
+                indices,
+                material: Some(0),
+                morph_targets: vec![MorphTargetAsset {
+                    name: "billow".to_string(),
+                    position_deltas: deltas,
+                    ..MorphTargetAsset::default()
+                }],
+            }],
+        }],
+        materials: list![PbrMaterialAsset {
+            name: "woven cloth".to_string(),
+            base_color_texture: Some(PbrTextureRef::new("cloth").with_tex_coord(1)),
+            emissive_texture: Some(PbrTextureRef::new("cloth").with_tex_coord(if forked { 0 } else { 1 })),
+            emissive_factor: Vec3::new(0.23, 0.23, 0.23),
+            emissive_strength: 1.0,
+            alpha_mode: if forked { PbrAlphaMode::Mask { cutoff: 0.5 } } else { PbrAlphaMode::Opaque },
+            metallic_factor: 0.0,
+            roughness_factor: 0.72,
+            double_sided: true,
+            ..PbrMaterialAsset::default()
+        }],
+        skins: list![SkinAsset {
+            name: "two joint banner".to_string(),
+            skeleton_root: Some(1),
+            joints: vec![1, 2],
+            inverse_bind_matrices: vec![
+                Mat4::IDENTITY,
+                Mat4::translation(Vec3::new(0.0, -1.0, 0.0)),
+            ],
+        }],
+        animations: Vec::new(),
+    }
+}
+
+fn main() -> result<(), text> {
+    let mut config = EngineConfig::new("Lantern native animated model", 640, 360);
+    config.scale = 1;
+    config.audio_enabled = false;
+    config.capture_mouse = false;
+    config.graphics_backend = GraphicsBackendKind::gpu();
+    config.high_pixel_density = true;
+    config.native_multisampling = NativeMultisampling::X4;
+    config.fixed_timestep = some(1.0 / 60.0);
+    config.target_fps = some(120);
+    config.startup_capture_path = std::env::var("LANTERN_CAPTURE_FRAME").ok();
+    Engine::from_config(config)?.play(NativeModelDemo::new()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(&mut NativeModelDemo game, Key key, f32 dt) {
+        let mut input = Input::default();
+        input.set_key_pressed(key, true);
+        game.animate(&input, WindowExtent::new(640, 360), dt);
+    }
+
+    #[test]
+    fn playback_controls_hold_the_pose_and_reverse_across_zero() {
+        let mut game = NativeModelDemo::new().expect("demo");
+        press(&mut game, Key::P, 0.25);
+        assert!(!game.clock.is_playing());
+        let paused = game.scene_packet().expect("paused banner");
+        game.animate(&Input::default(), WindowExtent::new(640, 360), 1.0);
+        let later = game.scene_packet().expect("still paused");
+        assert_eq!(game.clock.time(), 0.8);
+        assert_eq!(paused.model_draws()[0].skin_palette, later.model_draws()[0].skin_palette);
+        assert_eq!(paused.model_draws()[0].morph_weights, later.model_draws()[0].morph_weights);
+        press(&mut game, Key::Right, 2.0);
+        let stepped = game.scene_packet().expect("next pose");
+        assert_ne!(paused.model_draws()[0].skin_palette, stepped.model_draws()[0].skin_palette);
+        assert_ne!(paused.model_draws()[0].morph_weights, stepped.model_draws()[0].morph_weights);
+        assert!((game.clock.time() - 1.05).abs() < 0.00001);
+        assert!(!game.clock.is_playing());
+        press(&mut game, Key::Left, 2.0);
+        assert!((game.clock.time() - 0.8).abs() < 0.00001);
+        press(&mut game, Key::R, 1.0);
+        assert!(game.clock.is_playing());
+        assert_eq!(game.clock.speed(), -1.0);
+        assert!((game.clock.time() - (LOOP_SECONDS - 0.2)).abs() < 0.00001);
+        press(&mut game, Key::R, 0.5);
+        assert_eq!(game.clock.speed(), 1.0);
+        assert!((game.clock.time() - 0.3).abs() < 0.00001);
+    }
+
+    #[test]
+    fn scrubbing_leaves_static_poses_and_clamps_at_both_ends() {
+        let mut game = NativeModelDemo::new().expect("demo");
+        press(&mut game, Key::Space, 1.0);
+        assert!(matches!(game.motion, Motion::Rest));
+        assert_eq!(game.clock.time(), 0.8);
+        game.seek_track(TRACK_X + TRACK_WIDTH / 2);
+        game.animate(&Input::default(), WindowExtent::new(640, 360), 1.0);
+        assert!(matches!(game.motion, Motion::Wave));
+        assert_eq!(game.clock.time(), LOOP_SECONDS / 2.0);
+        assert!(!game.clock.is_playing());
+        game.seek_track(-50);
+        assert_eq!(game.clock.time(), 0.0);
+        press(&mut game, Key::Left, 1.0);
+        assert_eq!(game.clock.time(), LOOP_SECONDS - 0.25);
+        game.seek_track(660);
+        assert_eq!(game.clock.time(), LOOP_SECONDS);
+        press(&mut game, Key::P, 0.5);
+        assert_eq!(game.clock.time(), 0.5);
+        press(&mut game, Key::Space, 2.0);
+        press(&mut game, Key::F, 2.0);
+        press(&mut game, Key::T, 2.0);
+        assert!(game.mirror && game.swap_pattern);
+        assert_eq!(game.clock.time(), 0.5);
+        press(&mut game, Key::P, 0.5);
+        assert!(matches!(game.motion, Motion::Wave));
+        assert_eq!(game.clock.time(), 1.0);
+    }
+
+    #[test]
+    fn banner_packets_follow_model_and_cloth_replacement() {
+        let mut game = NativeModelDemo::new().expect("demo assets");
+        let mut packet = game.scene_packet().expect("indexed banner");
+        let model = game.model;
+        let cloth = game.cloth;
+        for forked in [false, true, false] {
+            if forked != game.forked {
+                game.change_pattern().expect("replace geometry and cloth");
+                assert!(packet.validate(&game.resources).is_err());
+                packet = game.scene_packet().expect("new revision");
+            }
+            packet.validate(&game.resources).expect("current assets");
+            assert_eq!(game.cloth, cloth);
+            assert_eq!(game.model, model);
+            assert_eq!(packet.len(), 3);
+            assert_eq!(packet.draws()[0].submission_index, 0);
+            assert_eq!(packet.draws()[1].submission_index, 2);
+            let draw = &packet.model_draws()[0];
+            assert_eq!(draw.submission_index, 1);
+            assert_eq!(draw.model, model);
+            assert_eq!(draw.skin_palette.as_ref().unwrap().len(), 2);
+            assert_eq!(draw.morph_weights.len(), 1);
+            let asset = game.resources.model(model).expect("banner");
+            let primitive = &asset.meshes[0].primitives[0];
+            assert_eq!(draw.material_binding.base_color.unwrap().tex_coord, 1);
+            assert_eq!(draw.material_binding.emissive.unwrap().tex_coord, u8::from(!forked));
+            assert_eq!(primitive.indices.is_empty(), forked);
+            assert_eq!(primitive.vertices.len(), if forked { 6 } else { 4 });
+            assert_eq!(matches!(asset.materials[0].alpha_mode, PbrAlphaMode::Mask { .. }), forked);
+        }
+    }
+}

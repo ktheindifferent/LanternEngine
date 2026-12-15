@@ -1,0 +1,63 @@
+use rust native;
+//! Encode tightly packed RGBA8 into a Rust-owned buffer without a file
+//! or a window. The IO callback runs synchronously on the calling thread.
+use super::FrameCapture;
+use sdl3_sys::iostream::{
+    SDL_IO_STATUS_ERROR, SDL_IOStatus, SDL_IOStreamInterface, SDL_OpenIO,
+};
+use sdl3_sys::pixels::SDL_PIXELFORMAT_RGBA32;
+use sdl3_sys::surface::{SDL_CreateSurfaceFrom, SDL_DestroySurface, SDL_SavePNG_IO};
+use std::ffi::c_void;
+use std::io;
+
+struct Sink {
+    list<u8> bytes,
+    bool failed,
+}
+
+unsafe extern "C" fn append(
+    *mut c_void user, *const c_void data, usize size, *mut SDL_IOStatus status,
+) -> usize {
+    if size == 0 { return 0; }
+    // Only encode() installs this callback and it owns the sink until close.
+    let sink = unsafe { &mut *user.cast::<Sink>() };
+    if sink.failed || data.is_null() || sink.bytes.try_reserve_exact(size).is_err() {
+        sink.failed = true;
+        if !status.is_null() { unsafe { *status = SDL_IO_STATUS_ERROR; } }
+        return 0;
+    }
+    // SDL owns the source bytes only for this call. Reserve above so a
+    // failed allocation cannot panic across the C ABI.
+    sink.bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(data.cast(), size) });
+    size
+}
+
+fn failure() -> io::Error {
+    io::Error::other(format!("SDL PNG: {}", crate::platform::sdl_error()))
+}
+
+pub(super) fn encode(&FrameCapture frame) -> io::Result<list<u8>> {
+    let mut stream = SDL_IOStreamInterface::new();
+    stream.write = some(append);
+    let mut sink = Sink { bytes: Vec::new(), failed: false };
+    // The surface header borrows the capture. SDL's API takes void* even
+    // for a read-only source. SavePNG reads these RGBA32 rows directly.
+    // Never lock, draw to or expose this surface outside this function.
+    let surface = unsafe {
+        SDL_CreateSurfaceFrom(
+            frame.width as i32, frame.height as i32, SDL_PIXELFORMAT_RGBA32,
+            frame.rgba.as_ptr().cast_mut().cast(), (4 * frame.width) as i32,
+        )
+    };
+    if surface.is_null() { return err(failure()); }
+    let output = unsafe { SDL_OpenIO(&stream, (&raw mut sink).cast()) };
+    // closeio closes the stream even if compression or the write fails.
+    let saved = !output.is_null() && unsafe { SDL_SavePNG_IO(surface, output, true) };
+    let error = (!saved).then(failure);
+    unsafe { SDL_DestroySurface(surface); }
+    if sink.failed {
+        return err(io::Error::other("could not buffer the PNG capture"));
+    }
+    if let some(error) = error { return err(error); }
+    ok(sink.bytes)
+}

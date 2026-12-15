@@ -1,0 +1,350 @@
+use rust native;
+use super::AudioClip;
+
+const HEADER: usize = 58;
+
+fn wave_size(usize frames) -> result<usize, text> {
+    frames.checked_mul(8).and_then(|size| size.checked_add(HEADER))
+        .filter(|size| u32::try_from(*size).is_ok())
+        .ok_or_else(|| "stereo clip is too long for RIFF WAVE".to_string())
+}
+
+impl AudioClip {
+    /// Decodes a little-endian RIFF/WAVE source into interleaved stereo f32.
+    ///
+    /// PCM 16-, 24-, and 32-bit integer data and IEEE-float 32-bit data are
+    /// accepted. Mono sources are duplicated into both output channels;
+    /// stereo sources retain their authored channels. Multichannel sources are
+    /// rejected so a game cannot silently discard a surround layout.
+    pub fn from_wav_bytes(&[u8] bytes) -> result<Self, text> {
+        if len(bytes) < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+            return err("audio source is not a little-endian RIFF/WAVE file".to_string());
+        }
+
+        let declared_size = (read_u32(bytes, 4)? as usize)
+            .checked_add(8).ok_or("WAVE file size overflowed address space")?;
+        if declared_size > len(bytes) {
+            return err(format!(
+                "WAVE declares {declared_size} bytes but only {} are available",
+                bytes.len()
+            ));
+        }
+
+        let mut format = none();
+        let mut data = none();
+        let mut offset = 12_usize;
+        while declared_size.saturating_sub(offset) >= 8 {
+            let chunk_id = &bytes[offset..offset + 4];
+            let chunk_size = read_u32(bytes, offset + 4)? as usize;
+            let start = offset + 8;
+            let end = start
+                .checked_add(chunk_size)
+                .ok_or_else(|| "WAVE chunk size overflowed address space".to_string())?;
+            if end > declared_size {
+                return err(format!(
+                    "WAVE chunk '{}' exceeds the declared RIFF payload",
+                    String::from_utf8_lossy(chunk_id)
+                ));
+            }
+            match chunk_id {
+                b"fmt " => {
+                    if is_some(format) {
+                        return err("WAVE contains more than one 'fmt ' chunk".to_string());
+                    }
+                    format = some(parse_wav_format(&bytes[start..end])?);
+                }
+                b"data" => {
+                    if is_some(data) {
+                        return err("WAVE contains more than one 'data' chunk".to_string());
+                    }
+                    data = some(&bytes[start..end]);
+                }
+                _ => {}
+            }
+            offset = end + (chunk_size & 1);
+        }
+
+        let format = format.ok_or_else(|| "WAVE is missing its 'fmt ' chunk".to_string())?;
+        let data = data.ok_or_else(|| "WAVE is missing its 'data' chunk".to_string())?;
+        if !(format.channels == 1 || format.channels == 2) {
+            return err(format!(
+                "WAVE has {} channels; only mono or stereo is supported",
+                format.channels
+            ));
+        }
+
+        let bytes_per_sample = usize::from(format.bits_per_sample / 8);
+        let frame_bytes = bytes_per_sample * usize::from(format.channels);
+        if frame_bytes == 0 || !len(data).is_multiple_of(frame_bytes) {
+            return err(format!(
+                "WAVE data length {} does not contain complete {}-byte frames",
+                data.len(),
+                frame_bytes
+            ));
+        }
+
+        let frame_count = len(data) / frame_bytes;
+        if frame_count == 0 {
+            return err("WAVE contains no audio frames".to_string());
+        }
+        Self::check_rate(format.sample_rate)?;
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(frame_count * 2).map_err(|_| "decoded WAVE is too large")?;
+        samples.resize(frame_count * 2, 0.0);
+        #[cfg(feature = "rustv")]
+        let valid = crate::rustv::rv_wave_stereo(
+            data, format.channels as int, bytes_per_sample as int, format.encoding == 3, &mut samples,
+        );
+        #[cfg(not(feature = "rustv"))]
+        let valid = super::reference::wave_stereo(data, format.channels, format.bits_per_sample, format.encoding, &mut samples);
+        if !valid {
+            return err("WAVE contains a non-finite floating-point sample".to_string());
+        }
+        ok(Self { sample_rate: format.sample_rate, source_channels: format.channels, samples })
+    }
+
+    /// Return a little-endian IEEE float WAVE containing the decoded stereo
+    /// pairs at this clip's original rate. Clamp samples to [-1, 1] as for
+    /// device playback. Decoded mono exports as two identical channels.
+    pub fn to_wav_bytes(&self) -> result<list<u8>, text> {
+        let size = wave_size(self.frame_count())?;
+        let count = self.frame_count() as u32;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| "WAVE output is too large")?;
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(size as u32 - 8).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&18u32.to_le_bytes());
+        bytes.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        bytes.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        bytes.extend_from_slice(&self.sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(self.sample_rate * 8).to_le_bytes());
+        bytes.extend_from_slice(&8u16.to_le_bytes()); // bytes per frame
+        bytes.extend_from_slice(&32u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // no format extension
+        bytes.extend_from_slice(b"fact");
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&count.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(count * 8).to_le_bytes());
+        debug_assert_eq!(bytes.len(), HEADER);
+        bytes.resize(size, 0);
+        #[cfg(feature = "rustv")]
+        let valid = crate::rustv::rv_wave_floats(&self.samples, &mut bytes[HEADER..]);
+        #[cfg(not(feature = "rustv"))]
+        let valid = super::reference::wave_floats(&self.samples, &mut bytes[HEADER..]);
+        if !valid { return err("invalid stereo samples for WAVE output".to_string()); }
+        ok(bytes)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WavFormat {
+    u16 encoding,
+    u16 channels,
+    u32 sample_rate,
+    u16 bits_per_sample,
+}
+
+fn parse_wav_format(&[u8] bytes) -> result<WavFormat, text> {
+    if len(bytes) < 16 {
+        return err("WAVE 'fmt ' chunk is shorter than 16 bytes".to_string());
+    }
+    let tag = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let channels = u16::from_le_bytes([bytes[2], bytes[3]]);
+    let sample_rate = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let block_align = u16::from_le_bytes([bytes[12], bytes[13]]);
+    let bits_per_sample = u16::from_le_bytes([bytes[14], bytes[15]]);
+    let encoding = if tag == 0xfffe {
+        // Tools often put ordinary mono or stereo PCM in WAVEFORMATEXTENSIBLE.
+        // Check the complete subtype ID, including the media subtype suffix.
+        if len(bytes) < 40 {
+            return err("truncated WAVE format extension".to_string());
+        }
+        let extension = usize::from(u16::from_le_bytes([bytes[16], bytes[17]]));
+        if extension < 22 || extension > len(bytes) - 18 {
+            return err("invalid WAVE format extension length".to_string());
+        }
+        let subtype = read_u32(bytes, 24)?;
+        let suffix = [0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
+        if !matches!(subtype, 1 | 3) || bytes[28..40] != suffix {
+            return err("unsupported WAVE format identifier".to_string());
+        }
+        // PCM places the valid bits at the high end of the sample. Reading
+        // the whole signed container keeps the scale when low bits are zero.
+        let valid = u16::from_le_bytes([bytes[18], bytes[19]]);
+        if valid > bits_per_sample || (subtype == 3 && valid != 0 && valid != 32) {
+            return err("invalid WAVE sample precision".to_string());
+        }
+        let speakers = read_u32(bytes, 20)?;
+        if speakers != 0 && speakers.count_ones() != u32::from(channels) {
+            return err("WAVE speaker mask does not match channel count".to_string());
+        }
+        subtype as u16
+    } else {
+        tag
+    };
+    let supported = matches!((encoding, bits_per_sample), (1, 16 | 24 | 32) | (3, 32));
+    if !supported {
+        return err(format!(
+            "unsupported WAVE encoding {encoding} with {bits_per_sample}-bit samples"
+        ));
+    }
+    let expected_align = channels
+        .checked_mul(bits_per_sample / 8)
+        .ok_or_else(|| "WAVE block alignment overflowed".to_string())?;
+    if block_align != expected_align {
+        return err(format!(
+            "WAVE block alignment is {block_align}, expected {expected_align}"
+        ));
+    }
+    ok(WavFormat {
+        encoding,
+        channels,
+        sample_rate,
+        bits_per_sample,
+    })
+}
+
+fn read_u32(&[u8] bytes, usize offset) -> result<u32, text> {
+    let value = bytes
+        .get(offset..offset + 4)
+        .ok_or_else(|| "unexpected end of WAVE data".to_string())?;
+    ok(u32::from_le_bytes([value[0], value[1], value[2], value[3]]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wave(u16 channels, u16 encoding, u16 width, &[u8] data) -> list<u8> {
+        let mut file = b"RIFF\0\0\0\0WAVEJUNK\x03\0\0\0pad\0fmt \x10\0\0\0".to_vec();
+        let stride = channels * width;
+        file.extend_from_slice(&encoding.to_le_bytes());
+        file.extend_from_slice(&channels.to_le_bytes());
+        file.extend_from_slice(&44100u32.to_le_bytes());
+        file.extend_from_slice(&(44100 * u32::from(stride)).to_le_bytes());
+        file.extend_from_slice(&stride.to_le_bytes());
+        file.extend_from_slice(&(width * 8).to_le_bytes());
+        file.extend_from_slice(b"data");
+        file.extend_from_slice(&(len(data) as u32).to_le_bytes());
+        file.extend_from_slice(data);
+        if !len(data).is_multiple_of(2) { push(file, 0); }
+        let size = len(file) as u32 - 8;
+        file[4..8].copy_from_slice(&size.to_le_bytes());
+        file
+    }
+
+    #[test]
+    fn pcm_reads_signed_samples_and_skips_padded_chunks() {
+        for width in 2..=4 {
+            let mut data = Vec::new();
+            for sample in [i32::MIN, -1073741824, 0, 536870912, 1073741824, 1610612736] {
+                data.extend_from_slice(&sample.to_le_bytes()[4 - width as usize..]);
+            }
+            let stereo = AudioClip::from_wav_bytes(&wave(2, 1, width, &data)).unwrap();
+            assert_eq!(stereo.sample_rate(), 44100);
+            assert_eq!(stereo.source_channels(), 2);
+            assert_eq!(stereo.stereo_frames(), &[[-1.0, -0.5], [0.0, 0.25], [0.5, 0.75]]);
+            data.truncate(3 * width as usize);
+            let mono = AudioClip::from_wav_bytes(&wave(1, 1, width, &data)).unwrap();
+            assert_eq!(mono.source_channels(), 1);
+            assert_eq!(mono.stereo_frames(), &[[-1.0; 2], [-0.5; 2], [0.0; 2]]);
+            let copy = AudioClip::from_wav_bytes(&mono.to_wav_bytes().unwrap()).unwrap();
+            assert_eq!(copy.source_channels(), 2);
+            assert_eq!(copy.stereo_frames(), mono.stereo_frames());
+        }
+    }
+
+    #[test]
+    fn float_export_keeps_frame_count_rate_channel_bits_and_signed_zero() {
+        for rate in [8000, 44100, 48000, 192000] {
+            let clip = AudioClip::from_stereo_samples(
+                rate, list![-0.0, 0.0, -1.0, 1.0, -0.3125, f32::from_bits(1), -1.5, 1.5],
+            ).unwrap();
+            let bytes = clip.to_wav_bytes().unwrap();
+            assert_eq!(bytes.len(), HEADER + 32);
+            assert_eq!(&bytes[0..4], b"RIFF");
+            assert_eq!(read_u32(&bytes, 4).unwrap() as usize + 8, bytes.len());
+            assert_eq!(&bytes[8..16], b"WAVEfmt ");
+            assert_eq!(read_u32(&bytes, 16).unwrap(), 18);
+            assert_eq!(&bytes[20..24], &[3, 0, 2, 0]);
+            assert_eq!(read_u32(&bytes, 24).unwrap(), rate);
+            assert_eq!(read_u32(&bytes, 28).unwrap(), rate * 8);
+            assert_eq!(&bytes[32..42], b"\x08\0\x20\0\0\0fact");
+            assert_eq!(read_u32(&bytes, 42).unwrap(), 4);
+            assert_eq!(read_u32(&bytes, 46).unwrap(), 4);
+            assert_eq!(&bytes[50..54], b"data");
+            assert_eq!(read_u32(&bytes, 54).unwrap(), 32);
+            let decoded = AudioClip::from_wav_bytes(&bytes).unwrap();
+            assert_eq!(decoded.sample_rate(), rate);
+            for (n, sample) in clip.samples.iter().enumerate() {
+                let bits = sample.clamp(-1.0, 1.0).to_bits();
+                assert_eq!(read_u32(&bytes, HEADER + n * 4).unwrap(), bits);
+                assert_eq!(decoded.samples[n].to_bits(), bits);
+            }
+        }
+    }
+
+    fn extended(u16 kind, u16 bits, u16 valid, &[u8] data) -> list<u8> {
+        let base = wave(2, 0xfffe, bits / 8, data);
+        let mut file = base[..48].to_vec();
+        file[28..32].copy_from_slice(&40u32.to_le_bytes());
+        file.extend_from_slice(&22u16.to_le_bytes());
+        file.extend_from_slice(&valid.to_le_bytes());
+        file.extend_from_slice(&3u32.to_le_bytes());
+        file.extend_from_slice(&u32::from(kind).to_le_bytes());
+        file.extend_from_slice(&[0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]);
+        file.extend_from_slice(&base[48..]);
+        let size = len(file) as u32 - 8;
+        file[4..8].copy_from_slice(&size.to_le_bytes());
+        file
+    }
+
+    #[test]
+    fn extended_format_recognizes_pcm_and_float_by_the_full_identifier() {
+        for (width, valid) in [(16, 16), (24, 24), (32, 24), (32, 32)] {
+            let data: list<u8> = [-1073741824i32, 536870912].into_iter()
+                .flat_map(|x| x.to_le_bytes().into_iter().skip(4 - width as usize / 8)).collect();
+            let bytes = extended(1, width, valid, &data);
+            let clip = AudioClip::from_wav_bytes(&bytes).unwrap();
+            assert_eq!(clip.stereo_frames(), &[[-0.5, 0.25]]);
+        }
+        let data: list<u8> = [0.75f32, -0.25].into_iter().flat_map(f32::to_le_bytes).collect();
+        let bytes = extended(3, 32, 32, &data);
+        assert_eq!(AudioClip::from_wav_bytes(&bytes).unwrap().stereo_frames(), &[[0.75, -0.25]]);
+        for (at, value) in [(48, 21), (48, 23), (50, 33), (50, 24), (52, 1), (56, 6), (59, 1), (71, 0)] {
+            let mut bad = bytes.clone();
+            bad[at] = value;
+            assert!(AudioClip::from_wav_bytes(&bad).is_err(), "offset {at}");
+        }
+        for size in 16..40 {
+            assert!(parse_wav_format(&bytes[32..32 + size]).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_headers_data_and_floats_are_rejected() {
+        let bytes = wave(1, 3, 4, &0.25f32.to_le_bytes());
+        for end in 0..len(bytes) {
+            assert!(AudioClip::from_wav_bytes(&bytes[..end]).is_err());
+        }
+        let mut damaged = bytes.clone();
+        damaged[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(AudioClip::from_wav_bytes(&damaged).is_err());
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            for data in [[0.25, bad], [bad, 0.25]] {
+                let samples: list<u8> = data.into_iter().flat_map(f32::to_le_bytes).collect();
+                assert!(AudioClip::from_wav_bytes(&wave(2, 3, 4, &samples)).is_err());
+            }
+        }
+        for channels in [1, 2] {
+            for width in 2..=4 {
+                let partial = list![0; (channels * width * 2 - 1) as usize];
+                assert!(AudioClip::from_wav_bytes(&wave(channels, 1, width, &partial)).is_err());
+            }
+        }
+        assert!(wave_size(usize::MAX).is_err());
+        assert!(wave_size((u32::MAX as usize - HEADER) / 8 + 1).is_err());
+    }
+}

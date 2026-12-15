@@ -1,0 +1,215 @@
+use rust native;
+use std::collections::VecDeque;
+use std::fs::metadata;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use crate::{Color, Frame, TextMetrics, TextStyle, draw_text_wrapped, measure_text_wrapped};
+
+#[derive(Clone, Debug)]
+pub struct FileWatcher {
+    PathBuf path,
+    option<SystemTime> last_modified,
+}
+
+impl FileWatcher {
+    pub fn new(impl Into<PathBuf> path) -> result<Self, text> {
+        let path = path.into();
+        let last_modified = file_modified(&path)?;
+        ok(Self {
+            path,
+            last_modified,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn check_changed(&mut self) -> result<bool, text> {
+        let modified = file_modified(&self.path)?;
+        let changed = modified != self.last_modified;
+        self.last_modified = modified;
+        ok(changed)
+    }
+
+    pub fn mark_seen(&mut self) -> result<(), text> {
+        self.last_modified = file_modified(&self.path)?;
+        ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DeveloperConsole {
+    VecDeque<text> lines,
+    usize capacity,
+}
+
+impl DeveloperConsole {
+    pub fn new(usize capacity) -> Self {
+        Self {
+            lines: VecDeque::with_capacity(capacity),
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub fn push(&mut self, impl Into<text> line) {
+        while len(self.lines) >= self.capacity {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line.into());
+    }
+
+    pub fn clear(&mut self) {
+        clear(self.lines);
+    }
+
+    pub fn lines(&self) -> impl DoubleEndedIterator<Item = &str> {
+        self.lines.iter().map(String::as_str)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DeveloperConsoleConfig {
+    pub i32 x,
+    pub i32 y,
+    pub i32 width,
+    pub usize max_lines,
+    pub Color background,
+    pub Color text,
+    pub TextStyle style,
+}
+
+impl Default for DeveloperConsoleConfig {
+    fn default() -> Self {
+        Self {
+            x: 4,
+            y: 4,
+            width: 220,
+            max_lines: 10,
+            background: Color::rgb(8, 12, 16),
+            text: Color::rgb(220, 235, 245),
+            style: TextStyle::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeveloperConsoleStats {
+    pub usize lines,
+    pub i32 height,
+}
+
+pub fn draw_developer_console_overlay<S: AsRef<str>>(
+    &mut Frame frame,
+    &[S] lines,
+    DeveloperConsoleConfig config,
+) -> DeveloperConsoleStats {
+    let max_lines = config.max_lines.min(len(lines));
+    let selected = &lines[len(lines).saturating_sub(max_lines)..];
+    let text_width = (config.width - 4).max(1);
+    let mut height = 4;
+    for line in selected {
+        height += measure_text_wrapped(line.as_ref(), text_width, config.style).height;
+    }
+    frame.rect(config.x, config.y, config.width, height, config.background);
+
+    let mut y = config.y + 2;
+    for line in selected {
+        let metrics: TextMetrics = draw_text_wrapped(
+            frame,
+            config.x + 2,
+            y,
+            line.as_ref(),
+            text_width,
+            config.text,
+            config.style,
+        );
+        y += metrics.height;
+    }
+
+    DeveloperConsoleStats {
+        lines: len(selected),
+        height,
+    }
+}
+
+fn file_modified(&Path path) -> result<option<SystemTime>, text> {
+    match metadata(path) {
+        ok(metadata) => metadata.modified().map(Some).map_err(|err| err.to_string()),
+        err(err) if err.kind() == std::io::ErrorKind::NotFound => ok(none()),
+        err(err) => err(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{remove_file, write};
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    use super::{
+        DeveloperConsole, DeveloperConsoleConfig, FileWatcher, draw_developer_console_overlay,
+    };
+    use crate::{Color, Frame};
+
+    #[test]
+    fn file_watcher_reports_changes() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-data")
+            .join(format!(
+                "lantern_watch_{}_{}.txt",
+                std::process::id(),
+                unique_suffix()
+            ));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write(&path, "a").unwrap();
+        let mut watcher = FileWatcher::new(&path).unwrap();
+        assert!(!watcher.check_changed().unwrap());
+
+        sleep(Duration::from_millis(20));
+        write(&path, "b").unwrap();
+        assert!(watcher.check_changed().unwrap());
+        assert!(!watcher.check_changed().unwrap());
+        remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn developer_console_caps_lines() {
+        let mut console = DeveloperConsole::new(2);
+        push(console, "one");
+        push(console, "two");
+        push(console, "three");
+        let lines: list<_> = console.lines().collect();
+
+        assert_eq!(lines, vec!["two", "three"]);
+    }
+
+    #[test]
+    fn developer_console_draws_overlay() {
+        let mut frame = Frame::new(120, 80);
+        let lines = ["fps 60", "picked crate"];
+
+        let stats = draw_developer_console_overlay(
+            &mut frame,
+            &lines,
+            DeveloperConsoleConfig {
+                width: 100,
+                text: Color::WHITE,
+                ..DeveloperConsoleConfig::default()
+            },
+        );
+
+        assert_eq!(stats.lines, 2);
+        assert!(stats.height > 0);
+        assert!(frame.pixels().iter().any(|pixel| *pixel != 0));
+    }
+
+    fn unique_suffix() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    }
+}

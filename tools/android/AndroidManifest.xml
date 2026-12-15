@@ -14,6 +14,9 @@
         android:icon="@mipmap/ic_launcher"
         android:label="${lanternLabel}"
         android:theme="@style/AppTheme">
+        <meta-data
+            android:name="SDL_ENV.SDL_ORIENTATIONS"
+            android:value="${lanternSDLOrientations}" />
         <activity
             android:name="org.libsdl.app.SDLActivity"
             android:alwaysRetainTaskState="true"

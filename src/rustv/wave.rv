@@ -1,0 +1,60 @@
+// Interleaved PCM and IEEE float WAVE samples. The native reader owns
+// the RIFF chunks. The portable routines only borrow the data payload.
+use native;
+use std math;
+
+fn wave_sample(native.View data, int at, int width, bool real) -> f32 {
+    if width == 2 {
+        let value = native.u16(data, at);
+        let word = if native.little_endian() { value } else { math.swap_bytes16(value) };
+        let signed = math.i64_from_bits(word ^ 0x8000) - 32768i64;
+        return math.from_i64(signed) / 32768.0;
+    }
+    if width == 3 {
+        let word = native.u8(data, at) | (native.u8(data, at + 1) << 8)
+                    | (native.u8(data, at + 2) << 16);
+        let signed = math.i64_from_bits(word ^ 0x800000) - 8388608i64;
+        return math.from_i64(signed) / 8388608.0;
+    }
+    let value = native.u32(data, at);
+    let word = if native.little_endian() { value } else { math.swap_bytes32(value) };
+    if real { return math.from_bits(word); }
+    let signed = math.i64_from_bits(word ^ 0x80000000) - 2147483648i64;
+    return math.from_i64(signed) / 2147483648.0;
+}
+
+// A bad float can leave a partial result. The caller only publishes the
+// new clip after every frame passes the finite check.
+export fn wave_stereo(native.View data, int channels, int width, bool real,
+                      native.F32Buffer output) -> bool {
+    if channels != 1 && channels != 2 { return false; }
+    if width < 2 || width > 4 || (real && width != 4) { return false; }
+    let stride = width * channels;
+    let size = native.length(data);
+    let count = size / stride;
+    if count == 0 || size % stride != 0 || native.f32_length(native.f32_view(output)) != count * 2 {
+        return false;
+    }
+    for i in 0..count {
+        let at = i * stride;
+        let left = wave_sample(data, at, width, real);
+        let right = if channels == 1 { left } else { wave_sample(data, at + width, width, real) };
+        if !math.finite(left) || !math.finite(right) { return false; }
+        native.f32_set(output, 2 * i, clamp(left, -1.0, 1.0));
+        native.f32_set(output, 2 * i + 1, clamp(right, -1.0, 1.0));
+    }
+    return true;
+}
+
+export fn wave_floats(native.F32View samples, native.Buffer data) -> bool {
+    let count = native.f32_length(samples);
+    if count == 0 || count % 2 != 0 || count * 4 != native.capacity(data) { return false; }
+    for i in 0..count {
+        let sample = native.f32_get(samples, i);
+        if !math.finite(sample) { return false; }
+        let bits = math.bits(clamp(sample, -1.0, 1.0));
+        let word = if native.little_endian() { bits } else { math.swap_bytes32(bits) };
+        native.put_u32(data, 4 * i, word);
+    }
+    return true;
+}

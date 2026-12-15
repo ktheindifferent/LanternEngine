@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lantern Ink · RustV</title>
+  <link rel="icon" href="data:,">
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100dvh; display: grid; place-items: center; color: #172335;
+           background: #e8eae4; font: 1rem/1.45 system-ui, sans-serif; }
+    main { width: min(93vw, 1120px); padding-block: 2rem; }
+    header, footer { display: flex; justify-content: space-between; gap: 1rem; align-items: baseline; }
+    header { margin-bottom: 1rem; }
+    h1 { font-size: 1.15rem; letter-spacing: -.02em; margin: 0; }
+    span { font: bold .75rem ui-monospace, monospace; color: #006859; letter-spacing: .1em; }
+    section { position: relative; aspect-ratio: 16/9; border-radius: 12px; overflow: hidden;
+              background: #f9f6eb; box-shadow: 0 10px 30px #14203614, 0 1px 2px #14203624; }
+    canvas { display: block; width: 100% !important; height: 100% !important; touch-action: none;
+             cursor: crosshair; user-select: none; -webkit-touch-callout: none; }
+    canvas:focus-visible { outline: 2px solid #008478; outline-offset: -2px; }
+    #status { position: absolute; inset: 45% 0 auto; text-align: center; pointer-events: none; }
+    footer { margin-top: 1rem; font-size: .94rem; }
+    p { margin: 0; }
+    kbd { display: inline-block; background: #ffffff80; padding: .1em .45em; border-radius: .35em;
+          box-shadow: 0 1px 0 #17233530; margin-right: .25em; }
+    kbd + kbd { margin-left: .65em; }
+    @media (max-width: 660px) { footer { display: grid; gap: .6rem; } }
+    @media (max-height: 530px) and (orientation: landscape) {
+      header, footer { display: none; }
+      main { padding: 0; width: min(100vw, 177.77dvh); }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header><h1>LanternEngine</h1><span>RUSTV / INPUT REPLAY</span></header>
+    <section>
+      <canvas id="canvas" width="640" height="360" tabindex="0" aria-label="Drawing pad" aria-describedby="help"></canvas>
+      <p id="status" role="status">Loading Lantern Ink…</p>
+    </section>
+    <footer>
+      <p id="help">Try two fingers at once. On a pressure-sensitive screen, press harder for a wider line.</p>
+      <p><kbd>R</kbd>Replay <kbd>C</kbd>Clear</p>
+    </footer>
+  </main>
+  <script>
+    const surface = document.getElementById("canvas");
+    const message = document.getElementById("status");
+    function failed() {
+      message.textContent = "Could not start Lantern Ink. Check the browser console.";
+      message.hidden = false;
+    }
+    surface.addEventListener("pointerdown", event => {
+      surface.focus({ preventScroll: true });
+      if (event.pointerType !== "mouse") event.preventDefault();
+    });
+    window.Module = {
+      canvas: surface,
+      onRuntimeInitialized() {
+        message.hidden = true;
+        surface.focus({ preventScroll: true });
+      },
+      onAbort: failed,
+    };
+  </script>
+  <script src="rustv_ink.js" onerror="failed()"></script>
+</body>
+</html>

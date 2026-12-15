@@ -1,0 +1,1547 @@
+use rust native;
+//! Source-owned 2D scenes, runtime state, collision, animation, and software rendering.
+//!
+//! The line-oriented format intentionally mirrors Lantern's 3D world assets:
+//! source control remains useful, Studio can patch one declaration at a time,
+//! and games consume the exact same asset that the editor validates.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use crate::frame::logical_axis_samples;
+use crate::{Color, Frame, TextureAsset, TextureLoadLimits, Vec2};
+
+mod viewport;
+pub use viewport::Viewport2D;
+
+pub const SCENE2D_ASSET_VERSION: u32 = 1;
+pub const SCENE2D_V1_HEADER: &str = "lantern_scene2d 1";
+
+const MAX_SCENE2D_RECORDS: usize = 100_000;
+const MAX_SCENE2D_TILES: usize = 4_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform2D {
+    pub Vec2 position,
+    pub f32 rotation,
+    pub Vec2 scale,
+}
+
+impl Default for Transform2D {
+    fn default() -> Self {
+        Self {
+            position: Vec2::default(),
+            rotation: 0.0,
+            scale: Vec2::new(1.0, 1.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Aabb2D {
+    pub Vec2 min,
+    pub Vec2 max,
+}
+
+impl Aabb2D {
+    pub fn new(Vec2 min, Vec2 max) -> result<Self, text> {
+        if !min.is_finite() || !max.is_finite() {
+            return err("2D bounds must be finite".to_string());
+        }
+        if max.x < min.x || max.y < min.y {
+            return err("2D bounds cannot be inverted".to_string());
+        }
+        ok(Self { min, max })
+    }
+
+    pub fn translated(self, Vec2 offset) -> Self {
+        Self {
+            min: self.min + offset,
+            max: self.max + offset,
+        }
+    }
+
+    pub fn intersects(self, Self other) -> bool {
+        self.min.x < other.max.x
+            && self.max.x > other.min.x
+            && self.min.y < other.max.y
+            && self.max.y > other.min.y
+    }
+
+    pub fn center(self) -> Vec2 {
+        (self.min + self.max) * 0.5
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneCamera2D {
+    pub text id,
+    pub Vec2 position,
+    pub f32 zoom,
+    pub Color clear_color,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneTexture2D {
+    pub text id,
+    pub PathBuf path,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScenePrefab2D {
+    pub text id,
+    pub text texture,
+    pub Vec2 size,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneSprite2D {
+    pub text id,
+    pub text texture,
+    pub Transform2D transform,
+    pub Vec2 size,
+    pub i32 z_order,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScenePrefabInstance2D {
+    pub text id,
+    pub text prefab,
+    pub Transform2D transform,
+    pub i32 z_order,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneTilemap2D {
+    pub text id,
+    pub text texture,
+    /// Top-left world-space origin.
+    pub Vec2 origin,
+    pub i32 z_order,
+    pub Vec2 tile_size,
+    pub usize atlas_columns,
+    pub usize columns,
+    pub usize rows,
+    /// Row-major atlas indices. `None` is an empty cell.
+    pub list<option<usize>> tiles,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneCollider2D {
+    pub text id,
+    pub Aabb2D bounds,
+    pub text layer,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneTrigger2D {
+    pub text id,
+    pub Aabb2D bounds,
+    pub text signal,
+    pub bool once,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneAnimation2D {
+    pub text id,
+    pub text target,
+    pub f32 frame_seconds,
+    pub bool looping,
+    pub usize atlas_columns,
+    pub list<usize> frames,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scene2D {
+    PathBuf asset_base,
+    list<SceneCamera2D> cameras,
+    list<SceneTexture2D> textures,
+    list<ScenePrefab2D> prefabs,
+    list<SceneSprite2D> sprites,
+    list<ScenePrefabInstance2D> prefab_instances,
+    list<SceneTilemap2D> tilemaps,
+    list<SceneCollider2D> colliders,
+    list<SceneTrigger2D> triggers,
+    list<SceneAnimation2D> animations,
+}
+
+impl Scene2D {
+    pub fn load(impl AsRef<Path> path) -> result<Self, text> {
+        let path = path.as_ref();
+        let source = std::fs::read_to_string(path)
+            .map_err(|error| format!("could not read 2D scene '{}': {error}", path.display()))?;
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        Self::parse_with_asset_base(&source, base)
+            .map_err(|error| format!("2D scene '{}': {error}", path.display()))
+    }
+
+    pub fn parse(&str source) -> result<Self, text> {
+        Self::parse_with_asset_base(source, Path::new("."))
+    }
+
+    pub fn parse_with_asset_base(&str source, &Path asset_base) -> result<Self, text> {
+        let mut scene = Self {
+            asset_base: asset_base.to_path_buf(),
+            ..Self::default()
+        };
+        let mut header = false;
+        let mut records = 0_usize;
+        let mut object_ids = BTreeSet::new();
+        let mut ids_by_kind: map<&'static str, set<text>> = BTreeMap::new();
+
+        for (line_index, line) in source.lines().enumerate() {
+            let line_number = line_index + 1;
+            let trimmed = line.trim();
+            if is_empty(trimmed) || trimmed.starts_with('#') {
+                continue;
+            }
+            if !header {
+                if trimmed != SCENE2D_V1_HEADER {
+                    return err(format!(
+                        "line {line_number}: expected '{SCENE2D_V1_HEADER}'"
+                    ));
+                }
+                header = true;
+                continue;
+            }
+            records += 1;
+            if records > MAX_SCENE2D_RECORDS {
+                return err(format!(
+                    "line {line_number}: scene exceeds {MAX_SCENE2D_RECORDS} records"
+                ));
+            }
+            let tokens = trimmed.split_whitespace().collect::<list<_>>();
+            let record = tokens[0];
+            match record {
+                "camera" => {
+                    require_fields(record, &tokens, 8, line_number)?;
+                    register_id(&mut ids_by_kind, "camera", tokens[1], line_number)?;
+                    let zoom = parse_positive_f32(record, tokens[4], line_number)?;
+                    push(scene.cameras, SceneCamera2D {
+                        id: parse_id(tokens[1], record, line_number)?,
+                        position: Vec2::new(
+                            parse_f32(record, tokens[2], line_number)?,
+                            parse_f32(record, tokens[3], line_number)?,
+                        ),
+                        zoom,
+                        clear_color: parse_color(record, &tokens[5..8], line_number)?,
+                    });
+                }
+                "texture" => {
+                    require_fields(record, &tokens, 3, line_number)?;
+                    register_id(&mut ids_by_kind, "texture", tokens[1], line_number)?;
+                    push(scene.textures, SceneTexture2D {
+                        id: parse_id(tokens[1], record, line_number)?,
+                        path: parse_asset_path(tokens[2], line_number)?,
+                    });
+                }
+                "prefab" => {
+                    require_fields(record, &tokens, 5, line_number)?;
+                    register_id(&mut ids_by_kind, "prefab", tokens[1], line_number)?;
+                    push(scene.prefabs, ScenePrefab2D {
+                        id: parse_id(tokens[1], record, line_number)?,
+                        texture: parse_id(tokens[2], record, line_number)?,
+                        size: parse_positive_vec2(record, tokens[3], tokens[4], line_number)?,
+                    });
+                }
+                "sprite" => {
+                    require_fields(record, &tokens, 11, line_number)?;
+                    register_object_id(&mut object_ids, tokens[1], line_number)?;
+                    push(scene.sprites, SceneSprite2D {
+                        id: parse_id(tokens[1], record, line_number)?,
+                        texture: parse_id(tokens[2], record, line_number)?,
+                        transform: parse_transform(&tokens, 3, 8, 9, line_number, record)?,
+                        z_order: parse_i32(record, tokens[5], line_number)?,
+                        size: parse_positive_vec2(record, tokens[6], tokens[7], line_number)?,
+                    });
+                }
+                "use_prefab" => {
+                    require_fields(record, &tokens, 9, line_number)?;
+                    register_object_id(&mut object_ids, tokens[2], line_number)?;
+                    push(scene.prefab_instances, ScenePrefabInstance2D {
+                        prefab: parse_id(tokens[1], record, line_number)?,
+                        id: parse_id(tokens[2], record, line_number)?,
+                        transform: Transform2D {
+                            position: Vec2::new(
+                                parse_f32(record, tokens[3], line_number)?,
+                                parse_f32(record, tokens[4], line_number)?,
+                            ),
+                            rotation: parse_f32(record, tokens[6], line_number)?.to_radians(),
+                            scale: parse_positive_vec2(record, tokens[7], tokens[8], line_number)?,
+                        },
+                        z_order: parse_i32(record, tokens[5], line_number)?,
+                    });
+                }
+                "tilemap" => {
+                    require_fields(record, &tokens, 12, line_number)?;
+                    register_object_id(&mut object_ids, tokens[1], line_number)?;
+                    let columns = parse_positive_usize(record, tokens[9], line_number)?;
+                    let rows = parse_positive_usize(record, tokens[10], line_number)?;
+                    let tile_count = columns.checked_mul(rows).ok_or_else(|| {
+                        format!("line {line_number}: tilemap dimensions overflow")
+                    })?;
+                    if tile_count > MAX_SCENE2D_TILES {
+                        return err(format!(
+                            "line {line_number}: tilemap exceeds {MAX_SCENE2D_TILES} cells"
+                        ));
+                    }
+                    let tiles = parse_tiles(tokens[11], tile_count, line_number)?;
+                    push(scene.tilemaps, SceneTilemap2D {
+                        id: parse_id(tokens[1], record, line_number)?,
+                        texture: parse_id(tokens[2], record, line_number)?,
+                        origin: Vec2::new(
+                            parse_f32(record, tokens[3], line_number)?,
+                            parse_f32(record, tokens[4], line_number)?,
+                        ),
+                        z_order: parse_i32(record, tokens[5], line_number)?,
+                        tile_size: parse_positive_vec2(record, tokens[6], tokens[7], line_number)?,
+                        atlas_columns: parse_positive_usize(record, tokens[8], line_number)?,
+                        columns,
+                        rows,
+                        tiles,
+                    });
+                }
+                "collider" => {
+                    require_fields(record, &tokens, 7, line_number)?;
+                    register_id(&mut ids_by_kind, "collider", tokens[1], line_number)?;
+                    push(scene.colliders, SceneCollider2D {
+                        id: parse_id(tokens[1], record, line_number)?,
+                        bounds: parse_bounds(record, &tokens[2..6], line_number)?,
+                        layer: parse_id(tokens[6], record, line_number)?,
+                    });
+                }
+                "trigger" => {
+                    require_fields(record, &tokens, 8, line_number)?;
+                    register_id(&mut ids_by_kind, "trigger", tokens[1], line_number)?;
+                    push(scene.triggers, SceneTrigger2D {
+                        id: parse_id(tokens[1], record, line_number)?,
+                        bounds: parse_bounds(record, &tokens[2..6], line_number)?,
+                        signal: parse_id(tokens[6], record, line_number)?,
+                        once: parse_bool(record, tokens[7], line_number)?,
+                    });
+                }
+                "animation" => {
+                    require_fields(record, &tokens, 7, line_number)?;
+                    register_id(&mut ids_by_kind, "animation", tokens[1], line_number)?;
+                    let frames = parse_animation_frames(tokens[6], line_number)?;
+                    push(scene.animations, SceneAnimation2D {
+                        id: parse_id(tokens[1], record, line_number)?,
+                        target: parse_id(tokens[2], record, line_number)?,
+                        frame_seconds: parse_positive_f32(record, tokens[3], line_number)?,
+                        looping: parse_bool(record, tokens[4], line_number)?,
+                        atlas_columns: parse_positive_usize(record, tokens[5], line_number)?,
+                        frames,
+                    });
+                }
+                _ => {
+                    return err(format!(
+                        "line {line_number}: unknown 2D scene record '{record}'"
+                    ));
+                }
+            }
+        }
+        if !header {
+            return err(format!("expected '{SCENE2D_V1_HEADER}'"));
+        }
+        scene.validate()?;
+        ok(scene)
+    }
+
+    pub fn asset_base(&self) -> &Path {
+        &self.asset_base
+    }
+
+    pub fn cameras(&self) -> &[SceneCamera2D] {
+        &self.cameras
+    }
+
+    pub fn textures(&self) -> &[SceneTexture2D] {
+        &self.textures
+    }
+
+    pub fn prefabs(&self) -> &[ScenePrefab2D] {
+        &self.prefabs
+    }
+
+    pub fn sprites(&self) -> &[SceneSprite2D] {
+        &self.sprites
+    }
+
+    pub fn prefab_instances(&self) -> &[ScenePrefabInstance2D] {
+        &self.prefab_instances
+    }
+
+    pub fn tilemaps(&self) -> &[SceneTilemap2D] {
+        &self.tilemaps
+    }
+
+    pub fn colliders(&self) -> &[SceneCollider2D] {
+        &self.colliders
+    }
+
+    pub fn triggers(&self) -> &[SceneTrigger2D] {
+        &self.triggers
+    }
+
+    pub fn animations(&self) -> &[SceneAnimation2D] {
+        &self.animations
+    }
+
+    pub fn camera(&self, &str id) -> option<&SceneCamera2D> {
+        self.cameras.iter().find(|camera| camera.id == id)
+    }
+
+    pub fn default_camera(&self) -> option<&SceneCamera2D> {
+        self.cameras.first()
+    }
+
+    pub fn prefab(&self, &str id) -> option<&ScenePrefab2D> {
+        self.prefabs.iter().find(|prefab| prefab.id == id)
+    }
+
+    pub fn object_transform(&self, &str id) -> option<Transform2D> {
+        self.sprites
+            .iter()
+            .find(|sprite| sprite.id == id)
+            .map(|sprite| sprite.transform)
+            .or_else(|| {
+                self.prefab_instances
+                    .iter()
+                    .find(|instance| instance.id == id)
+                    .map(|instance| instance.transform)
+            })
+    }
+
+    pub fn object_size(&self, &str id) -> option<Vec2> {
+        self.sprites
+            .iter()
+            .find(|sprite| sprite.id == id)
+            .map(|sprite| sprite.size)
+            .or_else(|| {
+                let instance = self
+                    .prefab_instances
+                    .iter()
+                    .find(|instance| instance.id == id)?;
+                self.prefab(&instance.prefab).map(|prefab| prefab.size)
+            })
+    }
+
+    fn validate(&self) -> result<(), text> {
+        if is_empty(self.cameras) {
+            return err("scene requires at least one camera record".to_string());
+        }
+        let textures = self
+            .textures
+            .iter()
+            .map(|texture| texture.id.as_str())
+            .collect::<set<_>>();
+        for prefab in &self.prefabs {
+            if !textures.contains(prefab.texture.as_str()) {
+                return err(format!(
+                    "prefab '{}' references missing texture '{}'",
+                    prefab.id, prefab.texture
+                ));
+            }
+        }
+        for sprite in &self.sprites {
+            if !textures.contains(sprite.texture.as_str()) {
+                return err(format!(
+                    "sprite '{}' references missing texture '{}'",
+                    sprite.id, sprite.texture
+                ));
+            }
+        }
+        let prefabs = self
+            .prefabs
+            .iter()
+            .map(|prefab| prefab.id.as_str())
+            .collect::<set<_>>();
+        for instance in &self.prefab_instances {
+            if !prefabs.contains(instance.prefab.as_str()) {
+                return err(format!(
+                    "prefab instance '{}' references missing prefab '{}'",
+                    instance.id, instance.prefab
+                ));
+            }
+        }
+        for tilemap in &self.tilemaps {
+            if !textures.contains(tilemap.texture.as_str()) {
+                return err(format!(
+                    "tilemap '{}' references missing texture '{}'",
+                    tilemap.id, tilemap.texture
+                ));
+            }
+        }
+        let objects = self
+            .sprites
+            .iter()
+            .map(|sprite| sprite.id.as_str())
+            .chain(
+                self.prefab_instances
+                    .iter()
+                    .map(|instance| instance.id.as_str()),
+            )
+            .collect::<set<_>>();
+        let mut animated = BTreeSet::new();
+        for animation in &self.animations {
+            if !objects.contains(animation.target.as_str()) {
+                return err(format!(
+                    "animation '{}' targets missing sprite or prefab instance '{}'",
+                    animation.id, animation.target
+                ));
+            }
+            if !animated.insert(animation.target.as_str()) {
+                return err(format!(
+                    "object '{}' has more than one animation",
+                    animation.target
+                ));
+            }
+        }
+        ok(())
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Scene2DAssets {
+    map<text, Arc<TextureAsset>> textures,
+}
+
+impl std::fmt::Debug for Scene2DAssets {
+    fn fmt(&self, &mut std::fmt::Formatter<'_> formatter) -> std::fmt::Result {
+        formatter
+            .debug_struct("Scene2DAssets")
+            .field("texture_ids", &self.textures.keys().collect::<list<_>>())
+            .finish()
+    }
+}
+
+impl Scene2DAssets {
+    pub fn load(&Scene2D scene) -> result<Self, text> {
+        Self::load_with_limits(scene, TextureLoadLimits::default())
+    }
+
+    pub fn load_with_limits(&Scene2D scene, TextureLoadLimits limits) -> result<Self, text> {
+        let mut assets = Self::default();
+        for texture in scene.textures() {
+            let path = scene.asset_base().join(&texture.path);
+            let loaded = TextureAsset::load_with_limits(&path.to_string_lossy(), limits).map_err(
+                |error| {
+                    format!(
+                        "could not load 2D texture '{}' from '{}': {error}",
+                        texture.id,
+                        path.display()
+                    )
+                },
+            )?;
+            assets.textures.insert(texture.id.clone(), Arc::new(loaded));
+        }
+        ok(assets)
+    }
+
+    pub fn insert(&mut self, impl Into<text> id, TextureAsset texture) {
+        self.textures.insert(id.into(), Arc::new(texture));
+    }
+
+    /// Inserts an already prepared texture without copying its pixel storage.
+    /// This lets editors decode on a worker and share the immutable result with
+    /// Undo/Redo history and the live preview.
+    pub fn insert_shared(&mut self, impl Into<text> id, Arc<TextureAsset> texture) {
+        self.textures.insert(id.into(), texture);
+    }
+
+    pub fn texture(&self, &str id) -> option<&TextureAsset> {
+        self.textures.get(id).map(Arc::as_ref)
+    }
+
+    pub fn len(&self) -> usize {
+        len(self.textures)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        is_empty(self.textures)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scene2DTriggerEvent {
+    pub text trigger_id,
+    pub text signal,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scene2DMoveReport {
+    pub Vec2 requested,
+    pub Vec2 applied,
+    pub bool blocked_x,
+    pub bool blocked_y,
+    pub list<Scene2DTriggerEvent> triggers,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scene2DRuntime {
+    Scene2D scene,
+    map<text, Transform2D> transforms,
+    map<text, f32> animation_elapsed,
+    set<text> fired_triggers,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scene2DRenderLayers {
+    pub bool sprites,
+    pub bool prefab_instances,
+    pub bool tilemaps,
+}
+
+impl Default for Scene2DRenderLayers {
+    fn default() -> Self {
+        Self {
+            sprites: true,
+            prefab_instances: true,
+            tilemaps: true,
+        }
+    }
+}
+
+impl Scene2DRuntime {
+    pub fn new(Scene2D scene) -> Self {
+        Self {
+            scene,
+            transforms: BTreeMap::new(),
+            animation_elapsed: BTreeMap::new(),
+            fired_triggers: BTreeSet::new(),
+        }
+    }
+
+    pub fn scene(&self) -> &Scene2D {
+        &self.scene
+    }
+
+    pub fn transform(&self, &str id) -> option<Transform2D> {
+        self.transforms
+            .get(id)
+            .copied()
+            .or_else(|| self.scene.object_transform(id))
+    }
+
+    pub fn set_transform(&mut self, &str id, Transform2D transform) -> result<(), text> {
+        if !transform.position.is_finite()
+            || !transform.rotation.is_finite()
+            || !transform.scale.is_finite()
+            || transform.scale.x <= 0.0
+            || transform.scale.y <= 0.0
+        {
+            return err("2D transform must be finite with positive scale".to_string());
+        }
+        if is_none(self.scene.object_transform(id)) {
+            return err(format!("2D object '{id}' does not exist"));
+        }
+        self.transforms.insert(id.to_string(), transform);
+        ok(())
+    }
+
+    pub fn update(&mut self, f32 dt) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        for animation in self.scene.animations() {
+            let duration = animation.frame_seconds * len(animation.frames) as f32;
+            let elapsed = self
+                .animation_elapsed
+                .entry(animation.id.clone())
+                .or_default();
+            *elapsed += dt;
+            if animation.looping && duration > 0.0 {
+                *elapsed %= duration;
+            } else {
+                *elapsed = (*elapsed).min((duration - f32::EPSILON).max(0.0));
+            }
+        }
+    }
+
+    pub fn active_animation_frame(&self, &str target) -> option<(usize, usize)> {
+        let animation = self
+            .scene
+            .animations()
+            .iter()
+            .find(|animation| animation.target == target)?;
+        let elapsed = self
+            .animation_elapsed
+            .get(&animation.id)
+            .copied()
+            .unwrap_or(0.0);
+        let index = (elapsed / animation.frame_seconds).floor() as usize;
+        let index = index.min(len(animation.frames).saturating_sub(1));
+        some((animation.frames[index], animation.atlas_columns))
+    }
+
+    pub fn object_bounds(&self, &str id) -> option<Aabb2D> {
+        let transform = self.transform(id)?;
+        let size = self.scene.object_size(id)?;
+        let half = Vec2::new(
+            size.x * transform.scale.x * 0.5,
+            size.y * transform.scale.y * 0.5,
+        );
+        Aabb2D::new(transform.position - half, transform.position + half).ok()
+    }
+
+    pub fn move_object(
+        &mut self,
+        &str id,
+        Vec2 requested,
+        &str collision_layer,
+    ) -> result<Scene2DMoveReport, text> {
+        if !requested.is_finite() {
+            return err("2D movement must be finite".to_string());
+        }
+        let mut transform = self
+            .transform(id)
+            .ok_or_else(|| format!("2D object '{id}' does not exist"))?;
+        let original = transform.position;
+        let size = self
+            .scene
+            .object_size(id)
+            .ok_or_else(|| format!("2D object '{id}' has no render bounds"))?;
+        let half = Vec2::new(
+            size.x * transform.scale.x * 0.5,
+            size.y * transform.scale.y * 0.5,
+        );
+        let mut blocked_x = false;
+        let mut blocked_y = false;
+        let mut next_x = transform.position.x + requested.x;
+        for collider in self
+            .scene
+            .colliders()
+            .iter()
+            .filter(|collider| collision_layer == "*" || collider.layer == collision_layer)
+        {
+            let vertical_overlap = transform.position.y + half.y > collider.bounds.min.y
+                && transform.position.y - half.y < collider.bounds.max.y;
+            if !vertical_overlap {
+                continue;
+            }
+            if requested.x > 0.0
+                && transform.position.x + half.x <= collider.bounds.min.x
+                && next_x + half.x > collider.bounds.min.x
+            {
+                next_x = next_x.min(collider.bounds.min.x - half.x);
+                blocked_x = true;
+            } else if requested.x < 0.0
+                && transform.position.x - half.x >= collider.bounds.max.x
+                && next_x - half.x < collider.bounds.max.x
+            {
+                next_x = next_x.max(collider.bounds.max.x + half.x);
+                blocked_x = true;
+            }
+        }
+        transform.position.x = next_x;
+        let mut next_y = transform.position.y + requested.y;
+        for collider in self
+            .scene
+            .colliders()
+            .iter()
+            .filter(|collider| collision_layer == "*" || collider.layer == collision_layer)
+        {
+            let horizontal_overlap = transform.position.x + half.x > collider.bounds.min.x
+                && transform.position.x - half.x < collider.bounds.max.x;
+            if !horizontal_overlap {
+                continue;
+            }
+            if requested.y > 0.0
+                && transform.position.y + half.y <= collider.bounds.min.y
+                && next_y + half.y > collider.bounds.min.y
+            {
+                next_y = next_y.min(collider.bounds.min.y - half.y);
+                blocked_y = true;
+            } else if requested.y < 0.0
+                && transform.position.y - half.y >= collider.bounds.max.y
+                && next_y - half.y < collider.bounds.max.y
+            {
+                next_y = next_y.max(collider.bounds.max.y + half.y);
+                blocked_y = true;
+            }
+        }
+        transform.position.y = next_y;
+        self.transforms.insert(id.to_string(), transform);
+        let triggers = self.trigger_events_for_bounds(Aabb2D {
+            min: transform.position - half,
+            max: transform.position + half,
+        });
+        ok(Scene2DMoveReport {
+            requested,
+            applied: transform.position - original,
+            blocked_x,
+            blocked_y,
+            triggers,
+        })
+    }
+
+    pub fn trigger_events_for_object(
+        &mut self,
+        &str id,
+    ) -> result<list<Scene2DTriggerEvent>, text> {
+        let bounds = self
+            .object_bounds(id)
+            .ok_or_else(|| format!("2D object '{id}' does not exist"))?;
+        ok(self.trigger_events_for_bounds(bounds))
+    }
+
+    fn trigger_events_for_bounds(&mut self, Aabb2D bounds) -> list<Scene2DTriggerEvent> {
+        let mut events = Vec::new();
+        for trigger in self.scene.triggers() {
+            if !bounds.intersects(trigger.bounds)
+                || (trigger.once && self.fired_triggers.contains(&trigger.id))
+            {
+                continue;
+            }
+            if trigger.once {
+                self.fired_triggers.insert(trigger.id.clone());
+            }
+            push(events, Scene2DTriggerEvent {
+                trigger_id: trigger.id.clone(),
+                signal: trigger.signal.clone(),
+            });
+        }
+        events
+    }
+}
+
+pub fn draw_scene2d(
+    &mut Frame frame,
+    &Scene2DRuntime runtime,
+    &Scene2DAssets assets,
+    &str camera_id,
+) -> result<(), text> {
+    draw_scene2d_with_layers(
+        frame,
+        runtime,
+        assets,
+        camera_id,
+        Scene2DRenderLayers::default(),
+    )
+}
+
+pub fn draw_scene2d_with_layers(
+    &mut Frame frame,
+    &Scene2DRuntime runtime,
+    &Scene2DAssets assets,
+    &str camera_id,
+    Scene2DRenderLayers layers,
+) -> result<(), text> {
+    let scene = runtime.scene();
+    let camera = scene
+        .camera(camera_id)
+        .or_else(|| scene.default_camera())
+        .ok_or_else(|| "2D scene has no camera".to_string())?;
+    draw_scene2d_with_camera_and_layers(frame, runtime, assets, camera, layers)
+}
+
+/// Renders through a caller-owned camera without mutating source/runtime
+/// state. Editors use this for framing and navigation while games continue to
+/// render the authored camera by identity.
+pub fn draw_scene2d_with_camera_and_layers(
+    &mut Frame frame,
+    &Scene2DRuntime runtime,
+    &Scene2DAssets assets,
+    &SceneCamera2D camera,
+    Scene2DRenderLayers layers,
+) -> result<(), text> {
+    let scene = runtime.scene();
+    frame.clear(camera.clear_color);
+    let some(view) = camera.viewport(frame) else {
+        return ok(());
+    };
+
+    let mut draws = Vec::new();
+    if layers.sprites {
+        for sprite in scene.sprites() {
+            push(draws, Scene2DDraw::Sprite {
+                id: &sprite.id,
+                texture: &sprite.texture,
+                transform: unwrap_or(runtime.transform(&sprite.id), sprite.transform),
+                size: sprite.size,
+                z_order: sprite.z_order,
+            });
+        }
+    }
+    if layers.prefab_instances {
+        for instance in scene.prefab_instances() {
+            let prefab = scene.prefab(&instance.prefab).ok_or_else(|| {
+                format!(
+                    "prefab instance '{}' references missing prefab '{}'",
+                    instance.id, instance.prefab
+                )
+            })?;
+            push(draws, Scene2DDraw::Sprite {
+                id: &instance.id,
+                texture: &prefab.texture,
+                transform: runtime
+                    .transform(&instance.id)
+                    .unwrap_or(instance.transform),
+                size: prefab.size,
+                z_order: instance.z_order,
+            });
+        }
+    }
+    if layers.tilemaps {
+        for tilemap in scene.tilemaps() {
+            push(draws, Scene2DDraw::Tilemap(tilemap));
+        }
+    }
+    draws.sort_by_key(Scene2DDraw::z_order);
+    for draw in draws {
+        match draw {
+            Scene2DDraw::Sprite {
+                id,
+                texture,
+                transform,
+                size,
+                ..
+            } => {
+                let texture = assets
+                    .texture(texture)
+                    .ok_or_else(|| format!("2D object '{id}' uses unloaded texture '{texture}'"))?;
+                let atlas = runtime.active_animation_frame(id);
+                draw_texture_quad(frame, texture, view, transform, size, atlas);
+            }
+            Scene2DDraw::Tilemap(tilemap) => {
+                let texture = assets.texture(&tilemap.texture).ok_or_else(|| {
+                    format!(
+                        "2D tilemap '{}' uses unloaded texture '{}'",
+                        tilemap.id, tilemap.texture
+                    )
+                })?;
+                let (columns, rows) = view.tiles(tilemap);
+                if columns.is_empty() {
+                    continue;
+                }
+                for row in rows {
+                    for column in columns.clone() {
+                        let index = row * tilemap.columns + column;
+                        let some(tile) = tilemap.tiles[index] else { continue };
+                        let transform = Transform2D {
+                            position: tilemap.origin
+                                + Vec2::new(
+                                    (column as f32 + 0.5) * tilemap.tile_size.x,
+                                    (row as f32 + 0.5) * tilemap.tile_size.y,
+                                ),
+                            ..Transform2D::default()
+                        };
+                        draw_texture_quad(
+                            frame,
+                            texture,
+                            view,
+                            transform,
+                            tilemap.tile_size,
+                            some((tile, tilemap.atlas_columns)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    ok(())
+}
+
+pub fn draw_scene2d_debug(&mut Frame frame, &Scene2D scene, &str camera_id) {
+    draw_scene2d_debug_layers(frame, scene, camera_id, true, true);
+}
+
+/// Draws independently switchable physics overlays for editor layer controls.
+pub fn draw_scene2d_debug_layers(
+    &mut Frame frame,
+    &Scene2D scene,
+    &str camera_id,
+    bool colliders,
+    bool triggers,
+) {
+    let some(camera) = scene.camera(camera_id).or_else(|| scene.default_camera()) else {
+        return;
+    };
+    draw_scene2d_debug_layers_with_camera(frame, scene, camera, colliders, triggers);
+}
+
+pub fn draw_scene2d_debug_layers_with_camera(
+    &mut Frame frame,
+    &Scene2D scene,
+    &SceneCamera2D camera,
+    bool colliders,
+    bool triggers,
+) {
+    let some(view) = camera.viewport(frame) else { return };
+    if colliders {
+        for collider in scene.colliders() {
+            draw_debug_bounds(frame, view, collider.bounds, Color::rgb(93, 216, 240));
+        }
+    }
+    if triggers {
+        for trigger in scene.triggers() {
+            draw_debug_bounds(frame, view, trigger.bounds, Color::rgb(231, 166, 74));
+        }
+    }
+}
+
+enum Scene2DDraw<'a> {
+    Sprite {
+        id: &'a str,
+        texture: &'a str,
+        transform: Transform2D,
+        size: Vec2,
+        z_order: i32,
+    },
+    Tilemap(&'a SceneTilemap2D),
+}
+
+impl Scene2DDraw<'_> {
+    fn z_order(&self) -> i32 {
+        match self {
+            Self::Sprite { z_order, .. } => *z_order,
+            Self::Tilemap(tilemap) => tilemap.z_order,
+        }
+    }
+}
+
+fn draw_texture_quad(
+    &mut Frame frame,
+    &TextureAsset texture,
+    Viewport2D view,
+    Transform2D transform,
+    Vec2 size,
+    option<(usize, usize)> atlas,
+) {
+    if texture.width == 0 || texture.height == 0 || !transform.rotation.is_finite() {
+        return;
+    }
+    let width = size.x * transform.scale.x * view.zoom();
+    let height = size.y * transform.scale.y * view.zoom();
+    if width <= 0.0 || height <= 0.0 || !width.is_finite() || !height.is_finite() {
+        return;
+    }
+    let (logical_width, logical_height) = frame.logical_extent();
+    let some(center) = view.world_to_screen(transform.position) else { return };
+    let (sin, cos) = transform.rotation.sin_cos();
+    let half_width = width * 0.5;
+    let half_height = height * 0.5;
+    let bound_x = (half_width * cos.abs() + half_height * sin.abs()).ceil() as i32;
+    let bound_y = (half_width * sin.abs() + half_height * cos.abs()).ceil() as i32;
+    let minimum_x = (center.x.floor() as i32).saturating_sub(bound_x).max(0);
+    let maximum_x = (center.x.ceil() as i32).saturating_add(bound_x).min(logical_width.min(i32::MAX as usize) as i32 - 1);
+    let minimum_y = (center.y.floor() as i32).saturating_sub(bound_y).max(0);
+    let maximum_y = (center.y.ceil() as i32).saturating_add(bound_y).min(logical_height.min(i32::MAX as usize) as i32 - 1);
+    let (frame_index, atlas_columns) = unwrap_or(atlas, (0, 1));
+    let atlas_columns = atlas_columns.max(1);
+    let source_width = (texture.width / atlas_columns).max(1);
+    let atlas_rows = (texture.height / source_width).max(1);
+    let source_height = (texture.height / atlas_rows).max(1);
+    let source_x = (frame_index % atlas_columns) * source_width;
+    let source_y = (frame_index / atlas_columns)
+        .saturating_mul(source_height)
+        .min(texture.height - 1);
+
+    let columns = logical_axis_samples(minimum_x, maximum_x, frame.width(), logical_width);
+    let rows = logical_axis_samples(minimum_y, maximum_y, frame.height(), logical_height);
+    for y in rows {
+        for x in columns.clone() {
+            let offset = Vec2::new(x as f32 + 0.5 - center.x, y as f32 + 0.5 - center.y);
+            let local_x = offset.x * cos + offset.y * sin;
+            let local_y = -offset.x * sin + offset.y * cos;
+            let u = local_x / width + 0.5;
+            let v = local_y / height + 0.5;
+            if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                continue;
+            }
+            let sx = source_x + (u * source_width as f32) as usize;
+            let sy = source_y.saturating_add((v * source_height as f32) as usize);
+            let source_index =
+                sy.min(texture.height - 1) * texture.width + sx.min(texture.width - 1);
+            let color = texture.pixels[source_index];
+            let alpha = if texture.has_alpha() {
+                texture.alpha[source_index]
+            } else {
+                255
+            };
+            if alpha == 255 {
+                frame.set(x, y, color);
+            } else if alpha > 0 {
+                frame.blend(x, y, color, alpha);
+            }
+        }
+    }
+}
+
+fn draw_debug_bounds(&mut Frame frame, Viewport2D view, Aabb2D bounds, Color color) {
+    let some(minimum) = view.world_to_screen(bounds.min) else { return };
+    let some(maximum) = view.world_to_screen(bounds.max) else { return };
+    frame.rect_outline(
+        minimum.x.round() as i32,
+        minimum.y.round() as i32,
+        (maximum.x - minimum.x).round().max(1.0) as i32,
+        (maximum.y - minimum.y).round().max(1.0) as i32,
+        color,
+    );
+}
+
+fn require_fields(
+    &str record,
+    &[&str] tokens,
+    usize expected,
+    usize line,
+) -> result<(), text> {
+    if len(tokens) == expected {
+        ok(())
+    } else {
+        err(format!(
+            "line {line}: {record} expects {} field(s), found {}",
+            expected - 1,
+            tokens.len().saturating_sub(1)
+        ))
+    }
+}
+
+fn register_id(
+    &mut map<&'static str, set<text>> ids,
+    &'static str kind,
+    &str value,
+    usize line,
+) -> result<(), text> {
+    let value = parse_id(value, kind, line)?;
+    if ids.entry(kind).or_default().insert(value.clone()) {
+        ok(())
+    } else {
+        err(format!("line {line}: duplicate {kind} id '{value}'"))
+    }
+}
+
+fn register_object_id(&mut set<text> ids, &str value, usize line) -> result<(), text> {
+    let value = parse_id(value, "object", line)?;
+    if ids.insert(value.clone()) {
+        ok(())
+    } else {
+        err(format!("line {line}: duplicate 2D object id '{value}'"))
+    }
+}
+
+fn parse_id(&str value, &str record, usize line) -> result<text, text> {
+    if is_empty(value)
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        err(format!(
+            "line {line}: {record} identity '{value}' contains unsupported characters"
+        ))
+    } else {
+        ok(value.to_string())
+    }
+}
+
+fn parse_asset_path(&str value, usize line) -> result<PathBuf, text> {
+    let path = PathBuf::from(value);
+    if is_empty(path.as_os_str()) || path.is_absolute() {
+        return err(format!("line {line}: texture path must be relative"));
+    }
+    if path.components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return err(format!("line {line}: texture path cannot escape the scene"));
+    }
+    ok(path)
+}
+
+fn parse_f32(&str record, &str value, usize line) -> result<f32, text> {
+    let parsed = value
+        .parse::<f32>()
+        .map_err(|_| format!("line {line}: {record} has invalid number '{value}'"))?;
+    if parsed.is_finite() {
+        ok(parsed)
+    } else {
+        err(format!("line {line}: {record} numbers must be finite"))
+    }
+}
+
+fn parse_positive_f32(&str record, &str value, usize line) -> result<f32, text> {
+    let parsed = parse_f32(record, value, line)?;
+    if parsed > 0.0 {
+        ok(parsed)
+    } else {
+        err(format!("line {line}: {record} value must be positive"))
+    }
+}
+
+fn parse_i32(&str record, &str value, usize line) -> result<i32, text> {
+    value
+        .parse()
+        .map_err(|_| format!("line {line}: {record} has invalid integer '{value}'"))
+}
+
+fn parse_positive_usize(&str record, &str value, usize line) -> result<usize, text> {
+    let value = value
+        .parse::<usize>()
+        .map_err(|_| format!("line {line}: {record} has invalid count '{value}'"))?;
+    if value > 0 {
+        ok(value)
+    } else {
+        err(format!("line {line}: {record} count must be positive"))
+    }
+}
+
+fn parse_bool(&str record, &str value, usize line) -> result<bool, text> {
+    match value {
+        "true" => ok(true),
+        "false" => ok(false),
+        _ => err(format!(
+            "line {line}: {record} boolean must be true or false"
+        )),
+    }
+}
+
+fn parse_positive_vec2(&str record, &str x, &str y, usize line) -> result<Vec2, text> {
+    ok(Vec2::new(
+        parse_positive_f32(record, x, line)?,
+        parse_positive_f32(record, y, line)?,
+    ))
+}
+
+fn parse_transform(
+    &[&str] tokens,
+    usize position,
+    usize rotation,
+    usize scale,
+    usize line,
+    &str record,
+) -> result<Transform2D, text> {
+    ok(Transform2D {
+        position: Vec2::new(
+            parse_f32(record, tokens[position], line)?,
+            parse_f32(record, tokens[position + 1], line)?,
+        ),
+        rotation: parse_f32(record, tokens[rotation], line)?.to_radians(),
+        scale: parse_positive_vec2(record, tokens[scale], tokens[scale + 1], line)?,
+    })
+}
+
+fn parse_bounds(&str record, &[&str] values, usize line) -> result<Aabb2D, text> {
+    Aabb2D::new(
+        Vec2::new(
+            parse_f32(record, values[0], line)?,
+            parse_f32(record, values[1], line)?,
+        ),
+        Vec2::new(
+            parse_f32(record, values[2], line)?,
+            parse_f32(record, values[3], line)?,
+        ),
+    )
+    .map_err(|error| format!("line {line}: {error}"))
+}
+
+fn parse_color(&str record, &[&str] values, usize line) -> result<Color, text> {
+    let channel = |value: &str| {
+        value
+            .parse::<u8>()
+            .map_err(|_| format!("line {line}: {record} color channel '{value}' is invalid"))
+    };
+    ok(Color::rgb(
+        channel(values[0])?,
+        channel(values[1])?,
+        channel(values[2])?,
+    ))
+}
+
+fn parse_tiles(&str value, usize expected, usize line) -> result<list<option<usize>>, text> {
+    let tiles = value
+        .split(',')
+        .map(|tile| {
+            if tile == "-1" || tile == "." {
+                ok(none())
+            } else {
+                tile.parse::<usize>()
+                    .map(Some)
+                    .map_err(|_| format!("line {line}: tile index '{tile}' is invalid"))
+            }
+        })
+        .collect::<result<list<_>, text>>()?;
+    if len(tiles) == expected {
+        ok(tiles)
+    } else {
+        err(format!(
+            "line {line}: tilemap declares {expected} cells but contains {}",
+            tiles.len()
+        ))
+    }
+}
+
+fn parse_animation_frames(&str value, usize line) -> result<list<usize>, text> {
+    let frames = value
+        .split(',')
+        .map(|frame| {
+            frame
+                .parse::<usize>()
+                .map_err(|_| format!("line {line}: animation frame '{frame}' is invalid"))
+        })
+        .collect::<result<list<_>, _>>()?;
+    if is_empty(frames) {
+        err(format!(
+            "line {line}: animation requires at least one frame"
+        ))
+    } else {
+        ok(frames)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source() -> &'static str {
+        "lantern_scene2d 1\n\
+camera main 0 0 2 8 12 20\n\
+texture atlas sprites.ppm\n\
+prefab hero atlas 8 8\n\
+use_prefab hero player 0 0 10 0 1 1\n\
+sprite sign atlas 12 0 5 8 8 0 1 1\n\
+tilemap floor atlas -8 8 0 8 8 2 2 1 0,1\n\
+collider wall 10 -5 11 5 solid\n\
+trigger exit 4 -4 8 4 leave_room true\n\
+animation idle player 0.1 true 2 0,1\n"
+    }
+
+    #[test]
+    fn camera_picking_uses_logical_coordinates_and_preserves_offscreen_drags() {
+        let mut frame = Frame::new(600, 320);
+        frame.set_logical_extent(240, 128);
+        let mut camera = Scene2D::parse(source()).unwrap().default_camera().unwrap().clone();
+        camera.position = Vec2::new(7.0, -10.0);
+        let view = camera.viewport(&frame).unwrap();
+        assert_eq!(view.focus(), camera.position);
+        assert_eq!(view.zoom(), 2.0);
+        assert_eq!(view.size(), Vec2::new(240.0, 128.0));
+        assert_eq!(view.world_to_screen(camera.position), Some(Vec2::new(120.0, 64.0)));
+        let bounds = view.visible_bounds().unwrap();
+        assert_eq!(bounds.min, Vec2::new(-53.0, -42.0));
+        assert_eq!(bounds.max, Vec2::new(67.0, 22.0));
+        for point in [Vec2::new(-5.5, 78.0), Vec2::new(71.25, 192.5), view.size()] {
+            let world = view.screen_to_world(point).unwrap();
+            assert_eq!(view.world_to_screen(world), Some(point));
+        }
+        assert!(view.world_to_screen(Vec2::new(f32::MAX, 0.0)).is_none());
+        assert!(view.screen_to_world(Vec2::new(0.0, f32::NAN)).is_none());
+        assert!(Viewport2D::new(view.focus(), Vec2::default(), view.zoom()).is_none());
+        for zoom in [f32::NAN, 0.0, -1.0, f32::INFINITY] {
+            camera.zoom = zoom;
+            assert!(camera.viewport(&frame).is_none());
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "rustv")]
+    fn visible_tile_range_is_bounded_by_the_view() {
+        let mut scene = Scene2D::parse(source()).unwrap();
+        let map = &mut scene.tilemaps[0];
+        // No allocation is needed to query the largest supported layer.
+        map.columns = 2000;
+        map.rows = 2000;
+        map.origin = Vec2::default();
+        map.tile_size = Vec2::new(8.0, 16.0);
+        let size = Vec2::new(320.0, 192.0);
+        let view = Viewport2D::new(Vec2::new(8000.0, 16000.0), size, 2.0).unwrap();
+        let (columns, rows) = view.tiles(map);
+        assert_eq!(columns, 989..1011);
+        assert_eq!(rows, 996..1004);
+        let outside = Viewport2D::new(Vec2::new(-200.0, 16000.0), size, 2.0).unwrap();
+        assert!(outside.tiles(map).0.is_empty());
+    }
+
+    #[test]
+    fn large_logical_sprite_samples_only_nonempty_cells() {
+        let texture = TextureAsset::with_alpha(
+            2, 2, list![Color::rgb(5, 7, 9); 4], list![255; 4],
+        ).unwrap();
+        let mut frame = Frame::new(4, 2);
+        frame.set_logical_extent(1_000_000_000, 1_000_000_000);
+        let view = Viewport2D::new(Vec2::default(), Vec2::new(1.0e9, 1.0e9), 1.0).unwrap();
+        draw_texture_quad(
+            &mut frame, &texture, view, Transform2D::default(),
+            Vec2::new(2.0e9, 2.0e9), none(),
+        );
+        assert!(frame.pixels().iter().all(|&pixel| pixel == 0xff05_0709));
+    }
+
+    #[test]
+    fn huge_atlas_index_clamps_without_overflow() {
+        let texture = TextureAsset::with_alpha(
+            4, 2, list![Color::rgb(5, 7, 9); 8], list![255; 8],
+        ).unwrap();
+        let mut frame = Frame::new(4, 2);
+        let view = Viewport2D::new(Vec2::default(), Vec2::new(4.0, 2.0), 1.0).unwrap();
+        draw_texture_quad(
+            &mut frame, &texture, view, Transform2D::default(),
+            view.size(), some((usize::MAX, 1)),
+        );
+        assert!(frame.pixels().iter().all(|&pixel| pixel == 0xff05_0709));
+    }
+
+    #[test]
+    fn tile_culling_matches_painting_the_whole_layer() {
+        let mut assets = Scene2DAssets::default();
+        let red = Color::rgb(255, 0, 0);
+        let blue = Color::rgb(0, 64, 255);
+        assets.insert("atlas", TextureAsset::with_alpha(
+            4, 2,
+            list![red, red, blue, red, blue, blue, red, blue],
+            list![255, 167, 0, 255, 0, 80, 230, 90],
+        ).unwrap());
+        let texture = assets.texture("atlas").unwrap();
+        for (origin, step) in [
+            (Vec2::new(-81.25, 33.75), Vec2::new(4.5, 3.25)),
+            (Vec2::new(0.0, -0.5), Vec2::new(1.0, 1.0)),
+            (Vec2::new(1.0e8, -1.0e8), Vec2::new(0.75, 2.0)),
+        ] {
+            let mut scene = Scene2D::parse(source()).unwrap();
+            let map = &mut scene.tilemaps[0];
+            map.origin = origin;
+            map.tile_size = step;
+            map.columns = 37;
+            map.rows = 19;
+            map.tiles = (0..map.columns * map.rows)
+                .map(|i| (i % 5 != 0).then_some(i % 2))
+                .collect();
+            let runtime = Scene2DRuntime::new(scene);
+            let map = &runtime.scene().tilemaps()[0];
+            let mut camera = runtime.scene().default_camera().unwrap().clone();
+            for zoom in [0.375, 1.0, 1.25, 2.0, 8.125] {
+                camera.zoom = zoom;
+                for (x, y) in [
+                    (0.0, 0.0), (-1.5, 1.5), (18.25, 9.75), (37.0, 19.0),
+                    (38.5, 9.5), (18.0, 20.0), (1.0e20, -1.0e20),
+                ] {
+                    camera.position = origin + Vec2::new(x * step.x, y * step.y);
+                    let mut actual = Frame::new(78, 57);
+                    let mut reference = Frame::new(78, 57);
+                    for frame in [&mut actual, &mut reference] {
+                        frame.set_logical_extent(39, 23);
+                        frame.push_clip_rect(1, 0, 38, 22);
+                    }
+                    draw_scene2d_with_camera_and_layers(
+                        &mut actual, &runtime, &assets, &camera,
+                        Scene2DRenderLayers { sprites: false, prefab_instances: false, tilemaps: true },
+                    ).unwrap();
+                    reference.clear(camera.clear_color);
+                    let view = camera.viewport(&reference).unwrap();
+                    for (i, tile) in map.tiles.iter().enumerate() {
+                        let some(tile) = tile else { continue };
+                        let position = origin + Vec2::new(
+                            ((i % map.columns) as f32 + 0.5) * step.x,
+                            ((i / map.columns) as f32 + 0.5) * step.y,
+                        );
+                        draw_texture_quad(
+                            &mut reference, texture, view,
+                            Transform2D { position, ..Transform2D::default() },
+                            step, some((*tile, map.atlas_columns)),
+                        );
+                    }
+                    assert!(actual.pixels() == reference.pixels(), "{view:?} {origin:?} {step:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parses_every_v1_record_and_resolves_prefabs() {
+        let scene = Scene2D::parse(source()).expect("scene");
+        assert_eq!(scene.cameras().len(), 1);
+        assert_eq!(scene.textures().len(), 1);
+        assert_eq!(scene.prefabs().len(), 1);
+        assert_eq!(scene.prefab_instances().len(), 1);
+        assert_eq!(scene.sprites().len(), 1);
+        assert_eq!(scene.tilemaps()[0].tiles, vec![Some(0), Some(1)]);
+        assert_eq!(scene.object_size("player"), Some(Vec2::new(8.0, 8.0)));
+        assert_eq!(scene.animations()[0].target, "player");
+    }
+
+    #[test]
+    fn rejects_unknown_references_and_unsafe_paths() {
+        let missing = source().replace("texture atlas", "texture other");
+        assert!(
+            Scene2D::parse(&missing)
+                .unwrap_err()
+                .contains("missing texture")
+        );
+        let unsafe_path = source().replace("sprites.ppm", "../sprites.ppm");
+        assert!(
+            Scene2D::parse(&unsafe_path)
+                .unwrap_err()
+                .contains("cannot escape")
+        );
+    }
+
+    #[test]
+    fn runtime_moves_per_axis_and_emits_one_shot_triggers() {
+        let scene = Scene2D::parse(source()).unwrap();
+        let mut runtime = Scene2DRuntime::new(scene);
+        let entered = runtime
+            .move_object("player", Vec2::new(5.0, 0.0), "solid")
+            .unwrap();
+        assert_eq!(entered.applied, Vec2::new(5.0, 0.0));
+        assert_eq!(entered.triggers[0].signal, "leave_room");
+        let blocked = runtime
+            .move_object("player", Vec2::new(20.0, 0.0), "solid")
+            .unwrap();
+        assert!(blocked.blocked_x);
+        assert_eq!(blocked.applied, Vec2::new(1.0, 0.0));
+        assert!(
+            runtime
+                .trigger_events_for_object("player")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn animation_and_z_order_are_runtime_visible() {
+        let scene = Scene2D::parse(source()).unwrap();
+        let mut runtime = Scene2DRuntime::new(scene);
+        runtime.update(0.11);
+        assert_eq!(runtime.active_animation_frame("player"), Some((1, 2)));
+        let mut assets = Scene2DAssets::default();
+        assets.insert(
+            "atlas",
+            TextureAsset::with_alpha(4, 2, list![Color::rgb(255, 0, 0); 8], list![255; 8]).unwrap(),
+        );
+        let mut frame = Frame::new(64, 64);
+        draw_scene2d(&mut frame, &runtime, &assets, "main").expect("draw");
+        assert!(frame.pixels().contains(&0xffff_0000));
+
+        let mut hidden = Frame::new(64, 64);
+        draw_scene2d_with_layers(
+            &mut hidden,
+            &runtime,
+            &assets,
+            "main",
+            Scene2DRenderLayers {
+                sprites: false,
+                prefab_instances: false,
+                tilemaps: false,
+            },
+        )
+        .expect("draw hidden layers");
+        assert!(
+            hidden
+                .pixels()
+                .iter()
+                .all(|pixel| *pixel == Color::rgb(8, 12, 20).argb())
+        );
+    }
+
+    #[test]
+    fn malformed_tile_counts_never_enter_the_asset() {
+        let invalid = source().replace("0,1\ncollider", "0\ncollider");
+        assert!(
+            Scene2D::parse(&invalid)
+                .unwrap_err()
+                .contains("declares 2 cells")
+        );
+    }
+}

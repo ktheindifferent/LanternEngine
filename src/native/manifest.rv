@@ -1,0 +1,60 @@
+use rust native;
+use std::fs::read_to_string;
+
+#[derive(Clone)]
+pub struct AssetEntry {
+    pub text id,
+    pub text path,
+}
+
+#[derive(Default, Clone)]
+pub struct AssetManifest {
+    list<AssetEntry> entries,
+}
+
+impl AssetManifest {
+    pub fn load(&str path) -> result<Self, text> {
+        Self::parse(&read_to_string(path).map_err(|err| err.to_string())?)
+    }
+
+    pub fn parse(&str text) -> result<Self, text> {
+        let mut manifest = Self::default();
+        for (line_number, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if is_empty(line) || line.starts_with('#') {
+                continue;
+            }
+            let some((id, path)) = line.split_once('=') else {
+                return err(format!("manifest line {} is missing '='", line_number + 1));
+            };
+            push(manifest.entries, AssetEntry {
+                id: id.trim().to_string(),
+                path: path.trim().to_string(),
+            });
+        }
+        ok(manifest)
+    }
+
+    pub fn get(&self, &str id) -> option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.path.as_str())
+    }
+
+    pub fn entries(&self) -> &[AssetEntry] {
+        &self.entries
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AssetManifest;
+
+    #[test]
+    fn manifest_parses_comments_and_entries() {
+        let manifest = AssetManifest::parse("# generated\nwall=assets/wall.ppm\n").unwrap();
+        assert_eq!(manifest.get("wall"), Some("assets/wall.ppm"));
+        assert_eq!(manifest.get("missing"), None);
+    }
+}
