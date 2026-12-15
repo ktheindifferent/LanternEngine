@@ -442,6 +442,73 @@ the count change on desktop. In the browser this example's generic SDL
 files live only until the page reloads. Use `StorageProvider::for_app`
 for browser saves that survive a reload.
 
+## Load images and sounds during a game
+
+[`AssetQueue`](../src/native/assets/queue.rv) lets the game label each
+request. The tag comes back with the bytes or the error, even when a
+later request finishes first. A tag can be an enum, a name or a handle
+into your scene. SDL only sees a slot number.
+
+Try [the loading example](../src/native/examples/asset_queue.rv).
+It creates a two-pixel PNG and a short chime in a temporary directory,
+then loads and decodes both. It needs no window, sound device or network.
+
+```sh
+cargo run --locked --example asset_queue
+```
+
+To load a backdrop while playing, store an `AssetQueue` in your game.
+Call `load` once when entering a scene. Then call `poll` in `update`.
+This example decodes at most one image per update.
+
+```rust
+use rust native;
+use lantern_engine::{AssetQueue, TextureAsset};
+
+fn begin() -> result<AssetQueue<&'static str>, text> {
+    let mut queue = AssetQueue::new(2)?;
+    queue.load("assets/sky.png", "sky")?;
+    ok(queue)
+}
+
+fn update(&mut AssetQueue<&'static str> queue) -> result<option<TextureAsset>, text> {
+    if let some(read) = queue.poll() {
+        let bytes = read.bytes.map_err(|reason| format!("{} failed: {reason}", read.tag))?;
+        return ok(some(bytes.decode_png()?));
+    }
+    ok(none())
+}
+```
+
+Use `decode_wav()` for sound or `as_bytes()` for another format.
+Completed buffers can outlive their queue. Dropping one returns its
+allocation to SDL. Dropping the queue waits for outstanding reads and
+reclaims uncollected buffers. Keep it through the loading screen and
+drop it before shutting down SDL.
+
+* `is_full()` tells you when to hold back the next request. `pending()`
+  counts requests until you collect them, including completed reads.
+* `poll()` returning `none()` means there is no result available now.
+  Keep polling on later updates until `is_empty()`. A command-line
+  tool can also use `wait(Duration::from_millis(50))`.
+* Use trusted local files. Opening the file and allocating a buffer for
+  the entire file happen during submission. Capacity limits the number
+  of files. For a byte limit before allocation, use
+  [`SdlStorage::with_read_limit`](#use-sdl-storage).
+* File transfers run on workers on desktop and Android. Decoding runs
+  on the caller. In the browser, package files in the virtual filesystem.
+  A transfer can finish immediately. A URL requires a separate download.
+
+To exercise the virtual filesystem alongside the browser save tests,
+build both examples and pass `--queue` to the same test runner.
+
+```sh
+cargo build --locked --release --target wasm32-unknown-emscripten --example storage_demo --example asset_queue
+examples=target/wasm32-unknown-emscripten/release/examples
+node tests/web_storage.mjs "$examples" --queue
+LANTERN_BROWSER=firefox node tests/web_storage.mjs "$examples" --queue
+```
+
 ## Embed a PNG in a game
 
 Use `TextureAsset::from_embedded_png(include_bytes!("tile.png"))` to

@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import { join } from "node:path";
 
 const directory = process.argv[2];
-if (!directory) throw new Error("Usage: node tests/web_storage.mjs EXAMPLES_DIRECTORY");
+if (!directory) throw new Error("Usage: node tests/web_storage.mjs EXAMPLES_DIRECTORY [--queue]");
 const { chromium, firefox } = createRequire(import.meta.url)("playwright");
 const origin = "https://lantern.test";
 const app = "lantern:LanternStorageDemo:";
@@ -17,6 +17,11 @@ const files = new Map([
   ["/storage_demo.js", ["text/javascript", await readFile(join(directory, "storage_demo.js"))]],
   ["/storage_demo.wasm", ["application/wasm", await readFile(join(directory, "storage_demo.wasm"))]],
 ]);
+if (process.argv[3] === "--queue") {
+  files.set("/queue", ["text/html", '<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,"><script src="/asset_queue.js"></script>']);
+  files.set("/asset_queue.js", ["text/javascript", await readFile(join(directory, "asset_queue.js"))]);
+  files.set("/asset_queue.wasm", ["application/wasm", await readFile(join(directory, "asset_queue.wasm"))]);
+}
 const browser = process.env.LANTERN_BROWSER === "firefox"
   ? await firefox.launch()
   : await chromium.launch({ executablePath: process.env.CHROMIUM || undefined,
@@ -100,6 +105,15 @@ try {
     assert.deepEqual(errors, []);
   }
   console.log("Temporary SDL storage and persistent browser saves stayed separate");
+  if (files.has("/queue")) {
+    await page.goto(origin + "/queue");
+    await page.waitForFunction(() => window.output.length > 0);
+    const ready = await page.evaluate(() => ({ lines: window.output, violations: window.violations }));
+    assert.deepEqual(ready.violations, []);
+    assert.deepEqual(ready.lines, ["Scene ready with 2x1 pixels and 12000 audio frames at 48000 Hz"]);
+    assert.deepEqual(errors, []);
+    console.log("Queued PNG and WAVE assets decoded from the virtual filesystem");
+  }
   for (const [mode, message] of [
     ["denied", "browser localStorage is unavailable"],
     ["quota", "browser storage quota exceeded"],

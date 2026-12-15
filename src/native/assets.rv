@@ -5,6 +5,9 @@ use std::path::Path;
 
 use crate::Color;
 
+mod queue;
+pub use queue::{AssetBytes, AssetQueue, AssetRead};
+
 #[cfg(all(feature = "rustv", any(not(target_arch = "wasm32"), target_os = "emscripten")))]
 mod embedded;
 

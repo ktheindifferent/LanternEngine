@@ -1,0 +1,251 @@
+use rust native;
+//! Read packaged assets through SDL's asynchronous file API.
+use crate::{AudioClip, TextureAsset, platform::sdl_error};
+use sdl3_sys::asyncio::{
+    SDL_ASYNCIO_CANCELED, SDL_ASYNCIO_COMPLETE, SDL_ASYNCIO_TASK_READ,
+    SDL_AsyncIOOutcome, SDL_AsyncIOQueue, SDL_CreateAsyncIOQueue, SDL_DestroyAsyncIOQueue,
+    SDL_GetAsyncIOResult, SDL_LoadFileAsync, SDL_WaitAsyncIOResult,
+};
+use sdl3_sys::stdinc::SDL_free;
+use std::ffi::CString;
+use std::mem::MaybeUninit;
+use std::path::Path;
+use std::ptr::NonNull;
+use std::time::Duration;
+
+/// One file read by SDL. The bytes stay valid independently of the queue.
+#[derive(Debug)]
+pub struct AssetBytes {
+    NonNull<u8> data,
+    usize size,
+}
+
+impl AssetBytes {
+    /// Take the caller-owned buffer from one SDL_LoadFileAsync result.
+    unsafe fn from_read(SDL_AsyncIOOutcome event) -> result<Self, text> {
+        let data = NonNull::new(event.buffer.cast::<u8>());
+        let some(data) = data else { return err("SDL returned no file buffer".to_string()); };
+        // Own the allocation before checking completion, including any
+        // failed or canceled read for which SDL returned a buffer.
+        let mut bytes = Self { data, size: 0 };
+        if event.result == SDL_ASYNCIO_CANCELED {
+            return err("asset read canceled".to_string());
+        }
+        if event.r#type != SDL_ASYNCIO_TASK_READ || event.result != SDL_ASYNCIO_COMPLETE {
+            return err("asset read failed".to_string());
+        }
+        if event.bytes_transferred != event.bytes_requested {
+            return err("asset size changed during read".to_string());
+        }
+        if event.bytes_transferred > isize::MAX as int {
+            return err("asset is too large for a byte slice".to_string());
+        }
+        bytes.size = event.bytes_transferred as usize;
+        ok(bytes)
+    }
+
+    /// The exact file contents, excluding SDL's trailing zero.
+    pub fn as_bytes(&self) -> &[u8] {
+        // The completed read has no remaining writers. This allocation
+        // stays alive for the whole borrow, even for an empty file.
+        unsafe { std::slice::from_raw_parts(self.data.as_ptr(), self.size) }
+    }
+
+    pub fn decode_png(&self) -> result<TextureAsset, text> {
+        TextureAsset::from_embedded_png(self.as_bytes())
+    }
+
+    pub fn decode_wav(&self) -> result<AudioClip, text> {
+        AudioClip::from_wav_bytes(self.as_bytes())
+    }
+}
+
+impl Drop for AssetBytes {
+    fn drop(&mut self) {
+        unsafe { SDL_free(self.data.as_ptr().cast()); }
+    }
+}
+
+/// A completed request, including the game's original tag even on failure.
+#[derive(Debug)]
+pub struct AssetRead<Tag> {
+    pub Tag tag,
+    pub result<AssetBytes, text> bytes,
+}
+
+/// A bounded set of whole-file reads for trusted packaged assets.
+/// SDL allocates the full file size per request. Capacity is a file count.
+/// Opening and sizing happen at submission. The browser uses its virtual
+/// filesystem and can complete the transfer immediately.
+///
+/// Keep the queue through the loading screen. Drop waits for outstanding
+/// reads and reclaims unread results. Drop the queue before shutting down SDL.
+pub struct AssetQueue<Tag> {
+    NonNull<SDL_AsyncIOQueue> raw,
+    list<option<Tag>> slots,
+    usize pending,
+}
+
+impl<Tag> AssetQueue<Tag> {
+    pub fn new(usize capacity) -> result<Self, text> {
+        if capacity == 0 { return err("asset queue capacity must be positive".to_string()); }
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(capacity).map_err(|e| e.to_string())?;
+        slots.resize_with(capacity, || none());
+        let raw = NonNull::new(unsafe { SDL_CreateAsyncIOQueue() }).ok_or_else(sdl_error)?;
+        ok(Self { raw, slots, pending: 0 })
+    }
+
+    pub fn pending(&self) -> usize { self.pending }
+    pub fn is_empty(&self) -> bool { self.pending == 0 }
+    pub fn is_full(&self) -> bool { self.pending == len(self.slots) }
+
+    /// Queue a local path. Keep the tag on the game thread. Only an
+    /// opaque slot number crosses the SDL boundary. Results can arrive
+    /// out of submission order.
+    pub fn load(&mut self, impl AsRef<Path> path, Tag tag) -> result<(), text> {
+        let slot = self.slots.iter().position(Option::is_none)
+            .ok_or_else(|| "asset queue is full".to_string())?;
+        let name = path.as_ref().to_str().ok_or_else(|| "asset path must be UTF-8".to_string())?;
+        let path = CString::new(name).map_err(|_| "asset path contains a NUL byte".to_string())?;
+        let id = std::ptr::without_provenance_mut(slot + 1);
+        if !unsafe { SDL_LoadFileAsync(path.as_ptr(), self.raw.as_ptr(), id) } {
+            return err(sdl_error());
+        }
+        self.slots[slot] = some(tag);
+        self.pending += 1;
+        ok(())
+    }
+
+    /// Check for one result without waiting. Retry on a later update
+    /// while `pending()` is nonzero.
+    pub fn poll(&mut self) -> option<AssetRead<Tag>> {
+        self.receive(0)
+    }
+
+    /// Wait up to a bounded interval, for example in a command-line tool.
+    /// An early wakeup can return `none()` while reads are in progress.
+    /// The game loop should use `poll` instead.
+    pub fn wait(&mut self, Duration timeout) -> option<AssetRead<Tag>> {
+        if self.is_empty() { return none(); }
+        let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+        self.receive(millis)
+    }
+
+    fn receive(&mut self, i32 timeout) -> option<AssetRead<Tag>> {
+        let mut event = MaybeUninit::uninit();
+        let ready = unsafe {
+            if timeout == 0 || cfg!(target_os = "emscripten") {
+                SDL_GetAsyncIOResult(self.raw.as_ptr(), event.as_mut_ptr())
+            } else {
+                SDL_WaitAsyncIOResult(self.raw.as_ptr(), event.as_mut_ptr(), timeout)
+            }
+        };
+        if !ready { return none(); }
+        let event = unsafe { event.assume_init() };
+        let id = event.userdata as usize;
+        // The private queue only receives one-shot reads submitted above.
+        let bytes = unsafe { AssetBytes::from_read(event) };
+        let tag = self.slots[id - 1].take().expect("live asset queue slot");
+        self.pending -= 1;
+        some(AssetRead { tag, bytes })
+    }
+}
+
+impl<Tag> Drop for AssetQueue<Tag> {
+    fn drop(&mut self) {
+        unsafe { SDL_DestroyAsyncIOQueue(self.raw.as_ptr()); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Color, FrameCapture};
+    use std::fs;
+    use std::rc::Rc;
+
+    fn take<Tag>(&mut AssetQueue<Tag> queue) -> AssetRead<Tag> {
+        for _ in 0..240 {
+            if let some(read) = queue.poll().or_else(|| queue.wait(Duration::from_millis(100))) {
+                return read;
+            }
+        }
+        panic!("no completed asset after repeated waits")
+    }
+
+    #[test]
+    fn file_buffers_outlive_the_queue_and_decode_as_png_and_wav() {
+        let root = std::env::temp_dir().join(format!("lantern-queue-{}-夜", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let image = root.join("sky.png");
+        let sound = root.join("音.wav");
+        let empty = root.join("empty");
+        let pixels = vec![32, 20, 80, 127, 54, 59, 191, 255];
+        let png = FrameCapture::from_rgba(2, 1, pixels).unwrap().encode_png().unwrap();
+        let wav = AudioClip::from_stereo_samples(48000, vec![0.25, -0.5, 0.0, 0.75])
+            .unwrap().to_wav_bytes().unwrap();
+        fs::write(&image, &png).unwrap();
+        fs::write(&sound, &wav).unwrap();
+        fs::write(&empty, []).unwrap();
+
+        let mut q = AssetQueue::new(3).unwrap();
+        assert!(q.wait(Duration::MAX).is_none());
+        assert!(q.poll().is_none());
+        assert!(q.load(root.join("no-such-file"), "bad").is_err());
+        assert!(q.load("bad\0path", "bad").is_err());
+        assert!(q.is_empty());
+        q.load(&image, "sky").unwrap();
+        q.load(&sound, "sound").unwrap();
+        q.load(&empty, "empty").unwrap();
+        assert!(q.is_full());
+        assert!(q.load(&image, "more").is_err());
+        assert_eq!(q.pending(), 3);
+        let mut reads = [take(&mut q), take(&mut q), take(&mut q)];
+        assert!(q.is_empty());
+        assert!(!q.is_full());
+        drop(q);
+        fs::remove_dir_all(root).unwrap();
+        reads.sort_by_key(|item| item.tag);
+        let [empty, sky, sound] = reads;
+        assert_eq!((empty.tag, sky.tag, sound.tag), ("empty", "sky", "sound"));
+        let empty = empty.bytes.unwrap();
+        assert!(empty.as_bytes().is_empty());
+        assert!(empty.decode_wav().is_err());
+        assert!(empty.decode_png().is_err());
+        let bytes = sky.bytes.unwrap();
+        assert_eq!(bytes.as_bytes(), png);
+        let tile = bytes.decode_png().unwrap();
+        assert_eq!(tile.pixels, [Color::rgb(32, 20, 80), Color::rgb(54, 59, 191)]);
+        assert_eq!(tile.alpha, [127, 255]);
+        let bytes = sound.bytes.unwrap();
+        assert_eq!(bytes.as_bytes(), wav);
+        let clip = bytes.decode_wav().unwrap();
+        assert_eq!(clip.sample_rate(), 48000);
+        assert_eq!(clip.frame_count(), 2);
+        assert_eq!(clip.peak_amplitude(), 0.75);
+    }
+
+    #[test]
+    fn queue_reuses_slots_and_keeps_game_tags_on_the_caller_thread() {
+        assert!(AssetQueue::<()>::new(0).is_err());
+        let path = std::env::temp_dir().join(format!("lantern-asset-{}-reuse", std::process::id()));
+        let payload = [0, 128, 1, 0, 255];
+        let mut file = fs::File::create_new(&path).unwrap();
+        std::io::Write::write_all(&mut file, &payload).unwrap();
+        drop(file);
+        let mut queue = AssetQueue::new(4).unwrap();
+        let token = Rc::new(());
+        for _ in 0..32 {
+            while !queue.is_full() { queue.load(&path, token.clone()).unwrap(); }
+            let read = take(&mut queue);
+            assert!(Rc::ptr_eq(&token, &read.tag));
+            assert_eq!(read.bytes.unwrap().as_bytes(), payload);
+            assert_eq!(queue.pending(), 3);
+        }
+        assert_eq!(Rc::strong_count(&token), 4);
+        drop(queue);
+        assert_eq!(Rc::strong_count(&token), 1);
+        fs::remove_file(path).unwrap();
+    }
+}

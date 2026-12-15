@@ -13,6 +13,8 @@ counters for route pressure and repeated-area telemetry.
 Lantern uses SDL3 for native window, audio, and input plumbing.
 [Save game progress](docs/rustv.md#save-and-reopen-a-game) in memory,
 on disk, in browser storage or in [an SDL container](docs/rustv.md#use-sdl-storage).
+[Queue local images and sounds](docs/rustv.md#load-images-and-sounds-during-a-game)
+and collect them during later updates.
 You can [synthesize a clip](docs/rustv.md#make-a-sound-without-an-audio-device)
 and [load or save WAVE bytes](docs/rustv.md#load-and-save-a-wav-file) in RustV
 without a window or speaker.

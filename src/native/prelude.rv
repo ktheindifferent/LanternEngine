@@ -6,7 +6,7 @@ pub use crate::android_external_storage_path;
 
 pub use crate::{
     Aabb, ActionBinding, ActionInput, ActionMap, AmbientOcclusion, AssetLoadDiagnostics,
-    AssetManifest, AssetRegistry, Audio, BEHAVIOR_ASSET_VERSION, BEHAVIOR_V1_HEADER,
+    AssetBytes, AssetManifest, AssetQueue, AssetRead, AssetRegistry, Audio, BEHAVIOR_ASSET_VERSION, BEHAVIOR_V1_HEADER,
     BEHAVIOR_V2_HEADER, BehaviorAsset, BehaviorCompileError, BehaviorCompiler, BehaviorDiagnostic,
     BehaviorDiagnosticSeverity, BehaviorEdge, BehaviorEvent, BehaviorGroup, BehaviorHost,
     BehaviorHostEffect, BehaviorMetadata, BehaviorNode, BehaviorNodeFamily, BehaviorNodeKind,

@@ -1,0 +1,54 @@
+use rust native;
+// Read a backdrop and a sound without shipping sample files.
+use lantern_engine::{AssetQueue, AudioClip, FrameCapture};
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+enum Part { Sky, Chime }
+
+fn load_scene(&Path root) -> result<(), text> {
+    let sky = root.join("sky.png");
+    let chime = root.join("音.wav");
+    let colors = vec![19, 26, 58, 255, 251, 203, 112, 128];
+    let pixels = FrameCapture::from_rgba(2, 1, colors)?;
+    let note = AudioClip::render(48_000, 12_000, |audio| {
+        audio.tone(523.25, 0.2, 0.3);
+    })?;
+    fs::write(&sky, pixels.encode_png().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    fs::write(&chime, note.to_wav_bytes()?).map_err(|e| e.to_string())?;
+
+    let mut queue = AssetQueue::new(2)?;
+    queue.load(sky, Part::Sky)?;
+    queue.load(chime, Part::Chime)?;
+    let start = Instant::now();
+    let mut backdrop = none();
+    let mut sound = none();
+    // This command-line example can wait. In a game, use poll() once
+    // per frame to limit the number of decodes on the rendering thread.
+    while !queue.is_empty() {
+        if start.elapsed() > Duration::from_secs(10) {
+            return err("timed out loading the scene".to_string());
+        }
+        if let some(read) = queue.wait(Duration::from_millis(50)) {
+            let bytes = read.bytes?;
+            match read.tag {
+                Part::Sky => backdrop = some(bytes.decode_png()?),
+                Part::Chime => sound = some(bytes.decode_wav()?),
+            }
+        }
+    }
+    let backdrop = backdrop.ok_or_else(|| "missing sky".to_string())?;
+    let sound = sound.ok_or_else(|| "missing sound".to_string())?;
+    println!("Scene ready with {}x{} pixels and {} audio frames at {} Hz",
+             backdrop.width, backdrop.height, sound.frame_count(), sound.sample_rate());
+    ok(())
+}
+
+fn main() -> result<(), text> {
+    let root = std::env::temp_dir().join(format!("lantern-scene-{}", std::process::id()));
+    fs::create_dir(&root).map_err(|e| e.to_string())?;
+    let loaded = load_scene(&root);
+    let cleanup = fs::remove_dir_all(root).map_err(|e| e.to_string());
+    loaded.and(cleanup)
+}

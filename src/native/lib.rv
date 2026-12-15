@@ -100,7 +100,7 @@ pub use animation::{
     RigError, RigJoint, Timer, TransformPose, TransformRig, animation_smoothing, blend_transform,
     pulse,
 };
-pub use assets::{TextureAsset, TextureLoadLimits};
+pub use assets::{AssetBytes, AssetQueue, AssetRead, TextureAsset, TextureLoadLimits};
 pub use audio::{Audio, AudioClip, AudioClipCursor, AudioClipPlayback};
 pub use behavior::{
     BEHAVIOR_ASSET_VERSION, BEHAVIOR_V1_HEADER, BEHAVIOR_V2_HEADER, BehaviorAsset,
