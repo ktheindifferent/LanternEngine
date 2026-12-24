@@ -1,0 +1,475 @@
+use rust native;
+use crate::Vec3;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ray3 {
+    pub Vec3 origin,
+    pub Vec3 dir,
+}
+
+#[cfg(not(feature = "rustv"))]
+impl Ray3 {
+    /// Normalize every finite nonzero direction, including directions whose
+    /// squared length would overflow or underflow a single-precision float.
+    pub fn new(Vec3 origin, Vec3 dir) -> Self {
+        let length = len(dir);
+        let dir = if length.is_finite() && length > 0.0001 {
+            dir / length
+        } else if dir.is_finite() && dir != Vec3::ZERO {
+            let unit = dir / dir.x.abs().max(dir.y.abs()).max(dir.z.abs());
+            unit / len(unit)
+        } else {
+            dir
+        };
+        Self { origin, dir }
+    }
+
+    pub fn point_at(self, f32 t) -> Vec3 {
+        self.origin + self.dir * t
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Aabb {
+    pub Vec3 min,
+    pub Vec3 max,
+}
+
+/// First contact along a displacement. Travel by `delta * fraction`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SweepHit {
+    /// Fraction of the original displacement in `0..=1`.
+    pub f32 fraction,
+    /// Outward obstacle face, or zero when the boxes already overlap.
+    pub Vec3 normal,
+}
+
+impl Aabb {
+    pub const fn new(Vec3 min, Vec3 max) -> Self {
+        Self { min, max }
+    }
+}
+
+#[cfg(not(feature = "rustv"))]
+impl Aabb {
+    pub fn from_center_size(Vec3 center, Vec3 size) -> Self {
+        let half = size * 0.5;
+        Self {
+            min: center - half,
+            max: center + half,
+        }
+    }
+
+    pub fn translated(self, Vec3 offset) -> Self {
+        Self {
+            min: self.min + offset,
+            max: self.max + offset,
+        }
+    }
+
+    pub fn union(self, Self other) -> Self {
+        Self {
+            min: Vec3::new(
+                self.min.x.min(other.min.x),
+                self.min.y.min(other.min.y),
+                self.min.z.min(other.min.z),
+            ),
+            max: Vec3::new(
+                self.max.x.max(other.max.x),
+                self.max.y.max(other.max.y),
+                self.max.z.max(other.max.z),
+            ),
+        }
+    }
+
+    pub fn center(self) -> Vec3 {
+        (self.min + self.max) * 0.5
+    }
+
+    pub fn size(self) -> Vec3 {
+        self.max - self.min
+    }
+
+    pub fn corners(self) -> [Vec3; 8] {
+        [
+            Vec3::new(self.min.x, self.min.y, self.min.z),
+            Vec3::new(self.max.x, self.min.y, self.min.z),
+            Vec3::new(self.min.x, self.max.y, self.min.z),
+            Vec3::new(self.max.x, self.max.y, self.min.z),
+            Vec3::new(self.min.x, self.min.y, self.max.z),
+            Vec3::new(self.max.x, self.min.y, self.max.z),
+            Vec3::new(self.min.x, self.max.y, self.max.z),
+            Vec3::new(self.max.x, self.max.y, self.max.z),
+        ]
+    }
+
+    pub fn contains(self, Vec3 point) -> bool {
+        point.x >= self.min.x
+            && point.y >= self.min.y
+            && point.z >= self.min.z
+            && point.x <= self.max.x
+            && point.y <= self.max.y
+            && point.z <= self.max.z
+    }
+
+    pub fn intersects(self, Self other) -> bool {
+        self.min.x <= other.max.x
+            && self.max.x >= other.min.x
+            && self.min.y <= other.max.y
+            && self.max.y >= other.min.y
+            && self.min.z <= other.max.z
+            && self.max.z >= other.min.z
+    }
+}
+
+impl Aabb {
+    fn valid(self) -> bool {
+        self.min.is_finite() && self.max.is_finite() && self.contains(self.min)
+    }
+
+    /// Includes the boundary and the origin. A stationary ray is a point
+    /// query. Positive infinity allows an unbounded search.
+    #[cfg(not(feature = "rustv"))]
+    pub fn ray_intersection(self, Ray3 ray, f32 max_dist) -> option<f32> {
+        if !self.valid()
+            || !ray.origin.is_finite()
+            || !ray.dir.is_finite()
+            || max_dist.is_nan()
+            || max_dist < 0.0
+        {
+            return none();
+        }
+        let mut t_min: f64 = 0.0;
+        let mut t_max = f64::from(max_dist);
+        for axis in 0..3 {
+            let origin = component(ray.origin, axis);
+            let dir = component(ray.dir, axis);
+            let min = component(self.min, axis);
+            let max = component(self.max, axis);
+            if dir == 0.0 {
+                if origin < min || origin > max {
+                    return none();
+                }
+                continue;
+            }
+            // A shallow ray can enter a distant slab. Widen before subtracting
+            // and dividing so even a subnormal direction has a finite inverse.
+            let mut t1 = (f64::from(min) - f64::from(origin)) / f64::from(dir);
+            let mut t2 = (f64::from(max) - f64::from(origin)) / f64::from(dir);
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            t_min = t_min.max(t1);
+            t_max = t_max.min(t2);
+            if t_min > t_max {
+                return none();
+            }
+        }
+        (t_min <= f64::from(f32::MAX)).then_some(t_min as f32)
+    }
+
+    /// Sweeps this box by `delta` against a static obstacle without sampling.
+    ///
+    /// Tangential motion along a face and touching while moving away are
+    /// allowed. An inward contact at either endpoint counts. Simultaneous
+    /// entry on multiple faces picks X, then Y, then Z. Invalid coordinates
+    /// and inverted bounds yield no hit.
+    pub fn sweep(self, Vec3 delta, Self obstacle) -> option<SweepHit> {
+        if !self.valid() || !obstacle.valid() || !delta.is_finite() {
+            return none();
+        }
+        let mut enter = f64::NEG_INFINITY;
+        let mut leave = f64::INFINITY;
+        let mut normal = Vec3::ZERO;
+        for axis in 0..3 {
+            let speed = f64::from(component(delta, axis));
+            let low =
+                f64::from(component(obstacle.min, axis)) - f64::from(component(self.max, axis));
+            let high =
+                f64::from(component(obstacle.max, axis)) - f64::from(component(self.min, axis));
+            if speed == 0.0 {
+                if low >= 0.0 || high <= 0.0 {
+                    return none();
+                }
+                continue;
+            }
+            let (near, far) = if speed > 0.0 {
+                (low, high)
+            } else {
+                (high, low)
+            };
+            let start = near / speed;
+            if start > enter {
+                enter = start;
+                normal = set_component(Vec3::ZERO, axis, -speed.signum() as f32);
+            }
+            leave = leave.min(far / speed);
+            if enter >= leave || enter > 1.0 || leave <= 0.0 {
+                return none();
+            }
+        }
+        some(if enter < 0.0 {
+            SweepHit {
+                fraction: 0.0,
+                normal: Vec3::ZERO,
+            }
+        } else {
+            SweepHit {
+                fraction: enter as f32,
+                normal,
+            }
+        })
+    }
+
+    /// Limit displacement to the nearest blocking face on each axis in
+    /// X, Y, Z order. Motion along a surface is preserved. This requires no
+    /// allocation and accepts the same collider slice on every frame.
+    ///
+    /// Use [`Self::sweep`] for contact along a single straight trajectory.
+    /// This method traces up to three consecutive axis-aligned segments.
+    pub fn clip_move(self, Vec3 delta, &[Self] colliders) -> Vec3 {
+        self.resolve_axes(delta, colliders, true)
+    }
+
+    fn resolve_axes(self, Vec3 delta, &[Self] colliders, bool clip) -> Vec3 {
+        if !self.valid() || !delta.is_finite() || !self.translated(delta).valid() {
+            return Vec3::ZERO;
+        }
+        let mut resolved = Vec3::ZERO;
+        for axis in 0..3 {
+            let requested = component(delta, axis);
+            if requested == 0.0 {
+                continue;
+            }
+            let step = set_component(Vec3::ZERO, axis, requested);
+            let start = self.translated(resolved);
+            let mut amount = requested;
+            for &wall in colliders {
+                let some(hit) = start.sweep(step, wall) else {
+                    continue;
+                };
+                if hit.normal == Vec3::ZERO {
+                    // Let an already overlapping actor move clear.
+                    if !start.translated(step).intersects(wall) {
+                        continue;
+                    }
+                    amount = 0.0;
+                    break;
+                }
+                if !clip {
+                    amount = 0.0;
+                    break;
+                }
+                // Measure the gap directly. Multiplying the rounded hit
+                // fraction by a long displacement can cross a thin face.
+                let (body_face, wall_face) = if requested > 0.0 {
+                    (component(start.max, axis), component(wall.min, axis))
+                } else {
+                    (component(start.min, axis), component(wall.max, axis))
+                };
+                let gap = wall_face - body_face;
+                if requested > 0.0 {
+                    amount = amount.min(if body_face + gap > wall_face {
+                        gap.next_down()
+                    } else {
+                        gap
+                    });
+                } else {
+                    amount = amount.max(if body_face + gap < wall_face {
+                        gap.next_up()
+                    } else {
+                        gap
+                    });
+                }
+            }
+            resolved = set_component(resolved, axis, amount);
+        }
+        resolved
+    }
+}
+
+impl Default for Aabb {
+    fn default() -> Self {
+        Self {
+            min: Vec3::ZERO,
+            max: Vec3::ZERO,
+        }
+    }
+}
+
+/// Resolves X, Y and Z in order, rejecting a whole axis move if it meets
+/// an obstacle. An actor already intersecting a box may still exit it.
+/// Use [`Aabb::clip_move`] to travel up to the nearest face on each axis.
+pub fn resolve_aabb_move(
+    Aabb bounds,
+    Vec3 delta,
+    impl IntoIterator<Item = Aabb> colliders,
+) -> Vec3 {
+    let colliders: list<Aabb> = colliders.into_iter().collect();
+    bounds.resolve_axes(delta, &colliders, false)
+}
+
+fn component(Vec3 v, usize axis) -> f32 {
+    match axis {
+        0 => v.x,
+        1 => v.y,
+        _ => v.z,
+    }
+}
+
+fn set_component(mut Vec3 v, usize axis, f32 value) -> Vec3 {
+    match axis {
+        0 => v.x = value,
+        1 => v.y = value,
+        _ => v.z = value,
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Aabb, Ray3, resolve_aabb_move};
+    use crate::Vec3;
+
+    #[test]
+    fn ray_hits_aabb() {
+        let aabb = Aabb::from_center_size(Vec3::ZERO, Vec3::new(2.0, 2.0, 2.0));
+        let ray = Ray3::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0));
+
+        assert!((aabb.ray_intersection(ray, 10.0).unwrap() - 4.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn resolver_blocks_colliding_axis() {
+        let player = Aabb::from_center_size(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
+        let wall = Aabb::from_center_size(Vec3::new(2.0, 0.0, 0.0), Vec3::new(1.0, 2.0, 2.0));
+        let resolved = resolve_aabb_move(player, Vec3::new(2.0, 0.0, 1.0), [wall]);
+
+        assert_eq!(resolved.x, 0.0);
+        assert_eq!(resolved.z, 1.0);
+    }
+
+    #[test]
+    fn fast_moves_cannot_skip_a_thin_wall() {
+        let player = Aabb::new(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
+        let wall = Aabb::new(Vec3::new(3.0, 0.0, -5.0), Vec3::new(3.01, 2.0, 5.0));
+        let delta = Vec3::new(8.0, 0.0, 1.0);
+        let hit = player.sweep(delta, wall).unwrap();
+        assert_eq!(hit.fraction, 0.25);
+        assert_eq!(hit.normal, Vec3::new(-1.0, 0.0, 0.0));
+        assert_eq!(resolve_aabb_move(player, delta, [wall]), Vec3::Z);
+        let reverse = wall.sweep(delta * -1.0, player).unwrap();
+        assert_eq!(reverse.fraction, hit.fraction);
+        assert_eq!(reverse.normal, Vec3::X);
+    }
+
+    #[test]
+    fn contact_distinguishes_grazing_entering_and_exiting() {
+        let cube = Aabb::new(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
+        let side = cube.translated(Vec3::X);
+        assert!(cube.sweep(Vec3::Y, side).is_none());
+        assert_eq!(resolve_aabb_move(cube, Vec3::Y, [side]), Vec3::Y);
+        assert!(cube.sweep(Vec3::X * -1.0, side).is_none());
+        assert_eq!(cube.sweep(Vec3::X, side).unwrap().fraction, 0.0);
+        let corner = cube.translated(Vec3::new(2.0, 2.0, 0.0));
+        let hit = cube.sweep(Vec3::new(1.0, 1.0, 0.0), corner).unwrap();
+        assert_eq!(hit.fraction, 1.0);
+        assert_eq!(hit.normal, Vec3::X * -1.0);
+        assert!(cube.sweep(Vec3::new(1.0, 3.0, 0.0), corner).is_none());
+        assert_eq!(cube.sweep(Vec3::ZERO, cube).unwrap().normal, Vec3::ZERO);
+        assert_eq!(
+            resolve_aabb_move(cube, Vec3::X * 2.0, [cube]),
+            Vec3::X * 2.0
+        );
+    }
+
+    #[test]
+    fn clipped_moves_stop_at_the_nearest_face_and_slide() {
+        let body = Aabb::new(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
+        let near = Aabb::new(Vec3::new(3.0, -2.0, -5.0), Vec3::new(3.01, 6.0, 5.0));
+        let far = near.translated(Vec3::X * 2.0);
+        let floor = Aabb::new(Vec3::new(-5.0, -3.0, -5.0), Vec3::new(5.0, -2.0, 5.0));
+        let delta = Vec3::new(100.0, -6.0, 3.0);
+        let expected = Vec3::new(2.0, -2.0, 3.0);
+        assert_eq!(body.clip_move(delta, &[near, far, floor]), expected);
+        assert_eq!(body.clip_move(delta, &[floor, far, near]), expected);
+        let touching = body.translated(expected);
+        assert_eq!(touching.clip_move(delta, &[floor, near]), Vec3::Z * 3.0);
+        assert_eq!(body.clip_move(delta, &[]), delta);
+        assert_eq!(
+            body.clip_move(Vec3::new(f32::NAN, 0.0, 0.0), &[]),
+            Vec3::ZERO
+        );
+    }
+
+    #[test]
+    fn rounded_gap_does_not_embed_a_fast_actor() {
+        for sign in [-1.0, 1.0] {
+            let body = Aabb::new(Vec3::new(-1024.0, 0.0, 0.0), Vec3::new(-1023.0, 1.0, 1.0));
+            let wall = Aabb::new(Vec3::new(0.2, 0.0, 0.0), Vec3::new(0.3, 1.0, 1.0));
+            let (actor, obstacle) = if sign > 0.0 {
+                (body, wall)
+            } else {
+                (wall, body)
+            };
+            let delta = Vec3::X * (sign * 100_000.0);
+            let moved = actor.translated(actor.clip_move(delta, &[obstacle]));
+            let (left, right) = if sign > 0.0 {
+                (moved, obstacle)
+            } else {
+                (obstacle, moved)
+            };
+            assert!(left.max.x <= right.min.x);
+            assert!((left.max.x - right.min.x).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn ray_distances_do_not_depend_on_direction_scale() {
+        let bounds = Aabb::new(Vec3::X, Vec3::new(2.0, 2.0, 2.0));
+        for magnitude in [f32::from_bits(1), 0.0000001, 1.0, f32::MAX] {
+            let ray = Ray3::new(Vec3::ZERO, Vec3::X * magnitude);
+            assert_eq!(bounds.ray_intersection(ray, 1.0), Some(1.0));
+        }
+    }
+
+    #[test]
+    fn shallow_rays_can_enter_distant_slabs() {
+        let bounds = Aabb::new(
+            Vec3::new(0.5, -1.0, 1_000_000.0),
+            Vec3::new(1.5, 1.0, 1_000_001.0),
+        );
+        let ray = Ray3::new(Vec3::ZERO, Vec3::new(0.000001, 0.0, 1.0));
+        assert_eq!(
+            bounds.ray_intersection(ray, f32::INFINITY),
+            Some(1_000_000.0)
+        );
+        assert_eq!(bounds.ray_intersection(ray, 999_999.0), None);
+        let stationary = Ray3::new(bounds.min, Vec3::ZERO);
+        assert_eq!(bounds.ray_intersection(stationary, 0.0), Some(0.0));
+        assert_eq!(bounds.ray_intersection(stationary, -1.0), None);
+        assert_eq!(bounds.ray_intersection(ray, f32::NAN), None);
+        let invalid = Vec3::new(0.0, f32::NAN, 0.0);
+        assert_eq!(bounds.sweep(invalid, bounds), None);
+        assert_eq!(
+            bounds.ray_intersection(Ray3::new(invalid, Vec3::Y), 1.0),
+            None
+        );
+        assert_eq!(
+            Aabb::new(bounds.max, bounds.min).ray_intersection(ray, 1.0),
+            None
+        );
+    }
+
+    #[test]
+    fn aabb_union_contains_both_boxes() {
+        let a = Aabb::new(Vec3::new(-1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
+        let b = Aabb::new(Vec3::new(0.0, -2.0, 0.5), Vec3::new(3.0, 0.0, 2.0));
+        let union = a.union(b);
+
+        assert!(union.contains(a.min));
+        assert!(union.contains(a.max));
+        assert!(union.contains(b.min));
+        assert!(union.contains(b.max));
+    }
+}

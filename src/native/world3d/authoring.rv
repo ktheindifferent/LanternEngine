@@ -1,0 +1,155 @@
+use rust native;
+use super::*;
+use crate::{Fog, VisualAsset};
+
+impl WorldBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn entity(
+        mut self,
+        impl Into<text> id,
+        impl Into<text> visual,
+        Transform3D transform,
+    ) -> Self {
+        self.world.add_entity(WorldEntity {
+            id: id.into(),
+            visual: visual.into(),
+            transform,
+            tags: Vec::new(),
+        });
+        self
+    }
+
+    pub fn spawn(mut self, impl Into<text> id, Vec3 position, f32 yaw) -> Self {
+        self.world.add_spawn(WorldSpawn {
+            id: id.into(),
+            position,
+            yaw,
+        });
+        self
+    }
+
+    pub fn camera_profile(mut self, WorldCameraProfile profile) -> Self {
+        self.world.add_camera_profile(profile);
+        self
+    }
+
+    pub fn controller_profile(mut self, WorldControllerProfile profile) -> Self {
+        self.world.add_controller_profile(profile);
+        self
+    }
+
+    pub fn transition(mut self, WorldTransition transition) -> Self {
+        self.world.add_transition(transition);
+        self
+    }
+
+    pub fn sequence(mut self, WorldSequence sequence) -> Self {
+        self.world.add_sequence(sequence);
+        self
+    }
+
+    pub fn sequence_step(mut self, impl Into<text> id, WorldSequenceStep step) -> Self {
+        self.world.add_sequence_step(id, step);
+        self
+    }
+
+    pub fn light(mut self, impl Into<text> id, PointLight light) -> Self {
+        self.world.add_light(WorldLight {
+            id: id.into(),
+            light,
+        });
+        self
+    }
+
+    pub fn collider(mut self, impl Into<text> id, Aabb bounds) -> Self {
+        self.world.add_collider(WorldCollider {
+            id: id.into(),
+            bounds,
+        });
+        self
+    }
+
+    pub fn interactable(mut self, WorldInteractable interactable) -> Self {
+        self.world.add_interactable(interactable);
+        self
+    }
+
+    pub fn trigger(mut self, WorldTrigger trigger) -> Self {
+        self.world.add_trigger(trigger);
+        self
+    }
+
+    pub fn build(self) -> World3D {
+        self.world
+    }
+}
+
+pub fn scatter_world_entities(
+    &str prefix,
+    &str visual,
+    ScatterConfig config,
+    mut impl FnMut(f32, f32) -> f32 ground_height_at,
+) -> list<WorldEntity> {
+    let mut seed = config.seed;
+    let mut entities = Vec::with_capacity(config.count);
+    for index in 0..config.count {
+        let x = lerp(config.area.min_x, config.area.max_x, next_unit(&mut seed));
+        let z = lerp(config.area.min_z, config.area.max_z, next_unit(&mut seed));
+        let scale = lerp(config.min_scale, config.max_scale, next_unit(&mut seed));
+        let yaw = next_unit(&mut seed) * std::f32::consts::TAU;
+        let y = if config.align_to_ground {
+            ground_height_at(x, z)
+        } else {
+            0.0
+        };
+        push(entities, WorldEntity {
+            id: format!("{prefix}_{index}"),
+            visual: visual.to_string(),
+            transform: Transform3D {
+                position: Vec3::new(x, y, z),
+                rotation: Vec3::new(0.0, yaw, 0.0),
+                scale: Vec3::new(scale, scale, scale),
+            },
+            tags: Vec::new(),
+        });
+    }
+    entities
+}
+
+pub fn collider_for_entity(&WorldEntity entity, &VisualAsset asset) -> WorldCollider {
+    let mut transform = entity.transform;
+    transform.scale = Vec3::new(
+        transform.scale.x * asset.scale.x,
+        transform.scale.y * asset.scale.y,
+        transform.scale.z * asset.scale.z,
+    );
+    WorldCollider {
+        id: entity.id.clone(),
+        bounds: transform.transform_bounds(asset.bounds),
+    }
+}
+
+pub fn default_world_render_config<'a>(
+    &'a [PointLight] point_lights,
+    option<Fog> fog,
+) -> VisualRenderConfig<'a> {
+    VisualRenderConfig {
+        point_lights,
+        fog,
+        ..VisualRenderConfig::default()
+    }
+}
+
+fn next_unit(&mut u32 seed) -> f32 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 17;
+    *seed ^= *seed << 5;
+    (*seed as f32) / (u32::MAX as f32)
+}
+
+fn lerp(f32 a, f32 b, f32 t) -> f32 {
+    a + (b - a) * t.clamp(0.0, 1.0)
+}

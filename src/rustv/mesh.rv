@@ -1,0 +1,70 @@
+// Sample a centered XZ grid in row-major order. The native caller owns
+// the mesh buffers and lends each vertex to an optional authoring callback.
+use std math;
+
+copy struct MeshGrid(f32 x, f32 z, f32 cell, f32 width, f32 depth);
+copy struct MeshPoint(V3 pos, V2 uv);
+copy struct MeshCell(int a, int b, int c, int d);
+
+export fn mesh_grid(int width, int depth, f32 cell) -> MeshGrid {
+    let w = math.from_int(width);
+    let d = math.from_int(depth);
+    return MeshGrid(w * cell * -0.5, d * cell * -0.5, cell, math.max(w, 1.0), math.max(d, 1.0));
+}
+
+export fn mesh_grid_point(MeshGrid grid, int col, int row) -> MeshPoint {
+    let x = math.from_int(col);
+    let z = math.from_int(row);
+    let pos = V3(grid.x + x * grid.cell, 0.0, grid.z + z * grid.cell);
+    return MeshPoint(pos, V2(x / grid.width, z / grid.depth));
+}
+
+// Both triangles face +Y on a flat grid. Keep the diagonal between
+// the high-X and high-Z corners so changing height preserves the surface.
+export fn mesh_grid_cell(int col, int row, int stride) -> MeshCell {
+    let a = row * stride + col;
+    return MeshCell(a, a + 1, a + stride, a + stride + 1);
+}
+
+// Horizontal discs and rings share the rim of a capped frustum. Each
+// section computes one angle for both radii. The cylinder repeats section
+// zero at U=1 to keep interpolation local to the final triangle pair.
+copy struct MeshRim(V3 first, V3 second, V2 uv, f32 u, V2 direction);
+copy struct MeshSide(MeshRim rim, V3 normal);
+
+export fn mesh_rim(int index, int sides, f32 first, f32 second, f32 height) -> MeshRim {
+    let u = math.from_int(index) / math.from_int(sides);
+    let angle = u * 6.2831855;
+    let x = math.cos(angle);
+    let z = math.sin(angle);
+    let uv = V2(x * 0.5 + 0.5, z * 0.5 + 0.5);
+    return MeshRim(V3(x * first, 0.0, z * first), V3(x * second, height, z * second), uv, u, V2(x, z));
+}
+
+export fn mesh_side(int index, int sides, f32 bottom, f32 top, f32 height) -> MeshSide {
+    let rim = mesh_rim(index, sides, bottom, top, height);
+    let slope = if math.abs(height) > 0.000001 { (bottom - top) / height } else { 0.0 };
+    return MeshSide(rim, normalize3(V3(rim.direction.x, slope, rim.direction.y)));
+}
+
+export fn mesh_ring_cell(int index, int count) -> MeshCell {
+    let outer = index * 2;
+    let next = ((index + 1) % count) * 2;
+    return MeshCell(outer, outer + 1, next + 1, next);
+}
+
+// Compute the inverse transpose once for a whole part. Positions and
+// directions must follow different rules under non-uniform scaling.
+copy struct MeshPlacement(Matrix model, Basis normals);
+copy struct MeshSample(V3 pos, V3 normal);
+
+export fn mesh_placement(Matrix model) -> MeshPlacement {
+    return MeshPlacement(model, normal_matrix(model));
+}
+
+export fn mesh_place(MeshPlacement placement, V3 pos, V3 normal) -> MeshSample {
+    let p = transform_point(placement.model, pos);
+    // f32::EPSILON. A projection onto the eye plane keeps its XYZ coordinates.
+    let inv = if math.abs(p.w) > 1.1920929e-7 { 1.0 / p.w } else { 1.0 };
+    return MeshSample(scale3(V3(p.x, p.y, p.z), inv), normal_from_basis(placement.normals, normal));
+}

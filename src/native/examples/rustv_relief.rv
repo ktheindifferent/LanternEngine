@@ -1,0 +1,318 @@
+use rust native;
+// Author one indexed surface with Mesh::grid_with. Orbiting reuses every
+// buffer. Only a changed waterline or island rebuilds the terrain.
+use lantern_engine::prelude::*;
+
+const W: usize = 800;
+const H: usize = 450;
+const CELLS: usize = 88;
+const PAPER: Color = Color::rgb(241, 246, 224);
+const MINT: Color = Color::rgb(102, 226, 201);
+const SLATE: Color = Color::rgb(119, 164, 179);
+const GOLD: Color = Color::rgb(255, 197, 98);
+const DEEP: Color = Color::rgb(13, 29, 48);
+const ORBIT: f32 = 0.62;
+const ANGLE: f32 = 0.49;
+
+fn peak(f32 x, f32 z, f32 width) -> f32 {
+    (1.0 - (x * x + z * z).sqrt() / width).max(0.0).powi(2)
+}
+
+fn altitude(f32 x, f32 z, f32 phase) -> f32 {
+    let broad = 0.33 - 0.060 * (x * x + z * z);
+    let ridge = x * 0.55 + z + 0.28 * (x * 2.4 + phase).sin();
+    let range = 1.53 * peak(x + 0.78, z + 0.83 + phase.sin() * 0.4, 1.73)
+        + 1.11 * peak(x - 0.35, z + 1.25, 1.28)
+        + 0.75 * peak(x + 1.38, z - 0.27, 1.0)
+        + 0.65 * peak(x - 1.36, z + 0.44, 1.24);
+    let ripples = (x * 5.1 + z + phase).cos() * (z * 4.4 - x).sin() * 0.056
+        + (z * 12.0 + x * 4.0).sin() * (x * 14.9).cos() * 0.018;
+    let inlet = 0.49 * peak(x - 0.35 * (z * 3.0 + phase).sin(), z - 1.68, 1.56);
+    broad + range + 0.15 * (-ridge * ridge * 2.2).exp() + ripples - inlet
+}
+
+fn palette(f32 h) -> Color {
+    let sea = Color::rgb(19, 98, 151);
+    let lagoon = Color::rgb(49, 201, 193);
+    let sand = Color::rgb(255, 222, 139);
+    let moss = Color::rgb(124, 179, 89);
+    let forest = Color::rgb(34, 116, 94);
+    let rock = Color::rgb(107, 104, 126);
+    if h < -0.028 { return sea.mix(lagoon, 1.0 + h * 4.6); }
+    if h < 0.014 { return Color::rgb(192, 249, 224); }
+    if h < 0.17 { return sand.mix(moss, (h - 0.066) * 10.0); }
+    if h < 0.49 { return moss.mix(forest, (h - 0.17) * 3.0); }
+    if h < 0.84 { return forest.mix(rock, (h - 0.49) * 3.8); }
+    rock.mix(PAPER, (h - 0.89) * 5.0)
+}
+
+// The surface meets the top of the slab. Omit the cube lid so it cannot
+// compete with the shallow water for a depth sample.
+fn seabed() -> Mesh {
+    let cube = Mesh::cube(1.0, Color::rgb(30, 103, 145));
+    let mut indices = Vec::new();
+    for tri in cube.indices().as_chunks::<3>().0 {
+        if cube.vertices()[tri[0]].normal.y < 0.5 { indices.extend_from_slice(tri); }
+    }
+    Mesh::new(cube.vertices().to_vec(), indices)
+}
+
+fn island(u8 seed, i32 tide) -> Mesh {
+    let phase = seed as f32 * 1.97;
+    let level = tide as f32 * 0.035;
+    Mesh::grid_with(CELLS, CELLS, 6.0 / CELLS as f32, |x, z, v| {
+        let rim = 3.0 - v.pos.x.abs().max(v.pos.z.abs());
+        let raw = (altitude(v.pos.x, v.pos.z, phase) - level).min(rim - 0.09);
+        let wave = ((x + 3 * z) as f32 * 0.75).sin() * (x as f32 * 0.63).cos();
+        v.pos.y = if raw > 0.0 { raw } else { 0.006 * (1.0 + wave) * (rim * 12.0).min(1.0) };
+        v.color = palette(raw).shade(1.0 + 0.055 * wave);
+    })
+}
+
+// Separate side and cap vertices keep the tower's silhouette crisp.
+fn lighthouse() -> Mesh {
+    let coral = Color::rgb(250, 78, 43);
+    let roof = Color::rgb(45, 57, 82);
+    let mut parts = Vec::new();
+    let mut y = 0.0;
+    for (bottom, top, height, color) in [
+        (0.27, 0.20, 0.15, roof),
+        (0.185, 0.156, 0.24, PAPER),
+        (0.156, 0.127, 0.23, coral),
+        (0.127, 0.098, 0.23, PAPER),
+        (0.17, 0.17, 0.046, roof),
+        (0.105, 0.105, 0.13, GOLD),
+        (0.16, 0.0, 0.14, coral),
+    ] {
+        let offset = Mat4::translation(Vec3::new(0.0, y, 0.0));
+        parts.push((Mesh::tapered_cylinder(16, bottom, top, height, color), offset));
+        y += height;
+    }
+    Mesh::combine(parts)
+}
+
+struct Relief {
+    Renderer3D renderer,
+    Mesh land,
+    Mesh base,
+    Mesh pine,
+    Mesh beacon,
+    Mat4 foot,
+    list<Mat4> trees,
+    f32 yaw,
+    f32 pitch,
+    u8 seed,
+    i32 tide,
+}
+
+impl Relief {
+    fn new() -> Self {
+        let mut renderer = Renderer3D::new(W, H);
+        renderer.set_options(RenderOptions { capture_surface: false, ..RenderOptions::default() });
+        renderer.set_software_lighting(SoftwareLighting::Flat);
+        let mut app = Self {
+            renderer, land: Mesh::default(), trees: Vec::new(),
+            base: seabed(),
+            pine: Mesh::cone(6, 0.086, 0.35, Color::rgb(29, 112, 83)),
+            beacon: lighthouse(), foot: Mat4::IDENTITY,
+            yaw: ORBIT, pitch: ANGLE, seed: 0, tide: 0,
+        };
+        app.rebuild();
+        app
+    }
+
+    fn rebuild(&mut self) {
+        self.land = island(self.seed, self.tide);
+        self.trees.clear();
+        let floor = altitude(1.34, 1.13, self.seed as f32 * 1.97) - self.tide as f32 * 0.035;
+        self.foot = Mat4::translation(Vec3::new(1.34, floor.max(0.0) - 0.06, 1.13));
+        let mut state = 12_345u32 + self.seed as u32;
+        let mut sample = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 * (5.0 / 16_777_216.0) - 2.5
+        };
+        for i in 0..385 {
+            let (x, z) = (sample(), sample());
+            if (x - 1.34).abs() < 0.54 && (z - 1.13).abs() < 0.48 { continue; }
+            let y = altitude(x, z, self.seed as f32 * 1.97) - self.tide as f32 * 0.035;
+            if !(0.155..0.59).contains(&y) { continue; }
+            let size = 0.51 + (i % 11) as f32 * 0.067;
+            let p = Mat4::translation(Vec3::new(x, y - 0.025, z));
+            self.trees.push(p * Mat4::scale(Vec3::new(size, size, size)));
+        }
+    }
+
+    fn orbit(&mut self, f32 dx, f32 dy) {
+        self.yaw = (self.yaw + dx).rem_euclid(std::f32::consts::TAU);
+        self.pitch = (self.pitch + dy).clamp(0.28, 0.78);
+    }
+
+    fn change(&mut self, i32 level, bool next) {
+        let tide = level.clamp(-3, 7);
+        if next || tide != self.tide {
+            self.tide = tide;
+            if next { self.seed = (self.seed + 1) % 8; }
+            self.rebuild();
+        }
+    }
+
+    fn surface(&mut self, &mut Frame frame) {
+        let focus = Vec3::new(0.0, -0.39, 0.0);
+        let orbit = Vec3::new(self.yaw.sin() * self.pitch.cos(), self.pitch.sin(),
+                              self.yaw.cos() * self.pitch.cos());
+        let eye = focus + orbit * 16.0;
+        let fov = (self.pitch.sin() * 0.99).max(0.43);
+        let view = Mat4::perspective(fov, W as f32 / H as f32, 0.05, 45.0)
+            * Mat4::look_at(eye, focus, Vec3::Y);
+        self.renderer.begin_view(frame, eye);
+        let sun = Material {
+            ambient: 0.59,
+            light: DirectionalLight {
+                direction: Vec3::new(0.59, -0.78, -0.29).normalized(),
+                intensity: 0.74,
+                color: Color::rgb(255, 242, 216),
+            },
+            ..Material::default()
+        };
+        let slab = Mat4::translation(Vec3::new(0.0, -0.137, 0.0))
+            * Mat4::scale(Vec3::new(6.0, 0.274, 6.0));
+        self.renderer.draw_mesh_material(frame, &self.base, slab, view, &sun);
+        self.renderer.draw_mesh_material(frame, &self.land, Mat4::IDENTITY, view, &sun);
+        self.renderer.draw_mesh_material(frame, &self.beacon, self.foot, view, &sun);
+        for transform in &self.trees {
+            self.renderer.draw_mesh_material(frame, &self.pine, *transform, view, &sun);
+        }
+    }
+}
+
+impl Game for Relief {
+    fn update(&mut self, &Input input, &mut Audio _audio, &mut EngineControl control, f32 dt) {
+        if input.pressed(Key::Escape) { control.quit(); }
+        let dx = i32::from(input.down(Key::Right)) - i32::from(input.down(Key::Left));
+        self.orbit(dx as f32 * dt * 1.7, 0.0);
+        if input.mouse_down(MouseButton::Left) && input.mouse_y < 386 {
+            self.orbit(-input.mouse_dx * 0.009, input.mouse_dy * 0.004);
+        }
+        let click = input.mouse_pressed_position(MouseButton::Left);
+        let hit = |x: i32, w: i32| click.is_some_and(|(px, py)| {
+            (388..428).contains(&py) && (x..x + w).contains(&px)
+        });
+        let up = input.pressed_or_repeated(Key::Up) || hit(540, 36);
+        let down = input.pressed_or_repeated(Key::Down) || hit(328, 36);
+        let next = input.pressed(Key::Space) || hit(606, 166);
+        let level = self.tide + i32::from(up) - i32::from(down) + input.mouse_wheel_y.signum();
+        self.change(level, next);
+        if input.pressed(Key::R) {
+            self.yaw = ORBIT;
+            self.pitch = ANGLE;
+            self.change(0, false);
+        }
+    }
+
+    fn render(&mut self, &mut Frame frame) {
+        frame.vertical_gradient_rect(0, 0, W as i32, H as i32,
+            Color::rgb(11, 27, 49), Color::rgb(26, 58, 72));
+        for y in (86..375).step_by(24) {
+            for x in (40..780).step_by(24) { frame.set(x, y, Color::rgb(52, 91, 104)); }
+        }
+        self.surface(frame);
+        draw_text_scaled(frame, 30, 27, 4, "RELIEF", PAPER);
+        draw_text_scaled(frame, 31, 66, 1, "LANTERN  /  MESH LAB", MINT);
+        frame.rounded_rect(620, 27, 150, 34, 8, DEEP);
+        frame.filled_circle(639, 44, 4.0, GOLD);
+        draw_text_scaled(frame, 655, 40, 1, &format!("ISLAND  {:02} / 08", self.seed + 1), PAPER);
+        frame.rounded_rect(26, 386, 748, 44, 12, DEEP);
+        draw_text_scaled(frame, 45, 404, 1, "DRAG TO ORBIT", MINT);
+        draw_text_scaled(frame, 174, 404, 1, "R  RESET", SLATE);
+        draw_text_scaled(frame, 269, 404, 1, "TIDE", PAPER);
+        for (x, label) in [(330, "-"), (542, "+")] {
+            frame.rounded_rect(x, 392, 32, 32, 8, Color::rgb(35, 71, 85));
+            draw_text_scaled(frame, x + 11, 401, 2, label, MINT);
+        }
+        for i in 0..=10 {
+            let tint = if i <= self.tide + 3 { MINT } else { Color::rgb(46, 75, 89) };
+            frame.rounded_rect(377 + i * 14, 403, 10, 10, 2, tint);
+        }
+        frame.rounded_rect(607, 391, 162, 34, 8, GOLD);
+        draw_text_scaled(frame, 628, 404, 1, "NEXT ISLAND  >", DEEP);
+    }
+}
+
+fn main() -> result<(), text> {
+    let demo = Relief::new();
+    #[cfg(not(target_os = "emscripten"))]
+    if let some(option) = std::env::args().nth(1) {
+        let args = std::env::args().collect::<Vec<_>>();
+        if option != "--png" || args.len() != 3 {
+            return err("Usage: rustv_relief [--png PATH]".to_string());
+        }
+        let mut demo = demo;
+        let mut frame = Frame::new(W, H);
+        demo.render(&mut frame);
+        return frame.write_png(&args[2]);
+    }
+    let mut config = EngineConfig::new("Lantern Relief", W, H);
+    config.scale = 1;
+    config.capture_mouse = false;
+    config.audio_enabled = false;
+    config.graphics_backend = GraphicsBackendKind::Software;
+    config.target_fps = some(60);
+    Engine::from_config(config)?.play(demo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn border_meets_the_waterline_and_has_one_open_face() {
+        let mesh = island(0, 0);
+        assert_eq!(mesh.vertices().len(), (CELLS + 1) * (CELLS + 1));
+        assert_eq!(mesh.indices().len(), CELLS * CELLS * 6);
+        for (i, vertex) in mesh.vertices().iter().enumerate() {
+            let (x, z) = (i % (CELLS + 1), i / (CELLS + 1));
+            if x == 0 || z == 0 || x == CELLS || z == CELLS {
+                assert_eq!(vertex.pos.y, 0.0);
+            }
+        }
+        let base = seabed();
+        assert_eq!(base.indices().len(), 30);
+        for &idx in base.indices() {
+            assert!(base.vertices()[idx].normal.y < 0.5);
+        }
+    }
+
+    #[test]
+    fn moving_the_camera_and_unchanged_tide_reuse_the_mesh() {
+        let mut demo = Relief::new();
+        let before = demo.land.vertices().as_ptr();
+        demo.orbit(20.0, 9.0);
+        assert_eq!(demo.pitch, 0.78);
+        demo.orbit(-40.0, -9.0);
+        assert_eq!(demo.pitch, 0.28);
+        assert!((0.0..std::f32::consts::TAU).contains(&demo.yaw));
+        demo.change(0, false);
+        assert_eq!(demo.land.vertices().as_ptr(), before);
+    }
+
+    #[test]
+    fn water_clamps_and_every_island_returns_to_its_original_surface() {
+        let mut demo = Relief::new();
+        let before = demo.land.clone();
+        for _ in 0..8 {
+            demo.change(-100, false);
+            assert_eq!(demo.tide, -3);
+            let high = demo.land.bounds().max.y;
+            demo.change(100, false);
+            assert_eq!(demo.tide, 7);
+            assert!(demo.land.bounds().max.y < high);
+            demo.change(0, true);
+        }
+        assert_eq!(demo.seed, 0);
+        for (a, b) in before.vertices().iter().zip(demo.land.vertices()) {
+            assert_eq!(a.pos, b.pos);
+            assert_eq!(a.normal, b.normal);
+            assert_eq!(a.color, b.color);
+        }
+    }
+}

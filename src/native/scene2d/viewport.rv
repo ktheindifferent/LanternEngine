@@ -1,0 +1,102 @@
+use rust native;
+//! A shared transform for drawing, picking and 2D scene navigation.
+use super::{Aabb2D, Frame, SceneCamera2D, SceneTilemap2D, Vec2};
+use std::ops::Range;
+
+/// A centered orthographic view. Both coordinate systems have positive Y
+/// pointing down. Screen positions are measured from the top left in logical
+/// units, including when the frame has a higher physical resolution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport2D {
+    Vec2 focus,
+    Vec2 size,
+    f32 zoom,
+}
+
+impl Viewport2D {
+    /// Rejects non-finite parameters and non-positive dimensions or zoom.
+    pub fn new(Vec2 focus, Vec2 size, f32 zoom) -> option<Self> {
+        (focus.is_finite()
+            && size.is_finite()
+            && size.x > 0.0
+            && size.y > 0.0
+            && zoom.is_finite()
+            && zoom > 0.0)
+            .then_some(Self { focus, size, zoom })
+    }
+
+    /// World coordinates at the center of the view.
+    pub fn focus(self) -> Vec2 {
+        self.focus
+    }
+
+    /// Width and height in logical screen units.
+    pub fn size(self) -> Vec2 {
+        self.size
+    }
+
+    /// Logical screen units per world unit.
+    pub fn zoom(self) -> f32 {
+        self.zoom
+    }
+
+    /// Project a point, preserving off-screen positions. A non-finite
+    /// result (including overflow) returns `None`.
+    pub fn world_to_screen(self, Vec2 point) -> option<Vec2> {
+        #[cfg(feature = "rustv")]
+        let result: Vec2 = crate::rustv::rv_scene_project(
+            self.focus.into(), self.size.into(), self.zoom, point.into(),
+        ).into();
+        #[cfg(not(feature = "rustv"))]
+        let result = self.size * 0.5 + (point - self.focus) * self.zoom;
+        result.is_finite().then_some(result)
+    }
+
+    /// Map a logical pointer position back to world space. Positions
+    /// outside the frame are valid, so dragging can cross its edges.
+    pub fn screen_to_world(self, Vec2 point) -> option<Vec2> {
+        #[cfg(feature = "rustv")]
+        let result: Vec2 = crate::rustv::rv_scene_unproject(
+            self.focus.into(), self.size.into(), self.zoom, point.into(),
+        ).into();
+        #[cfg(not(feature = "rustv"))]
+        let result = self.focus + (point - self.size * 0.5) / self.zoom;
+        result.is_finite().then_some(result)
+    }
+
+    /// World-space locations of the top-left and bottom-right edges.
+    pub fn visible_bounds(self) -> option<Aabb2D> {
+        Some(Aabb2D {
+            min: self.screen_to_world(Vec2::default())?,
+            max: self.screen_to_world(self.size)?,
+        })
+    }
+
+    #[cfg(feature = "rustv")]
+    pub(super) fn tiles(self, &SceneTilemap2D map) -> (Range<usize>, Range<usize>) {
+        let axis = |origin, step, count, focus, extent| {
+            let range = crate::rustv::rv_visible_tiles(
+                origin, step, count as u64, focus, extent, self.zoom,
+            );
+            range.p_first as usize..range.p_past as usize
+        };
+        (
+            axis(map.origin.x, map.tile_size.x, map.columns, self.focus.x, self.size.x),
+            axis(map.origin.y, map.tile_size.y, map.rows, self.focus.y, self.size.y),
+        )
+    }
+
+    // Keep the reference renderer independent of visibility calculations.
+    #[cfg(not(feature = "rustv"))]
+    pub(super) fn tiles(self, &SceneTilemap2D map) -> (Range<usize>, Range<usize>) {
+        (0..map.columns, 0..map.rows)
+    }
+}
+
+impl SceneCamera2D {
+    /// Use the same transform as 2D sprite, tilemap and debug rendering.
+    pub fn viewport(&self, &Frame frame) -> option<Viewport2D> {
+        let (width, height) = frame.logical_extent();
+        Viewport2D::new(self.position, Vec2::new(width as f32, height as f32), self.zoom)
+    }
+}

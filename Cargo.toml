@@ -16,8 +16,25 @@ jpeg-decoder = { version = "0.3.2", default-features = false, optional = true }
 serde_json = { version = "1.0.145", optional = true }
 
 [features]
-default = []
+default = ["rustv"]
+rustv = []
+# RustV's windowless wasm32 host drives the mixer one update at a time.
+rustv-worker = ["rustv"]
 gltf-import = ["dep:gltf", "dep:image-webp", "dep:jpeg-decoder", "dep:serde_json"]
+
+# The RustV SDK exports src/ and assets/ for the Lantern SDK. Cargo resolves
+# explicit example declarations even when building just the library.
+[[example]]
+name = "rustv_ink"
+path = "src/examples/rustv_ink.rs"
+required-features = ["rustv"]
+test = true
+
+[[example]]
+name = "rustv_chimes"
+path = "src/examples/rustv_chimes.rs"
+required-features = ["rustv"]
+test = true
 
 # Linux uses the SDL release that generated these bindings instead of silently
 # loading an older system ABI. Static linkage also prevents the dynamic loader
@@ -30,7 +47,12 @@ jni = "0.21.1"
 ndk-context = "0.1.1"
 sdl3-sys = { version = "0.6.8", default-features = false, features = ["build-from-source", "assert-level-release", "no-sdl-hidapi", "sdl-joystick", "no-sdl-haptic", "no-sdl-camera", "no-sdl-power", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
 
-[target.'cfg(all(not(target_os = "linux"), not(target_os = "android"), not(target_os = "emscripten")))'.dependencies]
+# A Cargo links override skips sdl3-sys's build script, including the
+# default assertion policy. Match the other RustV-SDL targets explicitly.
+[target.'cfg(target_os = "windows")'.dependencies]
+sdl3-sys = { version = "0.6.8", default-features = false, features = ["no-link", "assert-level-release"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "android", target_os = "emscripten", target_os = "windows")))'.dependencies]
 sdl3-sys = { version = "0.6.8", default-features = false, features = ["no-link"] }
 
 # Emscripten's built-in `-sUSE_SDL=2` port exposes the SDL2 ABI and cannot

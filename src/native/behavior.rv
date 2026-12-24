@@ -1,0 +1,3372 @@
+use rust native;
+//! Portable, deterministic event/condition/action behavior graphs.
+//!
+//! `lantern_behavior 1` is the compact linear authoring format shipped by
+//! Lantern Studio 0.1.1. The Engine keeps accepting it and migrates it to the
+//! graph model in memory. `lantern_behavior 2` is the shared Engine/Studio
+//! contract with stable node, port, edge, group, and metadata identities.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::fmt;
+
+use crate::{Vec3, World3D, WorldCommand, WorldRuntime};
+
+#[cfg(feature = "rustv")]
+use crate::rustv::rv_behavior_next_timer as next_timer;
+
+#[cfg(not(feature = "rustv"))]
+fn next_timer(f64 now, f64 due, f64 interval) -> f64 {
+    if due > now { return due; }
+    if due + interval > now { return due + interval; }
+    let next = now + (interval - now % interval);
+    if next > now { next } else { f64::from_bits(now.to_bits() + 1) }
+}
+
+pub const BEHAVIOR_ASSET_VERSION: u32 = 2;
+pub const BEHAVIOR_V1_HEADER: &str = "lantern_behavior 1";
+pub const BEHAVIOR_V2_HEADER: &str = "lantern_behavior 2";
+pub const MAX_BEHAVIOR_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_BEHAVIOR_NODES: usize = 4096;
+pub const MAX_BEHAVIOR_EDGES: usize = 16_384;
+pub const MAX_BEHAVIOR_GROUPS: usize = 1024;
+pub const MAX_BEHAVIOR_DIAGNOSTICS: usize = 256;
+pub const DEFAULT_BEHAVIOR_STEP_BUDGET: usize = 2048;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BehaviorSourceVersion {
+    V1,
+    V2,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BehaviorParseReport {
+    pub BehaviorAsset asset,
+    pub BehaviorSourceVersion source_version,
+    pub list<text> migration_notes,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BehaviorAsset {
+    pub u32 version,
+    pub text id,
+    pub BehaviorMetadata metadata,
+    pub list<BehaviorNode> nodes,
+    pub list<BehaviorEdge> edges,
+    pub list<BehaviorGroup> groups,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BehaviorMetadata {
+    pub text name,
+    pub text description,
+    pub map<text, text> values,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BehaviorNode {
+    pub text id,
+    pub BehaviorNodeKind kind,
+    pub [f32; 2] position,
+    pub text label,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BehaviorNodeKind {
+    GameStart,
+    Timer {
+        seconds: f32,
+    },
+    Signal {
+        signal: text,
+    },
+    TriggerEnter {
+        trigger: text,
+    },
+    TriggerExit {
+        trigger: text,
+    },
+    Interaction {
+        target: text,
+    },
+    Sequence,
+    Branch,
+    Parallel,
+    Wait {
+        seconds: f32,
+    },
+    Once {
+        key: text,
+    },
+    Gate {
+        key: text,
+        open_when: bool,
+    },
+    Reroute,
+    FlagEquals {
+        key: text,
+        value: bool,
+    },
+    CounterAtLeast {
+        key: text,
+        value: i32,
+    },
+    EntityVisible {
+        id: text,
+        value: bool,
+    },
+    EntityEnabled {
+        id: text,
+        value: bool,
+    },
+    EntityHasTag {
+        id: text,
+        tag: text,
+    },
+    ReferenceExists {
+        kind: BehaviorReferenceKind,
+        id: text,
+    },
+    WorldAction(WorldCommand),
+    HostEffect(BehaviorHostEffect),
+    Comment {
+        text: text,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BehaviorReferenceKind {
+    Entity,
+    Spawn,
+    Light,
+    Trigger,
+    Interaction,
+    Transition,
+    Sequence,
+    CameraProfile,
+    ControllerProfile,
+    Asset,
+    Signal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BehaviorHostEffect {
+    PlaySound { id: text },
+    ShowDialogue { id: text },
+    ShowUi { id: text },
+    HideUi { id: text },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BehaviorEdge {
+    pub text id,
+    pub text from_node,
+    pub text from_port,
+    pub text to_node,
+    pub text to_port,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BehaviorGroup {
+    pub text id,
+    pub text label,
+    pub list<text> node_ids,
+    pub bool collapsed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BehaviorPortDirection {
+    Input,
+    Output,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BehaviorPortType {
+    Flow,
+    Bool,
+    Int,
+    Float,
+    Text,
+    Vec3,
+    Entity,
+    Asset,
+    Signal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BehaviorPort {
+    pub &'static str id,
+    pub &'static str label,
+    pub BehaviorPortDirection direction,
+    pub BehaviorPortType value_type,
+    pub bool required,
+    pub bool multiple,
+}
+
+impl BehaviorPort {
+    const fn input(
+        &'static str id,
+        &'static str label,
+        BehaviorPortType value_type,
+        bool required,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            direction: BehaviorPortDirection::Input,
+            value_type,
+            required,
+            multiple: false,
+        }
+    }
+
+    const fn output(
+        &'static str id,
+        &'static str label,
+        BehaviorPortType value_type,
+        bool multiple,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            direction: BehaviorPortDirection::Output,
+            value_type,
+            required: false,
+            multiple,
+        }
+    }
+}
+
+impl BehaviorNodeKind {
+    pub fn family(&self) -> BehaviorNodeFamily {
+        match self {
+            Self::GameStart
+            | Self::Timer { .. }
+            | Self::Signal { .. }
+            | Self::TriggerEnter { .. }
+            | Self::TriggerExit { .. }
+            | Self::Interaction { .. } => BehaviorNodeFamily::Event,
+            Self::Sequence
+            | Self::Branch
+            | Self::Parallel
+            | Self::Wait { .. }
+            | Self::Once { .. }
+            | Self::Gate { .. }
+            | Self::Reroute => BehaviorNodeFamily::Flow,
+            Self::FlagEquals { .. }
+            | Self::CounterAtLeast { .. }
+            | Self::EntityVisible { .. }
+            | Self::EntityEnabled { .. }
+            | Self::EntityHasTag { .. }
+            | Self::ReferenceExists { .. } => BehaviorNodeFamily::Condition,
+            Self::WorldAction(_) | Self::HostEffect(_) => BehaviorNodeFamily::Action,
+            Self::Comment { .. } => BehaviorNodeFamily::Organization,
+        }
+    }
+
+    pub fn ports(&self) -> list<BehaviorPort> {
+        let flow_in = || BehaviorPort::input("in", "In", BehaviorPortType::Flow, true);
+        let flow_out = || BehaviorPort::output("out", "Out", BehaviorPortType::Flow, true);
+        match self {
+            Self::GameStart
+            | Self::Timer { .. }
+            | Self::Signal { .. }
+            | Self::TriggerEnter { .. }
+            | Self::TriggerExit { .. }
+            | Self::Interaction { .. } => list![flow_out()],
+            Self::Branch => list![
+                flow_in(),
+                BehaviorPort::input("condition", "Condition", BehaviorPortType::Bool, true),
+                BehaviorPort::output("true", "True", BehaviorPortType::Flow, true),
+                BehaviorPort::output("false", "False", BehaviorPortType::Flow, true),
+            ],
+            Self::Sequence | Self::Parallel => list![flow_in(), flow_out()],
+            Self::Wait { .. } | Self::Once { .. } | Self::Gate { .. } | Self::Reroute => {
+                list![flow_in(), flow_out()]
+            }
+            Self::FlagEquals { .. }
+            | Self::CounterAtLeast { .. }
+            | Self::EntityVisible { .. }
+            | Self::EntityEnabled { .. }
+            | Self::EntityHasTag { .. }
+            | Self::ReferenceExists { .. } => list![
+                BehaviorPort::input("in", "In", BehaviorPortType::Flow, false),
+                BehaviorPort::output("true", "True", BehaviorPortType::Flow, true),
+                BehaviorPort::output("false", "False", BehaviorPortType::Flow, true),
+                BehaviorPort::output("value", "Value", BehaviorPortType::Bool, true),
+            ],
+            Self::WorldAction(_) | Self::HostEffect(_) => list![flow_in(), flow_out()],
+            Self::Comment { .. } => Vec::new(),
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::GameStart => "Game Start",
+            Self::Timer { .. } => "Timer",
+            Self::Signal { .. } => "Signal",
+            Self::TriggerEnter { .. } => "Trigger Enter",
+            Self::TriggerExit { .. } => "Trigger Exit",
+            Self::Interaction { .. } => "Interaction",
+            Self::Sequence => "Sequence",
+            Self::Branch => "Branch",
+            Self::Parallel => "Parallel",
+            Self::Wait { .. } => "Wait",
+            Self::Once { .. } => "Once",
+            Self::Gate { .. } => "Gate",
+            Self::Reroute => "Reroute",
+            Self::FlagEquals { .. } => "Flag Equals",
+            Self::CounterAtLeast { .. } => "Counter At Least",
+            Self::EntityVisible { .. } => "Entity Visible",
+            Self::EntityEnabled { .. } => "Entity Enabled",
+            Self::EntityHasTag { .. } => "Entity Has Tag",
+            Self::ReferenceExists { .. } => "Reference Exists",
+            Self::WorldAction(_) => "World Action",
+            Self::HostEffect(_) => "Host Effect",
+            Self::Comment { .. } => "Comment",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BehaviorNodeFamily {
+    Event,
+    Flow,
+    Condition,
+    Action,
+    Organization,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BehaviorDiagnosticSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BehaviorDiagnostic {
+    pub BehaviorDiagnosticSeverity severity,
+    pub &'static str code,
+    pub text message,
+    pub option<text> node_id,
+    pub option<text> edge_id,
+}
+
+impl BehaviorDiagnostic {
+    fn node(
+        BehaviorDiagnosticSeverity severity,
+        &'static str code,
+        &str node_id,
+        impl Into<text> message,
+    ) -> Self {
+        Self {
+            severity,
+            code,
+            message: message.into(),
+            node_id: some(node_id.to_string()),
+            edge_id: none(),
+        }
+    }
+
+    fn edge(
+        BehaviorDiagnosticSeverity severity,
+        &'static str code,
+        &str edge_id,
+        impl Into<text> message,
+    ) -> Self {
+        Self {
+            severity,
+            code,
+            message: message.into(),
+            node_id: none(),
+            edge_id: some(edge_id.to_string()),
+        }
+    }
+
+    fn asset(
+        BehaviorDiagnosticSeverity severity,
+        &'static str code,
+        impl Into<text> message,
+    ) -> Self {
+        Self {
+            severity,
+            code,
+            message: message.into(),
+            node_id: none(),
+            edge_id: none(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BehaviorReferenceCatalog {
+    pub set<text> entities,
+    pub set<text> spawns,
+    pub set<text> lights,
+    pub set<text> triggers,
+    pub set<text> interactions,
+    pub set<text> transitions,
+    pub set<text> sequences,
+    pub set<text> camera_profiles,
+    pub set<text> controller_profiles,
+    pub set<text> assets,
+    pub set<text> signals,
+}
+
+impl BehaviorReferenceCatalog {
+    pub fn from_world(&World3D world) -> Self {
+        Self {
+            entities: world
+                .entities()
+                .iter()
+                .map(|value| value.id.clone())
+                .collect(),
+            spawns: world
+                .spawns()
+                .iter()
+                .map(|value| value.id.clone())
+                .collect(),
+            lights: world
+                .lights()
+                .iter()
+                .map(|value| value.id.clone())
+                .collect(),
+            triggers: world
+                .triggers()
+                .iter()
+                .map(|value| value.id.clone())
+                .collect(),
+            interactions: world
+                .interactables()
+                .iter()
+                .map(|value| value.id.clone())
+                .collect(),
+            transitions: world
+                .transitions()
+                .iter()
+                .map(|value| value.id.clone())
+                .collect(),
+            sequences: world
+                .sequences()
+                .iter()
+                .map(|value| value.id.clone())
+                .collect(),
+            camera_profiles: world
+                .camera_profiles()
+                .iter()
+                .map(|value| value.id.clone())
+                .collect(),
+            controller_profiles: world
+                .controller_profiles()
+                .iter()
+                .map(|value| value.id.clone())
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    fn contains(&self, BehaviorReferenceKind kind, &str id) -> bool {
+        match kind {
+            BehaviorReferenceKind::Entity => self.entities.contains(id),
+            BehaviorReferenceKind::Spawn => self.spawns.contains(id),
+            BehaviorReferenceKind::Light => self.lights.contains(id),
+            BehaviorReferenceKind::Trigger => self.triggers.contains(id),
+            BehaviorReferenceKind::Interaction => self.interactions.contains(id),
+            BehaviorReferenceKind::Transition => self.transitions.contains(id),
+            BehaviorReferenceKind::Sequence => self.sequences.contains(id),
+            BehaviorReferenceKind::CameraProfile => self.camera_profiles.contains(id),
+            BehaviorReferenceKind::ControllerProfile => self.controller_profiles.contains(id),
+            BehaviorReferenceKind::Asset => self.assets.contains(id),
+            BehaviorReferenceKind::Signal => self.signals.contains(id),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BehaviorProgram {
+    BehaviorAsset asset,
+    HashMap<text, usize> node_index,
+    HashMap<(text, text), list<usize>> outgoing,
+    HashMap<(text, text), list<usize>> incoming,
+    list<BehaviorDiagnostic> diagnostics,
+}
+
+/// Stateless compiler facade for callers that want optional world/project
+/// reference validation without coupling compilation to file I/O.
+#[derive(Clone, Debug, Default)]
+pub struct BehaviorCompiler {
+    option<BehaviorReferenceCatalog> references,
+}
+
+impl BehaviorCompiler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_references(BehaviorReferenceCatalog references) -> Self {
+        Self {
+            references: some(references),
+        }
+    }
+
+    pub fn references(&self) -> option<&BehaviorReferenceCatalog> {
+        self.references.as_ref()
+    }
+
+    pub fn compile(&self, &BehaviorAsset asset) -> result<BehaviorProgram, BehaviorCompileError> {
+        compile_behavior(asset, self.references.as_ref())
+    }
+}
+
+impl BehaviorProgram {
+    pub fn asset(&self) -> &BehaviorAsset {
+        &self.asset
+    }
+
+    pub fn diagnostics(&self) -> &[BehaviorDiagnostic] {
+        &self.diagnostics
+    }
+
+    pub fn node(&self, &str id) -> option<&BehaviorNode> {
+        self.node_index
+            .get(id)
+            .map(|index| &self.asset.nodes[*index])
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BehaviorCompileError {
+    pub list<BehaviorDiagnostic> diagnostics,
+}
+
+impl fmt::Display for BehaviorCompileError {
+    fn fmt(&self, &mut fmt::Formatter<'_> formatter) -> fmt::Result {
+        if let some(first) = self
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.severity == BehaviorDiagnosticSeverity::Error)
+        {
+            write!(formatter, "behavior compile failed: {}", first.message)
+        } else {
+            formatter.write_str("behavior compile failed")
+        }
+    }
+}
+
+impl std::error::Error for BehaviorCompileError {}
+
+impl BehaviorAsset {
+    pub fn parse(&str source) -> result<BehaviorParseReport, BehaviorParseError> {
+        parse_behavior(source)
+    }
+
+    pub fn serialize_v2(&self) -> result<text, text> {
+        serialize_behavior_v2(self)
+    }
+
+    pub fn compile(&self) -> result<BehaviorProgram, BehaviorCompileError> {
+        BehaviorCompiler::new().compile(self)
+    }
+
+    pub fn compile_with_references(
+        &self,
+        &BehaviorReferenceCatalog references,
+    ) -> result<BehaviorProgram, BehaviorCompileError> {
+        BehaviorCompiler::with_references(references.clone()).compile(self)
+    }
+
+    /// Returns compile diagnostics without discarding warnings when the graph
+    /// is executable or errors when it is still being authored.
+    pub fn diagnostics(&self) -> list<BehaviorDiagnostic> {
+        match self.compile() {
+            ok(program) => program.diagnostics,
+            err(error) => error.diagnostics,
+        }
+    }
+
+    pub fn diagnostics_with_references(
+        &self,
+        &BehaviorReferenceCatalog references,
+    ) -> list<BehaviorDiagnostic> {
+        match self.compile_with_references(references) {
+            ok(program) => program.diagnostics,
+            err(error) => error.diagnostics,
+        }
+    }
+}
+
+fn compile_behavior(
+    &BehaviorAsset asset,
+    option<&BehaviorReferenceCatalog> references,
+) -> result<BehaviorProgram, BehaviorCompileError> {
+    let mut diagnostics = Vec::new();
+    let mut node_index = HashMap::new();
+    let mut edge_ids = HashSet::new();
+    let mut outgoing: HashMap<(text, text), list<usize>> = HashMap::new();
+    let mut incoming: HashMap<(text, text), list<usize>> = HashMap::new();
+
+    if asset.version != BEHAVIOR_ASSET_VERSION {
+        push_diagnostic(
+            &mut diagnostics,
+            BehaviorDiagnostic::asset(
+                BehaviorDiagnosticSeverity::Error,
+                "BHV001",
+                format!(
+                    "unsupported behavior version {}; expected {}",
+                    asset.version, BEHAVIOR_ASSET_VERSION
+                ),
+            ),
+        );
+    }
+    if let err(message) = validate_identifier(&asset.id, "behavior id") {
+        push_diagnostic(
+            &mut diagnostics,
+            BehaviorDiagnostic::asset(BehaviorDiagnosticSeverity::Error, "BHV002", message),
+        );
+    }
+    if len(asset.nodes) > MAX_BEHAVIOR_NODES {
+        push_diagnostic(
+            &mut diagnostics,
+            BehaviorDiagnostic::asset(
+                BehaviorDiagnosticSeverity::Error,
+                "BHV003",
+                format!("behavior exceeds the {MAX_BEHAVIOR_NODES} node limit"),
+            ),
+        );
+    }
+    if len(asset.edges) > MAX_BEHAVIOR_EDGES {
+        push_diagnostic(
+            &mut diagnostics,
+            BehaviorDiagnostic::asset(
+                BehaviorDiagnosticSeverity::Error,
+                "BHV004",
+                format!("behavior exceeds the {MAX_BEHAVIOR_EDGES} edge limit"),
+            ),
+        );
+    }
+
+    for (index, node) in asset.nodes.iter().enumerate() {
+        if is_some(node_index.insert(node.id.clone(), index)) {
+            push_diagnostic(
+                &mut diagnostics,
+                BehaviorDiagnostic::node(
+                    BehaviorDiagnosticSeverity::Error,
+                    "BHV010",
+                    &node.id,
+                    format!("node id '{}' is duplicated", node.id),
+                ),
+            );
+        }
+        if let err(message) = validate_identifier(&node.id, "node id") {
+            push_diagnostic(
+                &mut diagnostics,
+                BehaviorDiagnostic::node(
+                    BehaviorDiagnosticSeverity::Error,
+                    "BHV011",
+                    &node.id,
+                    message,
+                ),
+            );
+        }
+        if !node.position[0].is_finite() || !node.position[1].is_finite() {
+            push_diagnostic(
+                &mut diagnostics,
+                BehaviorDiagnostic::node(
+                    BehaviorDiagnosticSeverity::Error,
+                    "BHV012",
+                    &node.id,
+                    "node position must contain finite numbers",
+                ),
+            );
+        }
+        validate_node_payload(node, references, &mut diagnostics);
+    }
+
+    for (edge_index, edge) in asset.edges.iter().enumerate() {
+        if !edge_ids.insert(edge.id.clone()) {
+            push_diagnostic(
+                &mut diagnostics,
+                BehaviorDiagnostic::edge(
+                    BehaviorDiagnosticSeverity::Error,
+                    "BHV020",
+                    &edge.id,
+                    format!("edge id '{}' is duplicated", edge.id),
+                ),
+            );
+        }
+        let some(from_index) = node_index.get(&edge.from_node).copied() else {
+            push_diagnostic(
+                &mut diagnostics,
+                BehaviorDiagnostic::edge(
+                    BehaviorDiagnosticSeverity::Error,
+                    "BHV021",
+                    &edge.id,
+                    format!("edge references missing source node '{}'", edge.from_node),
+                ),
+            );
+            continue;
+        };
+        let some(to_index) = node_index.get(&edge.to_node).copied() else {
+            push_diagnostic(
+                &mut diagnostics,
+                BehaviorDiagnostic::edge(
+                    BehaviorDiagnosticSeverity::Error,
+                    "BHV022",
+                    &edge.id,
+                    format!("edge references missing target node '{}'", edge.to_node),
+                ),
+            );
+            continue;
+        };
+        let from_port = asset.nodes[from_index]
+            .kind
+            .ports()
+            .into_iter()
+            .find(|port| port.id == edge.from_port);
+        let to_port = asset.nodes[to_index]
+            .kind
+            .ports()
+            .into_iter()
+            .find(|port| port.id == edge.to_port);
+        let some(from_port) = from_port else {
+            push_diagnostic(
+                &mut diagnostics,
+                BehaviorDiagnostic::edge(
+                    BehaviorDiagnosticSeverity::Error,
+                    "BHV023",
+                    &edge.id,
+                    format!(
+                        "source node '{}' has no '{}' port",
+                        edge.from_node, edge.from_port
+                    ),
+                ),
+            );
+            continue;
+        };
+        let some(to_port) = to_port else {
+            push_diagnostic(
+                &mut diagnostics,
+                BehaviorDiagnostic::edge(
+                    BehaviorDiagnosticSeverity::Error,
+                    "BHV024",
+                    &edge.id,
+                    format!(
+                        "target node '{}' has no '{}' port",
+                        edge.to_node, edge.to_port
+                    ),
+                ),
+            );
+            continue;
+        };
+        if from_port.direction != BehaviorPortDirection::Output
+            || to_port.direction != BehaviorPortDirection::Input
+        {
+            push_diagnostic(
+                &mut diagnostics,
+                BehaviorDiagnostic::edge(
+                    BehaviorDiagnosticSeverity::Error,
+                    "BHV025",
+                    &edge.id,
+                    "edges must connect an output port to an input port",
+                ),
+            );
+            continue;
+        }
+        if from_port.value_type != to_port.value_type {
+            push_diagnostic(
+                &mut diagnostics,
+                BehaviorDiagnostic::edge(
+                    BehaviorDiagnosticSeverity::Error,
+                    "BHV026",
+                    &edge.id,
+                    format!(
+                        "port type mismatch: {:?} cannot connect to {:?}",
+                        from_port.value_type, to_port.value_type
+                    ),
+                ),
+            );
+            continue;
+        }
+        outgoing
+            .entry((edge.from_node.clone(), edge.from_port.clone()))
+            .or_default()
+            .push(edge_index);
+        incoming
+            .entry((edge.to_node.clone(), edge.to_port.clone()))
+            .or_default()
+            .push(edge_index);
+    }
+
+    for edges in outgoing.values_mut() {
+        edges.sort_by(|left, right| asset.edges[*left].id.cmp(&asset.edges[*right].id));
+    }
+    for edges in incoming.values_mut() {
+        edges.sort_by(|left, right| asset.edges[*left].id.cmp(&asset.edges[*right].id));
+    }
+
+    for node in &asset.nodes {
+        for port in node.kind.ports() {
+            let connections = match port.direction {
+                BehaviorPortDirection::Input => incoming.get(&(node.id.clone(), port.id.into())),
+                BehaviorPortDirection::Output => outgoing.get(&(node.id.clone(), port.id.into())),
+            }
+            .map_or(0, Vec::len);
+            if port.required && connections == 0 {
+                push_diagnostic(
+                    &mut diagnostics,
+                    BehaviorDiagnostic::node(
+                        BehaviorDiagnosticSeverity::Error,
+                        "BHV027",
+                        &node.id,
+                        format!("required port '{}' is not connected", port.id),
+                    ),
+                );
+            }
+            if !port.multiple && connections > 1 {
+                push_diagnostic(
+                    &mut diagnostics,
+                    BehaviorDiagnostic::node(
+                        BehaviorDiagnosticSeverity::Error,
+                        "BHV028",
+                        &node.id,
+                        format!("port '{}' accepts one connection", port.id),
+                    ),
+                );
+            }
+        }
+    }
+
+    validate_groups(asset, &node_index, &mut diagnostics);
+    validate_flow(asset, &node_index, &outgoing, &mut diagnostics);
+
+    if !asset
+        .nodes
+        .iter()
+        .any(|node| node.kind.family() == BehaviorNodeFamily::Event)
+    {
+        push_diagnostic(
+            &mut diagnostics,
+            BehaviorDiagnostic::asset(
+                BehaviorDiagnosticSeverity::Error,
+                "BHV040",
+                "behavior needs at least one event node",
+            ),
+        );
+    }
+
+    if diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.severity == BehaviorDiagnosticSeverity::Error)
+    {
+        return err(BehaviorCompileError { diagnostics });
+    }
+    ok(BehaviorProgram {
+        asset: asset.clone(),
+        node_index,
+        outgoing,
+        incoming,
+        diagnostics,
+    })
+}
+
+fn validate_node_payload(
+    &BehaviorNode node,
+    option<&BehaviorReferenceCatalog> references,
+    &mut list<BehaviorDiagnostic> diagnostics,
+) {
+    let invalid_identifier = match &node.kind {
+        BehaviorNodeKind::Signal { signal } => some((signal.as_str(), "signal")),
+        BehaviorNodeKind::TriggerEnter { trigger } | BehaviorNodeKind::TriggerExit { trigger } => {
+            some((trigger.as_str(), "trigger"))
+        }
+        BehaviorNodeKind::Interaction { target } => some((target.as_str(), "interaction")),
+        BehaviorNodeKind::Once { key }
+        | BehaviorNodeKind::Gate { key, .. }
+        | BehaviorNodeKind::FlagEquals { key, .. }
+        | BehaviorNodeKind::CounterAtLeast { key, .. } => some((key.as_str(), "state key")),
+        BehaviorNodeKind::EntityVisible { id, .. } | BehaviorNodeKind::EntityEnabled { id, .. } => {
+            some((id.as_str(), "entity"))
+        }
+        BehaviorNodeKind::EntityHasTag { id, .. }
+        | BehaviorNodeKind::ReferenceExists { id, .. } => some((id.as_str(), "reference")),
+        BehaviorNodeKind::HostEffect(effect) => some((host_effect_id(effect), "host effect id")),
+        BehaviorNodeKind::WorldAction(command) => command_primary_identifier(command),
+        _ => none(),
+    };
+    if let some((value, label)) = invalid_identifier
+        && let err(message) = validate_identifier(value, label)
+    {
+        push_diagnostic(
+            diagnostics,
+            BehaviorDiagnostic::node(
+                BehaviorDiagnosticSeverity::Error,
+                "BHV013",
+                &node.id,
+                message,
+            ),
+        );
+    }
+    match &node.kind {
+        BehaviorNodeKind::Timer { seconds } | BehaviorNodeKind::Wait { seconds }
+            if !seconds.is_finite() || *seconds <= 0.0 =>
+        {
+            push_diagnostic(
+                diagnostics,
+                BehaviorDiagnostic::node(
+                    BehaviorDiagnosticSeverity::Error,
+                    "BHV014",
+                    &node.id,
+                    "duration must be a positive finite number",
+                ),
+            );
+        }
+        BehaviorNodeKind::EntityHasTag { tag, .. } => {
+            if let err(message) = validate_identifier(tag, "tag") {
+                push_diagnostic(
+                    diagnostics,
+                    BehaviorDiagnostic::node(
+                        BehaviorDiagnosticSeverity::Error,
+                        "BHV015",
+                        &node.id,
+                        message,
+                    ),
+                );
+            }
+        }
+        BehaviorNodeKind::WorldAction(command) => {
+            if let err(message) = validate_world_command(command) {
+                push_diagnostic(
+                    diagnostics,
+                    BehaviorDiagnostic::node(
+                        BehaviorDiagnosticSeverity::Error,
+                        "BHV016",
+                        &node.id,
+                        message,
+                    ),
+                );
+            }
+        }
+        _ => {}
+    }
+    if let some(references) = references {
+        for (kind, id) in node_references(&node.kind) {
+            if !references.contains(kind, id) {
+                push_diagnostic(
+                    diagnostics,
+                    BehaviorDiagnostic::node(
+                        BehaviorDiagnosticSeverity::Error,
+                        "BHV050",
+                        &node.id,
+                        format!("missing {:?} reference '{id}'", kind),
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn validate_groups(
+    &BehaviorAsset asset,
+    &HashMap<text, usize> node_index,
+    &mut list<BehaviorDiagnostic> diagnostics,
+) {
+    if len(asset.groups) > MAX_BEHAVIOR_GROUPS {
+        push_diagnostic(
+            diagnostics,
+            BehaviorDiagnostic::asset(
+                BehaviorDiagnosticSeverity::Error,
+                "BHV060",
+                format!("behavior exceeds the {MAX_BEHAVIOR_GROUPS} group limit"),
+            ),
+        );
+    }
+    let mut ids = HashSet::new();
+    for group in &asset.groups {
+        if !ids.insert(group.id.as_str()) {
+            push_diagnostic(
+                diagnostics,
+                BehaviorDiagnostic::asset(
+                    BehaviorDiagnosticSeverity::Error,
+                    "BHV061",
+                    format!("group id '{}' is duplicated", group.id),
+                ),
+            );
+        }
+        for node_id in &group.node_ids {
+            if !node_index.contains_key(node_id) {
+                push_diagnostic(
+                    diagnostics,
+                    BehaviorDiagnostic::asset(
+                        BehaviorDiagnosticSeverity::Error,
+                        "BHV062",
+                        format!("group '{}' references missing node '{node_id}'", group.id),
+                    ),
+                );
+            }
+        }
+    }
+}
+
+// Visit ports in declaration order and edges within each port in ID order.
+// The same ordering decides which edge the editor should highlight first.
+struct FlowConnections<'a> {
+    &'a BehaviorAsset asset,
+    &'a HashMap<text, usize> nodes,
+    &'a HashMap<(text, text), list<usize>> outgoing,
+}
+
+impl FlowConnections<'_> {
+    fn targets(&self, usize index) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let node = &self.asset.nodes[index];
+        node.kind.ports().into_iter()
+            .filter(|port| port.direction == BehaviorPortDirection::Output
+                && port.value_type == BehaviorPortType::Flow)
+            .filter_map(move |port| self.outgoing.get(&(node.id.clone(), port.id.into())))
+            .flatten()
+            .filter_map(|&edge| {
+                let to = &self.asset.edges[edge].to_node;
+                self.nodes.get(to).map(|&target| (edge, target))
+            })
+    }
+
+    #[cfg(feature = "rustv")]
+    fn analyze(&self, &mut [u8] reachable) -> option<usize> {
+        let count = len(self.asset.nodes);
+        // An invalid asset can repeat one ID many times. Avoid expanding
+        // its outgoing edges into every duplicate row of the compact table.
+        if count != len(self.nodes) || count > MAX_BEHAVIOR_NODES
+            || len(self.asset.edges) > MAX_BEHAVIOR_EDGES
+        {
+            return self.analyze_direct(reachable);
+        }
+        let mut rows = Vec::with_capacity(count + 1);
+        let mut targets = Vec::with_capacity(len(self.asset.edges));
+        let mut edges = Vec::with_capacity(len(self.asset.edges));
+        for node in 0..count {
+            push(rows, len(targets) as u32);
+            for (edge, target) in self.targets(node) {
+                push(targets, target as u32);
+                push(edges, edge);
+            }
+        }
+        push(rows, len(targets) as u32);
+        let mut scratch = list![0; count * 2];
+        let cycle = crate::rustv::rv_behavior_flow(&rows, &targets, reachable, &mut scratch);
+        debug_assert!(cycle <= edges.len() as u64);
+        edges.get(cycle as usize).copied()
+    }
+
+    // Hold open iterators on the heap, including in the reference build
+    // and when validating malformed graphs on a small worker stack.
+    fn analyze_direct(&self, &mut [u8] reachable) -> option<usize> {
+        let mut colors = list![0u8; reachable.len()];
+        let mut stack = Vec::new();
+        let mut cycle = none();
+        'roots: for root in 0..len(colors) {
+            if colors[root] != 0 { continue; }
+            colors[root] = 1;
+            push(stack, (root, self.targets(root)));
+            while let some((node, targets)) = stack.last_mut() {
+                let some((edge, target)) = targets.next() else {
+                    colors[*node] = 2;
+                    stack.pop();
+                    continue;
+                };
+                if colors[target] == 1 {
+                    cycle = some(edge);
+                    break 'roots;
+                }
+                if colors[target] == 0 {
+                    colors[target] = 1;
+                    push(stack, (target, self.targets(target)));
+                }
+            }
+        }
+
+        let mut pending: list<usize> = reachable.iter().enumerate()
+            .filter_map(|(i, &seed)| (seed != 0).then_some(i)).collect();
+        while let some(index) = pop(pending) {
+            for (_, target) in self.targets(index) {
+                if reachable[target] == 0 {
+                    reachable[target] = 1;
+                    push(pending, target);
+                }
+            }
+        }
+        cycle
+    }
+}
+
+fn validate_flow(
+    &BehaviorAsset asset,
+    &HashMap<text, usize> node_index,
+    &HashMap<(text, text), list<usize>> outgoing,
+    &mut list<BehaviorDiagnostic> diagnostics,
+) {
+    let graph = FlowConnections { asset, nodes: node_index, outgoing };
+    let mut reachable: list<u8> = asset.nodes.iter()
+        .map(|node| u8::from(node.kind.family() == BehaviorNodeFamily::Event)).collect();
+    #[cfg(feature = "rustv")]
+    let cycle = graph.analyze(&mut reachable);
+    #[cfg(not(feature = "rustv"))]
+    let cycle = graph.analyze_direct(&mut reachable);
+    if let some(edge) = cycle {
+        push_diagnostic(
+            diagnostics,
+            BehaviorDiagnostic::edge(
+                BehaviorDiagnosticSeverity::Error,
+                "BHV030",
+                &asset.edges[edge].id,
+                "unbounded flow cycle is not allowed",
+            ),
+        );
+    }
+    for (index, node) in asset.nodes.iter().enumerate() {
+        if reachable[index] == 0
+            && node.kind.family() != BehaviorNodeFamily::Organization
+            && !matches!(node.kind.family(), BehaviorNodeFamily::Condition)
+        {
+            push_diagnostic(
+                diagnostics,
+                BehaviorDiagnostic::node(
+                    BehaviorDiagnosticSeverity::Warning,
+                    "BHV041",
+                    &node.id,
+                    "node is not reachable from an event",
+                ),
+            );
+        }
+    }
+}
+
+fn push_diagnostic(&mut list<BehaviorDiagnostic> diagnostics, BehaviorDiagnostic diagnostic) {
+    if len(diagnostics) < MAX_BEHAVIOR_DIAGNOSTICS {
+        push(diagnostics, diagnostic);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BehaviorEvent {
+    GameStart,
+    Signal(text),
+    TriggerEnter(text),
+    TriggerExit(text),
+    Interaction(text),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BehaviorTracePhase {
+    Enter,
+    Condition,
+    Wait,
+    Effect,
+    Exit,
+    Breakpoint,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BehaviorTraceEvent {
+    pub text behavior_id,
+    pub text node_id,
+    pub BehaviorTracePhase phase,
+    pub int tick,
+    pub f64 time_seconds,
+    pub list<(text, text)> inputs,
+    pub list<(text, text)> outputs,
+    pub list<(text, text)> state_reads,
+    pub list<(text, text)> state_writes,
+    pub option<text> effect,
+    pub option<text> error,
+}
+
+impl BehaviorTraceEvent {
+    fn new(
+        &str behavior_id,
+        &str node_id,
+        BehaviorTracePhase phase,
+        int tick,
+        f64 time_seconds,
+    ) -> Self {
+        Self {
+            behavior_id: behavior_id.to_string(),
+            node_id: node_id.to_string(),
+            phase,
+            tick,
+            time_seconds,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            state_reads: Vec::new(),
+            state_writes: Vec::new(),
+            effect: none(),
+            error: none(),
+        }
+    }
+}
+
+pub trait BehaviorHost {
+    fn handle_behavior_effect(
+        &mut self,
+        &str behavior_id,
+        &str node_id,
+        &BehaviorHostEffect effect,
+    ) -> result<(), text>;
+}
+
+#[derive(Default)]
+pub struct NoopBehaviorHost;
+
+impl BehaviorHost for NoopBehaviorHost {
+    fn handle_behavior_effect(
+        &mut self,
+        &str _behavior_id,
+        &str _node_id,
+        &BehaviorHostEffect _effect,
+    ) -> result<(), text> {
+        ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BehaviorStepReport {
+    pub list<text> executed_nodes,
+    pub list<WorldCommand> world_commands,
+    pub list<BehaviorHostEffect> host_effects,
+    pub list<BehaviorTraceEvent> trace,
+    pub list<text> errors,
+    pub bool budget_exhausted,
+    pub bool paused,
+}
+
+#[derive(Clone, Debug)]
+struct ScheduledNode {
+    f64 ready_at,
+    int order,
+    text node_id,
+    text input_port,
+}
+
+// A BinaryHeap returns the greatest key first, so reverse both comparisons.
+// Identity and payload never override the order in which two nodes were queued.
+impl Ord for ScheduledNode {
+    fn cmp(&self, &Self other) -> Ordering {
+        other.ready_at.total_cmp(&self.ready_at)
+            .then_with(|| other.order.cmp(&self.order))
+    }
+}
+
+impl PartialOrd for ScheduledNode {
+    fn partial_cmp(&self, &Self other) -> option<Ordering> {
+        some(self.cmp(other))
+    }
+}
+
+impl PartialEq for ScheduledNode {
+    fn eq(&self, &Self other) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for ScheduledNode {}
+
+#[derive(Clone, Debug, Default)]
+struct BehaviorQueue {
+    int next_order,
+    BinaryHeap<ScheduledNode> entries,
+}
+
+impl BehaviorQueue {
+    fn schedule(&mut self, &str node_id, &str input_port, f64 ready_at) {
+        let order = self.next_order;
+        self.next_order = self.next_order.saturating_add(1);
+        self.entries.push(ScheduledNode {
+            ready_at,
+            order,
+            node_id: node_id.to_string(),
+            input_port: input_port.to_string(),
+        });
+    }
+
+    fn ready(&self, f64 now) -> option<&ScheduledNode> {
+        self.entries.peek().filter(|entry| entry.ready_at <= now)
+    }
+
+    fn reset(&mut self) {
+        self.next_order = 0;
+        self.entries.clear();
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BehaviorRuntime {
+    BehaviorProgram program,
+    f64 time_seconds,
+    int tick,
+    BehaviorQueue queue,
+    map<text, f64> timer_deadlines,
+    HashSet<text> once_nodes,
+    HashSet<text> breakpoints,
+    bool paused,
+    option<text> current_node,
+    option<text> skip_breakpoint_once,
+    option<usize> step_remaining,
+    bool break_on_error,
+    usize step_budget,
+    list<BehaviorTraceEvent> recent_trace,
+    usize recent_trace_limit,
+}
+
+impl BehaviorRuntime {
+    pub fn new(BehaviorProgram program) -> Self {
+        let timer_deadlines = program
+            .asset
+            .nodes
+            .iter()
+            .filter_map(|node| match node.kind {
+                BehaviorNodeKind::Timer { seconds } => some((node.id.clone(), f64::from(seconds))),
+                _ => none(),
+            })
+            .collect();
+        Self {
+            program,
+            time_seconds: 0.0,
+            tick: 0,
+            queue: BehaviorQueue::default(),
+            timer_deadlines,
+            once_nodes: HashSet::new(),
+            breakpoints: HashSet::new(),
+            paused: false,
+            current_node: none(),
+            skip_breakpoint_once: none(),
+            step_remaining: none(),
+            break_on_error: false,
+            step_budget: DEFAULT_BEHAVIOR_STEP_BUDGET,
+            recent_trace: Vec::new(),
+            recent_trace_limit: 4096,
+        }
+    }
+
+    pub fn program(&self) -> &BehaviorProgram {
+        &self.program
+    }
+
+    pub fn time_seconds(&self) -> f64 {
+        self.time_seconds
+    }
+
+    pub fn tick(&self) -> int {
+        self.tick
+    }
+
+    pub fn current_node(&self) -> option<&str> {
+        self.current_node.as_deref()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn pending_count(&self) -> usize {
+        len(self.queue.entries)
+    }
+
+    pub fn recent_trace(&self) -> &[BehaviorTraceEvent] {
+        &self.recent_trace
+    }
+
+    pub fn clear_trace(&mut self) {
+        clear(self.recent_trace);
+    }
+
+    pub fn set_step_budget(&mut self, usize budget) {
+        self.step_budget = budget.max(1);
+    }
+
+    pub fn set_trace_limit(&mut self, usize limit) {
+        self.recent_trace_limit = limit;
+        trim_trace(&mut self.recent_trace, limit);
+    }
+
+    pub fn set_break_on_error(&mut self, bool enabled) {
+        self.break_on_error = enabled;
+    }
+
+    pub fn set_breakpoint(&mut self, impl Into<text> node_id, bool enabled) -> bool {
+        let node_id = node_id.into();
+        if is_none(self.program.node(&node_id)) {
+            return false;
+        }
+        if enabled {
+            self.breakpoints.insert(node_id);
+        } else {
+            self.breakpoints.remove(&node_id);
+        }
+        true
+    }
+
+    pub fn pause(&mut self) {
+        self.paused = true;
+        self.step_remaining = none();
+    }
+
+    pub fn continue_execution(&mut self) {
+        self.skip_breakpoint_once.clone_from(&self.current_node);
+        self.paused = false;
+        self.step_remaining = none();
+    }
+
+    pub fn step_once(&mut self) {
+        self.skip_breakpoint_once.clone_from(&self.current_node);
+        self.paused = false;
+        self.step_remaining = some(1);
+    }
+
+    pub fn reset(&mut self) {
+        self.time_seconds = 0.0;
+        self.tick = 0;
+        self.queue.reset();
+        clear(self.once_nodes);
+        self.paused = false;
+        self.current_node = none();
+        self.skip_breakpoint_once = none();
+        self.step_remaining = none();
+        clear(self.recent_trace);
+        self.timer_deadlines = self
+            .program
+            .asset
+            .nodes
+            .iter()
+            .filter_map(|node| match node.kind {
+                BehaviorNodeKind::Timer { seconds } => some((node.id.clone(), f64::from(seconds))),
+                _ => none(),
+            })
+            .collect();
+    }
+
+    pub fn dispatch(&mut self, &BehaviorEvent event) -> usize {
+        let mut matching = 0;
+        for node in &self.program.asset.nodes {
+            if event_matches(&node.kind, event) {
+                self.queue.schedule(&node.id, "event", self.time_seconds);
+                matching += 1;
+            }
+        }
+        matching
+    }
+
+    pub fn advance(
+        &mut self,
+        f32 dt,
+        &mut WorldRuntime world,
+        &mut impl BehaviorHost host,
+    ) -> BehaviorStepReport {
+        let mut report = BehaviorStepReport::default();
+        if !dt.is_finite() || dt < 0.0 {
+            report
+                .errors
+                .push("behavior timestep must be a non-negative finite number".to_string());
+            return report;
+        }
+        self.tick = self.tick.saturating_add(1);
+        self.time_seconds += f64::from(dt);
+        self.schedule_elapsed_timers(&mut report);
+        if self.paused {
+            report.paused = true;
+            return report;
+        }
+
+        let mut executed = 0;
+        while executed < self.step_budget {
+            let some(scheduled) = self.queue.ready(self.time_seconds) else {
+                break;
+            };
+            self.current_node = some(scheduled.node_id.clone());
+            if self.breakpoints.contains(&scheduled.node_id)
+                && self.skip_breakpoint_once.as_deref() != some(&scheduled.node_id)
+            {
+                self.paused = true;
+                let mut trace = self.trace_for(&scheduled.node_id, BehaviorTracePhase::Breakpoint);
+                trace
+                    .inputs
+                    .push(("flow".to_string(), scheduled.input_port.clone()));
+                push(report.trace, trace);
+                break;
+            }
+            if self.skip_breakpoint_once.as_deref() == some(&scheduled.node_id) {
+                self.skip_breakpoint_once = none();
+            }
+            let scheduled = self.queue.entries.pop().expect("ready entry");
+            executed += 1;
+            self.execute_scheduled(&scheduled, world, host, &mut report);
+            push(report.executed_nodes, scheduled.node_id);
+            if let some(remaining) = &mut self.step_remaining {
+                *remaining = remaining.saturating_sub(1);
+                if *remaining == 0 {
+                    self.step_remaining = none();
+                    self.paused = true;
+                    break;
+                }
+            }
+            if self.paused {
+                break;
+            }
+        }
+        if executed == self.step_budget && is_some(self.queue.ready(self.time_seconds)) {
+            report.budget_exhausted = true;
+        }
+        self.remember_trace(&report.trace);
+        report.paused = self.paused;
+        report
+    }
+
+    fn schedule_elapsed_timers(&mut self, &mut BehaviorStepReport report) {
+        let mut due: list<_> = self.timer_deadlines.iter()
+            .filter(|(_, deadline)| **deadline <= self.time_seconds)
+            .map(|(id, &deadline)| (id.clone(), deadline))
+            .collect();
+        if len(due) > self.step_budget {
+            // Let overdue timers run before newly due ones. The ordered
+            // map supplies the same node ID tie-break as the ready queue.
+            due.sort_by(|left, right| left.1.total_cmp(&right.1));
+            report.budget_exhausted = true;
+        }
+        for (node_id, deadline) in due.into_iter().take(self.step_budget) {
+            let some(BehaviorNode {
+                kind: BehaviorNodeKind::Timer { seconds },
+                ..
+            }) = self.program.node(&node_id)
+            else {
+                continue;
+            };
+            let interval = f64::from(*seconds);
+            self.queue.schedule(&node_id, "timer", deadline);
+            let next = next_timer(self.time_seconds, deadline, interval);
+            self.timer_deadlines.insert(node_id, next);
+        }
+        if self
+            .timer_deadlines
+            .values()
+            .filter(|deadline| **deadline <= self.time_seconds)
+            .count()
+            > self.step_budget
+        {
+            report
+                .errors
+                .push("timer activation budget exhausted".to_string());
+        }
+    }
+
+    fn execute_scheduled(
+        &mut self,
+        &ScheduledNode scheduled,
+        &mut WorldRuntime world,
+        &mut impl BehaviorHost host,
+        &mut BehaviorStepReport report,
+    ) {
+        let some(node) = self.program.node(&scheduled.node_id) else {
+            self.record_error(
+                &scheduled.node_id,
+                "scheduled node no longer exists",
+                report,
+            );
+            return;
+        };
+        let mut enter = self.trace_for(&node.id, BehaviorTracePhase::Enter);
+        enter
+            .inputs
+            .push(("flow".to_string(), scheduled.input_port.clone()));
+        push(report.trace, enter);
+
+        let mut output_port = none();
+        let mut delay = 0.0;
+        let result = match &node.kind {
+            BehaviorNodeKind::GameStart
+            | BehaviorNodeKind::Timer { .. }
+            | BehaviorNodeKind::Signal { .. }
+            | BehaviorNodeKind::TriggerEnter { .. }
+            | BehaviorNodeKind::TriggerExit { .. }
+            | BehaviorNodeKind::Interaction { .. }
+            | BehaviorNodeKind::Sequence
+            | BehaviorNodeKind::Parallel
+            | BehaviorNodeKind::Reroute => {
+                output_port = some("out");
+                ok(())
+            }
+            BehaviorNodeKind::Branch => match self.branch_value(&node.id, world) {
+                ok((value, reads)) => {
+                    output_port = some(if value { "true" } else { "false" });
+                    let mut trace = self.trace_for(&node.id, BehaviorTracePhase::Condition);
+                    trace.state_reads = reads;
+                    trace
+                        .outputs
+                        .push(("condition".to_string(), value.to_string()));
+                    push(report.trace, trace);
+                    ok(())
+                }
+                err(message) => err(message),
+            },
+            BehaviorNodeKind::Wait { seconds } => {
+                delay = f64::from(*seconds);
+                output_port = some("out");
+                let mut trace = self.trace_for(&node.id, BehaviorTracePhase::Wait);
+                trace
+                    .outputs
+                    .push(("delay".to_string(), format_number(*seconds)));
+                push(report.trace, trace);
+                ok(())
+            }
+            BehaviorNodeKind::Once { .. } => {
+                if self.once_nodes.insert(node.id.clone()) {
+                    output_port = some("out");
+                }
+                ok(())
+            }
+            BehaviorNodeKind::Gate { key, open_when } => {
+                let actual = world.state().flag(key);
+                let mut trace = self.trace_for(&node.id, BehaviorTracePhase::Condition);
+                push(trace.state_reads, (key.clone(), actual.to_string()));
+                trace
+                    .outputs
+                    .push(("open".to_string(), (actual == *open_when).to_string()));
+                push(report.trace, trace);
+                if actual == *open_when {
+                    output_port = some("out");
+                }
+                ok(())
+            }
+            kind @ (BehaviorNodeKind::FlagEquals { .. }
+            | BehaviorNodeKind::CounterAtLeast { .. }
+            | BehaviorNodeKind::EntityVisible { .. }
+            | BehaviorNodeKind::EntityEnabled { .. }
+            | BehaviorNodeKind::EntityHasTag { .. }
+            | BehaviorNodeKind::ReferenceExists { .. }) => match evaluate_condition(kind, world) {
+                ok((value, reads)) => {
+                    output_port = some(if value { "true" } else { "false" });
+                    let mut trace = self.trace_for(&node.id, BehaviorTracePhase::Condition);
+                    trace.state_reads = reads;
+                    push(trace.outputs, ("value".to_string(), value.to_string()));
+                    push(report.trace, trace);
+                    ok(())
+                }
+                err(message) => err(message),
+            },
+            BehaviorNodeKind::WorldAction(command) => {
+                match world.apply_command(command) {
+                    ok(_) => {
+                        push(report.world_commands, command.clone());
+                        let mut trace = self.trace_for(&node.id, BehaviorTracePhase::Effect);
+                        trace.effect = some(format!("{command:?}"));
+                        trace.state_writes = command_state_writes(command, world);
+                        push(report.trace, trace);
+                        output_port = some("out");
+                        ok(())
+                    }
+                    err(message) => err(message),
+                }
+            }
+            BehaviorNodeKind::HostEffect(effect) => {
+                match host.handle_behavior_effect(&self.program.asset.id, &node.id, effect) {
+                    ok(()) => {
+                        push(report.host_effects, effect.clone());
+                        let mut trace = self.trace_for(&node.id, BehaviorTracePhase::Effect);
+                        trace.effect = some(format!("{effect:?}"));
+                        push(report.trace, trace);
+                        output_port = some("out");
+                        ok(())
+                    }
+                    err(message) => err(message),
+                }
+            }
+            BehaviorNodeKind::Comment { .. } => ok(()),
+        };
+        if let err(message) = result {
+            self.record_error(&scheduled.node_id, &message, report);
+            return;
+        }
+        let mut exit = self.trace_for(&scheduled.node_id, BehaviorTracePhase::Exit);
+        if let some(port) = output_port {
+            self.schedule_output(&scheduled.node_id, port, self.time_seconds + delay);
+            push(exit.outputs, ("flow".to_string(), port.to_string()));
+        }
+        push(report.trace, exit);
+    }
+
+    fn branch_value(
+        &self,
+        &str node_id,
+        &WorldRuntime world,
+    ) -> result<(bool, list<(text, text)>), text> {
+        let edges = self
+            .program
+            .incoming
+            .get(&(node_id.to_string(), "condition".to_string()))
+            .ok_or_else(|| "branch condition is not connected".to_string())?;
+        let edge = &self.program.asset.edges[edges[0]];
+        let node = self
+            .program
+            .node(&edge.from_node)
+            .ok_or_else(|| "branch condition node does not exist".to_string())?;
+        evaluate_condition(&node.kind, world)
+    }
+
+    fn schedule_output(&mut self, &str node_id, &str port, f64 ready_at) {
+        let some(edges) = self
+            .program
+            .outgoing
+            .get(&(node_id.to_string(), port.to_string()))
+        else {
+            return;
+        };
+        for edge_index in edges {
+            let edge = &self.program.asset.edges[*edge_index];
+            self.queue.schedule(&edge.to_node, &edge.to_port, ready_at);
+        }
+    }
+
+    fn record_error(&mut self, &str node_id, &str message, &mut BehaviorStepReport report) {
+        let message = format!("behavior node '{node_id}': {message}");
+        push(report.errors, message.clone());
+        let mut trace = self.trace_for(node_id, BehaviorTracePhase::Error);
+        trace.error = some(message);
+        push(report.trace, trace);
+        if self.break_on_error {
+            self.paused = true;
+        }
+    }
+
+    fn trace_for(&self, &str node_id, BehaviorTracePhase phase) -> BehaviorTraceEvent {
+        BehaviorTraceEvent::new(
+            &self.program.asset.id,
+            node_id,
+            phase,
+            self.tick,
+            self.time_seconds,
+        )
+    }
+
+    // A report owns the complete step. Update the debugger's sliding
+    // window once, and only clone the suffix that can still be visible.
+    fn remember_trace(&mut self, &[BehaviorTraceEvent] events) {
+        let limit = self.recent_trace_limit;
+        if limit == 0 || events.is_empty() { return; }
+        let keep = len(events).min(limit);
+        trim_trace(&mut self.recent_trace, limit - keep);
+        self.recent_trace.extend_from_slice(&events[len(events) - keep..]);
+    }
+}
+
+fn trim_trace(&mut list<BehaviorTraceEvent> trace, usize limit) {
+    let overflow = len(trace).saturating_sub(limit);
+    if overflow > 0 {
+        trace.drain(0..overflow);
+    }
+}
+
+fn event_matches(&BehaviorNodeKind kind, &BehaviorEvent event) -> bool {
+    match (kind, event) {
+        (BehaviorNodeKind::GameStart, BehaviorEvent::GameStart) => true,
+        (BehaviorNodeKind::Signal { signal: left }, BehaviorEvent::Signal(right)) => left == right,
+        (BehaviorNodeKind::TriggerEnter { trigger: left }, BehaviorEvent::TriggerEnter(right))
+        | (BehaviorNodeKind::TriggerExit { trigger: left }, BehaviorEvent::TriggerExit(right)) => {
+            left == right
+        }
+        (BehaviorNodeKind::Interaction { target: left }, BehaviorEvent::Interaction(right)) => {
+            left == right
+        }
+        _ => false,
+    }
+}
+
+fn evaluate_condition(
+    &BehaviorNodeKind kind,
+    &WorldRuntime world,
+) -> result<(bool, list<(text, text)>), text> {
+    match kind {
+        BehaviorNodeKind::FlagEquals { key, value } => {
+            let actual = world.state().flag(key);
+            ok((actual == *value, list![(key.clone(), actual.to_string())]))
+        }
+        BehaviorNodeKind::CounterAtLeast { key, value } => {
+            let actual = world.state().counter(key);
+            ok((actual >= *value, list![(key.clone(), actual.to_string())]))
+        }
+        BehaviorNodeKind::EntityVisible { id, value } => {
+            let actual = world.entity_visible(id);
+            ok((actual == *value, list![(id.clone(), actual.to_string())]))
+        }
+        BehaviorNodeKind::EntityEnabled { id, value } => {
+            let actual = world.entity_enabled(id);
+            ok((actual == *value, list![(id.clone(), actual.to_string())]))
+        }
+        BehaviorNodeKind::EntityHasTag { id, tag } => {
+            let entity = world
+                .entity(id)
+                .ok_or_else(|| format!("world entity '{id}' does not exist"))?;
+            let value = entity.tags.iter().any(|candidate| candidate == tag);
+            ok((value, list![(format!("{id}.tag"), tag.clone())]))
+        }
+        BehaviorNodeKind::ReferenceExists { kind, id } => {
+            let value = runtime_reference_exists(world, *kind, id);
+            ok((value, list![(format!("{kind:?}"), id.clone())]))
+        }
+        _ => err("node does not produce a boolean condition".to_string()),
+    }
+}
+
+fn runtime_reference_exists(&WorldRuntime world, BehaviorReferenceKind kind, &str id) -> bool {
+    let world_asset = world.world();
+    match kind {
+        BehaviorReferenceKind::Entity => is_some(world_asset.entity(id)),
+        BehaviorReferenceKind::Spawn => is_some(world_asset.spawn(id)),
+        BehaviorReferenceKind::Light => is_some(world_asset.light(id)),
+        BehaviorReferenceKind::Trigger => is_some(world_asset.trigger(id)),
+        BehaviorReferenceKind::Interaction => is_some(world_asset.interactable(id)),
+        BehaviorReferenceKind::Transition => is_some(world_asset.transition(id)),
+        BehaviorReferenceKind::Sequence => is_some(world_asset.sequence(id)),
+        BehaviorReferenceKind::CameraProfile => is_some(world_asset.camera_profile(id)),
+        BehaviorReferenceKind::ControllerProfile => is_some(world_asset.controller_profile(id)),
+        BehaviorReferenceKind::Asset | BehaviorReferenceKind::Signal => false,
+    }
+}
+
+fn command_state_writes(&WorldCommand command, &WorldRuntime world) -> list<(text, text)> {
+    match command {
+        WorldCommand::SetFlag { key, .. } | WorldCommand::ToggleFlag { key } => {
+            list![(key.clone(), world.state().flag(key).to_string())]
+        }
+        WorldCommand::SetCounter { key, .. } | WorldCommand::AddCounter { key, .. } => {
+            list![(key.clone(), world.state().counter(key).to_string())]
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BehaviorParseError {
+    pub option<usize> line,
+    pub text message,
+}
+
+impl fmt::Display for BehaviorParseError {
+    fn fmt(&self, &mut fmt::Formatter<'_> formatter) -> fmt::Result {
+        if let some(line) = self.line {
+            write!(formatter, "behavior line {line}: {}", self.message)
+        } else {
+            formatter.write_str(&self.message)
+        }
+    }
+}
+
+impl std::error::Error for BehaviorParseError {}
+
+fn parse_error(option<usize> line, impl Into<text> message) -> BehaviorParseError {
+    BehaviorParseError {
+        line,
+        message: message.into(),
+    }
+}
+
+pub fn parse_behavior(&str source) -> result<BehaviorParseReport, BehaviorParseError> {
+    if len(source) > MAX_BEHAVIOR_SOURCE_BYTES {
+        return err(parse_error(
+            none(),
+            format!(
+                "behavior source exceeds the {} byte limit",
+                MAX_BEHAVIOR_SOURCE_BYTES
+            ),
+        ));
+    }
+    let some((line, header)) = source.lines().enumerate().find_map(|(index, line)| {
+        let line = line.trim();
+        (!is_empty(line) && !line.starts_with('#')).then_some((index + 1, line))
+    }) else {
+        return err(parse_error(none(), "behavior is empty"));
+    };
+    match header {
+        BEHAVIOR_V1_HEADER => parse_behavior_v1(source),
+        BEHAVIOR_V2_HEADER => parse_behavior_v2(source),
+        _ => err(parse_error(
+            some(line),
+            format!(
+                "unsupported header '{header}'; expected '{BEHAVIOR_V1_HEADER}' or '{BEHAVIOR_V2_HEADER}'"
+            ),
+        )),
+    }
+}
+
+#[derive(Clone, Debug)]
+enum V1Event {
+    GameStart,
+    Trigger(text),
+    Interaction(text),
+    Signal(text),
+    Timer(f32),
+}
+
+#[derive(Clone, Debug)]
+enum V1Condition {
+    Flag(text, bool),
+    CounterAtLeast(text, i32),
+}
+
+fn parse_behavior_v1(&str source) -> result<BehaviorParseReport, BehaviorParseError> {
+    let mut id = none();
+    let mut event = none();
+    let mut conditions = Vec::new();
+    let mut actions = Vec::new();
+    let mut saw_header = false;
+    for (index, raw) in source.lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw.trim();
+        if is_empty(line) || line.starts_with('#') {
+            continue;
+        }
+        if !saw_header {
+            saw_header = true;
+            continue;
+        }
+        let tokens: list<_> = line.split_whitespace().collect();
+        match tokens.as_slice() {
+            ["id", value] => {
+                if is_some(id.replace((*value).to_string())) {
+                    return err(parse_error(some(line_number), "id is repeated"));
+                }
+            }
+            ["event", values @ ..] => {
+                if event
+                    .replace(parse_v1_event(values, line_number)?)
+                    .is_some()
+                {
+                    return err(parse_error(some(line_number), "event is repeated"));
+                }
+            }
+            ["condition", values @ ..] => {
+                push(conditions, parse_v1_condition(values, line_number)?);
+            }
+            ["action", values @ ..] => {
+                push(actions, parse_action_kind(values, line_number)?);
+            }
+            [record, ..] => {
+                return err(parse_error(
+                    some(line_number),
+                    format!("unknown v1 record '{record}'"),
+                ));
+            }
+            [] => {}
+        }
+    }
+    let id = id.ok_or_else(|| parse_error(none(), "behavior is missing an id record"))?;
+    validate_identifier(&id, "behavior id").map_err(|message| parse_error(none(), message))?;
+    let event = event.ok_or_else(|| parse_error(none(), "behavior is missing an event record"))?;
+    if is_empty(actions) {
+        return err(parse_error(none(), "behavior needs at least one action"));
+    }
+
+    let mut nodes = Vec::with_capacity(1 + len(conditions) + len(actions));
+    push(nodes, BehaviorNode {
+        id: "event".to_string(),
+        kind: match event {
+            V1Event::GameStart => BehaviorNodeKind::GameStart,
+            V1Event::Trigger(trigger) => BehaviorNodeKind::TriggerEnter { trigger },
+            V1Event::Interaction(target) => BehaviorNodeKind::Interaction { target },
+            V1Event::Signal(signal) => BehaviorNodeKind::Signal { signal },
+            V1Event::Timer(seconds) => BehaviorNodeKind::Timer { seconds },
+        },
+        position: [80.0, 160.0],
+        label: String::new(),
+    });
+    for (index, condition) in conditions.into_iter().enumerate() {
+        push(nodes, BehaviorNode {
+            id: format!("condition-{:04}", index + 1),
+            kind: match condition {
+                V1Condition::Flag(key, value) => BehaviorNodeKind::FlagEquals { key, value },
+                V1Condition::CounterAtLeast(key, value) => {
+                    BehaviorNodeKind::CounterAtLeast { key, value }
+                }
+            },
+            position: [320.0 + index as f32 * 240.0, 160.0],
+            label: String::new(),
+        });
+    }
+    let condition_count = len(nodes) - 1;
+    for (index, kind) in actions.into_iter().enumerate() {
+        push(nodes, BehaviorNode {
+            id: format!("action-{:04}", index + 1),
+            kind,
+            position: [320.0 + (condition_count + index) as f32 * 240.0, 160.0],
+            label: String::new(),
+        });
+    }
+    let mut edges = Vec::new();
+    for index in 0..len(nodes).saturating_sub(1) {
+        let from_port = if index > 0 && nodes[index].kind.family() == BehaviorNodeFamily::Condition
+        {
+            "true"
+        } else {
+            "out"
+        };
+        push(edges, BehaviorEdge {
+            id: format!("edge-{:04}", index + 1),
+            from_node: nodes[index].id.clone(),
+            from_port: from_port.to_string(),
+            to_node: nodes[index + 1].id.clone(),
+            to_port: "in".to_string(),
+        });
+    }
+    let asset = BehaviorAsset {
+        version: BEHAVIOR_ASSET_VERSION,
+        id: id.clone(),
+        metadata: BehaviorMetadata {
+            name: id,
+            description: String::new(),
+            values: BTreeMap::new(),
+        },
+        nodes,
+        edges,
+        groups: Vec::new(),
+    };
+    asset.compile().map_err(|error| {
+        parse_error(
+            none(),
+            error
+                .diagnostics
+                .first()
+                .map_or_else(|| error.to_string(), |value| value.message.clone()),
+        )
+    })?;
+    ok(BehaviorParseReport {
+        asset,
+        source_version: BehaviorSourceVersion::V1,
+        migration_notes: list![
+            "v1 source was mapped to deterministic stable node and edge IDs in memory".to_string(),
+            "save remains v1-compatible until an explicit graph upgrade is requested".to_string(),
+        ],
+    })
+}
+
+fn parse_behavior_v2(&str source) -> result<BehaviorParseReport, BehaviorParseError> {
+    let mut asset = BehaviorAsset {
+        version: BEHAVIOR_ASSET_VERSION,
+        id: String::new(),
+        metadata: BehaviorMetadata::default(),
+        nodes: Vec::new(),
+        edges: Vec::new(),
+        groups: Vec::new(),
+    };
+    let mut saw_header = false;
+    for (index, raw) in source.lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw.trim();
+        if is_empty(line) || line.starts_with('#') {
+            continue;
+        }
+        if len(line) > 16 * 1024 {
+            return err(parse_error(
+                some(line_number),
+                "record exceeds the 16 KiB line limit",
+            ));
+        }
+        if !saw_header {
+            saw_header = true;
+            continue;
+        }
+        let tokens: list<_> = line.split_whitespace().collect();
+        match tokens.as_slice() {
+            ["id", value] => asset.id = decode_field(value, line_number)?,
+            ["name", value] => asset.metadata.name = decode_field(value, line_number)?,
+            ["description", value] => {
+                asset.metadata.description = decode_field(value, line_number)?;
+            }
+            ["meta", key, value] => {
+                asset.metadata.values.insert(
+                    decode_field(key, line_number)?,
+                    decode_field(value, line_number)?,
+                );
+            }
+            ["node", id, x, y, kind @ ..] if !is_empty(kind) => {
+                if len(asset.nodes) >= MAX_BEHAVIOR_NODES {
+                    return err(parse_error(
+                        some(line_number),
+                        format!("behavior exceeds the {MAX_BEHAVIOR_NODES} node limit"),
+                    ));
+                }
+                push(asset.nodes, BehaviorNode {
+                    id: decode_field(id, line_number)?,
+                    position: [
+                        parse_f32(x, "node x", line_number)?,
+                        parse_f32(y, "node y", line_number)?,
+                    ],
+                    kind: parse_node_kind(kind, line_number)?,
+                    label: String::new(),
+                });
+            }
+            ["label", node_id, label] => {
+                let node_id = decode_field(node_id, line_number)?;
+                let node = asset
+                    .nodes
+                    .iter_mut()
+                    .find(|node| node.id == node_id)
+                    .ok_or_else(|| {
+                        parse_error(
+                            some(line_number),
+                            format!("label references unknown preceding node '{node_id}'"),
+                        )
+                    })?;
+                node.label = decode_field(label, line_number)?;
+            }
+            ["edge", id, from_node, from_port, to_node, to_port] => {
+                if len(asset.edges) >= MAX_BEHAVIOR_EDGES {
+                    return err(parse_error(
+                        some(line_number),
+                        format!("behavior exceeds the {MAX_BEHAVIOR_EDGES} edge limit"),
+                    ));
+                }
+                push(asset.edges, BehaviorEdge {
+                    id: decode_field(id, line_number)?,
+                    from_node: decode_field(from_node, line_number)?,
+                    from_port: decode_field(from_port, line_number)?,
+                    to_node: decode_field(to_node, line_number)?,
+                    to_port: decode_field(to_port, line_number)?,
+                });
+            }
+            ["group", id, collapsed, label, members @ ..] => {
+                if len(asset.groups) >= MAX_BEHAVIOR_GROUPS {
+                    return err(parse_error(
+                        some(line_number),
+                        format!("behavior exceeds the {MAX_BEHAVIOR_GROUPS} group limit"),
+                    ));
+                }
+                push(asset.groups, BehaviorGroup {
+                    id: decode_field(id, line_number)?,
+                    collapsed: parse_bool(collapsed, line_number)?,
+                    label: decode_field(label, line_number)?,
+                    node_ids: members
+                        .iter()
+                        .map(|member| decode_field(member, line_number))
+                        .collect::<result<list<_>, _>>()?,
+                });
+            }
+            [record, ..] => {
+                return err(parse_error(
+                    some(line_number),
+                    format!("unknown or malformed v2 record '{record}'"),
+                ));
+            }
+            [] => {}
+        }
+    }
+    if is_empty(asset.id) {
+        return err(parse_error(none(), "behavior is missing an id record"));
+    }
+    ok(BehaviorParseReport {
+        asset,
+        source_version: BehaviorSourceVersion::V2,
+        migration_notes: Vec::new(),
+    })
+}
+
+fn parse_v1_event(&[&str] tokens, usize line) -> result<V1Event, BehaviorParseError> {
+    match tokens {
+        ["game_start"] => ok(V1Event::GameStart),
+        ["trigger", id] => ok(V1Event::Trigger((*id).to_string())),
+        ["interaction", id] => ok(V1Event::Interaction((*id).to_string())),
+        ["signal", id] => ok(V1Event::Signal((*id).to_string())),
+        ["timer", seconds] => ok(V1Event::Timer(parse_f32(seconds, "timer", line)?)),
+        _ => err(parse_error(some(line), "malformed v1 event")),
+    }
+}
+
+fn parse_v1_condition(&[&str] tokens, usize line) -> result<V1Condition, BehaviorParseError> {
+    match tokens {
+        ["flag", key, value] => ok(V1Condition::Flag(
+            (*key).to_string(),
+            parse_bool(value, line)?,
+        )),
+        ["counter_at_least", key, value] => ok(V1Condition::CounterAtLeast(
+            (*key).to_string(),
+            value
+                .parse()
+                .map_err(|_| parse_error(some(line), "invalid counter threshold"))?,
+        )),
+        _ => err(parse_error(some(line), "malformed v1 condition")),
+    }
+}
+
+fn parse_node_kind(&[&str] tokens, usize line) -> result<BehaviorNodeKind, BehaviorParseError> {
+    match tokens {
+        ["game_start"] => ok(BehaviorNodeKind::GameStart),
+        ["timer", seconds] => ok(BehaviorNodeKind::Timer {
+            seconds: parse_f32(seconds, "timer", line)?,
+        }),
+        ["signal", signal] => ok(BehaviorNodeKind::Signal {
+            signal: decode_field(signal, line)?,
+        }),
+        ["trigger_enter", trigger] => ok(BehaviorNodeKind::TriggerEnter {
+            trigger: decode_field(trigger, line)?,
+        }),
+        ["trigger_exit", trigger] => ok(BehaviorNodeKind::TriggerExit {
+            trigger: decode_field(trigger, line)?,
+        }),
+        ["interaction", target] => ok(BehaviorNodeKind::Interaction {
+            target: decode_field(target, line)?,
+        }),
+        ["sequence"] => ok(BehaviorNodeKind::Sequence),
+        ["branch"] => ok(BehaviorNodeKind::Branch),
+        ["parallel"] => ok(BehaviorNodeKind::Parallel),
+        ["wait", seconds] => ok(BehaviorNodeKind::Wait {
+            seconds: parse_f32(seconds, "wait", line)?,
+        }),
+        ["once", key] => ok(BehaviorNodeKind::Once {
+            key: decode_field(key, line)?,
+        }),
+        ["gate", key, open] => ok(BehaviorNodeKind::Gate {
+            key: decode_field(key, line)?,
+            open_when: parse_bool(open, line)?,
+        }),
+        ["reroute"] => ok(BehaviorNodeKind::Reroute),
+        ["flag_equals", key, value] => ok(BehaviorNodeKind::FlagEquals {
+            key: decode_field(key, line)?,
+            value: parse_bool(value, line)?,
+        }),
+        ["counter_at_least", key, value] => ok(BehaviorNodeKind::CounterAtLeast {
+            key: decode_field(key, line)?,
+            value: value
+                .parse()
+                .map_err(|_| parse_error(some(line), "invalid counter threshold"))?,
+        }),
+        ["entity_visible", id, value] => ok(BehaviorNodeKind::EntityVisible {
+            id: decode_field(id, line)?,
+            value: parse_bool(value, line)?,
+        }),
+        ["entity_enabled", id, value] => ok(BehaviorNodeKind::EntityEnabled {
+            id: decode_field(id, line)?,
+            value: parse_bool(value, line)?,
+        }),
+        ["entity_has_tag", id, tag] => ok(BehaviorNodeKind::EntityHasTag {
+            id: decode_field(id, line)?,
+            tag: decode_field(tag, line)?,
+        }),
+        ["reference_exists", kind, id] => ok(BehaviorNodeKind::ReferenceExists {
+            kind: parse_reference_kind(kind, line)?,
+            id: decode_field(id, line)?,
+        }),
+        ["world", command @ ..] if !is_empty(command) => {
+            parse_world_command(command, line).map(BehaviorNodeKind::WorldAction)
+        }
+        ["host", effect @ ..] if !is_empty(effect) => {
+            parse_host_effect(effect, line).map(BehaviorNodeKind::HostEffect)
+        }
+        ["comment", text] => ok(BehaviorNodeKind::Comment {
+            text: decode_field(text, line)?,
+        }),
+        _ => err(parse_error(some(line), "unknown or malformed node kind")),
+    }
+}
+
+fn parse_action_kind(&[&str] tokens, usize line) -> result<BehaviorNodeKind, BehaviorParseError> {
+    match tokens {
+        ["play_sound", id] => ok(BehaviorNodeKind::HostEffect(
+            BehaviorHostEffect::PlaySound {
+                id: (*id).to_string(),
+            },
+        )),
+        _ => parse_world_command(tokens, line).map(BehaviorNodeKind::WorldAction),
+    }
+}
+
+fn parse_world_command(&[&str] tokens, usize line) -> result<WorldCommand, BehaviorParseError> {
+    let decode = |value: &&str| decode_field(value, line);
+    match tokens {
+        ["set_entity_visible", id, value] => ok(WorldCommand::SetEntityVisible {
+            id: decode(id)?,
+            visible: parse_bool(value, line)?,
+        }),
+        ["toggle_entity_visible", id] => ok(WorldCommand::ToggleEntityVisible { id: decode(id)? }),
+        ["set_entity_enabled", id, value] => ok(WorldCommand::SetEntityEnabled {
+            id: decode(id)?,
+            enabled: parse_bool(value, line)?,
+        }),
+        ["toggle_entity_enabled", id] => ok(WorldCommand::ToggleEntityEnabled { id: decode(id)? }),
+        ["translate_entity", id, x, y, z] => ok(WorldCommand::TranslateEntity {
+            id: decode(id)?,
+            delta: Vec3::new(
+                parse_f32(x, "x", line)?,
+                parse_f32(y, "y", line)?,
+                parse_f32(z, "z", line)?,
+            ),
+        }),
+        ["move_entity_to_spawn", id, spawn] => ok(WorldCommand::MoveEntityToSpawn {
+            id: decode(id)?,
+            spawn: decode(spawn)?,
+        }),
+        ["set_light_intensity", id, intensity] => ok(WorldCommand::SetLightIntensity {
+            id: decode(id)?,
+            intensity: parse_f32(intensity, "intensity", line)?,
+        }),
+        ["move_player_to_spawn", spawn] => ok(WorldCommand::MovePlayerToSpawn {
+            spawn: decode(spawn)?,
+        }),
+        ["set_camera_profile", id] => ok(WorldCommand::SetCameraProfile { id: decode(id)? }),
+        ["set_controller_profile", id] => {
+            ok(WorldCommand::SetControllerProfile { id: decode(id)? })
+        }
+        ["start_transition", id] => ok(WorldCommand::StartTransition { id: decode(id)? }),
+        ["run_sequence", id] => ok(WorldCommand::RunSequence { id: decode(id)? }),
+        ["set_flag", key, value] => ok(WorldCommand::SetFlag {
+            key: decode(key)?,
+            value: parse_bool(value, line)?,
+        }),
+        ["toggle_flag", key] => ok(WorldCommand::ToggleFlag { key: decode(key)? }),
+        ["set_counter", key, value] => ok(WorldCommand::SetCounter {
+            key: decode(key)?,
+            value: value
+                .parse()
+                .map_err(|_| parse_error(some(line), "invalid counter value"))?,
+        }),
+        ["add_counter", key, delta] => ok(WorldCommand::AddCounter {
+            key: decode(key)?,
+            delta: delta
+                .parse()
+                .map_err(|_| parse_error(some(line), "invalid counter delta"))?,
+        }),
+        ["emit_signal", signal] => ok(WorldCommand::EmitSignal {
+            signal: decode(signal)?,
+        }),
+        _ => err(parse_error(some(line), "unknown or malformed world action")),
+    }
+}
+
+fn parse_host_effect(
+    &[&str] tokens,
+    usize line,
+) -> result<BehaviorHostEffect, BehaviorParseError> {
+    let id = |value: &&str| decode_field(value, line);
+    match tokens {
+        ["play_sound", value] => ok(BehaviorHostEffect::PlaySound { id: id(value)? }),
+        ["show_dialogue", value] => ok(BehaviorHostEffect::ShowDialogue { id: id(value)? }),
+        ["show_ui", value] => ok(BehaviorHostEffect::ShowUi { id: id(value)? }),
+        ["hide_ui", value] => ok(BehaviorHostEffect::HideUi { id: id(value)? }),
+        _ => err(parse_error(some(line), "unknown or malformed host effect")),
+    }
+}
+
+pub fn serialize_behavior_v2(&BehaviorAsset asset) -> result<text, text> {
+    if asset.version != BEHAVIOR_ASSET_VERSION {
+        return err(format!(
+            "cannot serialize behavior version {}; expected {}",
+            asset.version, BEHAVIOR_ASSET_VERSION
+        ));
+    }
+    if len(asset.nodes) > MAX_BEHAVIOR_NODES
+        || len(asset.edges) > MAX_BEHAVIOR_EDGES
+        || len(asset.groups) > MAX_BEHAVIOR_GROUPS
+    {
+        return err("behavior exceeds a v2 collection limit".to_string());
+    }
+    let mut source = format!("{BEHAVIOR_V2_HEADER}\nid {}\n", encode_field(&asset.id));
+    if !is_empty(asset.metadata.name) {
+        source.push_str(&format!("name {}\n", encode_field(&asset.metadata.name)));
+    }
+    if !is_empty(asset.metadata.description) {
+        source.push_str(&format!(
+            "description {}\n",
+            encode_field(&asset.metadata.description)
+        ));
+    }
+    for (key, value) in &asset.metadata.values {
+        source.push_str(&format!(
+            "meta {} {}\n",
+            encode_field(key),
+            encode_field(value)
+        ));
+    }
+    for node in &asset.nodes {
+        if !node.position[0].is_finite() || !node.position[1].is_finite() {
+            return err(format!(
+                "node '{}' position must contain finite numbers",
+                node.id
+            ));
+        }
+        source.push_str(&format!(
+            "node {} {} {} {}\n",
+            encode_field(&node.id),
+            format_number(node.position[0]),
+            format_number(node.position[1]),
+            node_kind_wire(&node.kind)?
+        ));
+        if !is_empty(node.label) {
+            source.push_str(&format!(
+                "label {} {}\n",
+                encode_field(&node.id),
+                encode_field(&node.label)
+            ));
+        }
+    }
+    for edge in &asset.edges {
+        source.push_str(&format!(
+            "edge {} {} {} {} {}\n",
+            encode_field(&edge.id),
+            encode_field(&edge.from_node),
+            encode_field(&edge.from_port),
+            encode_field(&edge.to_node),
+            encode_field(&edge.to_port)
+        ));
+    }
+    for group in &asset.groups {
+        source.push_str(&format!(
+            "group {} {} {}",
+            encode_field(&group.id),
+            group.collapsed,
+            encode_field(&group.label)
+        ));
+        for member in &group.node_ids {
+            push(source, ' ');
+            source.push_str(&encode_field(member));
+        }
+        push(source, '\n');
+    }
+    if len(source) > MAX_BEHAVIOR_SOURCE_BYTES {
+        err(format!(
+            "serialized behavior exceeds the {MAX_BEHAVIOR_SOURCE_BYTES} byte limit"
+        ))
+    } else {
+        ok(source)
+    }
+}
+
+fn node_kind_wire(&BehaviorNodeKind kind) -> result<text, text> {
+    let wire = match kind {
+        BehaviorNodeKind::GameStart => "game_start".to_string(),
+        BehaviorNodeKind::Timer { seconds } => format!("timer {}", format_number(*seconds)),
+        BehaviorNodeKind::Signal { signal } => format!("signal {}", encode_field(signal)),
+        BehaviorNodeKind::TriggerEnter { trigger } => {
+            format!("trigger_enter {}", encode_field(trigger))
+        }
+        BehaviorNodeKind::TriggerExit { trigger } => {
+            format!("trigger_exit {}", encode_field(trigger))
+        }
+        BehaviorNodeKind::Interaction { target } => {
+            format!("interaction {}", encode_field(target))
+        }
+        BehaviorNodeKind::Sequence => "sequence".to_string(),
+        BehaviorNodeKind::Branch => "branch".to_string(),
+        BehaviorNodeKind::Parallel => "parallel".to_string(),
+        BehaviorNodeKind::Wait { seconds } => format!("wait {}", format_number(*seconds)),
+        BehaviorNodeKind::Once { key } => format!("once {}", encode_field(key)),
+        BehaviorNodeKind::Gate { key, open_when } => {
+            format!("gate {} {open_when}", encode_field(key))
+        }
+        BehaviorNodeKind::Reroute => "reroute".to_string(),
+        BehaviorNodeKind::FlagEquals { key, value } => {
+            format!("flag_equals {} {value}", encode_field(key))
+        }
+        BehaviorNodeKind::CounterAtLeast { key, value } => {
+            format!("counter_at_least {} {value}", encode_field(key))
+        }
+        BehaviorNodeKind::EntityVisible { id, value } => {
+            format!("entity_visible {} {value}", encode_field(id))
+        }
+        BehaviorNodeKind::EntityEnabled { id, value } => {
+            format!("entity_enabled {} {value}", encode_field(id))
+        }
+        BehaviorNodeKind::EntityHasTag { id, tag } => {
+            format!("entity_has_tag {} {}", encode_field(id), encode_field(tag))
+        }
+        BehaviorNodeKind::ReferenceExists { kind, id } => format!(
+            "reference_exists {} {}",
+            reference_kind_wire(*kind),
+            encode_field(id)
+        ),
+        BehaviorNodeKind::WorldAction(command) => {
+            format!("world {}", world_command_wire(command)?)
+        }
+        BehaviorNodeKind::HostEffect(effect) => format!("host {}", host_effect_wire(effect)),
+        BehaviorNodeKind::Comment { text } => format!("comment {}", encode_field(text)),
+    };
+    ok(wire)
+}
+
+fn world_command_wire(&WorldCommand command) -> result<text, text> {
+    let wire = match command {
+        WorldCommand::SetEntityVisible { id, visible } => {
+            format!("set_entity_visible {} {visible}", encode_field(id))
+        }
+        WorldCommand::ToggleEntityVisible { id } => {
+            format!("toggle_entity_visible {}", encode_field(id))
+        }
+        WorldCommand::SetEntityEnabled { id, enabled } => {
+            format!("set_entity_enabled {} {enabled}", encode_field(id))
+        }
+        WorldCommand::ToggleEntityEnabled { id } => {
+            format!("toggle_entity_enabled {}", encode_field(id))
+        }
+        WorldCommand::TranslateEntity { id, delta } => format!(
+            "translate_entity {} {} {} {}",
+            encode_field(id),
+            format_number(delta.x),
+            format_number(delta.y),
+            format_number(delta.z)
+        ),
+        WorldCommand::MoveEntityToSpawn { id, spawn } => format!(
+            "move_entity_to_spawn {} {}",
+            encode_field(id),
+            encode_field(spawn)
+        ),
+        WorldCommand::SetLightIntensity { id, intensity } => format!(
+            "set_light_intensity {} {}",
+            encode_field(id),
+            format_number(*intensity)
+        ),
+        WorldCommand::SetCameraProfile { id } => {
+            format!("set_camera_profile {}", encode_field(id))
+        }
+        WorldCommand::SetControllerProfile { id } => {
+            format!("set_controller_profile {}", encode_field(id))
+        }
+        WorldCommand::StartTransition { id } => {
+            format!("start_transition {}", encode_field(id))
+        }
+        WorldCommand::RunSequence { id } => format!("run_sequence {}", encode_field(id)),
+        WorldCommand::MovePlayerToSpawn { spawn } => {
+            format!("move_player_to_spawn {}", encode_field(spawn))
+        }
+        WorldCommand::SetFlag { key, value } => {
+            format!("set_flag {} {value}", encode_field(key))
+        }
+        WorldCommand::ToggleFlag { key } => format!("toggle_flag {}", encode_field(key)),
+        WorldCommand::SetCounter { key, value } => {
+            format!("set_counter {} {value}", encode_field(key))
+        }
+        WorldCommand::AddCounter { key, delta } => {
+            format!("add_counter {} {delta}", encode_field(key))
+        }
+        WorldCommand::EmitSignal { signal } => {
+            format!("emit_signal {}", encode_field(signal))
+        }
+        WorldCommand::PlaySound { id } => format!("play_sound {}", encode_field(id)),
+        WorldCommand::SetEntityTransform { .. }
+        | WorldCommand::SetSpawn { .. }
+        | WorldCommand::IfFlag { .. }
+        | WorldCommand::IfCounterAtLeast { .. } => {
+            return err(
+                "complex or host-only WorldCommand is not serializable in behavior v2; use typed nodes"
+                    .to_string(),
+            );
+        }
+    };
+    ok(wire)
+}
+
+fn host_effect_wire(&BehaviorHostEffect effect) -> text {
+    match effect {
+        BehaviorHostEffect::PlaySound { id } => format!("play_sound {}", encode_field(id)),
+        BehaviorHostEffect::ShowDialogue { id } => format!("show_dialogue {}", encode_field(id)),
+        BehaviorHostEffect::ShowUi { id } => format!("show_ui {}", encode_field(id)),
+        BehaviorHostEffect::HideUi { id } => format!("hide_ui {}", encode_field(id)),
+    }
+}
+
+fn reference_kind_wire(BehaviorReferenceKind kind) -> &'static str {
+    match kind {
+        BehaviorReferenceKind::Entity => "entity",
+        BehaviorReferenceKind::Spawn => "spawn",
+        BehaviorReferenceKind::Light => "light",
+        BehaviorReferenceKind::Trigger => "trigger",
+        BehaviorReferenceKind::Interaction => "interaction",
+        BehaviorReferenceKind::Transition => "transition",
+        BehaviorReferenceKind::Sequence => "sequence",
+        BehaviorReferenceKind::CameraProfile => "camera",
+        BehaviorReferenceKind::ControllerProfile => "controller",
+        BehaviorReferenceKind::Asset => "asset",
+        BehaviorReferenceKind::Signal => "signal",
+    }
+}
+
+fn parse_reference_kind(
+    &str value,
+    usize line,
+) -> result<BehaviorReferenceKind, BehaviorParseError> {
+    match value {
+        "entity" => ok(BehaviorReferenceKind::Entity),
+        "spawn" => ok(BehaviorReferenceKind::Spawn),
+        "light" => ok(BehaviorReferenceKind::Light),
+        "trigger" => ok(BehaviorReferenceKind::Trigger),
+        "interaction" => ok(BehaviorReferenceKind::Interaction),
+        "transition" => ok(BehaviorReferenceKind::Transition),
+        "sequence" => ok(BehaviorReferenceKind::Sequence),
+        "camera" => ok(BehaviorReferenceKind::CameraProfile),
+        "controller" => ok(BehaviorReferenceKind::ControllerProfile),
+        "asset" => ok(BehaviorReferenceKind::Asset),
+        "signal" => ok(BehaviorReferenceKind::Signal),
+        _ => err(parse_error(some(line), "unknown reference kind")),
+    }
+}
+
+fn node_references(&BehaviorNodeKind kind) -> list<(BehaviorReferenceKind, &str)> {
+    match kind {
+        BehaviorNodeKind::TriggerEnter { trigger } | BehaviorNodeKind::TriggerExit { trigger } => {
+            list![(BehaviorReferenceKind::Trigger, trigger)]
+        }
+        BehaviorNodeKind::Interaction { target } => {
+            list![(BehaviorReferenceKind::Interaction, target)]
+        }
+        BehaviorNodeKind::EntityVisible { id, .. }
+        | BehaviorNodeKind::EntityEnabled { id, .. }
+        | BehaviorNodeKind::EntityHasTag { id, .. } => {
+            list![(BehaviorReferenceKind::Entity, id)]
+        }
+        BehaviorNodeKind::ReferenceExists { kind, id } => list![(*kind, id)],
+        BehaviorNodeKind::WorldAction(command) => command_references(command),
+        _ => Vec::new(),
+    }
+}
+
+fn command_references(&WorldCommand command) -> list<(BehaviorReferenceKind, &str)> {
+    match command {
+        WorldCommand::SetEntityVisible { id, .. }
+        | WorldCommand::ToggleEntityVisible { id }
+        | WorldCommand::SetEntityEnabled { id, .. }
+        | WorldCommand::ToggleEntityEnabled { id }
+        | WorldCommand::SetEntityTransform { id, .. }
+        | WorldCommand::TranslateEntity { id, .. } => {
+            list![(BehaviorReferenceKind::Entity, id)]
+        }
+        WorldCommand::MoveEntityToSpawn { id, spawn } => list![
+            (BehaviorReferenceKind::Entity, id),
+            (BehaviorReferenceKind::Spawn, spawn),
+        ],
+        WorldCommand::SetLightIntensity { id, .. } => {
+            list![(BehaviorReferenceKind::Light, id)]
+        }
+        WorldCommand::SetSpawn { id, .. } | WorldCommand::MovePlayerToSpawn { spawn: id } => {
+            list![(BehaviorReferenceKind::Spawn, id)]
+        }
+        WorldCommand::SetCameraProfile { id } => {
+            list![(BehaviorReferenceKind::CameraProfile, id)]
+        }
+        WorldCommand::SetControllerProfile { id } => {
+            list![(BehaviorReferenceKind::ControllerProfile, id)]
+        }
+        WorldCommand::StartTransition { id } => {
+            list![(BehaviorReferenceKind::Transition, id)]
+        }
+        WorldCommand::RunSequence { id } => list![(BehaviorReferenceKind::Sequence, id)],
+        _ => Vec::new(),
+    }
+}
+
+fn host_effect_id(&BehaviorHostEffect effect) -> &str {
+    match effect {
+        BehaviorHostEffect::PlaySound { id }
+        | BehaviorHostEffect::ShowDialogue { id }
+        | BehaviorHostEffect::ShowUi { id }
+        | BehaviorHostEffect::HideUi { id } => id,
+    }
+}
+
+fn command_primary_identifier(&WorldCommand command) -> option<(&str, &'static str)> {
+    match command {
+        WorldCommand::SetEntityVisible { id, .. }
+        | WorldCommand::ToggleEntityVisible { id }
+        | WorldCommand::SetEntityEnabled { id, .. }
+        | WorldCommand::ToggleEntityEnabled { id }
+        | WorldCommand::SetEntityTransform { id, .. }
+        | WorldCommand::TranslateEntity { id, .. }
+        | WorldCommand::MoveEntityToSpawn { id, .. }
+        | WorldCommand::SetLightIntensity { id, .. }
+        | WorldCommand::SetSpawn { id, .. }
+        | WorldCommand::SetCameraProfile { id }
+        | WorldCommand::SetControllerProfile { id }
+        | WorldCommand::StartTransition { id }
+        | WorldCommand::RunSequence { id }
+        | WorldCommand::PlaySound { id } => some((id, "command target")),
+        WorldCommand::MovePlayerToSpawn { spawn } => some((spawn, "spawn")),
+        WorldCommand::SetFlag { key, .. }
+        | WorldCommand::ToggleFlag { key }
+        | WorldCommand::SetCounter { key, .. }
+        | WorldCommand::AddCounter { key, .. }
+        | WorldCommand::IfFlag { key, .. }
+        | WorldCommand::IfCounterAtLeast { key, .. } => some((key, "state key")),
+        WorldCommand::EmitSignal { signal } => some((signal, "signal")),
+    }
+}
+
+fn validate_world_command(&WorldCommand command) -> result<(), text> {
+    if let some((id, label)) = command_primary_identifier(command) {
+        validate_identifier(id, label)?;
+    }
+    match command {
+        WorldCommand::TranslateEntity { delta, .. }
+            if !delta.x.is_finite() || !delta.y.is_finite() || !delta.z.is_finite() =>
+        {
+            err("translation must contain finite numbers".to_string())
+        }
+        WorldCommand::SetLightIntensity { intensity, .. }
+            if !intensity.is_finite() || *intensity < 0.0 =>
+        {
+            err("light intensity must be a non-negative finite number".to_string())
+        }
+        WorldCommand::SetEntityTransform { .. }
+        | WorldCommand::SetSpawn { .. }
+        | WorldCommand::IfFlag { .. }
+        | WorldCommand::IfCounterAtLeast { .. }
+        | WorldCommand::PlaySound { .. } => err(
+            "complex or host-only WorldCommand is not serializable in behavior v2; use typed nodes"
+                .to_string(),
+        ),
+        _ => ok(()),
+    }
+}
+
+fn validate_identifier(&str value, &str label) -> result<(), text> {
+    if is_empty(value)
+        || len(value) > 160
+        || !value.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.' | '/')
+        })
+    {
+        return err(format!(
+            "{label} must use 1-160 letters, numbers, '.', '/', '_' or '-'"
+        ));
+    }
+    ok(())
+}
+
+fn parse_f32(&str value, &str label, usize line) -> result<f32, BehaviorParseError> {
+    let value = value
+        .parse::<f32>()
+        .map_err(|_| parse_error(some(line), format!("invalid {label}")))?;
+    value
+        .is_finite()
+        .then_some(value)
+        .ok_or_else(|| parse_error(some(line), format!("non-finite {label}")))
+}
+
+fn parse_bool(&str value, usize line) -> result<bool, BehaviorParseError> {
+    match value {
+        "true" => ok(true),
+        "false" => ok(false),
+        _ => err(parse_error(some(line), "expected true or false")),
+    }
+}
+
+fn format_number(f32 value) -> text {
+    let mut output = format!("{value:.6}");
+    while output.contains('.') && output.ends_with('0') {
+        pop(output);
+    }
+    if output.ends_with('.') {
+        push(output, '0');
+    }
+    output
+}
+
+fn encode_field(&str value) -> text {
+    if is_empty(value) {
+        return "%00".to_string();
+    }
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/') {
+            push(encoded, char::from(byte));
+        } else {
+            push(encoded, '%');
+            encoded.push_str(&format!("{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn decode_field(&str value, usize line) -> result<text, BehaviorParseError> {
+    if value == "%00" {
+        return ok(String::new());
+    }
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(len(bytes));
+    let mut index = 0;
+    while index < len(bytes) {
+        if bytes[index] == b'%' {
+            if index + 2 >= len(bytes) {
+                return err(parse_error(some(line), "truncated percent escape"));
+            }
+            let high = hex_value(bytes[index + 1])
+                .ok_or_else(|| parse_error(some(line), "invalid percent escape"))?;
+            let low = hex_value(bytes[index + 2])
+                .ok_or_else(|| parse_error(some(line), "invalid percent escape"))?;
+            push(decoded, (high << 4) | low);
+            index += 3;
+        } else {
+            push(decoded, bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded)
+        .map_err(|_| parse_error(some(line), "field escape is not valid UTF-8"))
+}
+
+fn hex_value(u8 value) -> option<u8> {
+    match value {
+        b'0'..=b'9' => some(value - b'0'),
+        b'a'..=b'f' => some(value - b'a' + 10),
+        b'A'..=b'F' => some(value - b'A' + 10),
+        _ => none(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Transform3D, WorldBuilder};
+
+    fn empty_runtime() -> WorldRuntime {
+        WorldRuntime::new(WorldBuilder::new().build())
+    }
+
+    fn node(&str id, BehaviorNodeKind kind) -> BehaviorNode {
+        BehaviorNode {
+            id: id.to_string(),
+            kind,
+            position: [0.0, 0.0],
+            label: String::new(),
+        }
+    }
+
+    fn edge(&str id, &str from, &str port, &str to, &str input) -> BehaviorEdge {
+        BehaviorEdge {
+            id: id.to_string(),
+            from_node: from.to_string(),
+            from_port: port.to_string(),
+            to_node: to.to_string(),
+            to_port: input.to_string(),
+        }
+    }
+
+    fn asset(list<BehaviorNode> nodes, list<BehaviorEdge> edges) -> BehaviorAsset {
+        BehaviorAsset {
+            version: BEHAVIOR_ASSET_VERSION,
+            id: "test".to_string(),
+            metadata: BehaviorMetadata::default(),
+            nodes,
+            edges,
+            groups: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn v1_migration_is_stable_and_executes_learning_trigger() {
+        let source = "lantern_behavior 1\nid welcome\nevent trigger welcome\naction emit_signal tutorial_started\n";
+        let first = BehaviorAsset::parse(source).expect("parse");
+        let second = BehaviorAsset::parse(source).expect("parse again");
+        assert_eq!(first, second);
+        assert_eq!(first.source_version, BehaviorSourceVersion::V1);
+        assert_eq!(first.asset.nodes[0].id, "event");
+        assert_eq!(first.asset.nodes[1].id, "action-0001");
+
+        let program = first.asset.compile().expect("compile");
+        let mut runtime = BehaviorRuntime::new(program);
+        assert_eq!(
+            runtime.dispatch(&BehaviorEvent::TriggerEnter("welcome".into())),
+            1
+        );
+        let mut world = empty_runtime();
+        let report = runtime.advance(0.0, &mut world, &mut NoopBehaviorHost);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(matches!(
+            report.world_commands.as_slice(),
+            [WorldCommand::EmitSignal { signal }] if signal == "tutorial_started"
+        ));
+    }
+
+    #[test]
+    fn v2_graph_source_round_trip_is_structurally_identical() {
+        let graph = asset(
+            list![
+                node("start", BehaviorNodeKind::GameStart),
+                node(
+                    "say",
+                    BehaviorNodeKind::HostEffect(BehaviorHostEffect::ShowDialogue {
+                        id: "intro.card".to_string(),
+                    }),
+                ),
+            ],
+            list![edge("start-say", "start", "out", "say", "in")],
+        );
+        let source = graph.serialize_v2().expect("serialize");
+        let reparsed = BehaviorAsset::parse(&source).expect("reparse");
+        assert_eq!(reparsed.source_version, BehaviorSourceVersion::V2);
+        assert_eq!(reparsed.asset, graph);
+    }
+
+    #[test]
+    fn incomplete_v2_graph_round_trips_while_diagnostics_block_execution() {
+        let graph = asset(
+            list![
+                node("start", BehaviorNodeKind::GameStart),
+                node(
+                    "unfinished",
+                    BehaviorNodeKind::WorldAction(WorldCommand::SetFlag {
+                        key: "ready".to_string(),
+                        value: true,
+                    }),
+                ),
+            ],
+            Vec::new(),
+        );
+        let source = graph.serialize_v2().expect("serialize incomplete graph");
+        let reparsed = BehaviorAsset::parse(&source).expect("parse incomplete graph");
+        assert_eq!(reparsed.asset, graph);
+        let diagnostics = reparsed.asset.diagnostics();
+        assert!(diagnostics.iter().any(|value| value.code == "BHV027"));
+        assert!(reparsed.asset.compile().is_err());
+    }
+
+    #[test]
+    fn compiler_rejects_type_mismatch_and_unbounded_flow_cycle() {
+        let typed = asset(
+            list![
+                node("start", BehaviorNodeKind::GameStart),
+                node("branch", BehaviorNodeKind::Branch),
+            ],
+            list![
+                edge("flow", "start", "out", "branch", "in"),
+                edge("wrong", "start", "out", "branch", "condition"),
+            ],
+        );
+        let error = typed.compile().expect_err("type mismatch");
+        assert!(error.diagnostics.iter().any(|value| value.code == "BHV026"));
+
+        let cyclic = asset(
+            list![
+                node("start", BehaviorNodeKind::GameStart),
+                node("a", BehaviorNodeKind::Reroute),
+                node("b", BehaviorNodeKind::Reroute),
+            ],
+            list![
+                edge("start-a", "start", "out", "a", "in"),
+                edge("a-b", "a", "out", "b", "in"),
+                edge("b-a", "b", "out", "a", "in"),
+            ],
+        );
+        let error = cyclic.compile().expect_err("cycle");
+        assert!(error.diagnostics.iter().any(|value| value.code == "BHV030"));
+    }
+
+    #[test]
+    fn full_length_flow_compiles_on_a_small_stack_and_finds_the_closing_edge() {
+        let count = MAX_BEHAVIOR_NODES;
+        let nodes = (0..count).map(|i| {
+            let kind = if i == 0 { BehaviorNodeKind::GameStart } else { BehaviorNodeKind::Reroute };
+            node(&format!("n{i}"), kind)
+        }).collect();
+        let edges = (1..count).map(|i| {
+            edge(&format!("e{i}"), &format!("n{}", i - 1), "out", &format!("n{i}"), "in")
+        }).collect();
+        let mut graph = asset(nodes, edges);
+        let check = move || {
+            let program = graph.compile().expect("long valid chain");
+            assert!(program.diagnostics().is_empty());
+            graph.edges.push(edge("loopback", &format!("n{}", count - 1), "out", "n1", "in"));
+            let error = graph.compile().expect_err("cycle at the last node");
+            let cycle = error.diagnostics.iter().find(|d| d.code == "BHV030").unwrap();
+            assert_eq!(cycle.edge_id.as_deref(), Some("loopback"));
+        };
+        #[cfg(not(target_family = "wasm"))]
+        std::thread::Builder::new().stack_size(256 * 1024).spawn(check).unwrap().join().unwrap();
+        #[cfg(target_family = "wasm")]
+        { let mut check = check; check(); }
+    }
+
+    #[test]
+    fn a_disconnected_loop_reports_one_cycle_and_preserves_unreachable_warnings() {
+        let graph = asset(
+            list![
+                node("start", BehaviorNodeKind::GameStart),
+                node("branch", BehaviorNodeKind::FlagEquals { key: "ready".into(), value: true }),
+                node("left", BehaviorNodeKind::Reroute),
+                node("right", BehaviorNodeKind::Reroute),
+                node("visible", BehaviorNodeKind::Reroute),
+            ],
+            list![
+                edge("first_id", "branch", "false", "right", "in"),
+                edge("right_cycle", "right", "out", "right", "in"),
+                edge("last_id", "branch", "true", "left", "in"),
+                edge("left_cycle", "left", "out", "left", "in"),
+                edge("begin", "start", "out", "visible", "in"),
+            ],
+        );
+        let diagnostics = graph.diagnostics();
+        let cycles: list<_> = diagnostics.iter().filter(|d| d.code == "BHV030")
+            .map(|d| d.edge_id.as_deref().unwrap()).collect();
+        assert_eq!(cycles, ["left_cycle"]);
+        let warnings: list<_> = diagnostics.iter().filter(|d| d.code == "BHV041")
+            .map(|d| d.node_id.as_deref().unwrap()).collect();
+        assert_eq!(warnings, ["left", "right"]);
+    }
+
+    #[test]
+    fn repeated_ids_keep_their_diagnostic_without_expanding_each_edge() {
+        let graph = asset(
+            list![
+                node("start", BehaviorNodeKind::GameStart),
+                node("dup", BehaviorNodeKind::Reroute),
+                node("dup", BehaviorNodeKind::Reroute),
+            ],
+            list![edge("start_dup", "start", "out", "dup", "in"), edge("again", "dup", "out", "dup", "in")],
+        );
+        let diagnostics = graph.diagnostics();
+        assert!(diagnostics.iter().any(|d| d.code == "BHV010"));
+        assert!(diagnostics.iter().any(|d| d.code == "BHV030" && d.edge_id.as_deref() == Some("again")));
+    }
+
+    #[test]
+    fn branch_produces_deterministic_trace_and_state() {
+        let graph = asset(
+            list![
+                node("start", BehaviorNodeKind::GameStart),
+                node(
+                    "condition",
+                    BehaviorNodeKind::FlagEquals {
+                        key: "ready".to_string(),
+                        value: true,
+                    },
+                ),
+                node("branch", BehaviorNodeKind::Branch),
+                node(
+                    "yes",
+                    BehaviorNodeKind::WorldAction(WorldCommand::SetCounter {
+                        key: "result".to_string(),
+                        value: 1,
+                    }),
+                ),
+                node(
+                    "no",
+                    BehaviorNodeKind::WorldAction(WorldCommand::SetCounter {
+                        key: "result".to_string(),
+                        value: -1,
+                    }),
+                ),
+            ],
+            list![
+                edge("01", "start", "out", "branch", "in"),
+                edge("02", "condition", "value", "branch", "condition"),
+                edge("03", "branch", "true", "yes", "in"),
+                edge("04", "branch", "false", "no", "in"),
+            ],
+        );
+        let mut world = empty_runtime();
+        world.state_mut().set_flag("ready", true);
+        let mut runtime = BehaviorRuntime::new(graph.compile().expect("compile"));
+        runtime.dispatch(&BehaviorEvent::GameStart);
+        let report = runtime.advance(0.0, &mut world, &mut NoopBehaviorHost);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(world.state().counter("result"), 1);
+        assert_eq!(report.executed_nodes, vec!["start", "branch", "yes"]);
+        assert!(report.trace.iter().any(|value| {
+            value.node_id == "branch" && value.phase == BehaviorTracePhase::Condition
+        }));
+    }
+
+    #[test]
+    fn timer_skips_missed_ticks_without_replaying_them_on_idle_frames() {
+        let graph = asset(
+            list![node("clock", BehaviorNodeKind::Timer { seconds: 0.25 })],
+            Vec::new(),
+        );
+        let mut runtime = BehaviorRuntime::new(graph.compile().unwrap());
+        let mut world = empty_runtime();
+        for (dt, calls) in [(0.125, 0), (0.125, 1), (10.125, 1), (0.0, 0), (0.125, 1), (0.0, 0)] {
+            let step = runtime.advance(dt, &mut world, &mut NoopBehaviorHost);
+            assert_eq!(step.executed_nodes.len(), calls);
+            assert!(step.errors.is_empty());
+            assert_eq!(runtime.pending_count(), 0);
+        }
+        assert_eq!(runtime.timer_deadlines["clock"], 10.75);
+    }
+
+    #[test]
+    fn a_tiny_timer_always_advances_past_the_current_timestamp() {
+        for seconds in [f32::from_bits(1), f32::MIN_POSITIVE, 1.0e-9, 0.25] {
+            let graph = asset(
+                list![node("clock", BehaviorNodeKind::Timer { seconds })],
+                Vec::new(),
+            );
+            let mut runtime = BehaviorRuntime::new(graph.compile().unwrap());
+            let mut world = empty_runtime();
+            for dt in [1.0, f32::MAX] {
+                let step = runtime.advance(dt, &mut world, &mut NoopBehaviorHost);
+                assert_eq!(step.executed_nodes, ["clock"]);
+                assert!(runtime.timer_deadlines["clock"] > runtime.time_seconds());
+                assert!(runtime.advance(0.0, &mut world, &mut NoopBehaviorHost).executed_nodes.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn an_overdue_timer_gets_a_turn_even_when_the_budget_is_one_step() {
+        let graph = asset(
+            list![
+                node("b", BehaviorNodeKind::Timer { seconds: 1.0 }),
+                node("a", BehaviorNodeKind::Timer { seconds: 1.0 }),
+            ],
+            Vec::new(),
+        );
+        let mut runtime = BehaviorRuntime::new(graph.compile().unwrap());
+        let mut world = empty_runtime();
+        runtime.set_step_budget(1);
+        for name in ["a", "b", "a", "b", "a", "b"] {
+            let step = runtime.advance(1.0, &mut world, &mut NoopBehaviorHost);
+            assert_eq!(step.executed_nodes, [name]);
+            assert!(step.budget_exhausted);
+            assert!(step.errors.is_empty());
+        }
+        let final_step = runtime.advance(0.0, &mut world, &mut NoopBehaviorHost);
+        assert_eq!(final_step.executed_nodes, ["a"]);
+        assert!(!final_step.budget_exhausted);
+        assert!(runtime.advance(0.0, &mut world, &mut NoopBehaviorHost).executed_nodes.is_empty());
+    }
+
+    #[test]
+    fn trace_history_retains_the_exact_tail_across_frames() {
+        let graph = asset(
+            list![
+                node("start", BehaviorNodeKind::GameStart),
+                node("wait", BehaviorNodeKind::Wait { seconds: 0.5 }),
+                node("done", BehaviorNodeKind::Reroute),
+            ],
+            list![
+                edge("01", "start", "out", "wait", "in"),
+                edge("02", "wait", "out", "done", "in"),
+            ],
+        );
+        let mut runtime = BehaviorRuntime::new(graph.compile().unwrap());
+        let mut world = empty_runtime();
+        let mut recent = Vec::new();
+        for limit in [16_usize, 7, 2, 0, 1, 9, 5, 64, 3] {
+            runtime.set_trace_limit(limit);
+            while len(recent) > limit { recent.remove(0); }
+            assert_eq!(runtime.recent_trace(), recent);
+            for (step, dt) in [0.0, 0.25, 0.25].into_iter().enumerate() {
+                if step == 0 { runtime.dispatch(&BehaviorEvent::GameStart); }
+                let report = runtime.advance(dt, &mut world, &mut NoopBehaviorHost);
+                assert_eq!(report.trace.len(), [5, 0, 2][step]);
+                recent.extend(report.trace);
+                while len(recent) > limit { recent.remove(0); }
+                assert_eq!(runtime.recent_trace(), recent);
+            }
+        }
+        runtime.clear_trace();
+        assert!(runtime.recent_trace().is_empty());
+    }
+
+    #[test]
+    fn stopped_steps_keep_the_breakpoint_and_host_error_in_history() {
+        struct MissingUi;
+        impl BehaviorHost for MissingUi {
+            fn handle_behavior_effect(
+                &mut self,
+                &str _graph,
+                &str _id,
+                &BehaviorHostEffect _effect,
+            ) -> result<(), text> {
+                err("panel unavailable".to_string())
+            }
+        }
+        let panel = BehaviorHostEffect::ShowUi { id: "map".to_string() };
+        let graph = asset(
+            list![
+                node("start", BehaviorNodeKind::GameStart),
+                node("open", BehaviorNodeKind::HostEffect(panel)),
+            ],
+            list![edge("01", "start", "out", "open", "in")],
+        );
+        let mut runtime = BehaviorRuntime::new(graph.compile().unwrap());
+        let mut world = empty_runtime();
+        runtime.set_breakpoint("open", true);
+        runtime.set_break_on_error(true);
+        runtime.set_trace_limit(3);
+        runtime.dispatch(&BehaviorEvent::GameStart);
+        let paused = runtime.advance(0.0, &mut world, &mut MissingUi);
+        assert!(paused.paused);
+        assert_eq!(runtime.recent_trace(), paused.trace);
+        assert!(runtime.advance(0.0, &mut world, &mut MissingUi).trace.is_empty());
+        assert_eq!(runtime.recent_trace(), paused.trace);
+        runtime.continue_execution();
+        let failed = runtime.advance(0.0, &mut world, &mut MissingUi);
+        assert!(failed.paused);
+        assert_eq!(failed.errors, ["behavior node 'open': panel unavailable"]);
+        let history = runtime.recent_trace();
+        assert_eq!(history[0].phase, BehaviorTracePhase::Breakpoint);
+        assert_eq!(history[1..], failed.trace);
+        assert_eq!(history[2].phase, BehaviorTracePhase::Error);
+        assert_eq!(history[2].error.as_ref(), failed.errors.first());
+    }
+
+    #[test]
+    fn the_ready_queue_matches_a_stable_deadline_sort() {
+        let mut queue = BehaviorQueue::default();
+        let mut expected = Vec::new();
+        for index in 0..4096_usize {
+            let deadline = ((index * 197) % 43) as f64 / 8.0;
+            let id = format!("queued-{index}");
+            queue.schedule(&id, "in", deadline);
+            push(expected, (deadline, id));
+        }
+        expected.sort_by(|left, right| left.0.total_cmp(&right.0));
+        for (deadline, id) in expected {
+            assert!(queue.ready(deadline - 0.0625).is_none());
+            assert_eq!(queue.ready(deadline).unwrap().node_id, id);
+            assert_eq!(queue.entries.pop().unwrap().node_id, id);
+        }
+        assert!(queue.entries.is_empty());
+    }
+
+    #[test]
+    fn same_frame_edges_keep_their_order_across_a_breakpoint_and_budget() {
+        let graph = asset(
+            list![
+                node("start", BehaviorNodeKind::GameStart),
+                node("a", BehaviorNodeKind::Reroute),
+                node("b", BehaviorNodeKind::Reroute),
+                node("c", BehaviorNodeKind::Reroute),
+            ],
+            list![
+                edge("02", "start", "out", "a", "in"),
+                edge("03", "start", "out", "b", "in"),
+                edge("01", "start", "out", "c", "in"),
+            ],
+        );
+        let mut runtime = BehaviorRuntime::new(graph.compile().expect("compile"));
+        let mut world = empty_runtime();
+        runtime.set_breakpoint("c", true);
+        runtime.set_trace_limit(0);
+        runtime.dispatch(&BehaviorEvent::GameStart);
+        let stopped = runtime.advance(0.0, &mut world, &mut NoopBehaviorHost);
+        assert!(stopped.paused);
+        assert_eq!(stopped.executed_nodes, ["start"]);
+        assert_eq!(stopped.trace.last().unwrap().phase, BehaviorTracePhase::Breakpoint);
+        assert!(runtime.recent_trace().is_empty());
+        assert_eq!(runtime.pending_count(), 3);
+        runtime.set_step_budget(2);
+        runtime.continue_execution();
+        let next = runtime.advance(0.0, &mut world, &mut NoopBehaviorHost);
+        assert_eq!(next.executed_nodes, ["c", "a"]);
+        assert!(next.budget_exhausted);
+        assert_eq!(runtime.pending_count(), 1);
+        let mut resumed = runtime.clone();
+        runtime.reset();
+        assert_eq!(runtime.pending_count(), 0);
+        assert_eq!(resumed.advance(0.0, &mut world, &mut NoopBehaviorHost).executed_nodes, ["b"]);
+    }
+
+    #[test]
+    fn earlier_waits_preempt_later_deadlines_without_an_extra_frame() {
+        let graph = asset(
+            list![
+                node("go", BehaviorNodeKind::GameStart),
+                node("long", BehaviorNodeKind::Wait { seconds: 2.0 }),
+                node("short", BehaviorNodeKind::Wait { seconds: 0.5 }),
+                node("first", BehaviorNodeKind::Reroute),
+                node("last", BehaviorNodeKind::Reroute),
+            ],
+            list![
+                edge("01", "go", "out", "long", "in"),
+                edge("02", "go", "out", "short", "in"),
+                edge("03", "long", "out", "last", "in"),
+                edge("04", "short", "out", "first", "in"),
+            ],
+        );
+        let mut runtime = BehaviorRuntime::new(graph.compile().expect("compile"));
+        let mut world = empty_runtime();
+        runtime.dispatch(&BehaviorEvent::GameStart);
+        runtime.set_step_budget(3);
+        let start = runtime.advance(0.0, &mut world, &mut NoopBehaviorHost);
+        assert_eq!(start.executed_nodes, ["go", "long", "short"]);
+        assert!(!start.budget_exhausted);
+        assert_eq!(runtime.pending_count(), 2);
+        let end = runtime.advance(2.0, &mut world, &mut NoopBehaviorHost);
+        assert_eq!(end.executed_nodes, ["first", "last"]);
+        assert_eq!(runtime.pending_count(), 0);
+    }
+
+    #[test]
+    fn wait_and_breakpoint_are_resumable_and_deterministic() {
+        let graph = asset(
+            list![
+                node("start", BehaviorNodeKind::GameStart),
+                node("wait", BehaviorNodeKind::Wait { seconds: 0.5 }),
+                node(
+                    "done",
+                    BehaviorNodeKind::WorldAction(WorldCommand::SetFlag {
+                        key: "done".to_string(),
+                        value: true,
+                    }),
+                ),
+            ],
+            list![
+                edge("01", "start", "out", "wait", "in"),
+                edge("02", "wait", "out", "done", "in"),
+            ],
+        );
+        let mut runtime = BehaviorRuntime::new(graph.compile().expect("compile"));
+        runtime.set_breakpoint("done", true);
+        runtime.dispatch(&BehaviorEvent::GameStart);
+        let mut world = empty_runtime();
+        assert_eq!(
+            runtime
+                .advance(0.0, &mut world, &mut NoopBehaviorHost)
+                .executed_nodes,
+            vec!["start", "wait"]
+        );
+        assert!(
+            runtime
+                .advance(0.49, &mut world, &mut NoopBehaviorHost)
+                .executed_nodes
+                .is_empty()
+        );
+        let paused = runtime.advance(0.01, &mut world, &mut NoopBehaviorHost);
+        assert!(paused.paused);
+        assert!(!world.state().flag("done"));
+        runtime.step_once();
+        let stepped = runtime.advance(0.0, &mut world, &mut NoopBehaviorHost);
+        assert_eq!(stepped.executed_nodes, vec!["done"]);
+        assert!(stepped.paused);
+        assert!(world.state().flag("done"));
+    }
+
+    #[test]
+    fn reference_diagnostics_identify_the_node() {
+        let graph = asset(
+            list![
+                node("start", BehaviorNodeKind::GameStart),
+                node(
+                    "move",
+                    BehaviorNodeKind::WorldAction(WorldCommand::TranslateEntity {
+                        id: "missing".to_string(),
+                        delta: Vec3::new(1.0, 0.0, 0.0),
+                    }),
+                ),
+            ],
+            list![edge("01", "start", "out", "move", "in")],
+        );
+        let mut references = BehaviorReferenceCatalog::default();
+        references.entities.insert("other".to_string());
+        let error = graph
+            .compile_with_references(&references)
+            .expect_err("missing entity");
+        assert!(
+            error.diagnostics.iter().any(|value| {
+                value.code == "BHV050" && value.node_id.as_deref() == Some("move")
+            })
+        );
+    }
+
+    #[test]
+    fn reference_catalog_reads_world_identities() {
+        let world = WorldBuilder::new()
+            .entity("crate", "cube", Transform3D::default())
+            .build();
+        let references = BehaviorReferenceCatalog::from_world(&world);
+        assert!(references.entities.contains("crate"));
+    }
+}

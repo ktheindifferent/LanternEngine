@@ -1,0 +1,1265 @@
+use rust native;
+use std::sync::Arc;
+
+use crate::{Aabb, Color, Mat4, Vec2, Vec3};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Vertex {
+    pub Vec3 pos,
+    pub Vec3 normal,
+    pub Vec2 uv,
+    pub Color color,
+}
+
+impl Vertex {
+    pub const fn new(Vec3 pos, Color color) -> Self {
+        Self {
+            pos,
+            normal: Vec3::Y,
+            uv: Vec2::new(0.0, 0.0),
+            color,
+        }
+    }
+
+    pub const fn with_normal_uv(Vec3 pos, Vec3 normal, Vec2 uv, Color color) -> Self {
+        Self {
+            pos,
+            normal,
+            uv,
+            color,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Mesh {
+    // Imported mesh payloads are immutable during normal rendering. Sharing
+    // them makes catalog/resource clones cheap while `Arc::make_mut` below
+    // preserves value semantics for the authoring helpers that do mutate.
+    Arc<list<Vertex>> vertices,
+    Arc<list<usize>> indices,
+    // Positions are immutable after construction, so retain their bounds with
+    // the mesh instead of rescanning large authored vertex arrays for every
+    // culled instance on every frame.
+    Aabb bounds,
+}
+
+// A single angular sample places the outer and inner edges. The two
+// points can sit at different heights when building the side of a frustum.
+#[cfg(feature = "rustv")]
+fn flat_rim(usize i, usize count, f32 outer, f32 inner) -> (Vec3, Vec3, Vec2) {
+    let rim = crate::rustv::rv_mesh_rim(i as int, count as int, outer, inner, 0.0);
+    (rim.p_first.into(), rim.p_second.into(), rim.p_uv.into())
+}
+
+#[cfg(not(feature = "rustv"))]
+fn flat_rim(usize i, usize count, f32 outer, f32 inner) -> (Vec3, Vec3, Vec2) {
+    let (z, x) = (i as f32 / count as f32 * std::f32::consts::TAU).sin_cos();
+    (
+        Vec3::new(x * outer, 0.0, z * outer),
+        Vec3::new(x * inner, 0.0, z * inner),
+        Vec2::new(x * 0.5 + 0.5, z * 0.5 + 0.5),
+    )
+}
+
+impl Mesh {
+    pub fn new(impl Into<list<Vertex>> vertices, impl Into<list<usize>> indices) -> Self {
+        let vertices = vertices.into();
+        let bounds = vertex_bounds(&vertices);
+        Self {
+            vertices: Arc::new(vertices),
+            indices: Arc::new(indices.into()),
+            bounds,
+        }
+    }
+
+    /// Bakes the local transforms of several pieces into one indexed mesh.
+    ///
+    /// Use this for parts that move together and share a material. Vertex
+    /// colors, UVs, order and face winding are preserved. A reflection
+    /// reverses the visible side of a face. The resulting bounds cover the
+    /// transformed vertices. An empty iterator produces an empty mesh.
+    ///
+    /// ```
+    /// use lantern_engine::{Color, Mat4, Mesh, Vec3};
+    /// let post = Mesh::tapered_cylinder(12, 0.2, 0.2, 1.0, Color::WHITE);
+    /// let cap = Mesh::cone(12, 0.3, 0.35, Color::rgb(236, 91, 51));
+    /// let marker = Mesh::combine([
+    ///     (post, Mat4::IDENTITY),
+    ///     (cap, Mat4::translation(Vec3::new(0.0, 1.0, 0.0))),
+    /// ]);
+    /// assert_eq!(marker.bounds().max.y, 1.35);
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if a part contains an incomplete triangle, an index outside
+    /// its own vertices, or the combined sizes overflow the address space.
+    pub fn combine(impl IntoIterator<Item = (Mesh, Mat4)> parts) -> Self {
+        let parts = parts.into_iter().collect::<Vec<_>>();
+        let mut count = 0usize;
+        let mut size = 0usize;
+        for (part, _) in &parts {
+            assert_eq!(part.indices().len() % 3, 0, "incomplete mesh triangle");
+            count = count.checked_add(part.vertices().len()).expect("combined vertex count overflow");
+            size = size.checked_add(part.indices().len()).expect("combined index count overflow");
+        }
+        let mut vertices = Vec::with_capacity(count);
+        let mut indices = Vec::with_capacity(size);
+        for (part, model) in parts {
+            let base = len(vertices);
+            #[cfg(feature = "rustv")]
+            let placement = crate::rustv::rv_mesh_placement(model.into());
+            #[cfg(not(feature = "rustv"))]
+            let normals = model.normal_matrix();
+            for vertex in part.vertices() {
+                #[cfg(feature = "rustv")]
+                let (pos, normal) = {
+                    let v = crate::rustv::rv_mesh_place(placement, vertex.pos.into(), vertex.normal.into());
+                    (v.p_pos.into(), v.p_normal.into())
+                };
+                #[cfg(not(feature = "rustv"))]
+                let (pos, normal) = {
+                    let [x, y, z, w] = model.transform_point(vertex.pos);
+                    let inv = if w.abs() > f32::EPSILON { w.recip() } else { 1.0 };
+                    (Vec3::new(x, y, z) * inv, crate::math::transform_normal_with_matrix(normals, vertex.normal))
+                };
+                push(vertices, Vertex::with_normal_uv(pos, normal, vertex.uv, vertex.color));
+            }
+            for &index in part.indices() {
+                assert!(index < part.vertices().len(), "mesh index outside its part");
+                push(indices, base + index);
+            }
+        }
+        Self::new(vertices, indices)
+    }
+
+    pub fn vertices(&self) -> &[Vertex] {
+        self.vertices.as_slice()
+    }
+
+    pub fn indices(&self) -> &[usize] {
+        self.indices.as_slice()
+    }
+
+    pub fn bounds(&self) -> Aabb {
+        self.bounds
+    }
+
+    pub fn load_obj(&str path, Color color) -> result<Self, text> {
+        let text = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
+        Self::from_obj_str(&text, color)
+    }
+
+    pub fn from_obj_str(&str text, Color color) -> result<Self, text> {
+        let mut positions = Vec::new();
+        let mut texcoords = Vec::new();
+        let mut normals = Vec::new();
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+
+        for (line_number, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if is_empty(line) || line.starts_with('#') {
+                continue;
+            }
+            // The production catalog contains hundreds of megabytes of OBJ
+            // text. Iterate fields in place instead of allocating a Vec for
+            // every source line during startup.
+            let mut parts = line.split_whitespace();
+            match parts.next() {
+                some("v") => {
+                    let (some(x), some(y), some(z)) = (parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
+                    };
+                    push(positions, Vec3::new(
+                        parse_f32(x, line_number)?,
+                        parse_f32(y, line_number)?,
+                        parse_f32(z, line_number)?,
+                    ));
+                }
+                some("vt") => {
+                    let (some(u), some(v)) = (parts.next(), parts.next()) else {
+                        continue;
+                    };
+                    push(texcoords, Vec2::new(
+                        parse_f32(u, line_number)?,
+                        1.0 - parse_f32(v, line_number)?,
+                    ));
+                }
+                some("vn") => {
+                    let (some(x), some(y), some(z)) = (parts.next(), parts.next(), parts.next())
+                    else {
+                        continue;
+                    };
+                    push(normals,
+                        Vec3::new(
+                            parse_f32(x, line_number)?,
+                            parse_f32(y, line_number)?,
+                            parse_f32(z, line_number)?,
+                        )
+                        .normalized(),
+                    );
+                }
+                some("f") => {
+                    let (some(first), some(second), some(third)) =
+                        (parts.next(), parts.next(), parts.next())
+                    else {
+                        return err(format!(
+                            "obj line {} has too few face vertices",
+                            line_number + 1
+                        ));
+                    };
+                    let start = len(vertices);
+                    for token in [first, second, third] {
+                        push(vertices, parse_obj_vertex(
+                            token,
+                            &positions,
+                            &texcoords,
+                            &normals,
+                            color,
+                            line_number,
+                        )?);
+                    }
+                    indices.extend_from_slice(&[start, start + 1, start + 2]);
+                    let mut previous = start + 2;
+                    for token in parts {
+                        let current = len(vertices);
+                        push(vertices, parse_obj_vertex(
+                            token,
+                            &positions,
+                            &texcoords,
+                            &normals,
+                            color,
+                            line_number,
+                        )?);
+                        indices.extend_from_slice(&[start, previous, current]);
+                        previous = current;
+                    }
+                }
+                some(_) | none() => {}
+            }
+        }
+
+        let mut mesh = Self::new(vertices, indices);
+        if mesh
+            .vertices
+            .iter()
+            .any(|vertex| len(vertex.normal) < 0.001)
+        {
+            mesh.recalculate_normals();
+        }
+        ok(mesh)
+    }
+
+    /// Builds a hard-edged cube with one independent vertex quad per face.
+    ///
+    /// The duplicated corner positions are intentional: a cube corner belongs
+    /// to three faces with different normals and UVs. Sharing only eight
+    /// vertices would force those faces to share surface attributes, producing
+    /// incorrect lighting and texture mapping on four of the six sides.
+    pub fn cube(f32 size, Color color) -> Self {
+        let half = size.abs() * 0.5;
+        let mut vertices = Vec::with_capacity(24);
+        let mut indices = Vec::with_capacity(36);
+
+        let mut push_face = |normal: Vec3, u_axis: Vec3, v_axis: Vec3| {
+            debug_assert!(u_axis.cross(v_axis).dot(normal) > 0.999);
+
+            let center = normal * half;
+            let start = len(vertices);
+            let corners = [
+                (-1.0, -1.0, Vec2::new(0.0, 1.0)),
+                (1.0, -1.0, Vec2::new(1.0, 1.0)),
+                (1.0, 1.0, Vec2::new(1.0, 0.0)),
+                (-1.0, 1.0, Vec2::new(0.0, 0.0)),
+            ];
+            for (u, v, uv) in corners {
+                push(vertices, Vertex::with_normal_uv(
+                    center + u_axis * (u * half) + v_axis * (v * half),
+                    normal,
+                    uv,
+                    color,
+                ));
+            }
+            indices.extend_from_slice(&[start, start + 1, start + 2, start, start + 2, start + 3]);
+        };
+
+        // Each pair of texture axes is oriented as viewed from outside the
+        // corresponding face. Their cross product points along the face normal,
+        // so all triangles have consistent outward counter-clockwise winding.
+        push_face(Vec3::X, Vec3::Z * -1.0, Vec3::Y);
+        push_face(Vec3::X * -1.0, Vec3::Z, Vec3::Y);
+        push_face(Vec3::Y, Vec3::X, Vec3::Z * -1.0);
+        push_face(Vec3::Y * -1.0, Vec3::X, Vec3::Z);
+        push_face(Vec3::Z, Vec3::X, Vec3::Y);
+        push_face(Vec3::Z * -1.0, Vec3::X * -1.0, Vec3::Y);
+
+        Self::new(vertices, indices)
+    }
+
+    /// Builds a box with rounded bevels that catch light along edges and
+    /// corners. `bevel` is measured in local mesh units and is clamped to half
+    /// the box size.
+    pub fn beveled_cube(f32 size, f32 bevel, Color color) -> Self {
+        let half = size.abs() * 0.5;
+        let bevel = bevel.abs().min(half);
+        if half <= 0.0001 || bevel <= 0.0001 {
+            return Self::cube(size, color);
+        }
+        let inner = half - bevel;
+        let steps = [-half, -inner, inner, half];
+        let faces = [
+            (Vec3::X, Vec3::Z, Vec3::Y),
+            (Vec3::X * -1.0, Vec3::Z * -1.0, Vec3::Y),
+            (Vec3::Y, Vec3::X, Vec3::Z),
+            (Vec3::Y * -1.0, Vec3::X, Vec3::Z * -1.0),
+            (Vec3::Z, Vec3::X * -1.0, Vec3::Y),
+            (Vec3::Z * -1.0, Vec3::X, Vec3::Y),
+        ];
+        let mut vertices = Vec::with_capacity(len(faces) * 16);
+        let mut indices = Vec::with_capacity(len(faces) * 54);
+
+        for (face_normal, u_axis, v_axis) in faces {
+            let start = len(vertices);
+            for (v_index, &v) in steps.iter().enumerate() {
+                for (u_index, &u) in steps.iter().enumerate() {
+                    let cube_point = face_normal * half + u_axis * u + v_axis * v;
+                    let closest = Vec3::new(
+                        cube_point.x.clamp(-inner, inner),
+                        cube_point.y.clamp(-inner, inner),
+                        cube_point.z.clamp(-inner, inner),
+                    );
+                    let offset = cube_point - closest;
+                    let normal = if len(offset) > 0.0001 {
+                        offset.normalized()
+                    } else {
+                        face_normal
+                    };
+                    push(vertices, Vertex::with_normal_uv(
+                        closest + normal * bevel,
+                        normal,
+                        Vec2::new(u_index as f32 / 3.0, 1.0 - v_index as f32 / 3.0),
+                        color,
+                    ));
+                }
+            }
+            for v in 0..3 {
+                for u in 0..3 {
+                    let a = start + v * 4 + u;
+                    let b = a + 1;
+                    let c = a + 4;
+                    let d = c + 1;
+                    indices.extend_from_slice(&[a, c, b, b, c, d]);
+                }
+            }
+        }
+        Self::new(vertices, indices)
+    }
+
+    pub fn plane(f32 size, Color color) -> Self {
+        let h = size * 0.5;
+        Self::new(
+            list![
+                Vertex::with_normal_uv(Vec3::new(-h, 0.0, -h), Vec3::Y, Vec2::new(0.0, 0.0), color),
+                Vertex::with_normal_uv(Vec3::new(h, 0.0, -h), Vec3::Y, Vec2::new(1.0, 0.0), color),
+                Vertex::with_normal_uv(Vec3::new(h, 0.0, h), Vec3::Y, Vec2::new(1.0, 1.0), color),
+                Vertex::with_normal_uv(Vec3::new(-h, 0.0, h), Vec3::Y, Vec2::new(0.0, 1.0), color),
+            ],
+            // Viewed from above, +X crossed with -Z points toward +Y. Keep
+            // triangle winding consistent with the authored +Y normals so a
+            // two-sided GPU material does not mistake the floor for a
+            // backface and flip its lighting normal downward.
+            list![0, 2, 1, 0, 3, 2],
+        )
+    }
+
+    /// Builds a horizontal triangle-fan disc suitable for decals, selection
+    /// markers, and planar character shadows.
+    pub fn disc(usize segments, f32 radius, Color color) -> Self {
+        let segments = segments.max(3);
+        let radius = radius.abs();
+        let count = segments.checked_add(1).expect("disc vertex count exceeds address space");
+        let size = segments.checked_mul(3).expect("disc index count exceeds address space");
+        let mut vertices = Vec::with_capacity(count);
+        let mut indices = Vec::with_capacity(size);
+        push(vertices, Vertex::with_normal_uv(Vec3::ZERO, Vec3::Y, Vec2::new(0.5, 0.5), color));
+        for index in 0..segments {
+            let (pos, _, uv) = flat_rim(index, segments, radius, 0.0);
+            push(vertices, Vertex::with_normal_uv(pos, Vec3::Y, uv, color));
+        }
+        for index in 0..segments {
+            let current = index + 1;
+            let next = (index + 1) % segments + 1;
+            indices.extend_from_slice(&[0, next, current]);
+        }
+        Self::new(vertices, indices)
+    }
+
+    /// Builds a horizontal ring with an open center, facing +Y.
+    /// Use the same UV at each end of a spoke for a tint that follows the
+    /// angle and stays constant across the width. The outer radius uses its
+    /// magnitude. Lantern clamps the inner radius to that interval.
+    ///
+    /// ```
+    /// use lantern_engine::{Color, Mesh};
+    /// let halo = Mesh::ring(32, 0.85, 1.0, Color::rgb(250, 206, 92));
+    /// assert_eq!(halo.vertices().len(), 64);
+    /// assert_eq!(halo.indices().len() / 3, 64);
+    /// ```
+    pub fn ring(usize segments, f32 inner_radius, f32 outer_radius, Color color) -> Self {
+        let segments = segments.max(3);
+        let outer = outer_radius.abs();
+        let inner = inner_radius.max(0.0).min(outer);
+        let count = segments.checked_mul(2).expect("ring vertex count exceeds address space");
+        let size = segments.checked_mul(6).expect("ring index count exceeds address space");
+        let mut vertices = Vec::with_capacity(count);
+        let mut indices = Vec::with_capacity(size);
+        for index in 0..segments {
+            let (a, b, uv) = flat_rim(index, segments, outer, inner);
+            push(vertices, Vertex::with_normal_uv(a, Vec3::Y, uv, color));
+            push(vertices, Vertex::with_normal_uv(b, Vec3::Y, uv, color));
+            #[cfg(feature = "rustv")]
+            let (i, j, k, l) = {
+                let cell = crate::rustv::rv_mesh_ring_cell(index as int, segments as int);
+                (cell.p_a as usize, cell.p_b as usize, cell.p_c as usize, cell.p_d as usize)
+            };
+            #[cfg(not(feature = "rustv"))]
+            let (i, j, k, l) = {
+                let i = index * 2;
+                let next = (index + 1) % segments * 2;
+                (i, i + 1, next + 1, next)
+            };
+            indices.extend_from_slice(&[i, j, k, i, k, l]);
+        }
+        Self::new(vertices, indices)
+    }
+
+    pub fn upright_quad(f32 width, f32 height, Color color) -> Self {
+        let w = width * 0.5;
+        Self::new(
+            list![
+                Vertex::with_normal_uv(
+                    Vec3::new(-w, 0.0, 0.0),
+                    Vec3::new(0.0, 0.0, -1.0),
+                    Vec2::new(0.0, 1.0),
+                    color,
+                ),
+                Vertex::with_normal_uv(
+                    Vec3::new(w, 0.0, 0.0),
+                    Vec3::new(0.0, 0.0, -1.0),
+                    Vec2::new(1.0, 1.0),
+                    color,
+                ),
+                Vertex::with_normal_uv(
+                    Vec3::new(w, height, 0.0),
+                    Vec3::new(0.0, 0.0, -1.0),
+                    Vec2::new(1.0, 0.0),
+                    color,
+                ),
+                Vertex::with_normal_uv(
+                    Vec3::new(-w, height, 0.0),
+                    Vec3::new(0.0, 0.0, -1.0),
+                    Vec2::new(0.0, 0.0),
+                    color,
+                ),
+            ],
+            // These vertices are authored with a -Z normal. Reverse the
+            // default XY quad winding so front-face classification and the
+            // stored normal agree in native renderers.
+            list![0, 2, 1, 0, 3, 2],
+        )
+    }
+
+    pub fn crossed_upright_quads(f32 width, f32 height, Color color) -> Self {
+        let w = width * 0.5;
+        let vertices = list![
+            Vertex::with_normal_uv(
+                Vec3::new(-w, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, -1.0),
+                Vec2::new(0.0, 1.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(w, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, -1.0),
+                Vec2::new(1.0, 1.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(w, height, 0.0),
+                Vec3::new(0.0, 0.0, -1.0),
+                Vec2::new(1.0, 0.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(-w, height, 0.0),
+                Vec3::new(0.0, 0.0, -1.0),
+                Vec2::new(0.0, 0.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(0.0, 0.0, -w),
+                Vec3::new(-1.0, 0.0, 0.0),
+                Vec2::new(0.0, 1.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(0.0, 0.0, w),
+                Vec3::new(-1.0, 0.0, 0.0),
+                Vec2::new(1.0, 1.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(0.0, height, w),
+                Vec3::new(-1.0, 0.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                color,
+            ),
+            Vertex::with_normal_uv(
+                Vec3::new(0.0, height, -w),
+                Vec3::new(-1.0, 0.0, 0.0),
+                Vec2::new(0.0, 0.0),
+                color,
+            ),
+        ];
+        Self::new(vertices, list![0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7])
+    }
+
+    pub fn tapered_cylinder(
+        usize sides,
+        f32 bottom_radius,
+        f32 top_radius,
+        f32 height,
+        Color color,
+    ) -> Self {
+        let sides = sides.max(3);
+        let count = sides.checked_mul(4).and_then(|n| n.checked_add(6))
+            .expect("cylinder vertex count exceeds address space");
+        let size = sides.checked_mul(12).expect("cylinder index count exceeds address space");
+        let mut vertices = vec![Vertex::new(Vec3::ZERO, color); count];
+        let mut indices = Vec::with_capacity(size);
+
+        // Preserve the side, center, bottom rim and top rim order. The caps
+        // have their own normals and UVs but share the side positions.
+        let bottom_center = (sides + 1) * 2;
+        let top_center = bottom_center + 1;
+        let bottom_ring = top_center + 1;
+        let top_ring = bottom_ring + sides + 1;
+        let center = Vec2::new(0.5, 0.5);
+        vertices[bottom_center] = Vertex::with_normal_uv(
+            Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), center, color,
+        );
+        vertices[top_center] = Vertex::with_normal_uv(
+            Vec3::new(0.0, height, 0.0), Vec3::Y, center, color,
+        );
+
+        // Duplicate the final side pair at U=1 so a texture can wrap without
+        // interpolating all the way back across the last triangle.
+        for i in 0..=sides {
+            #[cfg(feature = "rustv")]
+            let (bottom, top, normal, cap, t) = {
+                let side = crate::rustv::rv_mesh_side(i as int, sides as int, bottom_radius, top_radius, height);
+                let rim = side.p_rim;
+                (rim.p_first.into(), rim.p_second.into(), side.p_normal.into(), rim.p_uv.into(), rim.p_u)
+            };
+            #[cfg(not(feature = "rustv"))]
+            let (bottom, top, normal, cap, t) = {
+                let t = i as f32 / sides as f32;
+                let (z, x) = (t * std::f32::consts::TAU).sin_cos();
+                let slope = if height.abs() > 0.000_001 { (bottom_radius - top_radius) / height } else { 0.0 };
+                (
+                    Vec3::new(x * bottom_radius, 0.0, z * bottom_radius),
+                    Vec3::new(x * top_radius, height, z * top_radius),
+                    Vec3::new(x, slope, z).normalized(),
+                    Vec2::new(x * 0.5 + 0.5, z * 0.5 + 0.5),
+                    t,
+                )
+            };
+            vertices[i * 2] = Vertex::with_normal_uv(bottom, normal, Vec2::new(t, 1.0), color);
+            vertices[i * 2 + 1] = Vertex::with_normal_uv(top, normal, Vec2::new(t, 0.0), color);
+            vertices[bottom_ring + i] = Vertex::with_normal_uv(bottom, Vec3::Y * -1.0, cap, color);
+            vertices[top_ring + i] = Vertex::with_normal_uv(top, Vec3::Y, cap, color);
+        }
+        for i in 0..sides {
+            let a = i * 2;
+            let b = (i + 1) * 2;
+            indices.extend_from_slice(&[a, a + 1, b, a + 1, b + 1, b]);
+        }
+        for i in 0..sides {
+            indices.extend_from_slice(&[bottom_center, bottom_ring + i, bottom_ring + i + 1]);
+            indices.extend_from_slice(&[top_center, top_ring + i + 1, top_ring + i]);
+        }
+        Self::new(vertices, indices)
+    }
+
+    pub fn cone(usize sides, f32 radius, f32 height, Color color) -> Self {
+        Self::tapered_cylinder(sides, radius, 0.0, height, color)
+    }
+
+    /// Builds a centered XZ height field with a uniform color.
+    /// Use [`Mesh::grid_with`] to set per-vertex colors or texture coordinates.
+    pub fn grid(
+        usize width,
+        usize depth,
+        f32 cell_size,
+        mut impl FnMut(usize, usize) -> f32 height_at,
+        Color color,
+    ) -> Self {
+        Self::grid_with(width, depth, cell_size, |x, z, vertex| {
+            vertex.pos.y = height_at(x, z);
+            vertex.color = color;
+        })
+    }
+
+    /// Build a custom surface directly in its final vertex buffer.
+    ///
+    /// `width` and `depth` count cells. The callback receives the column,
+    /// row and a white vertex on the centered XZ plane with UVs in [0, 1].
+    /// It runs once per vertex from left to right, starting at row zero.
+    /// Set position, color and UVs here. Lantern computes bounds and smooth
+    /// normals after the last edit, replacing any normal set in the callback.
+    ///
+    /// ```
+    /// use lantern_engine::{Color, Mesh};
+    ///
+    /// let hills = Mesh::grid_with(12, 8, 0.5, |_, _, v| {
+    ///     v.pos.y = (v.pos.x * 2.0).sin() * 0.4;
+    ///     v.color = if v.pos.y > 0.0 { Color::rgb(96, 180, 126) }
+    ///               else { Color::rgb(42, 112, 140) };
+    ///     v.uv = v.uv * 3.0;
+    /// });
+    /// assert_eq!(hills.vertices().len(), 13 * 9);
+    /// assert_eq!(hills.indices().len(), 12 * 8 * 6);
+    /// ```
+    pub fn grid_with(
+        usize width,
+        usize depth,
+        f32 cell_size,
+        mut impl FnMut(usize, usize, &mut Vertex) edit,
+    ) -> Self {
+        let stride = width.checked_add(1).expect("grid width exceeds address space");
+        let count = depth.checked_add(1).and_then(|rows| rows.checked_mul(stride))
+            .expect("grid vertex count exceeds address space");
+        let index_count = width.checked_mul(depth).and_then(|cells| cells.checked_mul(6))
+            .expect("grid index count exceeds address space");
+        let mut vertices = Vec::with_capacity(count);
+        let mut indices = Vec::with_capacity(index_count);
+        #[cfg(feature = "rustv")]
+        let grid = crate::rustv::rv_mesh_grid(width as int, depth as int, cell_size);
+        #[cfg(not(feature = "rustv"))]
+        let origin_x = width as f32 * cell_size * -0.5;
+        #[cfg(not(feature = "rustv"))]
+        let origin_z = depth as f32 * cell_size * -0.5;
+        for z in 0..=depth {
+            for x in 0..=width {
+                #[cfg(feature = "rustv")]
+                let (pos, uv) = {
+                    let point = crate::rustv::rv_mesh_grid_point(grid, x as int, z as int);
+                    (point.p_pos.into(), point.p_uv.into())
+                };
+                #[cfg(not(feature = "rustv"))]
+                let (pos, uv) = (
+                    Vec3::new(origin_x + x as f32 * cell_size, 0.0, origin_z + z as f32 * cell_size),
+                    Vec2::new(x as f32 / width.max(1) as f32, z as f32 / depth.max(1) as f32),
+                );
+                let mut vertex = Vertex::with_normal_uv(pos, Vec3::Y, uv, Color::WHITE);
+                edit(x, z, &mut vertex);
+                push(vertices, vertex);
+            }
+        }
+        for z in 0..depth {
+            for x in 0..width {
+                #[cfg(feature = "rustv")]
+                let (a, b, c, d) = {
+                    let cell = crate::rustv::rv_mesh_grid_cell(x as int, z as int, stride as int);
+                    (cell.p_a as usize, cell.p_b as usize, cell.p_c as usize, cell.p_d as usize)
+                };
+                #[cfg(not(feature = "rustv"))]
+                let (a, b, c, d) = {
+                    let a = z * stride + x;
+                    (a, a + 1, a + stride, a + stride + 1)
+                };
+                indices.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        }
+        let mut mesh = Self::new(vertices, indices);
+        mesh.recalculate_normals();
+        mesh
+    }
+
+    pub fn recalculate_normals(&mut self) {
+        let vertices = Arc::make_mut(&mut self.vertices);
+        for vertex in vertices.iter_mut() {
+            vertex.normal = Vec3::ZERO;
+        }
+        for tri in self.indices.as_chunks::<3>().0 {
+            let a = vertices[tri[0]].pos;
+            let b = vertices[tri[1]].pos;
+            let c = vertices[tri[2]].pos;
+            let normal = (b - a).cross(c - a).normalized();
+            vertices[tri[0]].normal += normal;
+            vertices[tri[1]].normal += normal;
+            vertices[tri[2]].normal += normal;
+        }
+        for vertex in vertices.iter_mut() {
+            vertex.normal = vertex.normal.normalized();
+        }
+    }
+}
+
+fn vertex_bounds(&[Vertex] vertices) -> Aabb {
+    let some(first) = vertices.first() else {
+        return Aabb::default();
+    };
+    let mut min = first.pos;
+    let mut max = first.pos;
+    for vertex in &vertices[1..] {
+        min = Vec3::new(
+            min.x.min(vertex.pos.x),
+            min.y.min(vertex.pos.y),
+            min.z.min(vertex.pos.z),
+        );
+        max = Vec3::new(
+            max.x.max(vertex.pos.x),
+            max.y.max(vertex.pos.y),
+            max.z.max(vertex.pos.z),
+        );
+    }
+    Aabb::new(min, max)
+}
+
+fn parse_f32(&str value, usize line_number) -> result<f32, text> {
+    value
+        .parse()
+        .map_err(|_| format!("obj line {} has invalid number", line_number + 1))
+}
+
+fn parse_obj_vertex(
+    &str token,
+    &[Vec3] positions,
+    &[Vec2] texcoords,
+    &[Vec3] normals,
+    Color color,
+    usize line_number,
+) -> result<Vertex, text> {
+    let mut fields = token.split('/');
+    let position = parse_obj_index(
+        fields.next().unwrap_or_default(),
+        len(positions),
+        line_number,
+    )?;
+    let texcoord = fields
+        .next()
+        .filter(|field| !is_empty(field))
+        .map(|field| parse_obj_index(field, len(texcoords), line_number))
+        .transpose()?;
+    let normal = fields
+        .next()
+        .filter(|field| !is_empty(field))
+        .map(|field| parse_obj_index(field, len(normals), line_number))
+        .transpose()?;
+
+    ok(Vertex::with_normal_uv(
+        positions[position],
+        unwrap_or(normal.map(|index| normals[index]), Vec3::ZERO),
+        texcoord
+            .map(|index| texcoords[index])
+            .unwrap_or(Vec2::new(0.0, 0.0)),
+        color,
+    ))
+}
+
+fn parse_obj_index(&str value, usize len, usize line_number) -> result<usize, text> {
+    let raw: isize = value
+        .parse()
+        .map_err(|_| format!("obj line {} has invalid index", line_number + 1))?;
+    if raw == 0 {
+        return err(format!("obj line {} uses zero index", line_number + 1));
+    }
+    let index = if raw < 0 { len as isize + raw } else { raw - 1 };
+    if index < 0 || index >= len as isize {
+        return err(format!("obj line {} index out of range", line_number + 1));
+    }
+    ok(index as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Mesh;
+    use crate::{Color, Mat4, Vec2, Vec3};
+
+    #[test]
+    fn grid_edits_run_once_in_row_order_before_normals_and_bounds() {
+        let mut order = Vec::new();
+        let surface = Mesh::grid_with(3, 2, 2.0, |x, z, v| {
+            order.push((x, z));
+            assert_eq!(v.pos, Vec3::new(-3.0 + x as f32 * 2.0, 0.0, -2.0 + z as f32 * 2.0));
+            assert_eq!(v.uv, Vec2::new(x as f32 / 3.0, z as f32 / 2.0));
+            assert_eq!(v.color, Color::WHITE);
+            v.pos.y = v.pos.x * 0.5;
+            v.normal = Vec3::ZERO;
+            v.uv = v.uv * 6.0;
+            v.color = Color::rgb(x as u8, z as u8, 130);
+        });
+        assert_eq!(order, (0..3).flat_map(|z| (0..4).map(move |x| (x, z))).collect::<Vec<_>>());
+        assert_eq!(surface.bounds().min, Vec3::new(-3.0, -1.5, -2.0));
+        assert_eq!(surface.bounds().max, Vec3::new(3.0, 1.5, 2.0));
+        assert_eq!(surface.indices().len(), 36);
+        assert_eq!(&surface.indices()[0..6], &[0, 4, 1, 1, 4, 5]);
+        assert_eq!(&surface.indices()[30..], &[6, 10, 7, 7, 10, 11]);
+        for (i, v) in surface.vertices().iter().enumerate() {
+            let (x, z) = order[i];
+            assert_eq!(v.uv, Vec2::new(x as f32 * 2.0, z as f32 * 3.0));
+            assert_eq!(v.color, Color::rgb(x as u8, z as u8, 130));
+            assert!(v.normal.dot(Vec3::new(-0.5, 1.0, 0.0).normalized()) > 0.99999);
+        }
+    }
+
+    #[test]
+    fn empty_grid_axes_still_sample_the_border() {
+        for (width, depth) in [(0, 0), (0, 7), (23, 0)] {
+            let grid = Mesh::grid_with(width, depth, 0.25, |x, z, v| {
+                v.pos.y = (x + z) as f32;
+            });
+            assert!(grid.indices().is_empty());
+            assert_eq!(grid.vertices().len(), width + depth + 1);
+            for (i, v) in grid.vertices().iter().enumerate() {
+                assert_eq!(v.pos.y, i as f32);
+                assert_eq!(v.normal, Vec3::ZERO);
+                assert!(v.uv.x.is_finite() && v.uv.y.is_finite());
+                if width == 0 { assert_eq!(v.uv.x, 0.0); }
+                if depth == 0 { assert_eq!(v.uv.y, 0.0); }
+            }
+        }
+    }
+
+    #[test]
+    fn grid_height_callback_matches_vertex_authoring() {
+        let tint = Color::rgb(88, 152, 194);
+        for (w, d) in [(0, 0), (1, 1), (19, 5), (112, 80), (288, 288)] {
+            let sample = |x: usize, z: usize| ((x * 17 + z * 3) % 19) as f32 / 32.0;
+            let terrain = Mesh::grid(w, d, 0.125, sample, tint);
+            let surface = Mesh::grid_with(w, d, 0.125, |x, z, v| {
+                v.pos.y = sample(x, z);
+                v.color = tint;
+            });
+            assert_eq!(terrain.indices(), surface.indices());
+            for (a, b) in terrain.vertices().iter().zip(surface.vertices()) {
+                assert_eq!(a.pos, b.pos);
+                assert_eq!(a.uv, b.uv);
+                assert_eq!(a.color, b.color);
+                assert_eq!(a.normal, b.normal);
+            }
+        }
+    }
+
+    #[test]
+    fn impossible_grid_sizes_fail_before_the_first_callback() {
+        for (w, d) in [(usize::MAX, 0), (0, usize::MAX), (usize::MAX / 2, 2), (usize::MAX / 4, 1)] {
+            let called = std::cell::Cell::new(false);
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Mesh::grid_with(w, d, 1.0, |_, _, _| called.set(true))
+            }));
+            assert!(attempt.is_err());
+            assert!(!called.get());
+        }
+    }
+
+    #[test]
+    fn obj_loader_triangulates_quad_faces() {
+        let mesh = Mesh::from_obj_str(
+            "\
+v -1 0 -1
+v 1 0 -1
+v 1 0 1
+v -1 0 1
+vt 0 0
+vt 1 0
+vt 1 1
+vt 0 1
+f 1/1 2/2 3/3 4/4
+",
+            Color::WHITE,
+        )
+        .unwrap();
+
+        assert_eq!(mesh.vertices().len(), 4);
+        assert_eq!(mesh.indices().len(), 6);
+    }
+
+    #[test]
+    fn mesh_bounds_cover_vertices() {
+        let mesh = Mesh::cube(2.0, Color::WHITE);
+        let bounds = mesh.bounds();
+
+        assert!(bounds.contains(crate::Vec3::new(-1.0, -1.0, -1.0)));
+        assert!(bounds.contains(crate::Vec3::new(1.0, 1.0, 1.0)));
+    }
+
+    #[test]
+    fn cube_uses_an_independent_vertex_quad_for_every_face() {
+        let color = Color::rgb(37, 91, 143);
+        let mesh = Mesh::cube(2.0, color);
+        let expected_normals = [
+            Vec3::X,
+            Vec3::X * -1.0,
+            Vec3::Y,
+            Vec3::Y * -1.0,
+            Vec3::Z,
+            Vec3::Z * -1.0,
+        ];
+
+        assert_eq!(mesh.vertices().len(), 24);
+        assert_eq!(mesh.indices().len(), 36);
+        for (face, expected_normal) in mesh
+            .vertices()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected_normals)
+        {
+            assert!(face.iter().all(|vertex| vertex.normal == expected_normal));
+            assert!(face.iter().all(|vertex| vertex.color == color));
+        }
+    }
+
+    #[test]
+    fn every_cube_face_covers_the_full_uv_square() {
+        let mesh = Mesh::cube(1.0, Color::WHITE);
+        let expected = [
+            Vec2::new(0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(0.0, 0.0),
+        ];
+
+        for face in mesh.vertices().as_chunks::<4>().0 {
+            for uv in expected {
+                assert!(
+                    face.iter().any(|vertex| vertex.uv == uv),
+                    "face is missing UV corner {uv:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cube_indices_are_valid_face_local_and_wound_outward() {
+        let mesh = Mesh::cube(2.0, Color::WHITE);
+
+        for triangle in mesh.indices().as_chunks::<3>().0 {
+            assert!(triangle.iter().all(|&index| index < mesh.vertices().len()));
+            assert_eq!(triangle[0] / 4, triangle[1] / 4);
+            assert_eq!(triangle[0] / 4, triangle[2] / 4);
+
+            let a = mesh.vertices()[triangle[0]];
+            let b = mesh.vertices()[triangle[1]];
+            let c = mesh.vertices()[triangle[2]];
+            let geometric_normal = (b.pos - a.pos).cross(c.pos - a.pos).normalized();
+            assert!(geometric_normal.dot(a.normal) > 0.999);
+            assert_eq!(a.normal, b.normal);
+            assert_eq!(a.normal, c.normal);
+        }
+    }
+
+    #[test]
+    fn cube_bounds_use_the_absolute_size() {
+        let positive = Mesh::cube(3.0, Color::WHITE).bounds();
+        let negative = Mesh::cube(-3.0, Color::WHITE).bounds();
+        let expected_min = Vec3::new(-1.5, -1.5, -1.5);
+        let expected_max = Vec3::new(1.5, 1.5, 1.5);
+
+        assert_eq!(positive.min, expected_min);
+        assert_eq!(positive.max, expected_max);
+        assert_eq!(negative.min, expected_min);
+        assert_eq!(negative.max, expected_max);
+    }
+
+    #[test]
+    fn beveled_cube_preserves_bounds_and_adds_edge_geometry() {
+        let mesh = Mesh::beveled_cube(2.0, 0.15, Color::WHITE);
+        let bounds = mesh.bounds();
+
+        assert_eq!(mesh.vertices().len(), 96);
+        assert_eq!(mesh.indices().len(), 324);
+        assert!(bounds.contains(crate::Vec3::new(-1.0, 0.0, 0.0)));
+        assert!(bounds.contains(crate::Vec3::new(1.0, 0.0, 0.0)));
+        assert!(mesh.vertices().iter().any(|vertex| {
+            vertex.normal.x.abs() > 0.1
+                && vertex.normal.y.abs() > 0.1
+                && vertex.normal.z.abs() > 0.1
+        }));
+    }
+
+    #[test]
+    fn tapered_cylinder_builds_closed_silhouette() {
+        let mesh = Mesh::tapered_cylinder(8, 0.5, 0.2, 1.5, Color::WHITE);
+        let bounds = mesh.bounds();
+
+        assert_eq!(mesh.vertices().len(), 38);
+        assert_eq!(mesh.indices().len(), 96);
+        assert!(bounds.contains(crate::Vec3::new(-0.5, 0.0, 0.0)));
+        assert!(bounds.contains(crate::Vec3::new(0.5, 1.5, 0.0)));
+        assert!(mesh.vertices()[0].normal.y > 0.0);
+        assert_eq!(mesh.vertices()[0].normal, mesh.vertices()[1].normal);
+        assert!((mesh.vertices()[0].uv.x - 0.0).abs() < f32::EPSILON);
+        assert!((mesh.vertices()[16].uv.x - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn cone_builds_pointed_top() {
+        let mesh = Mesh::cone(6, 0.75, 1.25, Color::WHITE);
+        let bounds = mesh.bounds();
+
+        assert_eq!(mesh.vertices().len(), 30);
+        assert_eq!(mesh.indices().len(), 72);
+        assert!(bounds.contains(crate::Vec3::new(0.75, 0.0, 0.0)));
+        assert!(bounds.contains(crate::Vec3::new(0.0, 1.25, 0.0)));
+    }
+
+    #[test]
+    fn combine_preserves_local_indices_colors_uvs_and_inverse_transpose_normals() {
+        let parts = [
+            (Mesh::cone(7, 0.35, 1.7, Color::rgb(219, 90, 51)),
+                Mat4::translation(Vec3::new(4.0, 1.0, 3.0)) * Mat4::rotation_y(0.72)
+                    * Mat4::scale(Vec3::new(2.0, 0.3, 1.5))),
+            (Mesh::cube(2.0, Color::rgb(84, 178, 230)),
+                Mat4::translation(Vec3::new(-2.0, -5.0, 0.0)) * Mat4::rotation_x(0.6)
+                    * Mat4::scale(Vec3::new(-1.0, 3.0, 0.5))),
+            (Mesh::ring(16, 0.6, 1.0, Color::WHITE), Mat4::scale(Vec3::new(1.0, 0.0, 1.0))),
+        ];
+        let result = Mesh::combine(parts.iter().cloned());
+        let mut v = 0;
+        let mut i = 0;
+        for (part, transform) in parts {
+            for &index in part.indices() {
+                assert_eq!(result.indices()[i], index + v);
+                i += 1;
+            }
+            for src in part.vertices() {
+                let dst = result.vertices()[v];
+                let [x, y, z, w] = transform.transform_point(src.pos);
+                assert_eq!(w, 1.0);
+                assert_eq!(dst.pos, Vec3::new(x, y, z));
+                assert_eq!(dst.normal, transform.transform_normal(src.normal));
+                assert_eq!(dst.uv, src.uv);
+                assert_eq!(dst.color, src.color);
+                assert!(result.bounds().contains(dst.pos));
+                v += 1;
+            }
+        }
+        assert_eq!(v, result.vertices().len());
+        assert_eq!(i, result.indices().len());
+    }
+
+    #[test]
+    fn combine_handles_empty_pieces_and_reused_sources() {
+        let unit = Mesh::cube(2.0, Color::WHITE);
+        let empty = Mesh::combine([]);
+        assert!(empty.vertices().is_empty() && empty.indices().is_empty());
+        let joined = Mesh::combine([
+            (unit.clone(), Mat4::IDENTITY),
+            (empty, Mat4::translation(Vec3::new(80.0, 1.0, 50.0))),
+            (unit.clone(), Mat4::translation(Vec3::new(3.0, 0.0, 0.0))),
+        ]);
+        assert_eq!(joined.bounds().min, Vec3::new(-1.0, -1.0, -1.0));
+        assert_eq!(joined.bounds().max, Vec3::new(4.0, 1.0, 1.0));
+        assert_eq!(unit.bounds().max, Vec3::new(1.0, 1.0, 1.0));
+        assert_eq!(joined.indices().len(), unit.indices().len() * 2);
+    }
+
+    #[test]
+    fn combine_divides_by_w_except_on_the_eye_plane() {
+        let mut model = Mat4::IDENTITY;
+        let unit = Mesh::cube(2.0, Color::WHITE);
+        for (w, scale) in [(2.0, 0.5), (-0.5, 2.0), (0.0, 1.0), (f32::EPSILON, 1.0)] {
+            model.m[3][3] = w;
+            let combined = Mesh::combine([(unit.clone(), model)]);
+            assert_eq!(combined.bounds().max, Vec3::new(scale, scale, scale));
+        }
+    }
+
+    #[test]
+    fn combine_rejects_triangles_that_cross_part_boundaries() {
+        let v = super::Vertex::new(Vec3::ZERO, Color::WHITE);
+        let other = Mesh::cube(1.0, Color::WHITE);
+        for indices in [vec![0, 0], vec![0, 1, 0], vec![0, 0, usize::MAX]] {
+            let invalid = Mesh::new(vec![v], indices);
+            let attempt = std::panic::catch_unwind(|| Mesh::combine([
+                (invalid, Mat4::IDENTITY), (other.clone(), Mat4::IDENTITY),
+            ]));
+            assert!(attempt.is_err());
+        }
+    }
+
+    #[test]
+    fn ring_closes_at_the_first_spoke_with_an_open_center() {
+        let color = Color::rgb(58, 210, 173);
+        for segments in [3, 5, 8, 17, 64, 255] {
+            let ring = Mesh::ring(segments, 0.5, 2.0, color);
+            let disc = Mesh::disc(segments, 2.0, color);
+            assert_eq!(ring.vertices().len(), segments * 2);
+            assert_eq!(ring.indices().len(), segments * 6);
+            for i in 0..segments {
+                let outer = ring.vertices()[2 * i];
+                let inner = ring.vertices()[2 * i + 1];
+                assert_eq!(outer.pos, disc.vertices()[i + 1].pos);
+                assert_eq!(inner.pos, outer.pos * 0.25);
+                assert_eq!(outer.uv, inner.uv);
+                assert_eq!(outer.uv, disc.vertices()[i + 1].uv);
+                assert_eq!(outer.normal, Vec3::Y);
+                assert_eq!(inner.normal, Vec3::Y);
+                assert!(outer.color == color && inner.color == color);
+                let a = i * 2;
+                let b = (i + 1) % segments * 2;
+                assert_eq!(&ring.indices()[6 * i..6 * i + 6], &[a, a + 1, b + 1, a, b + 1, b]);
+            }
+        }
+    }
+
+    #[test]
+    fn ring_clamps_radii_and_uses_at_least_three_segments() {
+        let thin = Mesh::ring(0, 5.0, -2.0, Color::WHITE);
+        let solid = Mesh::ring(1, -1.0, 0.8, Color::WHITE);
+        assert_eq!(thin.vertices().len(), 6);
+        assert_eq!(solid.indices().len(), 18);
+        for i in 0..3 {
+            assert_eq!(thin.vertices()[i * 2].pos, thin.vertices()[i * 2 + 1].pos);
+            assert_eq!(solid.vertices()[i * 2 + 1].pos, Vec3::ZERO);
+        }
+        assert_eq!(thin.vertices()[0].pos, Vec3::new(2.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn frustum_keeps_the_texture_seam_and_flat_cap_normals() {
+        for n in [3, 7, 12, 31, 128] {
+            for (r, t, h) in [(0.7, 0.25, 1.8), (0.4, 0.4, 1.0), (1.0, 0.0, 2.0),
+                               (0.3, 1.0, 0.0), (2.0, 1.0, 0.0000005)] {
+                let mesh = Mesh::tapered_cylinder(n, r, t, h, Color::WHITE);
+                let vertices = mesh.vertices();
+                assert_eq!(vertices.len(), 4 * n + 6);
+                assert_eq!(mesh.indices().len(), 12 * n);
+                let low = 2 * (n + 1) + 2;
+                let high = low + n + 1;
+                for i in 0..=n {
+                    let u = i as f32 / n as f32;
+                    let (z, x) = (u * std::f32::consts::TAU).sin_cos();
+                    let slope = if h.abs() > 0.000_001 { (r - t) / h } else { 0.0 };
+                    let expected = Vec3::new(x, slope, z).normalized();
+                    let a = vertices[i * 2];
+                    let b = vertices[i * 2 + 1];
+                    assert_eq!(a.uv, Vec2::new(u, 1.0));
+                    assert_eq!(b.uv, Vec2::new(u, 0.0));
+                    assert!((a.pos - Vec3::new(x * r, 0.0, z * r)).len() < 0.000_001);
+                    assert!((b.pos - Vec3::new(x * t, h, z * t)).len() < 0.000_001);
+                    assert!((a.normal - expected).len() < 0.000_001);
+                    assert_eq!(a.normal, b.normal);
+                    assert_eq!(vertices[low + i].pos, a.pos);
+                    assert_eq!(vertices[high + i].pos, b.pos);
+                    assert_eq!(vertices[low + i].normal, Vec3::Y * -1.0);
+                    assert_eq!(vertices[high + i].normal, Vec3::Y);
+                    assert_eq!(vertices[low + i].uv, vertices[high + i].uv);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn radial_mesh_sizes_fail_before_wrapping() {
+        for segments in [usize::MAX, usize::MAX / 2 + 1] {
+            assert!(std::panic::catch_unwind(|| Mesh::disc(segments, 1.0, Color::WHITE)).is_err());
+            assert!(std::panic::catch_unwind(|| Mesh::ring(segments, 0.5, 1.0, Color::WHITE)).is_err());
+            assert!(std::panic::catch_unwind(|| Mesh::cone(segments, 1.0, 1.0, Color::WHITE)).is_err());
+        }
+    }
+
+    #[test]
+    fn disc_builds_planar_triangle_fan() {
+        let mesh = Mesh::disc(12, 0.75, Color::WHITE);
+        let bounds = mesh.bounds();
+
+        assert_eq!(mesh.vertices().len(), 13);
+        assert_eq!(mesh.indices().len(), 36);
+        assert!(bounds.contains(crate::Vec3::new(0.75, 0.0, 0.0)));
+        assert_eq!(bounds.min.y, 0.0);
+        assert_eq!(bounds.max.y, 0.0);
+    }
+
+    #[test]
+    fn planar_primitive_winding_matches_every_authored_vertex_normal() {
+        for (name, mesh) in [
+            ("plane", Mesh::plane(2.0, Color::WHITE)),
+            ("upright_quad", Mesh::upright_quad(2.0, 1.5, Color::WHITE)),
+            (
+                "crossed_upright_quads",
+                Mesh::crossed_upright_quads(2.0, 1.5, Color::WHITE),
+            ),
+        ] {
+            for triangle in mesh.indices().as_chunks::<3>().0 {
+                let a = mesh.vertices()[triangle[0]];
+                let b = mesh.vertices()[triangle[1]];
+                let c = mesh.vertices()[triangle[2]];
+                let geometric = (b.pos - a.pos).cross(c.pos - a.pos);
+                let authored = a.normal + b.normal + c.normal;
+                assert!(
+                    geometric.dot(authored) > 0.0,
+                    "{name} triangle {triangle:?} is wound against its authored normals"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn generated_primitive_winding_matches_authored_normals() {
+        let meshes = [
+            ("cube", Mesh::cube(2.0, Color::WHITE)),
+            ("beveled_cube", Mesh::beveled_cube(2.0, 0.15, Color::WHITE)),
+            ("plane", Mesh::plane(2.0, Color::WHITE)),
+            ("disc", Mesh::disc(12, 0.75, Color::WHITE)),
+            ("ring", Mesh::ring(12, 0.65, 0.75, Color::WHITE)),
+            ("upright_quad", Mesh::upright_quad(2.0, 1.5, Color::WHITE)),
+            (
+                "crossed_upright_quads",
+                Mesh::crossed_upright_quads(2.0, 1.5, Color::WHITE),
+            ),
+            (
+                "tapered_cylinder",
+                Mesh::tapered_cylinder(12, 0.7, 0.25, 1.8, Color::WHITE),
+            ),
+            (
+                "grid",
+                Mesh::grid(3, 4, 0.5, |x, z| (x + z) as f32 * 0.03, Color::WHITE),
+            ),
+        ];
+
+        for (name, mesh) in meshes {
+            for triangle in mesh.indices().as_chunks::<3>().0 {
+                let a = mesh.vertices()[triangle[0]];
+                let b = mesh.vertices()[triangle[1]];
+                let c = mesh.vertices()[triangle[2]];
+                let geometric = (b.pos - a.pos).cross(c.pos - a.pos);
+                if len(geometric) <= 0.000_001 {
+                    continue;
+                }
+                let authored = a.normal + b.normal + c.normal;
+                assert!(
+                    geometric.dot(authored) > 0.0,
+                    "{name} triangle {triangle:?} is wound against its authored normals"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn crossed_upright_quads_build_vegetation_billboard() {
+        let mesh = Mesh::crossed_upright_quads(1.0, 1.25, Color::WHITE);
+        let bounds = mesh.bounds();
+
+        assert_eq!(mesh.vertices().len(), 8);
+        assert_eq!(mesh.indices().len(), 12);
+        assert!(bounds.contains(crate::Vec3::new(-0.5, 0.0, 0.0)));
+        assert!(bounds.contains(crate::Vec3::new(0.0, 1.25, 0.5)));
+    }
+}

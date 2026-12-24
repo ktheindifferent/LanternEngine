@@ -1,0 +1,124 @@
+use rust native;
+use crate::{Aabb, Mat4, Material, Mesh, Vec3};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform3D {
+    pub Vec3 position,
+    pub Vec3 rotation,
+    pub Vec3 scale,
+}
+
+impl Default for Transform3D {
+    fn default() -> Self {
+        Self {
+            position: Vec3::ZERO,
+            rotation: Vec3::ZERO,
+            scale: Vec3::new(1.0, 1.0, 1.0),
+        }
+    }
+}
+
+impl Transform3D {
+    pub fn from_position(Vec3 position) -> Self {
+        Self {
+            position,
+            ..Self::default()
+        }
+    }
+
+    pub fn matrix(self) -> Mat4 {
+        Mat4::from_euler_trs(self.position, self.rotation, self.scale)
+    }
+
+    pub fn transform_bounds(self, Aabb bounds) -> Aabb {
+        let matrix = self.matrix();
+        let mut corners = bounds.corners().into_iter();
+        let first = unwrap_or(corners.next(), Vec3::ZERO);
+        let first = to_vec3(matrix.transform_point(first));
+        let mut min = first;
+        let mut max = first;
+        for corner in corners {
+            let point = to_vec3(matrix.transform_point(corner));
+            min = Vec3::new(min.x.min(point.x), min.y.min(point.y), min.z.min(point.z));
+            max = Vec3::new(max.x.max(point.x), max.y.max(point.y), max.z.max(point.z));
+        }
+        Aabb::new(min, max)
+    }
+}
+
+pub struct MeshInstance<'a> {
+    pub &'a Mesh mesh,
+    pub Transform3D transform,
+    pub Material<'a> material,
+}
+
+impl<'a> MeshInstance<'a> {
+    pub fn new(&'a Mesh mesh, Transform3D transform, Material<'a> material) -> Self {
+        Self {
+            mesh,
+            transform,
+            material,
+        }
+    }
+
+    pub fn world_bounds(&self) -> Aabb {
+        self.transform.transform_bounds(self.mesh.bounds())
+    }
+}
+
+fn to_vec3([f32; 4] v) -> Vec3 {
+    if v[3].abs() > 0.0001 {
+        Vec3::new(v[0] / v[3], v[1] / v[3], v[2] / v[3])
+    } else {
+        Vec3::new(v[0], v[1], v[2])
+    }
+}
+
+#[derive(Default)]
+pub struct Scene3D<'a> {
+    list<MeshInstance<'a>> instances,
+}
+
+impl<'a> Scene3D<'a> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add(&mut self, MeshInstance<'a> instance) {
+        push(self.instances, instance);
+    }
+
+    pub fn clear(&mut self) {
+        clear(self.instances);
+    }
+
+    pub fn instances(&self) -> &[MeshInstance<'a>] {
+        &self.instances
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Transform3D;
+    use crate::{Aabb, Vec3};
+
+    #[test]
+    fn transform_matrix_moves_points() {
+        let transform = Transform3D::from_position(Vec3::new(2.0, 3.0, 4.0));
+        let point = transform.matrix().transform_point(Vec3::ZERO);
+
+        assert_eq!(point[0], 2.0);
+        assert_eq!(point[1], 3.0);
+        assert_eq!(point[2], 4.0);
+    }
+
+    #[test]
+    fn transform_bounds_moves_box() {
+        let transform = Transform3D::from_position(Vec3::new(2.0, 0.0, 0.0));
+        let bounds = transform
+            .transform_bounds(Aabb::from_center_size(Vec3::ZERO, Vec3::new(2.0, 2.0, 2.0)));
+
+        assert!(bounds.contains(Vec3::new(1.0, 0.0, 0.0)));
+        assert!(bounds.contains(Vec3::new(3.0, 0.0, 0.0)));
+    }
+}

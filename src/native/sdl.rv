@@ -1,0 +1,2826 @@
+use rust native;
+#[cfg(feature = "rustv")]
+#[path = "rustv/pointer_sdl.rs"]
+mod pointer;
+
+mod native {
+    #[cfg(not(target_os = "emscripten"))]
+    use std::ffi::CStr;
+    use std::ffi::{CString, c_char, c_int, c_void};
+    use std::ptr::null;
+    #[cfg(target_os = "android")]
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::{
+        Frame, GAMEPAD_AXIS_COUNT, GAMEPAD_BUTTON_COUNT, GamepadButton, GraphicsBackendKind, Input,
+        KEY_COUNT, NativeMultisampling, PresentationInput, SoftwarePresentation, SystemCursor,
+    };
+    use crate::input::GamepadEvents;
+    use crate::{GamepadLayout, GamepadMotion};
+    use sdl3_sys::events::SDL_EVENT_GAMEPAD_SENSOR_UPDATE;
+    use sdl3_sys::sensor::{SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO, SDL_SensorType};
+    use sdl3_sys::audio::{
+        SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, SDL_AUDIO_F32, SDL_AudioSpec, SDL_AudioStream,
+        SDL_ClearAudioStream, SDL_DestroyAudioStream, SDL_GetAudioStreamData,
+        SDL_GetAudioStreamQueued, SDL_OpenAudioDeviceStream,
+        SDL_PutAudioStreamData, SDL_ResumeAudioStreamDevice,
+    };
+    #[cfg(not(target_os = "emscripten"))]
+    use sdl3_sys::clipboard::{SDL_GetClipboardText, SDL_SetClipboardText};
+    #[cfg(not(target_os = "emscripten"))]
+    use sdl3_sys::gamepad::SDL_GetGamepads;
+    use sdl3_sys::gamepad::{
+        SDL_CloseGamepad, SDL_Gamepad, SDL_GamepadAxis as SysGamepadAxis,
+        SDL_GamepadButton as SysGamepadButton, SDL_GamepadConnected, SDL_GetGamepadAxis,
+        SDL_GetGamepadButton, SDL_GetGamepadID, SDL_GetGamepadName, SDL_OpenGamepad,
+        SDL_RumbleGamepad, SDL_RumbleGamepadTriggers, SDL_GamepadHasSensor, SDL_GamepadSensorEnabled, SDL_SetGamepadSensorEnabled,
+    };
+    #[cfg(target_os = "android")]
+    use sdl3_sys::hints::SDL_HINT_ANDROID_BLOCK_ON_PAUSE;
+    use sdl3_sys::hints::{SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, SDL_SetHint};
+    use sdl3_sys::joystick::SDL_JoystickID;
+    use sdl3_sys::mouse::{
+        SDL_CreateSystemCursor, SDL_Cursor, SDL_DestroyCursor, SDL_GetDefaultCursor, SDL_SetCursor,
+        SDL_SystemCursor,
+    };
+    #[cfg(not(target_os = "emscripten"))]
+    use sdl3_sys::stdinc::SDL_free;
+    #[cfg(not(target_os = "emscripten"))]
+    use sdl3_sys::version::{
+        SDL_GetVersion, SDL_VERSIONNUM_MAJOR, SDL_VERSIONNUM_MICRO, SDL_VERSIONNUM_MINOR,
+    };
+    #[cfg(target_os = "emscripten")]
+    use sdl3_sys::video::{
+        SDL_GLContext, SDL_GL_CONTEXT_MAJOR_VERSION, SDL_GL_CONTEXT_MINOR_VERSION, SDL_GL_CONTEXT_PROFILE_ES,
+        SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CreateContext, SDL_GL_DEPTH_SIZE,
+        SDL_GL_DestroyContext, SDL_GL_GetProcAddress, SDL_GL_MULTISAMPLEBUFFERS,
+        SDL_GL_MULTISAMPLESAMPLES, SDL_GL_SetAttribute, SDL_GL_SetSwapInterval, SDL_GL_SwapWindow,
+    };
+    #[cfg(not(target_os = "emscripten"))]
+    use sdl3_sys::{
+        pixels::SDL_PIXELFORMAT_RGBA32,
+        rect::SDL_Point,
+        surface::{SDL_CreateSurfaceFrom, SDL_DestroySurface},
+        video::{
+            SDL_HitTestResult, SDL_SetWindowHitTest, SDL_SetWindowIcon,
+        },
+    };
+
+    use sdl3_sys::error::SDL_GetError;
+    use sdl3_sys::events::{
+        SDL_Event, SDL_EventType, SDL_KeyboardEvent, SDL_PollEvent,
+        SDL_EVENT_DROP_BEGIN, SDL_EVENT_DROP_COMPLETE, SDL_EVENT_DROP_FILE,
+        SDL_EVENT_DROP_POSITION, SDL_EVENT_DROP_TEXT,
+        SDL_EVENT_GAMEPAD_ADDED, SDL_EVENT_GAMEPAD_REMOVED, SDL_EVENT_GAMEPAD_REMAPPED, SDL_EVENT_GAMEPAD_AXIS_MOTION,
+        SDL_EVENT_GAMEPAD_BUTTON_DOWN, SDL_EVENT_GAMEPAD_BUTTON_UP,
+        SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP, SDL_EVENT_TEXT_INPUT,
+        SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_UP, SDL_EVENT_MOUSE_MOTION,
+        SDL_EVENT_MOUSE_WHEEL, SDL_EVENT_QUIT,
+        SDL_EVENT_RENDER_DEVICE_LOST, SDL_EVENT_RENDER_DEVICE_RESET,
+        SDL_EVENT_WINDOW_EXPOSED, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, SDL_EVENT_WINDOW_RESIZED,
+    };
+    #[cfg(target_os = "android")]
+    use sdl3_sys::events::{
+        SDL_AddEventWatch, SDL_RemoveEventWatch, SDL_EVENT_DID_ENTER_BACKGROUND,
+        SDL_EVENT_DID_ENTER_FOREGROUND, SDL_EVENT_WILL_ENTER_BACKGROUND,
+        SDL_EVENT_WILL_ENTER_FOREGROUND,
+    };
+    #[cfg(not(target_os = "emscripten"))]
+    use sdl3_sys::events::SDL_WaitEventTimeout;
+    use sdl3_sys::init::{SDL_Init, SDL_Quit, SDL_INIT_AUDIO, SDL_INIT_GAMEPAD, SDL_INIT_VIDEO};
+    use sdl3_sys::keyboard::{SDL_StartTextInput, SDL_StopTextInput};
+    use sdl3_sys::keycode::{
+        SDL_KMOD_ALT, SDL_KMOD_CAPS, SDL_KMOD_CTRL, SDL_KMOD_GUI, SDL_KMOD_MODE, SDL_KMOD_SHIFT,
+    };
+    use sdl3_sys::mouse::{
+        SDL_MouseID, SDL_MouseWheelDirection, SDL_SetWindowRelativeMouseMode, SDL_MOUSEWHEEL_FLIPPED,
+    };
+    use sdl3_sys::pixels::SDL_PIXELFORMAT_ARGB8888;
+    use sdl3_sys::render::{
+        SDL_ConvertEventToRenderCoordinates, SDL_CreateRenderer, SDL_CreateTexture,
+        SDL_DestroyRenderer, SDL_DestroyTexture, SDL_RenderClear, SDL_RenderPresent,
+        SDL_RenderTexture, SDL_Renderer, SDL_RendererLogicalPresentation,
+        SDL_SetRenderLogicalPresentation, SDL_Texture, SDL_UpdateTexture,
+        SDL_LOGICAL_PRESENTATION_DISABLED, SDL_LOGICAL_PRESENTATION_LETTERBOX,
+        SDL_LOGICAL_PRESENTATION_STRETCH, SDL_TEXTUREACCESS_STREAMING,
+    };
+    #[cfg(target_os = "emscripten")]
+    use sdl3_sys::render::SDL_SetRenderVSync;
+    use sdl3_sys::scancode::SDL_SCANCODE_V;
+    #[cfg(not(target_os = "emscripten"))]
+    use sdl3_sys::timer::{SDL_GetPerformanceCounter, SDL_GetPerformanceFrequency};
+    use sdl3_sys::video::{
+        SDL_CreateWindow, SDL_DestroyWindow, SDL_GetWindowFlags, SDL_GetWindowID,
+        SDL_GetWindowSize, SDL_GetWindowSizeInPixels, SDL_MaximizeWindow, SDL_MinimizeWindow,
+        SDL_RestoreWindow, SDL_SetWindowFullscreen, SDL_SetWindowMinimumSize, SDL_SyncWindow,
+        SDL_Window, SDL_WindowFlags, SDL_WINDOW_BORDERLESS, SDL_WINDOW_FULLSCREEN,
+        SDL_WINDOW_HIGH_PIXEL_DENSITY, SDL_WINDOW_MAXIMIZED, SDL_WINDOW_MINIMIZED,
+        SDL_WINDOW_OPENGL, SDL_WINDOW_RESIZABLE,
+    };
+    #[cfg(target_os = "emscripten")]
+    use sdl3_sys::video::SDL_SetWindowSize;
+
+    const SDL_AUDIO_PREROLL_MILLISECONDS: usize = 120;
+    #[cfg(not(target_os = "emscripten"))]
+    const MAX_CLIPBOARD_TEXT_BYTES: usize = 64 * 1024;
+
+    fn accept_mouse(SDL_MouseID device, bool touch_mouse_events) -> bool {
+        touch_mouse_events || device != sdl3_sys::touch::SDL_TOUCH_MOUSEID
+    }
+
+    #[cfg(target_os = "emscripten")]
+    unsafe extern "C" {
+        fn emscripten_get_canvas_element_size(
+            *const c_char target,
+            *mut c_int width,
+            *mut c_int height,
+        ) -> c_int;
+        fn emscripten_set_canvas_element_size(
+            *const c_char target,
+            c_int width,
+            c_int height,
+        ) -> c_int;
+    }
+
+    pub struct SdlApp {
+        *mut SDL_Window window,
+        option<SoftwarePresenter> renderer,
+        #[cfg(target_os = "emscripten")]
+        SDL_GLContext gl_context,
+        *mut SDL_AudioStream audio_stream,
+        list<OpenedGamepad> gamepads,
+        option<u32> active_gamepad_id,
+        bool gamepad_motion,
+        i32 sample_rate,
+        i32 width,
+        #[cfg(target_os = "emscripten")]
+        (i32, i32) browser_drawable_extent,
+        bool fullscreen,
+        bool mouse_captured,
+        SystemCursor system_cursor,
+        *mut SDL_Cursor owned_system_cursor,
+        bool text_input_active,
+        #[cfg(not(target_os = "emscripten"))]
+        option<Box<WindowHitTestState>> window_hit_test,
+        #[cfg(target_os = "android")]
+        option<Box<AtomicBool>> backgrounded,
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct WindowHitTestState {
+        i32 drag_x,
+        i32 drag_y,
+        i32 drag_width,
+        i32 drag_height,
+        i32 resize_border,
+    }
+
+    struct SoftwarePresenter {
+        *mut SDL_Renderer renderer,
+        *mut SDL_Texture texture,
+        i32 texture_width,
+        i32 texture_height,
+        bool reset_pending,
+        // Exposure or a new canvas backing store invalidates the displayed
+        // pixels. Only a device reset invalidates the texture itself.
+        bool repaint_pending,
+    }
+
+    impl SoftwarePresenter {
+        fn window_event(&mut self, u32 window, u32 affected) {
+            self.repaint_pending |= window != 0 && window == affected;
+        }
+
+        fn device_event(&mut self, u32 window, u32 affected, SDL_EventType kind) -> result<(), text> {
+            if window != 0 && window == affected {
+                if kind == SDL_EVENT_RENDER_DEVICE_LOST {
+                    return err("SDL lost the software presentation device".to_string());
+                }
+                self.reset_pending = true;
+            }
+            ok(())
+        }
+
+        fn needs_texture(&self, i32 width, i32 height) -> bool {
+            self.reset_pending || (self.texture_width, self.texture_height) != (width, height)
+        }
+    }
+
+    #[derive(Clone, Copy, Default, PartialEq)]
+    enum SensorAccess {
+        #[default]
+        Off,
+        Shared,
+        Owned,
+    }
+
+    struct OpenedGamepad {
+        u32 id,
+        *mut SDL_Gamepad handle,
+        text name,
+        GamepadLayout layout,
+        [SensorAccess; 2] sensors,
+        GamepadMotion motion,
+    }
+
+    const MOTION_SENSORS: [SDL_SensorType; 2] = [SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO];
+
+    impl OpenedGamepad {
+        fn set_motion(&mut self, bool enabled) {
+            if !enabled {
+                self.motion = GamepadMotion::default();
+            }
+            for (access, kind) in self.sensors.iter_mut().zip(MOTION_SENSORS) {
+                // SDL shares a handle across opens. Leave a previous
+                // subscriber's sensors running when this game stops reading.
+                if !enabled {
+                    if *access == SensorAccess::Owned {
+                        unsafe { SDL_SetGamepadSensorEnabled(self.handle, kind, false); }
+                    }
+                    *access = SensorAccess::Off;
+                } else if *access == SensorAccess::Off && unsafe { SDL_GamepadHasSensor(self.handle, kind) } {
+                    if unsafe { SDL_GamepadSensorEnabled(self.handle, kind) } {
+                        *access = SensorAccess::Shared;
+                    } else if unsafe { SDL_SetGamepadSensorEnabled(self.handle, kind, true) } {
+                        *access = SensorAccess::Owned;
+                    }
+                }
+            }
+        }
+
+        fn receive_motion(&mut self, i32 sensor, [f32; 3] data) {
+            let value = data.iter().all(|v| v.is_finite()).then_some(data);
+            if sensor == SDL_SENSOR_ACCEL.0 && self.sensors[0] != SensorAccess::Off {
+                self.motion.acceleration = value;
+            } else if sensor == SDL_SENSOR_GYRO.0 && self.sensors[1] != SensorAccess::Off {
+                self.motion.angular_velocity = value;
+            }
+        }
+    }
+
+    impl Drop for OpenedGamepad {
+        fn drop(&mut self) {
+            self.set_motion(false);
+            unsafe { SDL_CloseGamepad(self.handle); }
+        }
+    }
+
+    impl SdlApp {
+        #[allow(clippy::too_many_arguments)]
+        pub fn new(
+            &str title,
+            i32 width,
+            i32 height,
+            i32 scale,
+            bool fullscreen,
+            bool window_decorations,
+            SoftwarePresentation software_presentation,
+            bool high_pixel_density,
+            bool capture_mouse,
+            bool relative_mouse_system_scale,
+            bool android_background_updates,
+            bool audio_enabled,
+            GraphicsBackendKind graphics_backend,
+            NativeMultisampling _native_multisampling,
+            crate::WebGlOptions _webgl,
+        ) -> result<Self, text> {
+            unsafe {
+                // Set this before mouse initialization so the first relative
+                // event uses a single, deterministic scaling mode. SDL gives
+                // environment variables priority, allowing users to override
+                // the game setting for diagnostics.
+                let _ = SDL_SetHint(
+                    SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE,
+                    relative_mouse_system_scale_value(relative_mouse_system_scale),
+                );
+                #[cfg(target_os = "android")]
+                let _ = SDL_SetHint(
+                    SDL_HINT_ANDROID_BLOCK_ON_PAUSE,
+                    android_block_on_pause_value(android_background_updates),
+                );
+                #[cfg(not(target_os = "android"))]
+                let _ = android_background_updates;
+                let mut init_flags = SDL_INIT_VIDEO | SDL_INIT_GAMEPAD;
+                if audio_enabled { init_flags |= SDL_INIT_AUDIO; }
+                if !SDL_Init(init_flags) {
+                    return err(last_error());
+                }
+                #[cfg(target_os = "emscripten")]
+                if graphics_backend == GraphicsBackendKind::WebGl {
+                    let samples = _native_multisampling.samples();
+                    for (attribute, value) in [
+                        (SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES.0),
+                        (SDL_GL_CONTEXT_MAJOR_VERSION, 3),
+                        (SDL_GL_CONTEXT_MINOR_VERSION, 0),
+                        (SDL_GL_DEPTH_SIZE, 24),
+                        (SDL_GL_MULTISAMPLEBUFFERS, i32::from(samples > 1)),
+                        (SDL_GL_MULTISAMPLESAMPLES, i32::from(samples)),
+                    ] {
+                        if !SDL_GL_SetAttribute(attribute, value) {
+                            return err(format!(
+                                "failed to request the WebGL 2 context: {}",
+                                last_error()
+                            ));
+                        }
+                    }
+                }
+                let title =
+                    CString::new(title).map_err(|_| "window title contains null".to_string())?;
+                let flags = window_flags(
+                    fullscreen,
+                    window_decorations,
+                    high_pixel_density,
+                    graphics_backend,
+                );
+                let window = SDL_CreateWindow(title.as_ptr(), width * scale, height * scale, flags);
+                if window.is_null() {
+                    return err(last_error());
+                }
+
+                #[cfg(target_os = "emscripten")]
+                let gl_context = if graphics_backend == GraphicsBackendKind::WebGl {
+                    if _webgl != crate::WebGlOptions::default() {
+                        let props = sdl3_sys::video::SDL_GetWindowProperties(window);
+                        if props.0 == 0 || !set_webgl_properties(props, _webgl) {
+                            let reason = last_error();
+                            SDL_DestroyWindow(window);
+                            return err(format!("failed to configure the WebGL window: {reason}"));
+                        }
+                    }
+                    let mut context = SDL_GL_CreateContext(window);
+                    if context.is_null() && _native_multisampling.samples() > 1 {
+                        // Browsers expose antialiasing as a context capability,
+                        // not a guaranteed exact sample count. Retry without it
+                        // instead of turning an unsupported quality request into
+                        // a startup failure.
+                        let _ = SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
+                        let _ = SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 1);
+                        context = SDL_GL_CreateContext(window);
+                    }
+                    if context.is_null() {
+                        let reason = last_error();
+                        SDL_DestroyWindow(window);
+                        return err(format!("failed to create the WebGL 2 context: {reason}"));
+                    }
+                    // SDL's Emscripten implementation maps this to main-loop
+                    // scheduling, not a second GPU wait. Zero replaces RAF
+                    // with zero-delay timers (including after context focus
+                    // changes), fighting Lantern's deadline pacer. Interval
+                    // one preserves display synchronization; the pacer still
+                    // caps high-refresh displays at the game's target rate.
+                    let _ = SDL_GL_SetSwapInterval(1);
+                    context
+                } else {
+                    std::ptr::null_mut()
+                };
+
+                let renderer = if graphics_backend == GraphicsBackendKind::Software {
+                    #[cfg(target_os = "emscripten")]
+                    pin_browser_software_extent(window, width, height, software_presentation)?;
+                    let renderer = SDL_CreateRenderer(window, null());
+                    if renderer.is_null() {
+                        return err(last_error());
+                    }
+                    if !SDL_SetRenderLogicalPresentation(
+                        renderer,
+                        width,
+                        height,
+                        logical_presentation_mode(software_presentation),
+                    ) {
+                        SDL_DestroyRenderer(renderer);
+                        return err(last_error());
+                    }
+                    #[cfg(target_os = "emscripten")]
+                    let _ = SDL_SetRenderVSync(renderer, 0);
+                    let texture = SDL_CreateTexture(
+                        renderer,
+                        SDL_PIXELFORMAT_ARGB8888,
+                        SDL_TEXTUREACCESS_STREAMING,
+                        width,
+                        height,
+                    );
+                    if texture.is_null() {
+                        SDL_DestroyRenderer(renderer);
+                        return err(last_error());
+                    }
+                    some(SoftwarePresenter {
+                        renderer,
+                        texture,
+                        reset_pending: false, repaint_pending: false,
+                        texture_width: width,
+                        texture_height: height,
+                    })
+                } else {
+                    none()
+                };
+
+                if !SDL_SetWindowRelativeMouseMode(window, capture_mouse) {
+                    return err(last_error());
+                }
+                let sample_rate = 44_100;
+                let audio_stream = if audio_enabled {
+                    let desired = SDL_AudioSpec {
+                        format: SDL_AUDIO_F32,
+                        channels: 2,
+                        freq: sample_rate,
+                    };
+                    let stream = SDL_OpenAudioDeviceStream(
+                        SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
+                        &desired,
+                        none(),
+                        std::ptr::null_mut(),
+                    );
+                    if stream.is_null() {
+                        return err(format!(
+                            "failed to open the default SDL audio device: {}",
+                            last_error()
+                        ));
+                    }
+                    let preroll = list![0.0_f32; audio_preroll_sample_count(sample_rate)];
+                    if !SDL_PutAudioStreamData(
+                        stream,
+                        preroll.as_ptr().cast(),
+                        std::mem::size_of_val(preroll.as_slice()) as c_int,
+                    ) {
+                        let error = last_error();
+                        SDL_DestroyAudioStream(stream);
+                        return err(format!(
+                            "failed to prime the default SDL audio device: {error}"
+                        ));
+                    }
+                    if !SDL_ResumeAudioStreamDevice(stream) {
+                        let error = last_error();
+                        SDL_DestroyAudioStream(stream);
+                        return err(format!(
+                            "failed to resume the default SDL audio device: {}",
+                            error
+                        ));
+                    }
+                    stream
+                } else {
+                    std::ptr::null_mut()
+                };
+
+                #[cfg(target_os = "android")]
+                let backgrounded = if android_background_updates {
+                    let mut state = Box::new(AtomicBool::new(false));
+                    let userdata = (&mut *state as *mut AtomicBool).cast::<c_void>();
+                    if !SDL_AddEventWatch(some(android_lifecycle_event_watch), userdata) {
+                        return err(format!(
+                            "failed to monitor Android lifecycle events: {}",
+                            last_error()
+                        ));
+                    }
+                    some(state)
+                } else {
+                    none()
+                };
+
+                let mut app = Self {
+                    window,
+                    renderer,
+                    #[cfg(target_os = "emscripten")]
+                    gl_context,
+                    audio_stream,
+                    gamepads: Vec::new(),
+                    active_gamepad_id: none(),
+                    gamepad_motion: false,
+                    sample_rate,
+                    width,
+                    #[cfg(target_os = "emscripten")]
+                    browser_drawable_extent: (width, height),
+                    fullscreen,
+                    mouse_captured: capture_mouse,
+                    system_cursor: SystemCursor::Default,
+                    owned_system_cursor: std::ptr::null_mut(),
+                    text_input_active: false,
+                    #[cfg(not(target_os = "emscripten"))]
+                    window_hit_test: none(),
+                    #[cfg(target_os = "android")]
+                    backgrounded,
+                };
+                app.open_existing_gamepads();
+                ok(app)
+            }
+        }
+
+        pub fn fullscreen(&self) -> bool {
+            self.fullscreen
+        }
+
+        #[cfg(not(target_os = "emscripten"))]
+        fn open_existing_gamepads(&mut self) {
+            unsafe {
+                let mut count = 0;
+                let ids = SDL_GetGamepads(&mut count);
+                if ids.is_null() || count <= 0 {
+                    return;
+                }
+                for &id in std::slice::from_raw_parts(ids, count as usize) {
+                    self.open_gamepad(id.into());
+                }
+                SDL_free(ids.cast());
+            }
+        }
+
+        #[cfg(target_os = "emscripten")]
+        fn open_existing_gamepads(&mut self) {}
+
+        fn open_gamepad(&mut self, u32 id) {
+            if self.gamepads.iter().any(|gamepad| gamepad.id == id) {
+                return;
+            }
+            let handle = unsafe { SDL_OpenGamepad(SDL_JoystickID(id)) };
+            if handle.is_null() {
+                return;
+            }
+            let opened_id = unsafe { SDL_GetGamepadID(handle) };
+            let id = if opened_id == SDL_JoystickID(0) {
+                id
+            } else {
+                opened_id.into()
+            };
+            let name = gamepad_name(handle);
+            if gamepad_diagnostics_enabled() {
+                eprintln!("Lantern gamepad connected id={} name={}", id, name);
+            }
+            push(self.gamepads, OpenedGamepad {
+                id, handle, name, layout: gamepad_layout(handle),
+                sensors: Default::default(), motion: GamepadMotion::default(),
+            });
+            if self.active_gamepad_id.is_none() {
+                self.select_gamepad(some(id));
+            }
+        }
+
+        fn close_gamepad(&mut self, u32 id) {
+            let some(index) = self.gamepads.iter().position(|gamepad| gamepad.id == id) else {
+                return;
+            };
+            let gamepad = self.gamepads.remove(index);
+            if gamepad_diagnostics_enabled() {
+                eprintln!(
+                    "Lantern gamepad disconnected id={} name={}",
+                    id, gamepad.name
+                );
+            }
+            drop(gamepad);
+            if self.active_gamepad_id == some(id) {
+                self.select_gamepad(self.gamepads.first().map(|gamepad| gamepad.id));
+            }
+        }
+
+        fn select_gamepad(&mut self, option<u32> id) {
+            if self.active_gamepad_id != id {
+                self.active_gamepad_id = id;
+                if self.gamepad_motion { self.set_gamepad_motion(true); }
+            }
+        }
+
+        pub fn set_gamepad_motion(&mut self, bool enabled) {
+            self.gamepad_motion = enabled;
+            for gamepad in &mut self.gamepads {
+                gamepad.set_motion(enabled && self.active_gamepad_id == some(gamepad.id));
+            }
+        }
+
+        fn activate_gamepad(&mut self, u32 id) -> bool {
+            if !self.gamepads.iter().any(|gamepad| gamepad.id == id) {
+                self.open_gamepad(id);
+            }
+            if self.gamepads.iter().any(|gamepad| gamepad.id == id) {
+                self.select_gamepad(some(id));
+                true
+            } else {
+                false
+            }
+        }
+
+        fn sync_gamepad_input(
+            &self,
+            &mut Input input,
+            mut GamepadEvents events,
+        ) {
+            let some(gamepad) = self
+                .active_gamepad_id
+                .and_then(|id| self.gamepads.iter().find(|gamepad| gamepad.id == id))
+                .filter(|gamepad| unsafe { SDL_GamepadConnected(gamepad.handle) })
+            else {
+                input.sync_gamepad_state(
+                    false,
+                    none(),
+                    [0.0; GAMEPAD_AXIS_COUNT],
+                    [false; GAMEPAD_BUTTON_COUNT],
+                    events.pressed,
+                    events.released,
+                );
+                return;
+            };
+            let mut axes = [0.0; GAMEPAD_AXIS_COUNT];
+            for (index, axis) in [
+                SysGamepadAxis::LEFTX,
+                SysGamepadAxis::LEFTY,
+                SysGamepadAxis::RIGHTX,
+                SysGamepadAxis::RIGHTY,
+                SysGamepadAxis::LEFT_TRIGGER,
+                SysGamepadAxis::RIGHT_TRIGGER,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                axes[index] = gamepad_sample(index, unsafe {
+                    SDL_GetGamepadAxis(gamepad.handle, axis)
+                }).0;
+            }
+            let mut buttons = [false; GAMEPAD_BUTTON_COUNT];
+            for (index, down) in buttons
+                .iter_mut()
+                .enumerate()
+                .take(GamepadButton::LeftTrigger as usize)
+            {
+                *down = unsafe {
+                    SDL_GetGamepadButton(gamepad.handle, SysGamepadButton::new(index as c_int))
+                };
+            }
+            events.sample(axes);
+            input.sync_gamepad_state(
+                true,
+                some(&gamepad.name),
+                axes,
+                buttons,
+                events.pressed,
+                events.released,
+            );
+            input.set_gamepad_layout(gamepad.layout);
+            input.set_gamepad_motion(gamepad.motion);
+        }
+
+        pub fn maximized(&self) -> bool {
+            unsafe { SDL_GetWindowFlags(self.window) & SDL_WINDOW_MAXIMIZED != 0 }
+        }
+
+        pub fn minimized(&self) -> bool {
+            unsafe { SDL_GetWindowFlags(self.window) & SDL_WINDOW_MINIMIZED != 0 }
+        }
+
+        /// Reports whether Android has paused the activity while background
+        /// updates remain enabled.
+        #[cfg(target_os = "android")]
+        pub fn backgrounded(&self) -> bool {
+            self.backgrounded
+                .as_ref()
+                .is_some_and(|state| state.load(Ordering::Acquire))
+        }
+
+        /// Returns the SDL3 runtime actually linked into the native process.
+        #[cfg(not(target_os = "emscripten"))]
+        pub fn runtime_version(&self) -> (i32, i32, i32) {
+            let version = SDL_GetVersion();
+            (
+                SDL_VERSIONNUM_MAJOR(version),
+                SDL_VERSIONNUM_MINOR(version),
+                SDL_VERSIONNUM_MICRO(version),
+            )
+        }
+
+        /// Returns the window-coordinate extent used by SDL pointer events.
+        ///
+        /// This can differ from [`Self::drawable_extent`] on high-density
+        /// displays, where one window coordinate covers multiple physical
+        /// drawable pixels.
+        pub fn window_extent(&self) -> result<(u32, u32), text> {
+            let mut width = 0;
+            let mut height = 0;
+            unsafe {
+                if !SDL_GetWindowSize(self.window, &mut width, &mut height) {
+                    return err(last_error());
+                }
+            }
+            ok((width.max(0) as u32, height.max(0) as u32))
+        }
+
+        /// Returns the native drawable's current physical pixel extent.
+        ///
+        /// This can differ from the logical window size on high-density
+        /// displays, after entering desktop fullscreen, or when a browser
+        /// host resizes its canvas backing store.
+        pub fn drawable_extent(&self) -> result<(u32, u32), text> {
+            let mut width = 0;
+            let mut height = 0;
+            #[cfg(target_os = "emscripten")]
+            unsafe {
+                if emscripten_get_canvas_element_size(c"#canvas".as_ptr(), &mut width, &mut height)
+                    == 0
+                {
+                    return ok((width.max(0) as u32, height.max(0) as u32));
+                }
+            }
+            unsafe {
+                if !SDL_GetWindowSizeInPixels(self.window, &mut width, &mut height) {
+                    return err(last_error());
+                }
+            }
+            ok((width.max(0) as u32, height.max(0) as u32))
+        }
+
+        #[cfg(target_os = "emscripten")]
+        pub fn sync_browser_drawable_extent(
+            &mut self,
+            u32 width,
+            u32 height,
+        ) -> result<(), text> {
+            let width = i32::try_from(width)
+                .map_err(|_| "browser drawable width exceeds SDL limits".to_string())?;
+            let height = i32::try_from(height)
+                .map_err(|_| "browser drawable height exceeds SDL limits".to_string())?;
+            if self.browser_drawable_extent == (width, height) {
+                return ok(());
+            }
+            unsafe {
+                if !SDL_SetWindowSize(self.window, width, height) {
+                    return err(last_error());
+                }
+            }
+            self.browser_drawable_extent = (width, height);
+            ok(())
+        }
+
+        /// Records a browser-owned WebGL backing extent without asking SDL to
+        /// resize the window. On high-density Firefox builds, feeding physical
+        /// canvas pixels back through `SDL_SetWindowSize` treats them as CSS
+        /// coordinates and multiplies them by device scale on every frame.
+        #[cfg(target_os = "emscripten")]
+        pub fn observe_browser_drawable_extent(
+            &mut self,
+            u32 width,
+            u32 height,
+        ) -> result<(), text> {
+            let width = i32::try_from(width)
+                .map_err(|_| "browser drawable width exceeds SDL limits".to_string())?;
+            let height = i32::try_from(height)
+                .map_err(|_| "browser drawable height exceeds SDL limits".to_string())?;
+            self.browser_drawable_extent = (width, height);
+            ok(())
+        }
+
+        /// Reasserts the authored software framebuffer after responsive CSS
+        /// has laid out an Emscripten canvas. SDL's browser resize observer can
+        /// otherwise promote the backing store to the element's CSS extent,
+        /// making every software present repaint far more pixels than the game
+        /// requested. The CSS box remains responsive and the browser scales
+        /// the smaller backing store into it.
+        #[cfg(target_os = "emscripten")]
+        pub fn enforce_browser_software_extent(
+            &mut self,
+            u32 width,
+            u32 height,
+            SoftwarePresentation software_presentation,
+        ) -> result<(), text> {
+            let width = i32::try_from(width)
+                .map_err(|_| "browser software width exceeds SDL limits".to_string())?;
+            let height = i32::try_from(height)
+                .map_err(|_| "browser software height exceeds SDL limits".to_string())?;
+            unsafe {
+                pin_browser_software_extent(self.window, width, height, software_presentation)?;
+            }
+            // Writing canvas.width or canvas.height clears the backing
+            // store, even when the final dimensions match the previous frame.
+            if let some(presenter) = &mut self.renderer {
+                presenter.repaint_pending = true;
+            }
+            self.browser_drawable_extent = (width, height);
+            ok(())
+        }
+
+        pub(crate) fn raw_window(&self) -> *mut c_void {
+            self.window.cast()
+        }
+
+        #[cfg(target_os = "emscripten")]
+        pub(crate) fn webgl_proc_address(&self, &str name) -> *const c_void {
+            let ok(name) = CString::new(name) else {
+                return std::ptr::null();
+            };
+            unsafe {
+                SDL_GL_GetProcAddress(name.as_ptr()).map_or(std::ptr::null(), |function| {
+                    function as *const () as *const c_void
+                })
+            }
+        }
+
+        #[cfg(target_os = "emscripten")]
+        pub(crate) fn swap_webgl(&self) -> result<(), text> {
+            if self.gl_context.is_null() {
+                return err("WebGL presentation requested without a current context".to_string());
+            }
+            unsafe {
+                if !SDL_GL_SwapWindow(self.window) {
+                    return err(last_error());
+                }
+            }
+            ok(())
+        }
+
+        pub(crate) fn enable_software_presenter(
+            &mut self,
+            i32 height,
+            SoftwarePresentation software_presentation,
+        ) -> result<(), text> {
+            if is_some(self.renderer) {
+                return ok(());
+            }
+            unsafe {
+                #[cfg(target_os = "emscripten")]
+                pin_browser_software_extent(
+                    self.window,
+                    self.width,
+                    height,
+                    software_presentation,
+                )?;
+                let renderer = SDL_CreateRenderer(self.window, null());
+                if renderer.is_null() {
+                    return err(last_error());
+                }
+                if !SDL_SetRenderLogicalPresentation(
+                    renderer,
+                    self.width,
+                    height,
+                    logical_presentation_mode(software_presentation),
+                ) {
+                    SDL_DestroyRenderer(renderer);
+                    return err(last_error());
+                }
+                #[cfg(target_os = "emscripten")]
+                let _ = SDL_SetRenderVSync(renderer, 0);
+                let texture = SDL_CreateTexture(
+                    renderer,
+                    SDL_PIXELFORMAT_ARGB8888,
+                    SDL_TEXTUREACCESS_STREAMING,
+                    self.width,
+                    height,
+                );
+                if texture.is_null() {
+                    SDL_DestroyRenderer(renderer);
+                    return err(last_error());
+                }
+                self.renderer = some(SoftwarePresenter {
+                    renderer,
+                    texture,
+                    reset_pending: false, repaint_pending: false,
+                    texture_width: self.width,
+                    texture_height: height,
+                });
+            }
+            ok(())
+        }
+
+        #[cfg(not(target_os = "emscripten"))]
+        pub fn now_ticks(&self) -> int {
+            unsafe { SDL_GetPerformanceCounter() }
+        }
+
+        #[cfg(not(target_os = "emscripten"))]
+        pub fn performance_frequency(&self) -> f64 {
+            let freq = unsafe { SDL_GetPerformanceFrequency() };
+            if freq == 0 { 0.0 } else { freq as f64 }
+        }
+
+        pub fn set_fullscreen(&mut self, bool fullscreen) -> result<(), text> {
+            unsafe {
+                if !SDL_SetWindowFullscreen(self.window, fullscreen) {
+                    return err(last_error());
+                }
+                // SDL fullscreen requests are asynchronous on macOS. Wait for
+                // Cocoa to finish the Space/window transition before Metal
+                // asks for another drawable or the engine reports success.
+                if !SDL_SyncWindow(self.window) {
+                    return err("fullscreen transition timed out before the window reached its requested state".to_string());
+                }
+            }
+            self.fullscreen = fullscreen;
+            ok(())
+        }
+
+        pub fn set_maximized(&mut self, bool maximized) -> result<(), text> {
+            let changed = unsafe {
+                if maximized {
+                    SDL_MaximizeWindow(self.window)
+                } else {
+                    SDL_RestoreWindow(self.window)
+                }
+            };
+            if !changed {
+                return err(last_error());
+            }
+            ok(())
+        }
+
+        pub fn minimize(&mut self) -> result<(), text> {
+            if unsafe { SDL_MinimizeWindow(self.window) } {
+                ok(())
+            } else {
+                err(last_error())
+            }
+        }
+
+        pub fn set_minimum_window_extent(&mut self, u32 width, u32 height) -> result<(), text> {
+            let width = i32::try_from(width)
+                .map_err(|_| "minimum window width exceeds SDL limits".to_string())?;
+            let height = i32::try_from(height)
+                .map_err(|_| "minimum window height exceeds SDL limits".to_string())?;
+            if width <= 0 || height <= 0 {
+                return err("minimum window extent must be positive".to_string());
+            }
+            if unsafe { SDL_SetWindowMinimumSize(self.window, width, height) } {
+                ok(())
+            } else {
+                err(last_error())
+            }
+        }
+
+        /// Assigns the draggable title-bar region and resize border used by
+        /// application-owned desktop window chrome.
+        #[cfg(not(target_os = "emscripten"))]
+        pub fn set_window_drag_region(
+            &mut self,
+            u32 x,
+            u32 y,
+            u32 width,
+            u32 height,
+            u32 resize_border,
+        ) -> result<(), text> {
+            let state = Box::new(WindowHitTestState {
+                drag_x: i32::try_from(x)
+                    .map_err(|_| "window drag-region x exceeds SDL limits".to_string())?,
+                drag_y: i32::try_from(y)
+                    .map_err(|_| "window drag-region y exceeds SDL limits".to_string())?,
+                drag_width: i32::try_from(width)
+                    .map_err(|_| "window drag-region width exceeds SDL limits".to_string())?,
+                drag_height: i32::try_from(height)
+                    .map_err(|_| "window drag-region height exceeds SDL limits".to_string())?,
+                resize_border: i32::try_from(resize_border)
+                    .map_err(|_| "window resize border exceeds SDL limits".to_string())?,
+            });
+            if state.drag_width <= 0 || state.drag_height <= 0 {
+                return err("window drag region must have a positive extent".to_string());
+            }
+            let callback_data = state.as_ref() as *const WindowHitTestState as *mut c_void;
+            let configured = unsafe {
+                SDL_SetWindowHitTest(
+                    self.window,
+                    some(window_hit_test),
+                    callback_data,
+                )
+            };
+            if !configured {
+                return err(last_error());
+            }
+            self.window_hit_test = some(state);
+            ok(())
+        }
+
+        #[cfg(not(target_os = "emscripten"))]
+        pub fn set_window_icon_rgba(
+            &mut self,
+            u32 width,
+            u32 height,
+            &[u8] pixels,
+        ) -> result<(), text> {
+            let width = i32::try_from(width)
+                .map_err(|_| "window icon width exceeds SDL limits".to_string())?;
+            let height = i32::try_from(height)
+                .map_err(|_| "window icon height exceeds SDL limits".to_string())?;
+            let pitch = width
+                .checked_mul(4)
+                .ok_or_else(|| "window icon pitch exceeds SDL limits".to_string())?;
+            let required = usize::try_from(pitch)
+                .ok()
+                .and_then(|pitch| pitch.checked_mul(height as usize))
+                .ok_or_else(|| "window icon dimensions exceed memory limits".to_string())?;
+            if width <= 0 || height <= 0 || len(pixels) != required {
+                return err(format!(
+                    "window icon must contain exactly {required} RGBA bytes"
+                ));
+            }
+            let surface = unsafe {
+                SDL_CreateSurfaceFrom(
+                    width,
+                    height,
+                    SDL_PIXELFORMAT_RGBA32,
+                    pixels.as_ptr().cast_mut().cast(),
+                    pitch,
+                )
+            };
+            if surface.is_null() {
+                return err(last_error());
+            }
+            let updated = unsafe {
+                let updated = SDL_SetWindowIcon(self.window, surface);
+                SDL_DestroySurface(surface);
+                updated
+            };
+            if updated {
+                ok(())
+            } else {
+                err(last_error())
+            }
+        }
+
+        pub fn mouse_captured(&self) -> bool {
+            self.mouse_captured
+        }
+
+        pub fn set_mouse_capture(&mut self, bool captured) -> result<(), text> {
+            unsafe {
+                if !SDL_SetWindowRelativeMouseMode(self.window, captured) {
+                    return err(last_error());
+                }
+            }
+            self.mouse_captured = captured;
+            ok(())
+        }
+
+        pub fn set_system_cursor(&mut self, SystemCursor cursor) -> result<(), text> {
+            if cursor == self.system_cursor {
+                return ok(());
+            }
+            unsafe {
+                let (replacement, replacement_owned) = if cursor == SystemCursor::Default {
+                    (SDL_GetDefaultCursor(), false)
+                } else {
+                    (SDL_CreateSystemCursor(sdl_system_cursor(cursor)), true)
+                };
+                if replacement.is_null() {
+                    return err(last_error());
+                }
+                if !SDL_SetCursor(replacement) {
+                    if replacement_owned {
+                        SDL_DestroyCursor(replacement);
+                    }
+                    return err(last_error());
+                }
+                let previous = std::mem::replace(
+                    &mut self.owned_system_cursor,
+                    if replacement_owned {
+                        replacement
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                );
+                if !previous.is_null() {
+                    SDL_DestroyCursor(previous);
+                }
+            }
+            self.system_cursor = cursor;
+            ok(())
+        }
+
+        pub fn set_text_input(&mut self, bool active) -> result<(), text> {
+            if active == self.text_input_active {
+                return ok(());
+            }
+            unsafe {
+                let changed = if active {
+                    SDL_StartTextInput(self.window)
+                } else {
+                    SDL_StopTextInput(self.window)
+                };
+                if !changed {
+                    return err(last_error());
+                }
+            }
+            self.text_input_active = active;
+            ok(())
+        }
+
+        pub fn set_clipboard_text(&mut self, &str text) -> result<(), text> {
+            #[cfg(not(target_os = "emscripten"))]
+            {
+                let text = CString::new(text)
+                    .map_err(|_| "clipboard text contains an embedded NUL byte".to_string())?;
+                if unsafe { SDL_SetClipboardText(text.as_ptr()) } {
+                    ok(())
+                } else {
+                    err(last_error())
+                }
+            }
+            #[cfg(target_os = "emscripten")]
+            {
+                let _ = text;
+                ok(())
+            }
+        }
+
+        pub fn audio_sample_rate(&self) -> i32 {
+            self.sample_rate
+        }
+
+        pub fn poll(
+            &mut self,
+            &mut Input input,
+            bool touch_mouse_events,
+            (usize, usize) _overlay_extent,
+        ) -> result<PresentationInput, text> {
+            let mut presentation_input = PresentationInput::default();
+            let mut committed_text = String::new();
+            let mut key_text_fallback = String::new();
+            let mut clipboard_echo = none();
+            let mut gamepad = GamepadEvents::new(input.gamepad_axes);
+            unsafe {
+                let mut event = SDL_Event::default();
+                while SDL_PollEvent(&mut event) {
+                    if let some(presenter) = &self.renderer {
+                        // SDL mouse coordinates arrive in the window/canvas
+                        // space. Convert them through the renderer's logical
+                        // presentation so game hit regions share frame-space
+                        // coordinates at every native or CSS scale.
+                        let _ = SDL_ConvertEventToRenderCoordinates(presenter.renderer, &mut event);
+                    }
+                    #[cfg(feature = "rustv")]
+                    super::pointer::capture(
+                        &mut input.pointers,
+                        self.window,
+                        &event,
+                        self.renderer.is_none().then_some(_overlay_extent),
+                    );
+                    let kind = SDL_EventType(event.r#type);
+                    match kind {
+                        SDL_EVENT_QUIT => input.quit = true,
+                        SDL_EVENT_WINDOW_EXPOSED | SDL_EVENT_WINDOW_RESIZED
+                        | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
+                            if let some(presenter) = &mut self.renderer {
+                                let window = SDL_GetWindowID(self.window);
+                                presenter.window_event(window.0, event.window.windowID.0);
+                            }
+                        }
+                        SDL_EVENT_RENDER_DEVICE_RESET | SDL_EVENT_RENDER_DEVICE_LOST => {
+                            if let some(presenter) = &mut self.renderer {
+                                let window = SDL_GetWindowID(self.window);
+                                presenter.device_event(window.0, event.render.windowID.0, kind)?;
+                            }
+                        }
+                        SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => {
+                            let key = event.key;
+                            if kind == SDL_EVENT_KEY_DOWN
+                                && self.text_input_active
+                                && is_paste_shortcut(key)
+                            {
+                                if let some(text) = clipboard_text() {
+                                    committed_text.push_str(&text);
+                                    clipboard_echo = some(text);
+                                }
+                            } else if kind == SDL_EVENT_KEY_DOWN
+                                && let some(character) = printable_key_event(key)
+                            {
+                                push(key_text_fallback, character);
+                            }
+                            let scancode = key.scancode.0 as usize;
+                            if scancode < KEY_COUNT {
+                                let down = kind == SDL_EVENT_KEY_DOWN;
+                                input.pressed[scancode] |= down && !input.keys[scancode];
+                                input.repeated[scancode] |= down && key.repeat;
+                                input.keys[scancode] = down;
+                            }
+                        }
+                        SDL_EVENT_TEXT_INPUT => {
+                            let text = event.text.text;
+                            if !text.is_null() {
+                                let value = std::ffi::CStr::from_ptr(text).to_string_lossy();
+                                append_committed_text(
+                                    &mut committed_text,
+                                    &mut clipboard_echo,
+                                    &value,
+                                );
+                            }
+                        }
+                        SDL_EVENT_MOUSE_MOTION => {
+                            let motion = event.motion;
+                            if !accept_mouse(motion.which, touch_mouse_events) {
+                                continue;
+                            }
+                            apply_mouse_motion(
+                                input,
+                                &mut presentation_input,
+                                motion.x,
+                                motion.y,
+                                motion.xrel,
+                                motion.yrel,
+                            );
+                        }
+                        SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
+                            let button_event = event.button;
+                            if !accept_mouse(button_event.which, touch_mouse_events) {
+                                continue;
+                            }
+                            let x = button_event.x as i32;
+                            let y = button_event.y as i32;
+                            input.mouse_x = x;
+                            input.mouse_y = y;
+                            input.set_mouse_button(
+                                button_event.button,
+                                kind == SDL_EVENT_MOUSE_BUTTON_DOWN,
+                                x,
+                                y,
+                            );
+                        }
+                        SDL_EVENT_MOUSE_WHEEL => {
+                            let wheel = event.wheel;
+                            if !accept_mouse(wheel.which, touch_mouse_events) {
+                                continue;
+                            }
+                            let direction = wheel_direction_multiplier(wheel.direction);
+                            input.mouse_wheel_precise_x += wheel.x * direction as f32;
+                            input.mouse_wheel_precise_y += wheel.y * direction as f32;
+                            input.mouse_wheel_x += wheel.integer_x * direction;
+                            input.mouse_wheel_y += wheel.integer_y * direction;
+                            input.mouse_x = wheel.mouse_x as i32;
+                            input.mouse_y = wheel.mouse_y as i32;
+                        }
+                        SDL_EVENT_GAMEPAD_ADDED => {
+                            self.open_gamepad(event.gdevice.which.0);
+                        }
+                        SDL_EVENT_GAMEPAD_REMAPPED => {
+                            let id = event.gdevice.which.0;
+                            if let some(pad) = self.gamepads.iter_mut().find(|pad| pad.id == id) {
+                                pad.name = gamepad_name(pad.handle);
+                                pad.layout = gamepad_layout(pad.handle);
+                            }
+                        }
+                        SDL_EVENT_GAMEPAD_REMOVED => {
+                            let id = event.gdevice.which.0;
+                            if self.active_gamepad_id == some(id) {
+                                gamepad = GamepadEvents::default();
+                            }
+                            self.close_gamepad(id);
+                        }
+                        SDL_EVENT_GAMEPAD_SENSOR_UPDATE if self.gamepad_motion => {
+                            let reading = event.gsensor;
+                            let id = reading.which.0;
+                            // Sensor noise must never switch the active device.
+                            if self.active_gamepad_id == some(id)
+                                && let some(pad) = self.gamepads.iter_mut().find(|pad| pad.id == id)
+                            {
+                                pad.receive_motion(reading.sensor, reading.data);
+                            }
+                        }
+                        SDL_EVENT_GAMEPAD_AXIS_MOTION => {
+                            let motion = event.gaxis;
+                            let axis = motion.axis as usize;
+                            if axis < GAMEPAD_AXIS_COUNT {
+                                let (value, active) = gamepad_sample(axis, motion.value);
+                                if active && self.active_gamepad_id != some(motion.which.0)
+                                    && self.activate_gamepad(motion.which.0)
+                                {
+                                    gamepad = GamepadEvents::default();
+                                }
+                                if self.active_gamepad_id == some(motion.which.0) {
+                                    gamepad.motion(axis, value);
+                                }
+                            }
+                        }
+                        SDL_EVENT_GAMEPAD_BUTTON_DOWN | SDL_EVENT_GAMEPAD_BUTTON_UP => {
+                            let button = event.gbutton;
+                            let down = kind == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+                            if down && self.active_gamepad_id != some(button.which.0)
+                                && self.activate_gamepad(button.which.0)
+                            {
+                                gamepad = GamepadEvents::default();
+                            }
+                            if self.active_gamepad_id == some(button.which.0) {
+                                gamepad.button(button.button as usize, down);
+                            }
+                        }
+                        SDL_EVENT_DROP_BEGIN => input.begin_drop_batch(),
+                        SDL_EVENT_DROP_POSITION => input.drop_position(event.drop.x, event.drop.y),
+                        SDL_EVENT_DROP_FILE | SDL_EVENT_DROP_TEXT => {
+                            let item = event.drop;
+                            if !item.data.is_null() {
+                                let value = std::ffi::CStr::from_ptr(item.data).to_string_lossy();
+                                if kind == SDL_EVENT_DROP_TEXT {
+                                    input.push_dropped_text(&value, item.x, item.y);
+                                } else {
+                                    input.push_dropped_file(&value, item.x, item.y);
+                                }
+                            }
+                        }
+                        SDL_EVENT_DROP_COMPLETE => input.complete_drop_batch(),
+                        _ => {}
+                    }
+                }
+            }
+            self.sync_gamepad_input(input, gamepad);
+            if self.text_input_active {
+                input.push_text_input(&reconcile_text_input(&committed_text, &key_text_fallback));
+            } else {
+                input.push_text_input(&committed_text);
+                input.push_text_input_fallback(&key_text_fallback);
+            }
+            ok(presentation_input)
+        }
+
+        fn feedback_target(&self) -> option<*mut SDL_Gamepad> {
+            let id = self.active_gamepad_id?;
+            let pad = self.gamepads.iter().find(|pad| pad.id == id)?;
+            unsafe { SDL_GamepadConnected(pad.handle) }.then_some(pad.handle)
+        }
+
+        pub fn rumble_gamepad(&mut self, u16 low, u16 high, u32 duration_ms) -> bool {
+            let some(pad) = self.feedback_target() else { return false; };
+            unsafe { SDL_RumbleGamepad(pad, low, high, duration_ms) }
+        }
+
+        pub fn rumble_gamepad_triggers(&mut self, u16 left, u16 right, u32 duration_ms) -> bool {
+            let some(pad) = self.feedback_target() else { return false; };
+            unsafe { SDL_RumbleGamepadTriggers(pad, left, right, duration_ms) }
+        }
+
+        #[cfg(not(target_os = "emscripten"))]
+        pub fn wait_for_event_timeout(&mut self, std::time::Duration timeout) {
+            let timeout_ms = timeout.as_millis().clamp(1, c_int::MAX as u128) as c_int;
+            unsafe {
+                // A null destination makes SDL leave the waking event queued;
+                // `poll` immediately below can then process it normally.
+                let _ = SDL_WaitEventTimeout(std::ptr::null_mut(), timeout_ms);
+            }
+        }
+
+        // Even an idle canvas must upload its CPU frame on a new device.
+        pub(crate) fn software_reset_pending(&self) -> bool {
+            self.renderer.as_ref().is_some_and(|presenter| presenter.reset_pending)
+        }
+
+        pub(crate) fn repaint_if_needed(&mut self, &Frame frame) -> result<(), text> {
+            if self.renderer.as_ref().is_some_and(|presenter| presenter.repaint_pending) {
+                self.present(frame)?;
+            }
+            ok(())
+        }
+
+        pub fn present(&mut self, &Frame frame) -> result<(), text> {
+            let some(presenter) = self.renderer.as_mut() else {
+                return err("software presentation requested for an SDL GPU window".to_string());
+            };
+            let frame_width = i32::try_from(frame.width())
+                .map_err(|_| "software frame width exceeds SDL limits".to_string())?;
+            let frame_height = i32::try_from(frame.height())
+                .map_err(|_| "software frame height exceeds SDL limits".to_string())?;
+            unsafe {
+                if presenter.needs_texture(frame_width, frame_height) {
+                    let replacement = SDL_CreateTexture(
+                        presenter.renderer,
+                        SDL_PIXELFORMAT_ARGB8888,
+                        SDL_TEXTUREACCESS_STREAMING,
+                        frame_width,
+                        frame_height,
+                    );
+                    if replacement.is_null() {
+                        return err(last_error());
+                    }
+                    SDL_DestroyTexture(presenter.texture);
+                    presenter.texture = replacement;
+                    presenter.reset_pending = false;
+                    presenter.texture_width = frame_width;
+                    presenter.texture_height = frame_height;
+                }
+                if !SDL_UpdateTexture(
+                    presenter.texture,
+                    null(),
+                    frame.pixels().as_ptr().cast(),
+                    frame_width * 4,
+                ) {
+                    return err(last_error());
+                }
+                if !SDL_RenderClear(presenter.renderer) {
+                    return err(last_error());
+                }
+                if !SDL_RenderTexture(presenter.renderer, presenter.texture, null(), null()) {
+                    return err(last_error());
+                }
+                if !SDL_RenderPresent(presenter.renderer) {
+                    return err(last_error());
+                }
+                presenter.repaint_pending = false;
+            }
+            ok(())
+        }
+
+        pub fn queue_audio(&mut self, &[f32] samples) -> result<(), text> {
+            unsafe { send_audio(self.audio_stream, self.sample_rate, samples) }
+        }
+    }
+
+    unsafe fn send_audio(*mut SDL_AudioStream stream, i32 sample_rate, &[f32] samples) -> result<(), text> {
+        if stream.is_null() || is_empty(samples) {
+            return ok(());
+        }
+        unsafe {
+            // Keep at most one second of the newest stereo input. The
+            // normal path queries once and delivers the mix unchanged.
+            let limit = sample_rate.max(1) as usize * 2;
+            let samples = &samples[len(samples).saturating_sub(limit)..];
+            let len = c_int::try_from(std::mem::size_of_val(samples))
+                .map_err(|_| "SDL audio block is too large".to_string())?;
+            let room = sample_rate.saturating_mul(8).saturating_sub(len).max(0);
+            loop {
+                // Queued is measured in input bytes. A read discards
+                // *output* bytes, possibly at a different sample rate.
+                let queued = SDL_GetAudioStreamQueued(stream);
+                if queued < 0 { return err(last_error()); }
+                if queued <= room { break; }
+                let mut discard = [0u32; 512];
+                let count = SDL_GetAudioStreamData(
+                    stream, discard.as_mut_ptr().cast(), std::mem::size_of_val(&discard) as c_int,
+                );
+                if count < 0 { return err(last_error()); }
+                if count == 0 {
+                    // A resampler may retain a partial frame at the end.
+                    if !SDL_ClearAudioStream(stream) { return err(last_error()); }
+                    break;
+                }
+            }
+            if !SDL_PutAudioStreamData(stream, samples.as_ptr().cast(), len) {
+                return err(last_error());
+            }
+        }
+        ok(())
+    }
+
+    impl Drop for SdlApp {
+        fn drop(&mut self) {
+            unsafe {
+                self.gamepads.clear();
+                #[cfg(target_os = "android")]
+                if let some(state) = self.backgrounded.as_mut() {
+                    let userdata = (&mut **state as *mut AtomicBool).cast::<c_void>();
+                    SDL_RemoveEventWatch(some(android_lifecycle_event_watch), userdata);
+                }
+                if !self.audio_stream.is_null() {
+                    SDL_DestroyAudioStream(self.audio_stream);
+                }
+                if self.text_input_active {
+                    let _ = SDL_StopTextInput(self.window);
+                }
+                if !self.owned_system_cursor.is_null() {
+                    let default_cursor = SDL_GetDefaultCursor();
+                    if !default_cursor.is_null() {
+                        let _ = SDL_SetCursor(default_cursor);
+                    }
+                    SDL_DestroyCursor(self.owned_system_cursor);
+                    self.owned_system_cursor = std::ptr::null_mut();
+                }
+                if let some(presenter) = self.renderer.take() {
+                    SDL_DestroyTexture(presenter.texture);
+                    SDL_DestroyRenderer(presenter.renderer);
+                }
+                #[cfg(target_os = "emscripten")]
+                if !self.gl_context.is_null() {
+                    let _ = SDL_GL_DestroyContext(self.gl_context);
+                    self.gl_context = std::ptr::null_mut();
+                }
+                SDL_DestroyWindow(self.window);
+                SDL_Quit();
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    unsafe extern "C" fn android_lifecycle_event_watch(
+        *mut c_void userdata,
+        *mut SDL_Event event,
+    ) -> bool {
+        if userdata.is_null() || event.is_null() {
+            return true;
+        }
+        let backgrounded = unsafe { &*userdata.cast::<AtomicBool>() };
+        match SDL_EventType(unsafe { (*event).r#type }) {
+            SDL_EVENT_WILL_ENTER_BACKGROUND | SDL_EVENT_DID_ENTER_BACKGROUND => {
+                backgrounded.store(true, Ordering::Release);
+            }
+            SDL_EVENT_WILL_ENTER_FOREGROUND | SDL_EVENT_DID_ENTER_FOREGROUND => {
+                backgrounded.store(false, Ordering::Release);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    // Settings live on the new window. SDL reads them when it creates the
+    // context, including any retry with multisampling disabled.
+    #[cfg(any(target_os = "emscripten", test))]
+    fn set_webgl_properties(
+        sdl3_sys::properties::SDL_PropertiesID props, crate::WebGlOptions options,
+    ) -> bool {
+        use crate::WebGlPowerPreference;
+        use sdl3_sys::properties::{SDL_SetBooleanProperty, SDL_SetStringProperty};
+        unsafe {
+            if options.preserve_drawing_buffer && !SDL_SetBooleanProperty(
+                props, c"rustv.webgl.preserve_drawing_buffer".as_ptr(), true,
+            ) {
+                return false;
+            }
+            let value = match options.power_preference {
+                WebGlPowerPreference::Default => return true,
+                WebGlPowerPreference::LowPower => c"low-power",
+                WebGlPowerPreference::HighPerformance => c"high-performance",
+            };
+            SDL_SetStringProperty(props, c"rustv.webgl.power_preference".as_ptr(), value.as_ptr())
+        }
+    }
+
+    fn last_error() -> text {
+        let ptr = SDL_GetError();
+        if ptr.is_null() {
+            return "unknown SDL error".to_string();
+        }
+        unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    unsafe extern "C" fn window_hit_test(
+        *mut SDL_Window window,
+        *const SDL_Point point,
+        *mut c_void callback_data,
+    ) -> SDL_HitTestResult {
+        if window.is_null() || point.is_null() || callback_data.is_null() {
+            return SDL_HitTestResult::NORMAL;
+        }
+        let point = unsafe { &*point };
+        let state = unsafe { &*callback_data.cast::<WindowHitTestState>() };
+        let mut width = 0;
+        let mut height = 0;
+        if !unsafe { SDL_GetWindowSize(window, &mut width, &mut height) } {
+            return SDL_HitTestResult::NORMAL;
+        }
+        classify_window_hit_test(point.x, point.y, width, height, *state)
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    fn classify_window_hit_test(
+        i32 x,
+        i32 y,
+        i32 window_width,
+        i32 window_height,
+        WindowHitTestState state,
+    ) -> SDL_HitTestResult {
+        if window_width <= 0
+            || window_height <= 0
+            || x < 0
+            || y < 0
+            || x >= window_width
+            || y >= window_height
+        {
+            return SDL_HitTestResult::NORMAL;
+        }
+
+        let border = state
+            .resize_border
+            .max(0)
+            .min(window_width.min(window_height) / 2);
+        let left = x < border;
+        let right = x >= window_width - border;
+        let top = y < border;
+        let bottom = y >= window_height - border;
+        match (left, right, top, bottom) {
+            (true, _, true, _) => return SDL_HitTestResult::RESIZE_TOPLEFT,
+            (_, true, true, _) => return SDL_HitTestResult::RESIZE_TOPRIGHT,
+            (true, _, _, true) => return SDL_HitTestResult::RESIZE_BOTTOMLEFT,
+            (_, true, _, true) => return SDL_HitTestResult::RESIZE_BOTTOMRIGHT,
+            (_, _, true, _) => return SDL_HitTestResult::RESIZE_TOP,
+            (_, true, _, _) => return SDL_HitTestResult::RESIZE_RIGHT,
+            (_, _, _, true) => return SDL_HitTestResult::RESIZE_BOTTOM,
+            (true, _, _, _) => return SDL_HitTestResult::RESIZE_LEFT,
+            _ => {}
+        }
+
+        let drag_right = state.drag_x.saturating_add(state.drag_width);
+        let drag_bottom = state.drag_y.saturating_add(state.drag_height);
+        if x >= state.drag_x && x < drag_right && y >= state.drag_y && y < drag_bottom {
+            SDL_HitTestResult::DRAGGABLE
+        } else {
+            SDL_HitTestResult::NORMAL
+        }
+    }
+
+    fn window_flags(
+        bool fullscreen,
+        bool window_decorations,
+        bool high_pixel_density,
+        GraphicsBackendKind graphics_backend,
+    ) -> SDL_WindowFlags {
+        let mut flags = SDL_WINDOW_RESIZABLE;
+        if fullscreen {
+            flags |= SDL_WINDOW_FULLSCREEN;
+        }
+        if !window_decorations {
+            flags |= SDL_WINDOW_BORDERLESS;
+        }
+        if high_pixel_density
+            && (graphics_backend != GraphicsBackendKind::Software || cfg!(target_os = "android"))
+        {
+            flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        }
+        if graphics_backend == GraphicsBackendKind::WebGl {
+            flags |= SDL_WINDOW_OPENGL;
+        }
+        flags
+    }
+
+    fn sdl_system_cursor(SystemCursor cursor) -> SDL_SystemCursor {
+        match cursor {
+            SystemCursor::Default => SDL_SystemCursor::DEFAULT,
+            SystemCursor::Pointer => SDL_SystemCursor::POINTER,
+            SystemCursor::Text => SDL_SystemCursor::TEXT,
+            SystemCursor::Crosshair => SDL_SystemCursor::CROSSHAIR,
+            SystemCursor::Progress => SDL_SystemCursor::PROGRESS,
+            SystemCursor::Wait => SDL_SystemCursor::WAIT,
+            SystemCursor::Move => SDL_SystemCursor::MOVE,
+            SystemCursor::NotAllowed => SDL_SystemCursor::NOT_ALLOWED,
+            SystemCursor::ResizeHorizontal => SDL_SystemCursor::EW_RESIZE,
+            SystemCursor::ResizeVertical => SDL_SystemCursor::NS_RESIZE,
+            SystemCursor::ResizeNwSe => SDL_SystemCursor::NWSE_RESIZE,
+            SystemCursor::ResizeNeSw => SDL_SystemCursor::NESW_RESIZE,
+        }
+    }
+
+    fn wheel_direction_multiplier(SDL_MouseWheelDirection direction) -> i32 {
+        if direction == SDL_MOUSEWHEEL_FLIPPED {
+            -1
+        } else {
+            1
+        }
+    }
+
+    #[cfg(feature = "rustv")]
+    fn gamepad_sample(usize index, i16 raw) -> (f32, bool) {
+        let trigger = index >= SysGamepadAxis::LEFT_TRIGGER.value() as usize;
+        let sample = crate::rustv::rv_gamepad_sample(i64::from(raw), trigger);
+        (sample.p_value, sample.p_active)
+    }
+
+    #[cfg(any(test, not(feature = "rustv")))]
+    fn reference_gamepad_sample(usize index, i16 raw) -> (f32, bool) {
+        if index >= SysGamepadAxis::LEFT_TRIGGER.value() as usize {
+            (f32::from(raw.max(0)) / f32::from(i16::MAX), raw > 4_096)
+        } else {
+            let scale = if raw >= 0 { f32::from(i16::MAX) } else { 32_768.0 };
+            (f32::from(raw) / scale, raw.unsigned_abs() > 8_192)
+        }
+    }
+
+    #[cfg(not(feature = "rustv"))]
+    use reference_gamepad_sample as gamepad_sample;
+
+    fn gamepad_layout(*mut SDL_Gamepad gamepad) -> GamepadLayout {
+        use sdl3_sys::gamepad::{SDL_GamepadButtonLabel as Label, SDL_GetGamepadButtonLabel};
+        let labels = [SysGamepadButton::SOUTH, SysGamepadButton::EAST,
+            SysGamepadButton::WEST, SysGamepadButton::NORTH]
+            .map(|button| unsafe { SDL_GetGamepadButtonLabel(gamepad, button) });
+        match labels {
+            [Label::A, Label::B, Label::X, Label::Y] => GamepadLayout::Abxy,
+            [Label::A, Label::X, Label::B, Label::Y] => GamepadLayout::Axby,
+            [Label::B, Label::A, Label::Y, Label::X] => GamepadLayout::Bayx,
+            [Label::CROSS, Label::CIRCLE, Label::SQUARE, Label::TRIANGLE] => GamepadLayout::Symbols,
+            _ => GamepadLayout::Unknown,
+        }
+    }
+
+    fn gamepad_name(*mut SDL_Gamepad gamepad) -> text {
+        let name = unsafe { SDL_GetGamepadName(gamepad) };
+        if name.is_null() {
+            "GAMEPAD".to_string()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+
+    fn gamepad_diagnostics_enabled() -> bool {
+        is_some(std::env::var_os("LANTERN_GAMEPAD_DIAGNOSTICS"))
+    }
+
+    fn audio_preroll_sample_count(i32 sample_rate) -> usize {
+        sample_rate.max(0) as usize * 2 * SDL_AUDIO_PREROLL_MILLISECONDS / 1_000
+    }
+
+    fn apply_mouse_motion(
+        &mut Input input,
+        &mut PresentationInput presentation_input,
+        f32 x,
+        f32 y,
+        f32 xrel,
+        f32 yrel,
+    ) {
+        input.mouse_x = x as i32;
+        input.mouse_y = y as i32;
+        if xrel.is_finite() {
+            input.mouse_dx += xrel;
+        }
+        if yrel.is_finite() {
+            input.mouse_dy += yrel;
+        }
+        presentation_input.add_mouse_motion(xrel, yrel);
+        input.update_drag_state(input.mouse_x, input.mouse_y);
+    }
+
+    fn printable_key_event(SDL_KeyboardEvent event) -> option<char> {
+        let modifiers = event.r#mod;
+        if modifiers & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI | SDL_KMOD_MODE) != 0 {
+            return none();
+        }
+        let scancode = event.scancode.0;
+        let shifted = modifiers & SDL_KMOD_SHIFT != 0;
+        if (4..=29).contains(&scancode) {
+            let mut character = (b'a' + (scancode - 4) as u8) as char;
+            if shifted ^ (modifiers & SDL_KMOD_CAPS != 0) {
+                character = character.to_ascii_uppercase();
+            }
+            return some(character);
+        }
+        some(match (scancode, shifted) {
+            (30, false) => '1',
+            (31, false) => '2',
+            (32, false) => '3',
+            (33, false) => '4',
+            (34, false) => '5',
+            (35, false) => '6',
+            (36, false) => '7',
+            (37, false) => '8',
+            (38, false) => '9',
+            (39, false) => '0',
+            (30, true) => '!',
+            (31, true) => '@',
+            (32, true) => '#',
+            (33, true) => '$',
+            (34, true) => '%',
+            (35, true) => '^',
+            (36, true) => '&',
+            (37, true) => '*',
+            (38, true) => '(',
+            (39, true) => ')',
+            (44, _) => ' ',
+            (45, false) => '-',
+            (45, true) => '_',
+            (46, false) => '=',
+            (46, true) => '+',
+            (47, false) => '[',
+            (47, true) => '{',
+            (48, false) => ']',
+            (48, true) => '}',
+            (49, false) => '\\',
+            (49, true) => '|',
+            (51, false) => ';',
+            (51, true) => ':',
+            (52, false) => '\'',
+            (52, true) => '"',
+            (54, false) => ',',
+            (54, true) => '<',
+            (55, false) => '.',
+            (55, true) => '>',
+            (56, false) => '/',
+            (56, true) => '?',
+            _ => return none(),
+        })
+    }
+
+    fn is_paste_shortcut(SDL_KeyboardEvent event) -> bool {
+        event.scancode == SDL_SCANCODE_V && event.r#mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI) != 0
+    }
+
+    fn append_committed_text(
+        &mut text committed,
+        &mut option<text> clipboard_echo,
+        &str text,
+    ) {
+        if clipboard_echo.as_deref() == some(text) {
+            *clipboard_echo = none();
+        } else {
+            committed.push_str(text);
+        }
+    }
+
+    #[cfg(not(target_os = "emscripten"))]
+    unsafe fn clipboard_text() -> option<text> {
+        let clipboard = unsafe { SDL_GetClipboardText() };
+        if clipboard.is_null() {
+            return none();
+        }
+        let bytes = unsafe { CStr::from_ptr(clipboard) }.to_bytes();
+        let bounded = &bytes[..len(bytes).min(MAX_CLIPBOARD_TEXT_BYTES)];
+        let text = String::from_utf8_lossy(bounded).into_owned();
+        unsafe { SDL_free(clipboard.cast()) };
+        (!is_empty(text)).then_some(text)
+    }
+
+    #[cfg(target_os = "emscripten")]
+    unsafe fn clipboard_text() -> option<text> {
+        none()
+    }
+
+    fn reconcile_text_input(&str committed, &str fallback) -> text {
+        if is_empty(fallback) {
+            return committed.to_string();
+        }
+        if is_empty(committed) {
+            return fallback.to_string();
+        }
+        let missing = fallback
+            .chars()
+            .count()
+            .saturating_sub(committed.chars().count());
+        if missing <= 2
+            && len(fallback) > len(committed)
+            && (fallback.starts_with(committed) || fallback.ends_with(committed))
+        {
+            fallback.to_string()
+        } else {
+            committed.to_string()
+        }
+    }
+
+    const fn relative_mouse_system_scale_value(bool enabled) -> *const c_char {
+        if enabled {
+            c"1".as_ptr()
+        } else {
+            c"0".as_ptr()
+        }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    const fn android_block_on_pause_value(bool background_updates) -> *const c_char {
+        if background_updates {
+            c"0".as_ptr()
+        } else {
+            c"1".as_ptr()
+        }
+    }
+
+    const fn logical_presentation_mode(SoftwarePresentation presentation) -> SDL_RendererLogicalPresentation {
+        match presentation {
+            SoftwarePresentation::Letterbox => SDL_LOGICAL_PRESENTATION_LETTERBOX,
+            SoftwarePresentation::Stretch => SDL_LOGICAL_PRESENTATION_STRETCH,
+            SoftwarePresentation::MatchDrawable => SDL_LOGICAL_PRESENTATION_DISABLED,
+        }
+    }
+
+    /// Keeps the expensive browser canvas backing store at the authored
+    /// software resolution. CSS may still scale the element to fill its page
+    /// column; SDL then uploads/presents only the logical pixel budget instead
+    /// of repainting every CSS pixel on the CPU. MatchDrawable deliberately
+    /// opts out because responsive one-to-one framebuffer applications need
+    /// the live canvas extent.
+    #[cfg(target_os = "emscripten")]
+    unsafe fn pin_browser_software_extent(
+        *mut SDL_Window window,
+        c_int width,
+        c_int height,
+        SoftwarePresentation presentation,
+    ) -> result<(), text> {
+        if presentation == SoftwarePresentation::MatchDrawable {
+            return ok(());
+        }
+        if !unsafe { SDL_SetWindowSize(window, width, height) } {
+            return err(last_error());
+        }
+        if unsafe { emscripten_set_canvas_element_size(c"#canvas".as_ptr(), width, height) } != 0 {
+            return err("failed to size the browser software canvas".to_string());
+        }
+        ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn device_reset_replaces_only_the_owner_texture_even_when_the_size_matches() {
+            let mut presenter = super::SoftwarePresenter {
+                renderer: std::ptr::null_mut(), texture: std::ptr::null_mut(),
+                texture_width: 320, texture_height: 180, reset_pending: false, repaint_pending: false,
+            };
+            assert!(presenter.needs_texture(640, 360));
+            let reset = super::SDL_EVENT_RENDER_DEVICE_RESET;
+            let lost = super::SDL_EVENT_RENDER_DEVICE_LOST;
+            presenter.device_event(0, 0, reset).unwrap();
+            presenter.device_event(3, 7, reset).unwrap();
+            presenter.device_event(3, 7, lost).unwrap();
+            assert!(!presenter.needs_texture(320, 180));
+            presenter.device_event(3, 3, reset).unwrap();
+            presenter.device_event(3, 7, reset).unwrap();
+            assert!(presenter.needs_texture(320, 180));
+            assert!(presenter.device_event(3, 3, lost).is_err());
+        }
+
+        #[test]
+        fn window_damage_repaints_the_owner_without_replacing_its_texture() {
+            let mut presenter = super::SoftwarePresenter {
+                renderer: std::ptr::null_mut(), texture: std::ptr::null_mut(),
+                texture_width: 320, texture_height: 180,
+                reset_pending: false, repaint_pending: false,
+            };
+            presenter.window_event(0, 0);
+            presenter.window_event(3, 7);
+            assert!(!presenter.repaint_pending);
+            presenter.window_event(3, 3);
+            presenter.window_event(3, 7);
+            assert!(presenter.repaint_pending);
+            assert!(!presenter.needs_texture(320, 180));
+            assert!(presenter.needs_texture(640, 360));
+        }
+
+        #[test]
+        fn games_can_ignore_only_the_emulated_touch_mouse() {
+            let touch = sdl3_sys::touch::SDL_TOUCH_MOUSEID;
+            assert!(super::accept_mouse(touch, true));
+            assert!(!super::accept_mouse(touch, false));
+            for device in [super::SDL_MouseID(0), super::SDL_MouseID(1), super::SDL_MouseID(903), sdl3_sys::pen::SDL_PEN_MOUSEID] {
+                assert!(super::accept_mouse(device, false));
+                assert!(super::accept_mouse(device, true));
+            }
+        }
+
+        use sdl3_sys::events::{
+            SDL_DropEvent, SDL_GamepadAxisEvent, SDL_GamepadButtonEvent, SDL_GamepadDeviceEvent,
+            SDL_MouseButtonEvent, SDL_MouseMotionEvent, SDL_MouseWheelEvent, SDL_TextInputEvent,
+        };
+        use sdl3_sys::keycode::SDL_Keymod;
+        use sdl3_sys::scancode::SDL_Scancode;
+        use super::{
+            SDL_AUDIO_F32, SDL_AudioSpec, SDL_Event, SDL_KeyboardEvent,
+            SDL_WINDOW_BORDERLESS, SDL_WINDOW_FULLSCREEN, SDL_WINDOW_HIGH_PIXEL_DENSITY,
+            SDL_WINDOW_RESIZABLE, android_block_on_pause_value, append_committed_text,
+            apply_mouse_motion, audio_preroll_sample_count, gamepad_sample,
+            is_paste_shortcut, logical_presentation_mode,
+            printable_key_event, reconcile_text_input, relative_mouse_system_scale_value,
+            wheel_direction_multiplier, window_flags,
+        };
+        #[cfg(target_os = "linux")]
+        use super::{
+            SDL_GetVersion, SDL_VERSIONNUM_MAJOR, SDL_VERSIONNUM_MICRO, SDL_VERSIONNUM_MINOR,
+        };
+        #[cfg(not(target_os = "emscripten"))]
+        use super::{SDL_HitTestResult, WindowHitTestState, classify_window_hit_test};
+        use crate::{GraphicsBackendKind, Input, PresentationInput, SoftwarePresentation};
+
+        #[test]
+        fn webgl_options_belong_to_one_window() {
+            use crate::{WebGlOptions, WebGlPowerPreference};
+            use sdl3_sys::properties::*;
+            unsafe {
+                let retain = c"rustv.webgl.preserve_drawing_buffer".as_ptr();
+                let power = c"rustv.webgl.power_preference".as_ptr();
+                let first = SDL_CreateProperties();
+                let second = SDL_CreateProperties();
+                assert_ne!(first.0, 0);
+                assert_ne!(second.0, 0);
+                assert!(super::set_webgl_properties(first, WebGlOptions {
+                    preserve_drawing_buffer: true,
+                    power_preference: WebGlPowerPreference::HighPerformance,
+                }));
+                assert!(super::set_webgl_properties(second, WebGlOptions::default()));
+                assert!(!SDL_HasProperty(second, retain));
+                assert!(!SDL_HasProperty(second, power));
+                assert!(super::set_webgl_properties(second, WebGlOptions {
+                    preserve_drawing_buffer: false,
+                    power_preference: WebGlPowerPreference::LowPower,
+                }));
+                assert!(SDL_GetBooleanProperty(first, retain, false));
+                assert!(!SDL_GetBooleanProperty(second, retain, false));
+                for (props, expected) in [(first, c"high-performance"), (second, c"low-power")] {
+                    let value = SDL_GetStringProperty(props, power, c"unset".as_ptr());
+                    assert_eq!(std::ffi::CStr::from_ptr(value), expected);
+                    SDL_DestroyProperties(props);
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "requires SDL_JOYSTICK_VIRTUAL and a private dummy video and audio session"]
+        fn virtual_face_labels_follow_live_remapping_and_active_device() {
+            use crate::{GamepadButton, GamepadLayout, NativeMultisampling};
+            use sdl3_sys::gamepad::SDL_SetGamepadMapping;
+            use sdl3_sys::joystick::{
+                SDL_AttachVirtualJoystick, SDL_DetachVirtualJoystick,
+                SDL_JOYSTICK_TYPE_GAMEPAD, SDL_VirtualJoystickDesc,
+            };
+            let mut app = super::SdlApp::new("Button labels", 128, 96, 1,
+                false, true, SoftwarePresentation::Letterbox, false, false, false, false, false,
+                GraphicsBackendKind::Software, NativeMultisampling::Off, crate::WebGlOptions::default()).unwrap();
+            let mut desc = SDL_VirtualJoystickDesc {
+                r#type: SDL_JOYSTICK_TYPE_GAMEPAD.value() as u16, naxes: 6, nbuttons: 21,
+                vendor_id: 0x1209, product_id: 0xabc1,
+                name: c"Lantern layout test".as_ptr(), ..SDL_VirtualJoystickDesc::new()
+            };
+            let mut input = Input::default();
+            unsafe {
+                let first = SDL_AttachVirtualJoystick(&desc);
+                desc.product_id = 0xabc2;
+                let second = SDL_AttachVirtualJoystick(&desc);
+                assert!(first.0 != 0 && second.0 != 0);
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert!(app.activate_gamepad(first.0));
+                for (face, layout) in [
+                    ("bayx", GamepadLayout::Bayx), ("axby", GamepadLayout::Axby),
+                    ("abxy", GamepadLayout::Abxy), ("sony", GamepadLayout::Symbols),
+                ] {
+                    let mapping = std::ffi::CString::new(format!(
+                        "ff00000009120000c1ab000000007601,Layout {face},face:{face},a:b0,b:b1,x:b2,y:b3,"
+                    )).unwrap();
+                    assert!(SDL_SetGamepadMapping(first, mapping.as_ptr()));
+                    app.poll(&mut input, true, (128, 96)).unwrap();
+                    assert_eq!(input.gamepad_layout(), layout);
+                }
+                assert_eq!(input.gamepad_button_label(GamepadButton::South), Some("Cross"));
+                assert!(app.activate_gamepad(second.0));
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert_eq!(input.gamepad_layout(), GamepadLayout::Abxy);
+                assert!(SDL_DetachVirtualJoystick(second));
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert_eq!(input.gamepad_layout(), GamepadLayout::Symbols);
+                assert!(SDL_DetachVirtualJoystick(first));
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert_eq!(input.gamepad_layout(), GamepadLayout::Unknown);
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "requires SDL_JOYSTICK_VIRTUAL and a private dummy video and audio session"]
+        fn virtual_feedback_reaches_only_the_active_controller() {
+            use crate::{EngineControl, NativeMultisampling};
+            use sdl3_sys::joystick::{
+                SDL_AttachVirtualJoystick, SDL_DetachVirtualJoystick, SDL_JOYSTICK_TYPE_GAMEPAD,
+                SDL_UpdateJoysticks, SDL_VirtualJoystickDesc,
+            };
+            use std::ffi::c_void;
+            use std::sync::Mutex;
+            use std::time::Duration;
+
+            type Motors = Mutex<[u16; 4]>;
+            unsafe extern "C" fn body(*mut c_void data, u16 low, u16 high) -> bool {
+                let state = unsafe { &*data.cast::<Motors>() };
+                state.lock().unwrap()[..2].copy_from_slice(&[low, high]);
+                true
+            }
+            unsafe extern "C" fn triggers(*mut c_void data, u16 left, u16 right) -> bool {
+                let state = unsafe { &*data.cast::<Motors>() };
+                state.lock().unwrap()[2..].copy_from_slice(&[left, right]);
+                true
+            }
+
+            // The device state outlives both the virtual pads and SDL.
+            let a = Motors::default();
+            let b = Motors::default();
+            let mut app = super::SdlApp::new("Feedback test", 128, 96, 1,
+                false, true, SoftwarePresentation::Letterbox, false, false, false, false, false,
+                GraphicsBackendKind::Software, NativeMultisampling::Off, crate::WebGlOptions::default()).unwrap();
+            let mut desc = SDL_VirtualJoystickDesc {
+                r#type: SDL_JOYSTICK_TYPE_GAMEPAD.value() as u16,
+                naxes: 6, nbuttons: 21, name: c"Lantern feedback test".as_ptr(),
+                userdata: (&raw const a).cast_mut().cast(),
+                Rumble: some(body), RumbleTriggers: some(triggers),
+                ..SDL_VirtualJoystickDesc::new()
+            };
+            let mut input = Input::default();
+            let mut control = EngineControl::default();
+            control.rumble_gamepad(1.0, 0.2, Duration::from_secs(3));
+            control.rumble_gamepad_triggers(0.5, 0.25, Duration::from_secs(4));
+            unsafe {
+                let first = SDL_AttachVirtualJoystick(&desc);
+                desc.userdata = (&raw const b).cast_mut().cast();
+                desc.RumbleTriggers = none();
+                let second = SDL_AttachVirtualJoystick(&desc);
+                assert!(first.0 != 0 && second.0 != 0);
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert!(app.activate_gamepad(first.0));
+                control.send_gamepad_feedback(&mut app);
+                SDL_UpdateJoysticks();
+                assert_eq!(*a.lock().unwrap(), [65535, 13107, 32768, 16384]);
+                assert_eq!(*b.lock().unwrap(), [0; 4]);
+                let mut release = EngineControl::default();
+                release.rumble_gamepad_triggers(0.0, 0.0, Duration::ZERO);
+                release.send_gamepad_feedback(&mut app);
+                SDL_UpdateJoysticks();
+                assert_eq!(*a.lock().unwrap(), [65535, 13107, 0, 0]);
+                assert!(app.activate_gamepad(second.0));
+                control.send_gamepad_feedback(&mut app);
+                SDL_UpdateJoysticks();
+                assert_eq!(*b.lock().unwrap(), [65535, 13107, 0, 0]);
+                assert!(!app.rumble_gamepad_triggers(1, 2, 300));
+                assert!(SDL_DetachVirtualJoystick(second));
+                assert!(!app.rumble_gamepad(1, 2, 300));
+                assert!(SDL_DetachVirtualJoystick(first));
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert!(!input.gamepad_connected());
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "requires SDL_JOYSTICK_VIRTUAL and a private dummy video and audio session"]
+        fn virtual_motion_follows_active_pad_and_keeps_shared_sensors() {
+            use crate::{GamepadMotion, NativeMultisampling};
+            use sdl3_sys::gamepad::{
+                SDL_GamepadSensorEnabled, SDL_GetGamepadJoystick, SDL_SetGamepadSensorEnabled,
+            };
+            use sdl3_sys::joystick::{
+                SDL_AttachVirtualJoystick, SDL_DetachVirtualJoystick, SDL_JOYSTICK_TYPE_GAMEPAD,
+                SDL_SendJoystickVirtualSensorData, SDL_UpdateJoysticks, SDL_VirtualJoystickDesc,
+                SDL_VirtualJoystickSensorDesc,
+            };
+            use sdl3_sys::sensor::{SDL_SENSOR_ACCEL, SDL_SENSOR_GYRO};
+            let mut app = super::SdlApp::new("Motion test", 128, 96, 1,
+                false, true, SoftwarePresentation::Letterbox, false, false, false, false, false,
+                GraphicsBackendKind::Software, NativeMultisampling::Off, crate::WebGlOptions::default()).unwrap();
+            let sensors = [
+                SDL_VirtualJoystickSensorDesc { r#type: SDL_SENSOR_ACCEL, rate: 120.0 },
+                SDL_VirtualJoystickSensorDesc { r#type: SDL_SENSOR_GYRO, rate: 85.0 },
+            ];
+            let desc = SDL_VirtualJoystickDesc {
+                r#type: SDL_JOYSTICK_TYPE_GAMEPAD.value() as u16,
+                naxes: 6, nbuttons: 21, name: c"Lantern motion test".as_ptr(),
+                sensors: sensors.as_ptr(), nsensors: 2,
+                ..SDL_VirtualJoystickDesc::new()
+            };
+            let mut input = Input::default();
+            unsafe {
+                let first = SDL_AttachVirtualJoystick(&desc);
+                let second = SDL_AttachVirtualJoystick(&desc);
+                assert!(first.0 != 0 && second.0 != 0);
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert!(app.activate_gamepad(first.0));
+                let a = app.gamepads.iter().find(|pad| pad.id == first.0).unwrap().handle;
+                let b = app.gamepads.iter().find(|pad| pad.id == second.0).unwrap().handle;
+                assert!(!SDL_GamepadSensorEnabled(a, SDL_SENSOR_GYRO));
+                assert!(SDL_SetGamepadSensorEnabled(b, SDL_SENSOR_ACCEL, true));
+                app.set_gamepad_motion(true);
+                assert!(SDL_GamepadSensorEnabled(a, SDL_SENSOR_ACCEL));
+                assert!(SDL_GamepadSensorEnabled(a, SDL_SENSOR_GYRO));
+                assert!(!SDL_GamepadSensorEnabled(b, SDL_SENSOR_GYRO));
+                let gravity = [0.0, 9.81, -0.75];
+                let spin = [0.5, -1.0, 0.75];
+                for (handle, sensor, values) in [
+                    (a, SDL_SENSOR_GYRO, gravity), (a, SDL_SENSOR_ACCEL, gravity),
+                    (a, SDL_SENSOR_GYRO, spin), (b, SDL_SENSOR_ACCEL, spin),
+                ] {
+                    assert!(SDL_SendJoystickVirtualSensorData(
+                        SDL_GetGamepadJoystick(handle), sensor, 999, values.as_ptr(), 3,
+                    ));
+                }
+                SDL_UpdateJoysticks();
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                let motion = GamepadMotion { acceleration: some(gravity), angular_velocity: some(spin) };
+                assert_eq!(input.gamepad_motion(), motion);
+                input.consume_transient();
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert_eq!(input.gamepad_motion(), motion);
+                assert!(app.activate_gamepad(second.0));
+                assert!(!SDL_GamepadSensorEnabled(a, SDL_SENSOR_ACCEL));
+                assert!(SDL_GamepadSensorEnabled(b, SDL_SENSOR_GYRO));
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert_eq!(input.gamepad_motion(), GamepadMotion::default());
+                assert!(SDL_SendJoystickVirtualSensorData(SDL_GetGamepadJoystick(b),
+                    SDL_SENSOR_ACCEL, 1000, gravity.as_ptr(), 3));
+                SDL_UpdateJoysticks();
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert_eq!(input.gamepad_motion().acceleration, Some(gravity));
+                assert_eq!(input.gamepad_motion().angular_velocity, None);
+                app.set_gamepad_motion(false);
+                assert!(SDL_GamepadSensorEnabled(b, SDL_SENSOR_ACCEL));
+                assert!(!SDL_GamepadSensorEnabled(b, SDL_SENSOR_GYRO));
+                assert!(SDL_SetGamepadSensorEnabled(b, SDL_SENSOR_ACCEL, false));
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert_eq!(input.gamepad_motion(), GamepadMotion::default());
+                app.set_gamepad_motion(true);
+                assert!(SDL_DetachVirtualJoystick(second));
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert!(SDL_GamepadSensorEnabled(a, SDL_SENSOR_GYRO));
+                assert_eq!(input.gamepad_motion(), GamepadMotion::default());
+                assert!(SDL_DetachVirtualJoystick(first));
+                app.poll(&mut input, true, (128, 96)).unwrap();
+                assert!(!input.gamepad_connected());
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "requires a Linux SDL build with SDL_JOYSTICK_VIRTUAL and the dummy video driver"]
+        fn virtual_axis_taps_survive_a_single_poll() {
+            use crate::{GamepadButton, NativeMultisampling};
+            use sdl3_sys::events::{SDL_EVENT_GAMEPAD_AXIS_MOTION, SDL_Event, SDL_GamepadAxisEvent, SDL_PushEvent};
+            use sdl3_sys::joystick::{
+                SDL_AttachVirtualJoystick, SDL_DetachVirtualJoystick, SDL_JOYSTICK_TYPE_GAMEPAD,
+                SDL_VirtualJoystickDesc,
+            };
+            let mut app = super::SdlApp::new("Controller test", 128, 96, 1,
+                false, true, SoftwarePresentation::Letterbox, false, false, false, false, false,
+                GraphicsBackendKind::Software, NativeMultisampling::Off, crate::WebGlOptions::default()).unwrap();
+            let desc = SDL_VirtualJoystickDesc {
+                r#type: SDL_JOYSTICK_TYPE_GAMEPAD.value() as u16,
+                naxes: 6,
+                nbuttons: 15,
+                name: c"Lantern virtual gamepad".as_ptr(),
+                ..SDL_VirtualJoystickDesc::new()
+            };
+            let id = unsafe { SDL_AttachVirtualJoystick(&desc) };
+            assert_ne!(id.0, 0);
+            let other = unsafe { SDL_AttachVirtualJoystick(&desc) };
+            assert_ne!(other.0, 0);
+            let mut input = Input::default();
+            app.poll(&mut input, true, (128, 96)).unwrap();
+            assert!(input.gamepad_connected());
+            assert!(app.activate_gamepad(id.0));
+            input.begin_frame();
+            for (axis, value) in [(4, i16::MAX), (4, 0), (0, i16::MIN), (0, i16::MAX), (0, 0)] {
+                let mut event = SDL_Event { gaxis: SDL_GamepadAxisEvent {
+                    r#type: SDL_EVENT_GAMEPAD_AXIS_MOTION, which: id, axis, value,
+                    ..Default::default()
+                }};
+                assert!(unsafe { SDL_PushEvent(&mut event) });
+            }
+            // Removing a different pad must preserve the active pad's queue.
+            assert!(unsafe { SDL_DetachVirtualJoystick(other) });
+            app.poll(&mut input, true, (128, 96)).unwrap();
+            let taps = [GamepadButton::LeftTrigger, GamepadButton::LeftStickLeft, GamepadButton::LeftStickRight];
+            for button in taps {
+                assert!(!input.gamepad_down(button));
+                assert!(input.gamepad_pressed(button), "missing press on {button:?}");
+                assert!(input.gamepad_released(button), "missing release on {button:?}");
+            }
+            input.consume_transient();
+            for button in taps {
+                assert!(!input.gamepad_pressed(button) && !input.gamepad_released(button));
+            }
+            assert!(unsafe { SDL_DetachVirtualJoystick(id) });
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "uses a private SDL event queue and the dummy video and audio drivers"]
+        fn typed_events_reach_the_next_input_frame() {
+            use sdl3_sys::events::{
+                SDL_EVENT_DROP_BEGIN, SDL_EVENT_DROP_FILE, SDL_EVENT_DROP_POSITION,
+                SDL_EVENT_DROP_TEXT, SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP,
+                SDL_EVENT_MOUSE_WHEEL, SDL_EVENT_TEXT_INPUT, SDL_PushEvent,
+            };
+            assert_eq!(std::env::var("SDL_VIDEO_DRIVER").as_deref(), std::result::Result::Ok("dummy"));
+            assert_eq!(std::env::var("SDL_AUDIO_DRIVER").as_deref(), std::result::Result::Ok("dummy"));
+            let mut app = super::SdlApp::new("Event test", 128, 96, 1,
+                false, true, SoftwarePresentation::Letterbox, false, false, false, false, false,
+                GraphicsBackendKind::Software, crate::NativeMultisampling::Off, crate::WebGlOptions::default()).unwrap();
+            let mut input = Input::default();
+            app.set_text_input(true).unwrap();
+            app.poll(&mut input, true, (128, 96)).unwrap();
+            input.begin_frame();
+            let window = unsafe { super::SDL_GetWindowID(app.window) };
+            app.set_clipboard_text("café").unwrap();
+            assert!(app.set_clipboard_text("invalid\0text").is_err());
+
+            // A paste may also produce a matching text event. A separate
+            // input method commit in the same poll must survive deduplication.
+            let key = SDL_KeyboardEvent {
+                r#type: SDL_EVENT_KEY_DOWN, windowID: window,
+                scancode: SDL_Scancode(25), r#mod: SDL_Keymod(0x0040), down: true,
+                ..Default::default()
+            };
+            for mut event in [
+                SDL_Event { key },
+                SDL_Event { key: SDL_KeyboardEvent {
+                    r#type: SDL_EVENT_KEY_UP, down: false, ..key
+                } },
+                SDL_Event { text: SDL_TextInputEvent {
+                    r#type: SDL_EVENT_TEXT_INPUT, windowID: window,
+                    text: c"café".as_ptr(), ..Default::default()
+                } },
+                SDL_Event { text: SDL_TextInputEvent {
+                    r#type: SDL_EVENT_TEXT_INPUT, windowID: window,
+                    text: c" 星".as_ptr(), ..Default::default()
+                } },
+                SDL_Event { wheel: SDL_MouseWheelEvent {
+                    r#type: SDL_EVENT_MOUSE_WHEEL, windowID: window,
+                    direction: super::SDL_MOUSEWHEEL_FLIPPED,
+                    x: -1.5, y: 2.25, integer_x: -1, integer_y: 2,
+                    ..Default::default()
+                } },
+                SDL_Event { drop: SDL_DropEvent {
+                    r#type: SDL_EVENT_DROP_BEGIN, windowID: window, ..Default::default()
+                } },
+                SDL_Event { drop: SDL_DropEvent {
+                    r#type: SDL_EVENT_DROP_POSITION, windowID: window,
+                    x: 7.5, y: 6.25, ..Default::default()
+                } },
+                SDL_Event { drop: SDL_DropEvent {
+                    r#type: SDL_EVENT_DROP_TEXT, windowID: window,
+                    data: c"drag 🌙".as_ptr(), x: 7.5, y: 6.25,
+                    ..Default::default()
+                } },
+                SDL_Event { drop: SDL_DropEvent {
+                    r#type: SDL_EVENT_DROP_TEXT, windowID: window,
+                    ..Default::default()
+                } },
+                SDL_Event { drop: SDL_DropEvent {
+                    r#type: SDL_EVENT_DROP_FILE, windowID: window,
+                    data: c"/art/été.png".as_ptr(), x: 20.25, y: 11.5,
+                    ..Default::default()
+                } },
+            ] {
+                assert!(unsafe { SDL_PushEvent(&raw mut event) });
+            }
+            app.poll(&mut input, true, (128, 96)).unwrap();
+            assert!(input.pressed[25] && !input.keys[25]);
+            assert_eq!(input.text_input(), "café 星");
+            assert_eq!((input.mouse_wheel_x, input.mouse_wheel_y), (1, -2));
+            assert_eq!((input.mouse_wheel_precise_x, input.mouse_wheel_precise_y), (1.5, -2.25));
+            // A file is visible even when the platform omits DROP_COMPLETE.
+            assert_eq!(input.dropped_files(), &["/art/été.png"]);
+            let file = &input.dropped_file_events()[0];
+            assert_eq!((file.x, file.y), (20.25, 11.5));
+            let label = &input.dropped_text_events()[0];
+            assert_eq!(label.value, "drag 🌙");
+            assert_eq!((label.x, label.y), (7.5, 6.25));
+            use crate::DropEvent;
+            assert!(input.drop_events().eq([
+                DropEvent::Begin, DropEvent::Position(7.5, 6.25),
+                DropEvent::Text(label), DropEvent::File(file),
+            ]));
+
+            input.begin_frame();
+            app.poll(&mut input, true, (128, 96)).unwrap();
+            assert!(!input.pressed[25]);
+            assert!(input.text_input().is_empty());
+            assert!(input.dropped_files().is_empty());
+            assert!(input.dropped_text_events().is_empty());
+            assert_eq!(input.drop_events().len(), 0);
+            assert_eq!(input.mouse_wheel_precise_y, 0.0);
+            app.set_text_input(false).unwrap();
+        }
+
+        #[test]
+        fn software_presentation_modes_map_to_sdl() {
+            assert_eq!(
+                logical_presentation_mode(SoftwarePresentation::Letterbox).value(),
+                2
+            );
+            assert_eq!(logical_presentation_mode(SoftwarePresentation::Stretch).value(), 1);
+            assert_eq!(
+                logical_presentation_mode(SoftwarePresentation::MatchDrawable).value(),
+                0
+            );
+        }
+
+        #[test]
+        fn fractional_relative_mouse_motion_is_preserved() {
+            let mut input = Input::default();
+            let mut presentation_input = PresentationInput::default();
+
+            apply_mouse_motion(
+                &mut input,
+                &mut presentation_input,
+                40.25,
+                22.75,
+                0.25,
+                -0.375,
+            );
+            apply_mouse_motion(&mut input, &mut presentation_input, 40.75, 22.25, 0.5, -0.5);
+
+            assert_eq!((input.mouse_x, input.mouse_y), (40, 22));
+            assert_eq!((input.mouse_dx, input.mouse_dy), (0.75, -0.875));
+            assert_eq!(
+                (presentation_input.mouse_dx, presentation_input.mouse_dy),
+                (0.75, -0.875)
+            );
+        }
+
+        #[test]
+        fn text_input_recovers_a_missing_edge_key_without_corrupting_composition() {
+            assert_eq!(
+                reconcile_text_input("rowser autosave", "Browser autosave"),
+                "Browser autosave"
+            );
+            assert_eq!(
+                reconcile_text_input("quick typ", "quick type"),
+                "quick type"
+            );
+            assert_eq!(reconcile_text_input("é", "'e"), "é");
+            assert_eq!(reconcile_text_input("pasted 🌙", ""), "pasted 🌙");
+        }
+
+        #[test]
+        fn printable_key_fallback_respects_shift_and_shortcut_modifiers() {
+            let mut event = SDL_KeyboardEvent {
+                scancode: SDL_Scancode(5), r#mod: SDL_Keymod(0x0001), down: true,
+                ..Default::default()
+            };
+            assert_eq!(printable_key_event(event), Some('B'));
+            event.r#mod = SDL_Keymod(0x0040);
+            assert_eq!(printable_key_event(event), None);
+        }
+
+        #[test]
+        fn paste_shortcut_accepts_command_or_control_v_without_duplicate_text() {
+            let mut event = SDL_KeyboardEvent {
+                scancode: SDL_Scancode(25), r#mod: SDL_Keymod(0x0400), down: true,
+                ..Default::default()
+            };
+            assert!(is_paste_shortcut(event));
+            event.r#mod = SDL_Keymod(0x0040);
+            assert!(is_paste_shortcut(event));
+            event.r#mod = SDL_Keymod(0);
+            assert!(!is_paste_shortcut(event));
+            event.scancode = SDL_Scancode(6);
+            event.r#mod = SDL_Keymod(0x0400);
+            assert!(!is_paste_shortcut(event));
+
+            let pasted = "rpa_example_token".to_string();
+            let mut committed = pasted.clone();
+            let mut clipboard_echo = some(pasted.clone());
+            append_committed_text(&mut committed, &mut clipboard_echo, &pasted);
+            assert_eq!(committed, pasted);
+            assert!(clipboard_echo.is_none());
+        }
+
+        #[test]
+        fn relative_mouse_system_scaling_maps_to_sdl_hint_values() {
+            let disabled =
+                unsafe { std::ffi::CStr::from_ptr(relative_mouse_system_scale_value(false)) };
+            let enabled =
+                unsafe { std::ffi::CStr::from_ptr(relative_mouse_system_scale_value(true)) };
+
+            assert_eq!(disabled.to_bytes(), b"0");
+            assert_eq!(enabled.to_bytes(), b"1");
+        }
+
+        #[test]
+        fn android_background_updates_disable_sdl_pause_blocking() {
+            let normal = unsafe { std::ffi::CStr::from_ptr(android_block_on_pause_value(false)) };
+            let background =
+                unsafe { std::ffi::CStr::from_ptr(android_block_on_pause_value(true)) };
+
+            assert_eq!(normal.to_bytes(), b"1");
+            assert_eq!(background.to_bytes(), b"0");
+        }
+
+        #[cfg(not(target_os = "emscripten"))]
+        #[test]
+        fn custom_window_hit_test_prioritizes_resize_edges_over_title_dragging() {
+            let state = WindowHitTestState {
+                drag_x: 0,
+                drag_y: 0,
+                drag_width: 176,
+                drag_height: 42,
+                resize_border: 6,
+            };
+
+            assert_eq!(
+                classify_window_hit_test(0, 0, 900, 620, state).value(),
+                SDL_HitTestResult::RESIZE_TOPLEFT.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(899, 0, 900, 620, state).value(),
+                SDL_HitTestResult::RESIZE_TOPRIGHT.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(0, 619, 900, 620, state).value(),
+                SDL_HitTestResult::RESIZE_BOTTOMLEFT.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(899, 619, 900, 620, state).value(),
+                SDL_HitTestResult::RESIZE_BOTTOMRIGHT.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(90, 2, 900, 620, state).value(),
+                SDL_HitTestResult::RESIZE_TOP.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(2, 300, 900, 620, state).value(),
+                SDL_HitTestResult::RESIZE_LEFT.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(897, 300, 900, 620, state).value(),
+                SDL_HitTestResult::RESIZE_RIGHT.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(450, 617, 900, 620, state).value(),
+                SDL_HitTestResult::RESIZE_BOTTOM.value()
+            );
+        }
+
+        #[cfg(not(target_os = "emscripten"))]
+        #[test]
+        fn custom_window_hit_test_drags_only_the_declared_region() {
+            let state = WindowHitTestState {
+                drag_x: 0,
+                drag_y: 0,
+                drag_width: 176,
+                drag_height: 42,
+                resize_border: 6,
+            };
+
+            assert_eq!(
+                classify_window_hit_test(80, 20, 900, 620, state).value(),
+                SDL_HitTestResult::DRAGGABLE.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(180, 20, 900, 620, state).value(),
+                SDL_HitTestResult::NORMAL.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(80, 48, 900, 620, state).value(),
+                SDL_HitTestResult::NORMAL.value()
+            );
+            assert_eq!(
+                classify_window_hit_test(-1, 20, 900, 620, state).value(),
+                SDL_HitTestResult::NORMAL.value()
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn linux_links_the_sdl_release_matching_the_bindings() {
+            let version = SDL_GetVersion();
+
+            assert_eq!(
+                (
+                    SDL_VERSIONNUM_MAJOR(version),
+                    SDL_VERSIONNUM_MINOR(version),
+                    SDL_VERSIONNUM_MICRO(version),
+                ),
+                (3, 4, 14)
+            );
+        }
+
+        #[test]
+        fn window_flags_apply_high_density_only_to_native_graphics() {
+            assert_eq!(
+                window_flags(false, true, true, GraphicsBackendKind::SdlGpu).value(),
+                (SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY).value()
+            );
+            assert_eq!(
+                window_flags(false, true, true, GraphicsBackendKind::Auto).value(),
+                (SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY).value()
+            );
+            assert_eq!(
+                window_flags(false, true, true, GraphicsBackendKind::Software).value(),
+                SDL_WINDOW_RESIZABLE.value()
+            );
+        }
+
+        #[test]
+        fn window_flags_compose_fullscreen_without_changing_default_density() {
+            assert_eq!(
+                window_flags(true, true, false, GraphicsBackendKind::SdlGpu).value(),
+                (SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN).value()
+            );
+            assert_eq!(
+                window_flags(true, true, true, GraphicsBackendKind::SdlGpu).value(),
+                (SDL_WINDOW_RESIZABLE | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY).value()
+            );
+        }
+
+        #[test]
+        fn borderless_window_flag_is_opt_in() {
+            assert_eq!(
+                window_flags(false, false, false, GraphicsBackendKind::SdlGpu).value(),
+                (SDL_WINDOW_RESIZABLE | SDL_WINDOW_BORDERLESS).value()
+            );
+            assert_eq!(
+                window_flags(false, true, false, GraphicsBackendKind::SdlGpu).value(),
+                SDL_WINDOW_RESIZABLE.value()
+            );
+        }
+
+        #[test]
+        fn wheel_direction_normalizes_natural_scrolling() {
+            assert_eq!(wheel_direction_multiplier(sdl3_sys::mouse::SDL_MOUSEWHEEL_NORMAL), 1);
+            assert_eq!(wheel_direction_multiplier(super::SDL_MOUSEWHEEL_FLIPPED), -1);
+        }
+
+        #[test]
+        fn gamepad_axis_normalization_preserves_full_ranges_and_filters_activity() {
+            assert_eq!(gamepad_sample(0, i16::MIN).0, -1.0);
+            assert_eq!(gamepad_sample(0, i16::MAX).0, 1.0);
+            assert_eq!(gamepad_sample(4, -100).0, 0.0);
+            assert_eq!(gamepad_sample(5, i16::MAX).0, 1.0);
+            assert!(!gamepad_sample(0, 4_000).1);
+            assert!(gamepad_sample(0, 12_000).1);
+            assert!(!gamepad_sample(4, 4_000).1);
+            assert!(gamepad_sample(4, 12_000).1);
+        }
+
+        #[cfg(feature = "rustv")]
+        #[test]
+        fn gamepad_samples_match_for_every_signed_axis_value() {
+            for raw in i16::MIN..=i16::MAX {
+                for axis in 0..crate::GAMEPAD_AXIS_COUNT {
+                    let (value, active) = gamepad_sample(axis, raw);
+                    let (expected, moving) = super::reference_gamepad_sample(axis, raw);
+                    assert_eq!((value.to_bits(), active), (expected.to_bits(), moving));
+                }
+            }
+        }
+
+        #[test]
+        fn sdl3_event_layout_matches_headers() {
+            let audio_spec = SDL_AudioSpec {
+                format: SDL_AUDIO_F32,
+                channels: 2,
+                freq: 44_100,
+            };
+            assert!(audio_spec.format == SDL_AUDIO_F32);
+            assert_eq!(std::mem::size_of::<SDL_AudioSpec>(), 12);
+            assert_eq!(std::mem::offset_of!(SDL_AudioSpec, channels), 4);
+            assert_eq!(std::mem::offset_of!(SDL_AudioSpec, freq), 8);
+
+            assert_eq!(std::mem::size_of::<SDL_Event>(), 128);
+            assert_eq!(std::mem::size_of::<SDL_KeyboardEvent>(), 40);
+            assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, scancode), 24);
+            assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, key), 28);
+            assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, r#mod), 32);
+            assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, raw), 34);
+            assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, down), 36);
+            assert_eq!(std::mem::offset_of!(SDL_KeyboardEvent, repeat), 37);
+
+            assert_eq!(std::mem::size_of::<SDL_TextInputEvent>(), 32);
+            assert_eq!(std::mem::offset_of!(SDL_TextInputEvent, windowID), 16);
+            assert_eq!(std::mem::offset_of!(SDL_TextInputEvent, text), 24);
+
+            assert_eq!(std::mem::size_of::<SDL_MouseMotionEvent>(), 48);
+            assert_eq!(std::mem::offset_of!(SDL_MouseMotionEvent, x), 28);
+            assert_eq!(std::mem::offset_of!(SDL_MouseMotionEvent, y), 32);
+            assert_eq!(std::mem::offset_of!(SDL_MouseMotionEvent, xrel), 36);
+            assert_eq!(std::mem::offset_of!(SDL_MouseMotionEvent, yrel), 40);
+
+            assert_eq!(std::mem::size_of::<SDL_MouseButtonEvent>(), 40);
+            assert_eq!(std::mem::offset_of!(SDL_MouseButtonEvent, button), 24);
+            assert_eq!(std::mem::offset_of!(SDL_MouseButtonEvent, x), 28);
+            assert_eq!(std::mem::offset_of!(SDL_MouseButtonEvent, y), 32);
+
+            assert_eq!(std::mem::size_of::<SDL_MouseWheelEvent>(), 56);
+            assert_eq!(std::mem::offset_of!(SDL_MouseWheelEvent, x), 24);
+            assert_eq!(std::mem::offset_of!(SDL_MouseWheelEvent, y), 28);
+            assert_eq!(std::mem::offset_of!(SDL_MouseWheelEvent, integer_x), 44);
+            assert_eq!(std::mem::offset_of!(SDL_MouseWheelEvent, integer_y), 48);
+
+            assert_eq!(std::mem::size_of::<SDL_GamepadAxisEvent>(), 32);
+            assert_eq!(std::mem::offset_of!(SDL_GamepadAxisEvent, which), 16);
+            assert_eq!(std::mem::offset_of!(SDL_GamepadAxisEvent, axis), 20);
+            assert_eq!(std::mem::offset_of!(SDL_GamepadAxisEvent, value), 24);
+
+            assert_eq!(std::mem::size_of::<SDL_GamepadButtonEvent>(), 24);
+            assert_eq!(std::mem::offset_of!(SDL_GamepadButtonEvent, which), 16);
+            assert_eq!(std::mem::offset_of!(SDL_GamepadButtonEvent, button), 20);
+            assert_eq!(std::mem::offset_of!(SDL_GamepadButtonEvent, down), 21);
+
+            assert_eq!(std::mem::size_of::<SDL_GamepadDeviceEvent>(), 24);
+            assert_eq!(std::mem::offset_of!(SDL_GamepadDeviceEvent, which), 16);
+
+            assert_eq!(std::mem::size_of::<SDL_DropEvent>(), 48);
+            assert_eq!(std::mem::offset_of!(SDL_DropEvent, source), 32);
+            assert_eq!(std::mem::offset_of!(SDL_DropEvent, data), 40);
+        }
+
+        #[test]
+        fn sdl3_audio_spec_layout_matches_headers() {
+            assert_eq!(std::mem::size_of_val(&SDL_AUDIO_F32), 4);
+            assert_eq!(std::mem::size_of::<SDL_AudioSpec>(), 12);
+            assert_eq!(std::mem::offset_of!(SDL_AudioSpec, format), 0);
+            assert_eq!(std::mem::offset_of!(SDL_AudioSpec, channels), 4);
+            assert_eq!(std::mem::offset_of!(SDL_AudioSpec, freq), 8);
+        }
+
+        // An unbound SDL stream gives us a paused consumer with no real
+        // audio device. Resume by pulling the samples out synchronously.
+        struct TestStream(*mut super::SDL_AudioStream);
+
+        impl TestStream {
+            fn new(i32 rate) -> Self {
+                let spec = SDL_AudioSpec { format: SDL_AUDIO_F32, channels: 2, freq: rate };
+                let stream = unsafe { sdl3_sys::audio::SDL_CreateAudioStream(&spec, &spec) };
+                assert!(!stream.is_null());
+                Self(stream)
+            }
+
+            fn read(&self) -> list<f32> {
+                unsafe {
+                    let bytes = super::SDL_GetAudioStreamQueued(self.0);
+                    assert!(bytes >= 0 && bytes % 8 == 0);
+                    let mut output = list![0.0; bytes as usize / 4];
+                    if bytes > 0 {
+                        let count = sdl3_sys::audio::SDL_GetAudioStreamData(
+                            self.0, output.as_mut_ptr().cast(), bytes,
+                        );
+                        assert_eq!(count, bytes);
+                    }
+                    output
+                }
+            }
+        }
+
+        impl Drop for TestStream {
+            fn drop(&mut self) {
+                unsafe { super::SDL_DestroyAudioStream(self.0); }
+            }
+        }
+
+        #[test]
+        fn audio_queue_keeps_the_latest_cue_after_playback_stalls() {
+            let rate = 8000;
+            let stream = TestStream::new(rate);
+            let input = list![0.0f32; rate as usize * 2 + 2];
+            unsafe {
+                assert!(super::SDL_PutAudioStreamData(
+                    stream.0, input.as_ptr().cast(), std::mem::size_of_val(input.as_slice()) as i32,
+                ));
+                super::send_audio(stream.0, rate, &[0.25, -0.25, 0.5, -0.5]).unwrap();
+            }
+            let samples = stream.read();
+            assert!(samples.len() <= rate as usize * 2);
+            assert!(samples.ends_with(&[0.25, -0.25, 0.5, -0.5]));
+            assert!(samples[..samples.len() - 4].iter().all(|value| *value == 0.0));
+        }
+
+        #[test]
+        fn audio_queue_keeps_a_note_that_spans_the_limit() {
+            let rate = 8000;
+            let stream = TestStream::new(rate);
+            let input = list![0.0f32; rate as usize * 2 - 2];
+            unsafe {
+                super::send_audio(stream.0, rate, &input).unwrap();
+                super::send_audio(stream.0, rate, &[0.25, -0.25]).unwrap();
+                assert_eq!(super::SDL_GetAudioStreamQueued(stream.0), rate * 8);
+                super::send_audio(stream.0, rate, &[0.75, -0.625]).unwrap();
+            }
+            let samples = stream.read();
+            assert!(samples.len() <= rate as usize * 2);
+            assert!(samples.ends_with(&[0.25, -0.25, 0.75, -0.625]));
+        }
+
+        #[test]
+        fn audio_queue_retains_a_contiguous_tail_during_a_long_pause() {
+            let rate = 44100;
+            let stream = TestStream::new(rate);
+            let input: list<f32> = (0..(rate * 6)).map(|i| (i % 127) as f32 / 128.0).collect();
+            for block in input.chunks(1470) {
+                unsafe { super::send_audio(stream.0, rate, block).unwrap(); }
+            }
+            let samples = stream.read();
+            assert!(samples.len() > rate as usize && samples.len() <= rate as usize * 2);
+            assert!(input.ends_with(&samples));
+        }
+
+        #[test]
+        fn audio_queue_counts_input_bytes_when_the_device_resamples() {
+            let input = SDL_AudioSpec { format: SDL_AUDIO_F32, channels: 2, freq: 44100 };
+            let output = SDL_AudioSpec { format: SDL_AUDIO_F32, channels: 1, freq: 22050 };
+            let raw = unsafe { sdl3_sys::audio::SDL_CreateAudioStream(&input, &output) };
+            assert!(!raw.is_null());
+            let stream = TestStream(raw);
+            let block = list![0.25; 1470];
+            for _ in 0..120 {
+                unsafe { super::send_audio(stream.0, input.freq, &block).unwrap(); }
+            }
+            let queued = unsafe { super::SDL_GetAudioStreamQueued(stream.0) };
+            assert!(queued > 42000 * 8 && queued <= input.freq * 8);
+            let mut sample = 0.0f32;
+            let read = unsafe {
+                super::SDL_GetAudioStreamData(stream.0, std::ptr::addr_of_mut!(sample).cast(), 4)
+            };
+            assert_eq!(read, 4);
+            assert!((sample - 0.25).abs() < 0.01);
+        }
+
+        #[test]
+        fn audio_queue_keeps_only_the_tail_of_an_oversized_block() {
+            let stream = TestStream::new(8000);
+            let mut block = list![0.125; 16002];
+            block[0] = 1.0;
+            block[1] = -1.0;
+            unsafe { super::send_audio(stream.0, 8000, &block).unwrap(); }
+            let samples = stream.read();
+            assert_eq!(samples.len(), 16000);
+            assert!(samples.iter().all(|v| *v == 0.125));
+        }
+
+        #[test]
+        fn audio_queue_preserves_normal_order_and_an_empty_update() {
+            let stream = TestStream::new(44100);
+            unsafe {
+                super::send_audio(stream.0, 44100, &[0.125, -0.125, 0.0, 0.0]).unwrap();
+                super::send_audio(stream.0, 44100, &[]).unwrap();
+                super::send_audio(stream.0, 44100, &[-0.25, 0.5]).unwrap();
+            }
+            assert_eq!(stream.read(), [0.125, -0.125, 0.0, 0.0, -0.25, 0.5]);
+        }
+
+        #[test]
+        fn audio_preroll_covers_a_ten_fps_frame_with_stereo_headroom() {
+            assert_eq!(audio_preroll_sample_count(44_100), 10_584);
+            assert_eq!(audio_preroll_sample_count(0), 0);
+            assert_eq!(audio_preroll_sample_count(-1), 0);
+        }
+    }
+}
+
+pub use native::SdlApp;

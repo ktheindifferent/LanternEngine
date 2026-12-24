@@ -1,0 +1,385 @@
+use rust native;
+//! Translate a clipped logical rectangle into two physical sampling axes.
+//! Scaled images and sprites share their size checks and clip phase.
+use super::Frame;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Filter {
+    Nearest,
+    Linear,
+    Alpha,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Axis {
+    usize source,
+    i64 span,
+    i64 skip,
+    usize count,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Region {
+    usize start,
+    usize stride,
+    Axis x,
+    Axis y,
+}
+
+#[cfg(feature = "rustv")]
+impl Region {
+    fn samples(self) -> crate::rustv::rv_BlitRegion {
+        use crate::rustv::{rv_BlitAxis, rv_BlitRegion};
+        let axis = |edge: Axis| rv_BlitAxis {
+            p_source: edge.source as int, p_span: edge.span as int,
+            p_skip: edge.skip as int, p_count: edge.count as int,
+        };
+        rv_BlitRegion {
+            p_start: self.start as int, p_stride: self.stride as int,
+            p_x: axis(self.x), p_y: axis(self.y),
+        }
+    }
+}
+
+impl Frame {
+    fn blit_region(
+        &self, i32 x, i32 y, (usize, usize) dest, (usize, usize) size, usize samples,
+    ) -> option<Region> {
+        if size.0 == 0 || size.1 == 0 || size.0.checked_mul(size.1)? > samples {
+            return none();
+        }
+        let width = i32::try_from(dest.0).ok()?;
+        let height = i32::try_from(dest.1).ok()?;
+        let (left, top, right, bottom) = self.logical_rect_bounds(x, y, width, height)?;
+        let edge_x = |position| i64::from(super::cached_axis_edge(
+            position, self.width, self.logical_width, &self.logical_x_edges,
+        ));
+        let edge_y = |position| i64::from(super::cached_axis_edge(
+            position, self.height, self.logical_height, &self.logical_y_edges,
+        ));
+        let x0 = edge_x(x);
+        let y0 = edge_y(y);
+        some(Region {
+            start: top as usize * self.width + left as usize,
+            stride: self.width,
+            x: Axis {
+                source: size.0, span: edge_x(x.saturating_add(width)) - x0,
+                skip: i64::from(left) - x0, count: (right - left) as usize,
+            },
+            y: Axis {
+                source: size.1, span: edge_y(y.saturating_add(height)) - y0,
+                skip: i64::from(top) - y0, count: (bottom - top) as usize,
+            },
+        })
+    }
+
+    pub(super) fn draw_sprite(
+        &mut self, i32 x, i32 y, (usize, usize) size, &[u32] source, bool alpha,
+    ) {
+        let some(region) = self.blit_region(x, y, size, size, len(source)) else { return };
+        #[cfg(feature = "rustv")]
+        {
+            use crate::rustv::{rv_BlitGrid, rv_frame_sprite};
+            let left = region.start % region.stride;
+            let top = region.start / region.stride;
+            // Logical cell i begins at floor(i * physical / logical). Thus
+            // p selects floor(((p + 1) * logical - 1) / physical). Subtract
+            // the sprite origin before division to keep a positive phase.
+            // A visible sample is below the mapped right/bottom i32 edge.
+            let phase = |p: usize, logical: usize, origin: i32, physical: usize| {
+                let end = (p as i64 + 1) * logical as i64;
+                (end - 1 - i64::from(origin) * physical as i64) as int
+            };
+            let grid = rv_BlitGrid {
+                p_first_x: phase(left, self.logical_width, x, self.width),
+                p_first_y: phase(top, self.logical_height, y, self.height),
+                p_step_x: self.logical_width as int, p_step_y: self.logical_height as int,
+                p_height: self.height as int,
+            };
+            if self.width != self.logical_width {
+                self.scaled_blit_x.resize(region.x.count, 0);
+            }
+            rv_frame_sprite(
+                source, &mut self.pixels, region.samples(), grid, &mut self.scaled_blit_x, alpha,
+            );
+        }
+        #[cfg(not(feature = "rustv"))]
+        self.sprite_reference(x, y, (region.x.source, region.y.source), source, alpha);
+    }
+
+    #[cfg(any(not(feature = "rustv"), test))]
+    fn sprite_reference(&mut self, i32 x, i32 y, (usize, usize) size, &[u32] source, bool alpha) {
+        for sy in 0..size.1 as i32 {
+            for sx in 0..size.0 as i32 {
+                let pixel = source[sy as usize * size.0 + sx as usize];
+                let dx = x.saturating_add(sx);
+                let dy = y.saturating_add(sy);
+                if alpha {
+                    self.blend_argb(dx, dy, pixel);
+                } else {
+                    self.set_argb(dx, dy, pixel);
+                }
+            }
+        }
+    }
+
+    pub(super) fn scale_image(
+        &mut self, i32 x, i32 y, (usize, usize) dest, (usize, usize) size,
+        &[u32] source, Filter filter,
+    ) {
+        let some(region) = self.blit_region(x, y, dest, size, len(source)) else { return };
+        #[cfg(feature = "rustv")]
+        self.scale_pixels(region, source, filter);
+        #[cfg(not(feature = "rustv"))]
+        reference(&mut self.pixels, region, source, filter);
+    }
+
+    #[cfg(feature = "rustv")]
+    fn scale_pixels(&mut self, Region region, &[u32] source, Filter filter) {
+        use crate::rustv::{rv_frame_linear, rv_frame_nearest};
+        let area = region.samples();
+        let width = region.x.count;
+        self.scaled_blit_x.resize(width, 0);
+        if filter == Filter::Linear {
+            self.scaled_blit_linear_rows.resize(width * 2, 0);
+            rv_frame_linear(
+                source, &mut self.pixels, area, &mut self.scaled_blit_x,
+                &mut self.scaled_blit_linear_rows,
+            );
+        } else {
+            rv_frame_nearest(source, &mut self.pixels, area, &mut self.scaled_blit_x, filter == Filter::Alpha);
+        }
+    }
+}
+
+// Keep an independent scalar reference. It evaluates four neighboring
+// samples directly so unusual source shapes need no intermediate image.
+#[cfg(any(not(feature = "rustv"), test))]
+fn reference(&mut [u32] out, Region region, &[u32] source, Filter filter) {
+    use super::{linear_blit_sample, mix_argb_fixed, source_over_reference};
+    let linear = |axis: Axis, pos: usize| {
+        linear_blit_sample(axis.skip + pos as i64, axis.span, axis.source)
+    };
+    let nearest = |axis: Axis, pos: usize| {
+        (axis.skip + pos as i64).saturating_mul(axis.source as i64)
+            .div_euclid(axis.span).clamp(0, axis.source as i64 - 1) as usize
+    };
+    for y in 0..region.y.count {
+        let start = region.start + y * region.stride;
+        let row = &mut out[start..start + region.x.count];
+        if filter == Filter::Linear {
+            let v = linear(region.y, y);
+            for (x, pixel) in row.iter_mut().enumerate() {
+                let h = linear(region.x, x);
+                let sample = |sy: usize| {
+                    let base = sy * region.x.source;
+                    mix_argb_fixed(source[base + h.first], source[base + h.second], h.blend)
+                };
+                *pixel = mix_argb_fixed(sample(v.first), sample(v.second), v.blend);
+            }
+        } else {
+            let sy = nearest(region.y, y) * region.x.source;
+            for (x, pixel) in row.iter_mut().enumerate() {
+                let color = source[sy + nearest(region.x, x)];
+                *pixel = if filter == Filter::Alpha { source_over_reference(color, *pixel) } else { color };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_runs_keep_alpha_until_a_different_pixel_is_mixed() {
+        let mut frame = Frame::new(12, 1);
+        for alpha in 0..=255u32 {
+            let left = alpha << 24 | 0x00ab_cdef;
+            let right = left ^ 0x8000_0000;
+            let src = [left, left, right, right];
+            frame.blit_argb_scaled_linear(0, 0, (12, 1), (4, 1), &src);
+            // The middle two samples mix equal RGB with different alpha.
+            // The other positions only sample one repeated ARGB value.
+            let mut expected = [left; 12];
+            expected[5..7].fill(0xffab_cdef);
+            expected[7..].fill(right);
+            assert_eq!(frame.pixels(), expected, "alpha={alpha}");
+        }
+    }
+
+    #[test]
+    fn sprite_grid_preserves_argb_and_respects_transparent_source_pixels() {
+        let mut frame = Frame::new(5, 2);
+        let bg = 0xffcc_9933;
+        frame.pixels.fill(bg);
+        let src = [0x0012_3456, 0x8045_679a, 0xffff_ddbb, 0x0011_2233];
+        frame.blit_argb(-1, 0, 4, 1, &src);
+        frame.blit_argb_alpha(1, 1, 4, 1, &src);
+        let over = super::super::source_over_reference(src[1], bg);
+        assert_eq!(frame.pixels(), &[src[1], src[2], src[3], bg, bg, bg, bg, over, src[2], bg]);
+        #[cfg(feature = "rustv")]
+        assert!(frame.scaled_blit_x.is_empty());
+    }
+
+    #[cfg(feature = "rustv")]
+    #[test]
+    fn sprite_sampling_matches_logical_cells_at_fractional_scale() {
+        let mut state = 0xf3b8_21cau32;
+        let mut random = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+        let mut frame = Frame::new(29, 19);
+        let mut wanted = Frame::new(29, 19);
+        for case in 0..1024 {
+            let logical = match case % 8 {
+                0 => (29, 19),
+                1 => (29, 11),
+                2 => (42, 19),
+                3 => (8, 7),
+                _ => (random() as usize % 53 + 1, random() as usize % 39 + 1),
+            };
+            for f in [&mut frame, &mut wanted] {
+                f.set_logical_extent(logical.0, logical.1);
+                if case % 3 != 0 {
+                    f.push_clip_rect(-1, 0, logical.0 as i32, logical.1 as i32);
+                    f.push_clip_rect(2, 1, 39, 31);
+                }
+            }
+            let size = (random() as usize % 57 + 1, random() as usize % 47 + 1);
+            let src: list<u32> = (0..size.0 * size.1).map(|_| random()).collect();
+            let x = (random() % 37) as i32 - 23;
+            let y = (random() % 27) as i32 - 15;
+            for alpha in [true, false] {
+                wanted.sprite_reference(x, y, size, &src, alpha);
+                frame.draw_sprite(x, y, size, &src, alpha);
+                assert_eq!(frame.pixels(), wanted.pixels(), "case {case} {logical:?} {alpha}");
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_source_areas_and_extreme_destinations_leave_the_frame_untouched() {
+        let mut frame = Frame::new(5, 4);
+        let src = [0xffff_ffff; 4];
+        let expected = frame.pixels().to_vec();
+        for (w, h) in [(usize::MAX / 2 + 1, 2), (0, 2), (5, 1), (2, 3)] {
+            frame.blit_argb(0, 0, w, h, &src);
+            frame.blit_argb_alpha(0, 0, w, h, &src);
+            frame.blit_argb_scaled(0, 0, (2, 2), (w, h), &src);
+            frame.blit_argb_scaled_linear(0, 0, (2, 2), (w, h), &src);
+            frame.blit_argb_alpha_scaled(0, 0, (2, 2), (w, h), &src);
+        }
+        for far in [i32::MAX, i32::MIN] {
+            frame.blit_argb(far, 1, 2, 2, &src);
+            frame.blit_argb_alpha(0, far, 2, 2, &src);
+            frame.blit_argb_scaled(far, 0, (5, 4), (2, 2), &src);
+            frame.blit_argb_scaled_linear(1, far, (5, 4), (2, 2), &src);
+            frame.blit_argb_alpha_scaled(1, far, (5, 4), (2, 2), &src);
+        }
+        frame.blit_argb_scaled_linear(0, 0, (usize::MAX, 1), (2, 2), &src);
+        assert_eq!(frame.pixels(), expected);
+    }
+
+    #[cfg(feature = "rustv")]
+    #[test]
+    fn two_rows_handle_a_tall_source_and_reuse_storage_on_the_next_frame() {
+        let mut frame = Frame::new(4096, 3);
+        // A full intermediate would contain over 4 GiB of pixels.
+        let height = 262_145;
+        let src: list<u32> = (0..height).map(|i| 0xff00_0000 | i as u32).collect();
+        let render = |frame: &mut Frame| {
+            frame.blit_argb_scaled_linear(0, 0, (4096, 3), (1, height), &src);
+        };
+        render(&mut frame);
+        let xs = frame.scaled_blit_x.as_ptr();
+        let rows = frame.scaled_blit_linear_rows.as_ptr();
+        assert_eq!(frame.scaled_blit_linear_rows.len(), 2 * 4096);
+        assert_eq!(frame.scaled_blit_x.len(), 4096);
+        assert!(frame.pixels()[4096..8192].iter().all(|&p| p == src[height / 2]));
+        let first = frame.pixels().to_vec();
+        frame.pixels.fill(0);
+        render(&mut frame);
+        assert_eq!(frame.pixels(), first);
+        assert_eq!(frame.scaled_blit_x.as_ptr(), xs);
+        assert_eq!(frame.scaled_blit_linear_rows.as_ptr(), rows);
+    }
+
+    #[cfg(feature = "rustv")]
+    #[test]
+    fn bilinear_taps_keep_wide_indices_and_saturate_large_products() {
+        use crate::rustv::{rv_BlitAxis, rv_blit_tap};
+        let largest = usize::MAX / 8;
+        for source in [1, 2, 255, 1 << 24, (1 << 24) + 1, largest] {
+            for span in [1i64, 3, 8, 16385, i64::from(u32::MAX)] {
+                for offset in [0, span / 5, span / 2, span - 1] {
+                    let axis = rv_BlitAxis {
+                        p_source: source as int, p_span: span as int,
+                        p_skip: offset as int, p_count: 1,
+                    };
+                    let actual = rv_blit_tap(axis, 0);
+                    let expected = super::super::linear_blit_sample(offset, span, source);
+                    assert_eq!(
+                        (actual.p_first as usize, actual.p_second as usize, actual.p_blend as u16),
+                        (expected.first, expected.second, expected.blend),
+                        "source={source}, span={span}, offset={offset}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "rustv")]
+    #[test]
+    fn each_alpha_pair_matches_the_scalar_compositor() {
+        for a in 0u32..=255 {
+            for b in 0u32..=255 {
+                for (fg, bg) in [
+                    ((b << 16) | (a << 8) | (255 - b), (a << 16) | ((255 - a) << 8) | b),
+                    (0x5f_ce_17, 0x5f_ce_17),
+                    (0xff_00_ff, 0x00_ff_00),
+                    (0xfe_01_ff, 0xff_00_ff),
+                ] {
+                    let source = a << 24 | fg;
+                    let target = b << 24 | bg;
+                    let pixel = super::super::source_over_argb(source, target);
+                    assert_eq!(pixel, super::super::source_over_reference(source, target),
+                               "front={source:08x} back={target:08x}");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "rustv")]
+    #[test]
+    fn filters_preserve_the_sampling_phase_through_nested_clips_and_scale_changes() {
+        let mut state = 0xff00_fa11u32;
+        let mut random = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        };
+        let mut frame = Frame::new(29, 19);
+        for case in 0..768 {
+            let logical = (random() as usize % 53 + 1, random() as usize % 39 + 1);
+            frame.set_logical_extent(logical.0, logical.1);
+            let size = (random() as usize % 65 + 1, random() as usize % 61 + 1);
+            let src: list<u32> = (0..size.0 * size.1).map(|_| random()).collect();
+            let x = (random() % 31) as i32 - 23;
+            let y = (random() % 21) as i32 - 15;
+            let dest = (random() as usize % 73 + 4, random() as usize % 66 + 4);
+            let parent = frame.push_clip_rect(-1, 0, logical.0 as i32, logical.1 as i32);
+            let nested = frame.push_clip_rect(2, 1, 39, 31);
+            for filter in [Filter::Nearest, Filter::Linear, Filter::Alpha] {
+                let mut wanted = frame.pixels().to_vec();
+                if let some(area) = frame.blit_region(x, y, dest, size, len(src)) {
+                    reference(&mut wanted, area, &src, filter);
+                }
+                frame.scale_image(x, y, dest, size, &src, filter);
+                assert_eq!(frame.pixels(), wanted, "case {case} {filter:?}");
+            }
+            frame.restore_clip(nested);
+            frame.restore_clip(parent);
+        }
+    }
+}

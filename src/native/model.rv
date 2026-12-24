@@ -1,0 +1,999 @@
+use rust native;
+use crate::model_animation::AnimationClip;
+use crate::{Aabb, Mat4, Quat, Vec2, Vec3};
+
+pub const MODEL_VERTEX_INFLUENCES: usize = 4;
+
+/// Maximum number of semantic diagnostics returned from one model validation.
+/// Validation stops after this budget so malformed offline assets cannot
+/// allocate an error string for every vertex, index, or animation channel.
+pub const MODEL_VALIDATION_ERROR_LIMIT: usize = 256;
+
+/// Renderer-neutral vertex layout for authored PBR models.
+///
+/// Tangent xyz is the surface tangent and tangent w is the bitangent sign.
+/// Joint indices address entries in the skin attached to a model node, not
+/// global model node indices. A static vertex may leave all weights at zero.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelVertex {
+    pub Vec3 position,
+    pub Vec3 normal,
+    pub [f32; 4] tangent,
+    pub Vec2 tex_coord_0,
+    pub Vec2 tex_coord_1,
+    pub [f32; 4] color,
+    pub [u16; MODEL_VERTEX_INFLUENCES] joints,
+    pub [f32; MODEL_VERTEX_INFLUENCES] weights,
+}
+
+impl ModelVertex {
+    pub const fn new(Vec3 position, Vec3 normal, Vec2 tex_coord) -> Self {
+        Self {
+            position,
+            normal,
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            tex_coord_0: tex_coord,
+            tex_coord_1: Vec2::new(0.0, 0.0),
+            color: [1.0; 4],
+            joints: [0; MODEL_VERTEX_INFLUENCES],
+            weights: [0.0; MODEL_VERTEX_INFLUENCES],
+        }
+    }
+
+    pub fn is_skinned(self) -> bool {
+        self.weights.iter().any(|weight| *weight > 0.0)
+    }
+}
+
+impl Default for ModelVertex {
+    fn default() -> Self {
+        Self::new(Vec3::ZERO, Vec3::Y, Vec2::new(0.0, 0.0))
+    }
+}
+
+/// A texture asset reference plus the UV channel used to sample it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PbrTextureRef {
+    pub text asset_id,
+    pub u8 tex_coord,
+}
+
+impl PbrTextureRef {
+    pub fn new(impl Into<text> asset_id) -> Self {
+        Self {
+            asset_id: asset_id.into(),
+            tex_coord: 0,
+        }
+    }
+
+    pub fn with_tex_coord(mut self, u8 tex_coord) -> Self {
+        self.tex_coord = tex_coord;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PbrAlphaMode {
+    #[default]
+    Opaque,
+    Mask {
+        cutoff: f32,
+    },
+    Blend,
+}
+
+/// Metallic-roughness material data in linear color space.
+///
+/// Texture references are engine asset IDs rather than decoded pixels or GPU
+/// handles. This lets importers, software rendering and hardware backends share
+/// one model representation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PbrMaterialAsset {
+    pub text name,
+    pub [f32; 4] base_color_factor,
+    pub option<PbrTextureRef> base_color_texture,
+    pub f32 metallic_factor,
+    pub f32 roughness_factor,
+    pub option<PbrTextureRef> metallic_roughness_texture,
+    pub option<PbrTextureRef> normal_texture,
+    pub f32 normal_scale,
+    pub option<PbrTextureRef> occlusion_texture,
+    pub f32 occlusion_strength,
+    pub Vec3 emissive_factor,
+    pub option<PbrTextureRef> emissive_texture,
+    pub f32 emissive_strength,
+    pub PbrAlphaMode alpha_mode,
+    /// Draws both authored face orientations when true.
+    ///
+    /// The native model backend disables face culling and flips shading
+    /// normals for back faces. False uses back-face culling; mirrored instance
+    /// transforms automatically reverse the native front-face convention.
+    pub bool double_sided,
+}
+
+impl Default for PbrMaterialAsset {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            base_color_factor: [1.0; 4],
+            base_color_texture: none(),
+            metallic_factor: 1.0,
+            roughness_factor: 1.0,
+            metallic_roughness_texture: none(),
+            normal_texture: none(),
+            normal_scale: 1.0,
+            occlusion_texture: none(),
+            occlusion_strength: 1.0,
+            emissive_factor: Vec3::ZERO,
+            emissive_texture: none(),
+            emissive_strength: 1.0,
+            alpha_mode: PbrAlphaMode::Opaque,
+            double_sided: false,
+        }
+    }
+}
+
+/// Quaternion local transform used by imported nodes and animation poses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransformTrs {
+    pub Vec3 translation,
+    pub Quat rotation,
+    pub Vec3 scale,
+}
+
+impl TransformTrs {
+    pub const IDENTITY: Self = Self {
+        translation: Vec3::ZERO,
+        rotation: Quat::IDENTITY,
+        scale: Vec3::new(1.0, 1.0, 1.0),
+    };
+
+    pub fn matrix(self) -> Mat4 {
+        Mat4::from_trs(self.translation, self.rotation, self.scale)
+    }
+
+    pub fn interpolated(self, Self target, f32 amount) -> Self {
+        let amount = if amount.is_finite() {
+            amount.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self {
+            translation: self.translation + (target.translation - self.translation) * amount,
+            rotation: self.rotation.slerp(target.rotation, amount),
+            scale: self.scale + (target.scale - self.scale) * amount,
+        }
+    }
+
+    pub fn is_finite(self) -> bool {
+        self.translation.is_finite()
+            && self.rotation.is_finite()
+            && self.rotation.len_squared() > 0.000_000_000_001
+            && self.scale.is_finite()
+    }
+}
+
+impl Default for TransformTrs {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+/// Per-vertex deltas for one blend shape. Empty normal or tangent arrays mean
+/// that channel is not authored; populated arrays must match the vertex count.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MorphTargetAsset {
+    pub text name,
+    pub list<Vec3> position_deltas,
+    pub list<Vec3> normal_deltas,
+    pub list<Vec3> tangent_deltas,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelPrimitiveAsset {
+    pub list<ModelVertex> vertices,
+    /// Triangle-list indices. Empty means a non-indexed triangle list.
+    pub list<u32> indices,
+    pub option<usize> material,
+    pub list<MorphTargetAsset> morph_targets,
+}
+
+impl ModelPrimitiveAsset {
+    pub fn bounds(&self) -> option<Aabb> {
+        let first = self.vertices.first()?.position;
+        let mut bounds = Aabb::new(first, first);
+        for vertex in self.vertices.iter().skip(1) {
+            bounds.min.x = bounds.min.x.min(vertex.position.x);
+            bounds.min.y = bounds.min.y.min(vertex.position.y);
+            bounds.min.z = bounds.min.z.min(vertex.position.z);
+            bounds.max.x = bounds.max.x.max(vertex.position.x);
+            bounds.max.y = bounds.max.y.max(vertex.position.y);
+            bounds.max.z = bounds.max.z.max(vertex.position.z);
+        }
+        some(bounds)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelMeshAsset {
+    pub text name,
+    pub list<ModelPrimitiveAsset> primitives,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelNodeAsset {
+    pub text name,
+    pub option<usize> parent,
+    pub TransformTrs local_transform,
+    pub option<usize> mesh,
+    pub option<usize> skin,
+    /// Bind-pose weights shared by every primitive on this node's mesh.
+    pub list<f32> morph_weights,
+}
+
+impl Default for ModelNodeAsset {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            parent: none(),
+            local_transform: TransformTrs::IDENTITY,
+            mesh: none(),
+            skin: none(),
+            morph_weights: Vec::new(),
+        }
+    }
+}
+
+/// Skin joints are model node indices. Inverse bind matrices transform model
+/// space into each joint's bind space and must be one-to-one with `joints`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SkinAsset {
+    pub text name,
+    pub option<usize> skeleton_root,
+    pub list<usize> joints,
+    pub list<Mat4> inverse_bind_matrices,
+}
+
+/// Complete backend-neutral model payload suitable for a future glTF importer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelAsset {
+    pub text name,
+    pub list<ModelNodeAsset> nodes,
+    pub list<ModelMeshAsset> meshes,
+    pub list<PbrMaterialAsset> materials,
+    pub list<SkinAsset> skins,
+    pub list<AnimationClip> animations,
+}
+
+/// Bounded semantic diagnostics. At most
+/// [`MODEL_VALIDATION_ERROR_LIMIT`] messages are retained.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelValidationDiagnostics {
+    pub list<text> errors,
+}
+
+impl ModelValidationDiagnostics {
+    pub fn is_ok(&self) -> bool {
+        is_empty(self.errors)
+    }
+
+    pub fn require_ok(self) -> result<(), text> {
+        if is_empty(self.errors) {
+            ok(())
+        } else {
+            err(self.errors.join("\n"))
+        }
+    }
+}
+
+impl ModelAsset {
+    pub fn validate(&self) -> ModelValidationDiagnostics {
+        let mut diagnostics = ModelValidationDiagnostics::default();
+        if is_empty(self.nodes) {
+            push(diagnostics.errors, "model has no nodes".to_string());
+        }
+        if is_empty(self.meshes) {
+            push(diagnostics.errors, "model has no meshes".to_string());
+        }
+
+        for (material_index, material) in self.materials.iter().enumerate() {
+            if len(diagnostics.errors) >= MODEL_VALIDATION_ERROR_LIMIT {
+                break;
+            }
+            validate_material(material_index, material, &mut diagnostics.errors);
+        }
+        for (mesh_index, mesh) in self.meshes.iter().enumerate() {
+            if len(diagnostics.errors) >= MODEL_VALIDATION_ERROR_LIMIT {
+                break;
+            }
+            validate_mesh(self, mesh_index, mesh, &mut diagnostics.errors);
+        }
+        if len(diagnostics.errors) < MODEL_VALIDATION_ERROR_LIMIT {
+            validate_nodes(self, &mut diagnostics.errors);
+        }
+        for (skin_index, skin) in self.skins.iter().enumerate() {
+            if len(diagnostics.errors) >= MODEL_VALIDATION_ERROR_LIMIT {
+                break;
+            }
+            validate_skin(self, skin_index, skin, &mut diagnostics.errors);
+        }
+        if len(diagnostics.errors) < MODEL_VALIDATION_ERROR_LIMIT {
+            validate_skinned_nodes(self, &mut diagnostics.errors);
+        }
+
+        for (clip_index, clip) in self.animations.iter().enumerate() {
+            let remaining = MODEL_VALIDATION_ERROR_LIMIT.saturating_sub(len(diagnostics.errors));
+            if remaining == 0 {
+                break;
+            }
+            let animation_diagnostics = clip.validate_for_model(self);
+            diagnostics.errors.extend(
+                animation_diagnostics
+                    .errors
+                    .into_iter()
+                    .take(remaining)
+                    .map(|error| format!("animation {clip_index}: {error}")),
+            );
+        }
+        cap_validation_errors(&mut diagnostics.errors);
+        diagnostics
+    }
+
+    pub fn require_valid(&self) -> result<(), text> {
+        self.validate().require_ok()
+    }
+}
+
+fn validate_material(usize index, &PbrMaterialAsset material, &mut list<text> errors) {
+    if material
+        .base_color_factor
+        .iter()
+        .any(|component| !is_unit(*component))
+    {
+        push(errors, format!(
+            "material {index} base color factor must be finite and within 0..1"
+        ));
+    }
+    if !is_unit(material.metallic_factor) {
+        push(errors, format!(
+            "material {index} metallic factor must be within 0..1"
+        ));
+    }
+    if !is_unit(material.roughness_factor) {
+        push(errors, format!(
+            "material {index} roughness factor must be within 0..1"
+        ));
+    }
+    if !material.normal_scale.is_finite() {
+        push(errors, format!("material {index} normal scale must be finite"));
+    }
+    if !is_unit(material.occlusion_strength) {
+        push(errors, format!(
+            "material {index} occlusion strength must be within 0..1"
+        ));
+    }
+    if !material.emissive_factor.is_finite()
+        || material.emissive_factor.x < 0.0
+        || material.emissive_factor.y < 0.0
+        || material.emissive_factor.z < 0.0
+    {
+        push(errors, format!(
+            "material {index} emissive factor must be finite and non-negative"
+        ));
+    }
+    if !material.emissive_strength.is_finite() || material.emissive_strength < 0.0 {
+        push(errors, format!(
+            "material {index} emissive strength must be finite and non-negative"
+        ));
+    }
+    if let PbrAlphaMode::Mask { cutoff } = material.alpha_mode
+        && !is_unit(cutoff)
+    {
+        push(errors, format!("material {index} alpha cutoff must be within 0..1"));
+    }
+    for (channel, texture) in [
+        ("base color", material.base_color_texture.as_ref()),
+        (
+            "metallic roughness",
+            material.metallic_roughness_texture.as_ref(),
+        ),
+        ("normal", material.normal_texture.as_ref()),
+        ("occlusion", material.occlusion_texture.as_ref()),
+        ("emissive", material.emissive_texture.as_ref()),
+    ] {
+        if texture.is_some_and(|texture| is_empty(texture.asset_id.trim())) {
+            push(errors, format!(
+                "material {index} {channel} texture has an empty asset id"
+            ));
+        }
+        if let some(texture) = texture
+            && texture.tex_coord > 1
+        {
+            push(errors, format!(
+                "material {index} {channel} texture references unsupported UV channel {}",
+                texture.tex_coord
+            ));
+        }
+    }
+}
+
+fn validate_mesh(
+    &ModelAsset model,
+    usize mesh_index,
+    &ModelMeshAsset mesh,
+    &mut list<text> errors,
+) {
+    if is_empty(mesh.primitives) {
+        push(errors, format!("mesh {mesh_index} has no primitives"));
+    }
+    if let some(expected) = mesh
+        .primitives
+        .first()
+        .map(|primitive| len(primitive.morph_targets))
+        && mesh
+            .primitives
+            .iter()
+            .any(|primitive| len(primitive.morph_targets) != expected)
+    {
+        push(errors, format!(
+            "mesh {mesh_index} primitives do not share a morph target count"
+        ));
+    }
+    for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
+        if len(errors) >= MODEL_VALIDATION_ERROR_LIMIT {
+            return;
+        }
+        let label = format!("mesh {mesh_index} primitive {primitive_index}");
+        if is_empty(primitive.vertices) {
+            push(errors, format!("{label} has no vertices"));
+            continue;
+        }
+        let element_count = if is_empty(primitive.indices) {
+            len(primitive.vertices)
+        } else {
+            len(primitive.indices)
+        };
+        if element_count % 3 != 0 {
+            push(errors, format!("{label} is not a complete triangle list"));
+        }
+        if let some(index) = primitive
+            .indices
+            .iter()
+            .copied()
+            .find(|index| *index as usize >= len(primitive.vertices))
+        {
+            push(errors, format!(
+                "{label} index {index} exceeds {} vertices",
+                primitive.vertices.len()
+            ));
+        }
+        if primitive
+            .material
+            .is_some_and(|material| material >= len(model.materials))
+        {
+            push(errors, format!("{label} references a missing material"));
+        }
+        for (vertex_index, vertex) in primitive.vertices.iter().copied().enumerate() {
+            if len(errors) >= MODEL_VALIDATION_ERROR_LIMIT {
+                return;
+            }
+            validate_vertex(&label, vertex_index, vertex, errors);
+        }
+        for (target_index, target) in primitive.morph_targets.iter().enumerate() {
+            if len(errors) >= MODEL_VALIDATION_ERROR_LIMIT {
+                return;
+            }
+            validate_morph_target(
+                &label,
+                target_index,
+                target,
+                len(primitive.vertices),
+                errors,
+            );
+        }
+    }
+}
+
+fn validate_vertex(&str label, usize index, ModelVertex vertex, &mut list<text> errors) {
+    if !vertex.position.is_finite() {
+        push(errors, format!("{label} vertex {index} has a non-finite position"));
+    }
+    if !vertex.normal.is_finite() || len(vertex.normal) <= 0.000_001 {
+        push(errors, format!("{label} vertex {index} has an invalid normal"));
+    }
+    let tangent = Vec3::new(vertex.tangent[0], vertex.tangent[1], vertex.tangent[2]);
+    if !tangent.is_finite()
+        || len(tangent) <= 0.000_001
+        || !vertex.tangent[3].is_finite()
+        || vertex.tangent[3].abs() <= 0.000_001
+    {
+        push(errors, format!("{label} vertex {index} has an invalid tangent"));
+    }
+    if !vertex.tex_coord_0.is_finite() || !vertex.tex_coord_1.is_finite() {
+        push(errors, format!(
+            "{label} vertex {index} has non-finite texture coordinates"
+        ));
+    }
+    if vertex.color.iter().any(|component| !is_unit(*component)) {
+        push(errors, format!(
+            "{label} vertex {index} color must be finite and within 0..1"
+        ));
+    }
+    if vertex
+        .weights
+        .iter()
+        .any(|weight| !weight.is_finite() || *weight < 0.0)
+    {
+        push(errors, format!(
+            "{label} vertex {index} skin weights must be finite and non-negative"
+        ));
+    } else {
+        let sum: f32 = vertex.weights.iter().sum();
+        if sum > 0.0 && (sum - 1.0).abs() > 0.01 {
+            push(errors, format!(
+                "{label} vertex {index} skin weights sum to {sum}, expected 1"
+            ));
+        }
+    }
+}
+
+fn validate_morph_target(
+    &str label,
+    usize index,
+    &MorphTargetAsset target,
+    usize vertex_count,
+    &mut list<text> errors,
+) {
+    for (channel, deltas) in [
+        ("position", &target.position_deltas),
+        ("normal", &target.normal_deltas),
+        ("tangent", &target.tangent_deltas),
+    ] {
+        if !is_empty(deltas) && len(deltas) != vertex_count {
+            push(errors, format!(
+                "{label} morph target {index} {channel} deltas have length {}, expected {vertex_count}",
+                deltas.len()
+            ));
+        }
+        if deltas.iter().any(|delta| !delta.is_finite()) {
+            push(errors, format!(
+                "{label} morph target {index} has non-finite {channel} deltas"
+            ));
+        }
+    }
+    if is_empty(target.position_deltas)
+        && is_empty(target.normal_deltas)
+        && is_empty(target.tangent_deltas)
+    {
+        push(errors, format!("{label} morph target {index} has no deltas"));
+    }
+}
+
+fn validate_nodes(&ModelAsset model, &mut list<text> errors) {
+    for (index, node) in model.nodes.iter().enumerate() {
+        if len(errors) >= MODEL_VALIDATION_ERROR_LIMIT {
+            return;
+        }
+        if !node.local_transform.is_finite() {
+            push(errors, format!("node {index} has an invalid local transform"));
+        }
+        if node
+            .parent
+            .is_some_and(|parent| parent >= len(model.nodes))
+        {
+            push(errors, format!("node {index} references a missing parent"));
+        }
+        if node.mesh.is_some_and(|mesh| mesh >= len(model.meshes)) {
+            push(errors, format!("node {index} references a missing mesh"));
+        }
+        if node.skin.is_some_and(|skin| skin >= len(model.skins)) {
+            push(errors, format!("node {index} references a missing skin"));
+        }
+        if is_some(node.skin) && is_none(node.mesh) {
+            push(errors, format!("node {index} has a skin but no mesh"));
+        }
+        if node.morph_weights.iter().any(|weight| !weight.is_finite()) {
+            push(errors, format!("node {index} has non-finite morph weights"));
+        }
+        if let some(mesh) = node.mesh.and_then(|mesh| model.meshes.get(mesh)) {
+            let expected = mesh
+                .primitives
+                .iter()
+                .map(|primitive| len(primitive.morph_targets))
+                .max()
+                .unwrap_or(0);
+            if !is_empty(node.morph_weights) && len(node.morph_weights) != expected {
+                push(errors, format!(
+                    "node {index} has {} morph weights, expected {expected}",
+                    node.morph_weights.len()
+                ));
+            }
+        }
+    }
+
+    // Walk parent chains iteratively. Imported/offline packs may contain very
+    // deep but valid skeletons; validation must not consume one call-stack
+    // frame per node or allow hostile hierarchy depth to overflow the stack.
+    let mut states = Vec::new();
+    if is_err(states.try_reserve_exact(len(model.nodes))) {
+        push(errors, "model hierarchy validation could not allocate scratch state".to_string());
+        return;
+    }
+    states.resize(len(model.nodes), 0_u8);
+    let mut path = Vec::new();
+    if is_err(path.try_reserve_exact(len(model.nodes))) {
+        push(errors, "model hierarchy validation could not allocate its traversal path".to_string());
+        return;
+    }
+    for start in 0..len(model.nodes) {
+        if len(errors) >= MODEL_VALIDATION_ERROR_LIMIT {
+            return;
+        }
+        if states[start] == 2 {
+            continue;
+        }
+        clear(path);
+        let mut node = start;
+        loop {
+            match states[node] {
+                0 => {
+                    states[node] = 1;
+                    push(path, node);
+                    let some(parent) = model.nodes[node].parent else {
+                        break;
+                    };
+                    if parent >= len(model.nodes) {
+                        break;
+                    }
+                    node = parent;
+                }
+                1 => {
+                    push(errors, format!(
+                        "model node hierarchy contains a cycle at node {node}"
+                    ));
+                    break;
+                }
+                2 => break,
+                _ => unreachable!("model hierarchy state is internal"),
+            }
+        }
+        for node in path.drain(..) {
+            states[node] = 2;
+        }
+    }
+}
+
+fn validate_skin(&ModelAsset model, usize index, &SkinAsset skin, &mut list<text> errors) {
+    if is_empty(skin.joints) {
+        push(errors, format!("skin {index} has no joints"));
+    }
+    if len(skin.inverse_bind_matrices) != len(skin.joints) {
+        push(errors, format!(
+            "skin {index} has {} inverse bind matrices for {} joints",
+            skin.inverse_bind_matrices.len(),
+            skin.joints.len()
+        ));
+    }
+    let mut unique = std::collections::HashSet::new();
+    if is_err(unique.try_reserve(len(skin.joints))) {
+        push(errors, format!(
+            "skin {index} validation could not allocate duplicate-joint scratch state"
+        ));
+        return;
+    }
+    for joint in skin.joints.iter().copied() {
+        if len(errors) >= MODEL_VALIDATION_ERROR_LIMIT {
+            return;
+        }
+        if joint >= len(model.nodes) {
+            push(errors, format!(
+                "skin {index} references missing joint node {joint}"
+            ));
+        }
+        if !unique.insert(joint) {
+            push(errors, format!("skin {index} repeats joint node {joint}"));
+        }
+    }
+    if skin
+        .skeleton_root
+        .is_some_and(|root| root >= len(model.nodes))
+    {
+        push(errors, format!("skin {index} references a missing skeleton root"));
+    }
+    if skin
+        .inverse_bind_matrices
+        .iter()
+        .any(|matrix| !matrix.is_finite())
+    {
+        push(errors, format!("skin {index} has a non-finite inverse bind matrix"));
+    }
+}
+
+fn validate_skinned_nodes(&ModelAsset model, &mut list<text> errors) {
+    for (node_index, node) in model.nodes.iter().enumerate() {
+        if len(errors) >= MODEL_VALIDATION_ERROR_LIMIT {
+            return;
+        }
+        let some(mesh_index) = node.mesh else {
+            continue;
+        };
+        let some(mesh) = model.meshes.get(mesh_index) else {
+            continue;
+        };
+        let has_skin_weights = mesh
+            .primitives
+            .iter()
+            .any(|primitive| primitive.vertices.iter().any(|vertex| vertex.is_skinned()));
+        let some(skin_index) = node.skin else {
+            if has_skin_weights {
+                push(errors, format!(
+                    "node {node_index} uses skinned vertices but has no skin"
+                ));
+            }
+            continue;
+        };
+        let some(skin) = model.skins.get(skin_index) else {
+            continue;
+        };
+        for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
+            for (vertex_index, vertex) in primitive.vertices.iter().enumerate() {
+                for influence in 0..MODEL_VERTEX_INFLUENCES {
+                    if vertex.weights[influence] > 0.0
+                        && vertex.joints[influence] as usize >= len(skin.joints)
+                    {
+                        push(errors, format!(
+                            "node {node_index} mesh primitive {primitive_index} vertex {vertex_index} references missing skin joint {}",
+                            vertex.joints[influence]
+                        ));
+                        if len(errors) >= MODEL_VALIDATION_ERROR_LIMIT {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn cap_validation_errors(&mut list<text> errors) {
+    if len(errors) > MODEL_VALIDATION_ERROR_LIMIT {
+        errors.truncate(MODEL_VALIDATION_ERROR_LIMIT - 1);
+        push(errors, format!(
+            "additional model validation errors omitted after {} diagnostics",
+            MODEL_VALIDATION_ERROR_LIMIT - 1
+        ));
+    }
+}
+
+fn is_unit(f32 value) -> bool {
+    value.is_finite() && (0.0..=1.0).contains(&value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MODEL_VERTEX_INFLUENCES, ModelAsset, ModelMeshAsset, ModelNodeAsset, ModelPrimitiveAsset,
+        ModelVertex, MorphTargetAsset, PbrMaterialAsset, SkinAsset,
+    };
+    use crate::{
+        AnimationChannel, AnimationClip, Mat4, MorphWeightAnimationTrack, Quat, QuatAnimationTrack,
+        Vec2, Vec3,
+    };
+
+    fn triangle() -> ModelPrimitiveAsset {
+        ModelPrimitiveAsset {
+            vertices: list![
+                ModelVertex::new(Vec3::ZERO, Vec3::Z, Vec2::new(0.0, 0.0)),
+                ModelVertex::new(Vec3::X, Vec3::Z, Vec2::new(1.0, 0.0)),
+                ModelVertex::new(Vec3::Y, Vec3::Z, Vec2::new(0.0, 1.0)),
+            ],
+            indices: list![0, 1, 2],
+            material: some(0),
+            morph_targets: Vec::new(),
+        }
+    }
+
+    fn minimal_model() -> ModelAsset {
+        ModelAsset {
+            nodes: list![ModelNodeAsset {
+                mesh: Some(0),
+                ..ModelNodeAsset::default()
+            }],
+            meshes: list![ModelMeshAsset {
+                name: "triangle".to_string(),
+                primitives: vec![triangle()],
+            }],
+            materials: list![PbrMaterialAsset::default()],
+            ..ModelAsset::default()
+        }
+    }
+
+    #[test]
+    fn valid_static_model_passes_and_computes_bounds() {
+        let model = minimal_model();
+
+        assert!(model.validate().is_ok(), "{:?}", model.validate().errors);
+        let bounds = model.meshes[0].primitives[0].bounds().unwrap();
+        assert_eq!(bounds.min, Vec3::ZERO);
+        assert_eq!(bounds.max, Vec3::new(1.0, 1.0, 0.0));
+    }
+
+    #[test]
+    fn valid_skin_morph_and_animation_cross_references_pass() {
+        let mut model = minimal_model();
+        push(model.nodes, ModelNodeAsset {
+            name: "joint".to_string(),
+            ..ModelNodeAsset::default()
+        });
+        model.nodes[0].skin = some(0);
+        model.nodes[0].morph_weights = list![0.0];
+        push(model.skins, SkinAsset {
+            skeleton_root: some(1),
+            joints: list![1],
+            inverse_bind_matrices: list![Mat4::IDENTITY],
+            ..SkinAsset::default()
+        });
+        let primitive = &mut model.meshes[0].primitives[0];
+        for vertex in &mut primitive.vertices {
+            vertex.joints = [0; MODEL_VERTEX_INFLUENCES];
+            vertex.weights = [1.0, 0.0, 0.0, 0.0];
+        }
+        push(primitive.morph_targets, MorphTargetAsset {
+            name: "snarl".to_string(),
+            position_deltas: list![Vec3::ZERO; 3],
+            ..MorphTargetAsset::default()
+        });
+        push(model.animations, AnimationClip {
+            name: "stalk".to_string(),
+            duration: 1.0,
+            channels: list![
+                AnimationChannel::Rotation {
+                    node: 1,
+                    track: QuatAnimationTrack::linear(
+                        vec![0.0, 1.0],
+                        vec![Quat::IDENTITY, Quat::IDENTITY],
+                    ),
+                },
+                AnimationChannel::MorphWeights {
+                    node: 0,
+                    track: MorphWeightAnimationTrack::linear(
+                        vec![0.0, 1.0],
+                        vec![vec![0.0], vec![1.0]],
+                    ),
+                },
+            ],
+        });
+
+        assert!(model.validate().is_ok(), "{:?}", model.validate().errors);
+    }
+
+    #[test]
+    fn validation_accepts_small_quantized_skin_weight_error() {
+        let mut model = minimal_model();
+        push(model.nodes, ModelNodeAsset {
+            name: "joint".to_string(),
+            ..ModelNodeAsset::default()
+        });
+        model.nodes[0].skin = some(0);
+        push(model.skins, SkinAsset {
+            joints: list![1],
+            inverse_bind_matrices: list![Mat4::IDENTITY],
+            ..SkinAsset::default()
+        });
+        for vertex in &mut model.meshes[0].primitives[0].vertices {
+            vertex.weights = [0.995, 0.0, 0.0, 0.0];
+        }
+
+        assert!(model.validate().is_ok(), "{:?}", model.validate().errors);
+
+        model.meshes[0].primitives[0].vertices[0].weights[0] = 0.98;
+        assert!(
+            model
+                .validate()
+                .errors
+                .iter()
+                .any(|error| error.contains("weights sum"))
+        );
+    }
+
+    #[test]
+    fn validation_reports_geometry_material_and_morph_failures_together() {
+        let mut model = minimal_model();
+        let primitive = &mut model.meshes[0].primitives[0];
+        primitive.indices = list![0, 1, 99, 0];
+        primitive.material = some(8);
+        primitive.vertices[0].weights = [0.7, 0.7, 0.0, 0.0];
+        push(primitive.morph_targets, MorphTargetAsset {
+            position_deltas: list![Vec3::ZERO],
+            ..MorphTargetAsset::default()
+        });
+        model.nodes[0].morph_weights = list![0.0];
+
+        let diagnostics = model.validate();
+
+        assert!(diagnostics.errors.len() >= 4, "{:?}", diagnostics.errors);
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("complete triangle"))
+        );
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("exceeds 3 vertices"))
+        );
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("missing material"))
+        );
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("weights sum"))
+        );
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("deltas have length"))
+        );
+    }
+
+    #[test]
+    fn validation_rejects_node_cycles_and_bad_skin_data() {
+        let mut model = minimal_model();
+        push(model.nodes, ModelNodeAsset {
+            parent: some(0),
+            ..ModelNodeAsset::default()
+        });
+        model.nodes[0].parent = some(1);
+        model.nodes[0].skin = some(0);
+        push(model.skins, SkinAsset {
+            joints: list![1, 1],
+            inverse_bind_matrices: list![Mat4::IDENTITY],
+            ..SkinAsset::default()
+        });
+
+        let diagnostics = model.validate();
+
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("hierarchy contains a cycle"))
+        );
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("inverse bind matrices"))
+        );
+        assert!(
+            diagnostics
+                .errors
+                .iter()
+                .any(|error| error.contains("repeats joint"))
+        );
+    }
+
+    #[test]
+    fn validation_handles_deep_authored_hierarchies_without_recursion() {
+        let mut model = minimal_model();
+        model.nodes = (0_usize..20_000)
+            .map(|index| ModelNodeAsset {
+                parent: index.checked_sub(1),
+                mesh: (index == 0).then_some(0),
+                ..ModelNodeAsset::default()
+            })
+            .collect();
+
+        let diagnostics = model.validate();
+
+        assert!(diagnostics.is_ok(), "{:?}", diagnostics.errors);
+    }
+}

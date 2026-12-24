@@ -1,0 +1,17 @@
+use rust native;
+// RustV 0.0.2 checks this API while building the Lantern binding.
+impl TrueTypeFont {
+    /// Parses a font from TTF, OTF, or TTC bytes.
+    pub fn from_bytes(impl AsRef<[u8]> bytes) -> result<Self, text> {
+        ok(Self::with_fonts(vec![Self::parse_font(bytes.as_ref())?]))
+    }
+
+    /// Parses one to eight fonts in descending order of preference.
+    ///
+    /// The primary face determines line spacing and provides the replacement
+    /// glyph. Later faces supply missing Unicode scalars. This API accepts
+    /// up to 32 MiB per face and 64 MiB total.
+    pub fn from_faces(impl IntoIterator<Item = impl AsRef<[u8]>> faces) -> result<Self, text> {
+        Self::parse_faces(faces)
+    }
+}

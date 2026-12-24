@@ -1,0 +1,191 @@
+use rust native;
+//! A revisioned, immutable vertex array and optional morph texture per primitive.
+//! Joint palettes and weights live in a separate per-packet texture.
+
+use glow::HasContext;
+
+use crate::gpu_shader::{
+    GpuModelMorphDelta, GpuModelVertex, MODEL_VERTEX_STRIDE, MODEL_POSITION_OFFSET,
+    MODEL_NORMAL_OFFSET, MODEL_TANGENT_OFFSET, MODEL_UV0_OFFSET, MODEL_UV1_OFFSET,
+    MODEL_COLOR_OFFSET, MODEL_JOINTS_OFFSET, MODEL_WEIGHTS_OFFSET,
+};
+use crate::webgl_stream::morph_extent;
+use crate::{ModelHandle, ModelPrimitiveAsset, ResourceRevision, SceneModelDraw};
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(super) struct PrimitiveKey {
+    pub(super) ModelHandle handle,
+    pub(super) ResourceRevision revision,
+    pub(super) usize mesh,
+    pub(super) usize primitive,
+}
+
+impl From<&SceneModelDraw> for PrimitiveKey {
+    fn from(&SceneModelDraw draw) -> Self {
+        Self {
+            handle: draw.model, revision: draw.model_revision,
+            mesh: draw.mesh, primitive: draw.primitive,
+        }
+    }
+}
+
+pub(super) struct Primitive {
+    glow::NativeVertexArray vao,
+    glow::NativeBuffer vertices,
+    option<glow::NativeBuffer> indices,
+    option<glow::NativeTexture> deltas,
+    pub(super) i32 vertex_count,
+    i32 index_count,
+}
+
+// The caller supplies fully initialized, padding-free records. The slice
+// cannot outlive the upload and WebGL copies it before the call returns.
+unsafe fn bytes<T>(&[T] data) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), std::mem::size_of_val(data)) }
+}
+
+pub(super) fn data_texture(&glow::Context gl) -> result<glow::NativeTexture, text> {
+    unsafe {
+        let texture = gl.create_texture()?;
+        gl.bind_texture(glow::TEXTURE_2D, some(texture));
+        for parameter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, glow::NEAREST as i32);
+        }
+        for parameter in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, glow::CLAMP_TO_EDGE as i32);
+        }
+        ok(texture)
+    }
+}
+
+pub(super) fn upload_records(
+    &glow::Context gl,
+    glow::NativeTexture texture,
+    (i32, i32) extent,
+    &[[f32; 4]] records,
+    bool reuse,
+) {
+    let (width, height) = extent;
+    debug_assert_eq!(records.len(), (width * height) as usize);
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D, some(texture));
+        // Four contiguous floats per texel, no alignment gaps.
+        let data = bytes(records);
+        if reuse {
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D, 0, 0, 0, width, height, glow::RGBA, glow::FLOAT,
+                glow::PixelUnpackData::Slice(data),
+            );
+        } else {
+            gl.tex_image_2d(
+                glow::TEXTURE_2D, 0, glow::RGBA32F as i32, width, height,
+                0, glow::RGBA, glow::FLOAT, some(data),
+            );
+        }
+    }
+}
+
+impl Primitive {
+    pub(super) fn new(
+        &glow::Context gl,
+        &ModelPrimitiveAsset primitive,
+        i32 limit,
+    ) -> result<Self, text> {
+        let count = len(primitive.vertices);
+        if count > i32::MAX as usize / MODEL_VERTEX_STRIDE
+            || len(primitive.indices) > i32::MAX as usize / std::mem::size_of::<u32>()
+        {
+            return err("WebGL model geometry exceeds the buffer size limit".to_string());
+        }
+        let mut packed = Vec::new();
+        packed.try_reserve_exact(count)
+            .map_err(|_| "cannot allocate WebGL model vertices".to_string())?;
+        packed.extend(primitive.vertices.iter().copied().map(GpuModelVertex::from));
+        let mut records = Vec::new();
+        let extent = morph_extent(count, len(primitive.morph_targets), limit)?;
+        if !is_empty(primitive.morph_targets) {
+            let size = (extent.0 * extent.1) as usize;
+            records.try_reserve_exact(size)
+                .map_err(|_| "cannot allocate WebGL morph data".to_string())?;
+            for target in &primitive.morph_targets {
+                for vertex in 0..count {
+                    let delta = GpuModelMorphDelta::from_target_vertex(target, vertex);
+                    records.extend([delta.position, delta.normal, delta.tangent]);
+                }
+            }
+            records.resize(size, [0.0; 4]);
+        }
+
+        unsafe {
+            let vao = gl.create_vertex_array()?;
+            let vertices = gl.create_buffer().inspect_err(|_| gl.delete_vertex_array(vao))?;
+            let mut result = Self {
+                vao, vertices, indices: none(), deltas: none(),
+                vertex_count: count as i32, index_count: len(primitive.indices) as i32,
+            };
+            if result.index_count > 0 {
+                result.indices = some(gl.create_buffer().inspect_err(|_| result.destroy(gl))?);
+            }
+            if !is_empty(records) {
+                gl.active_texture(glow::TEXTURE7);
+                let texture = data_texture(gl).inspect_err(|_| result.destroy(gl))?;
+                upload_records(gl, texture, extent, &records, false);
+                result.deltas = some(texture);
+            }
+
+            gl.bind_vertex_array(some(vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, some(vertices));
+            // GpuModelVertex is repr(C) with 18 floats, four u16s and
+            // four more floats. The exact stride leaves no padding.
+            const { assert!(MODEL_VERTEX_STRIDE == 96); }
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&packed), glow::STATIC_DRAW);
+            if let some(indices) = result.indices {
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, some(indices));
+                gl.buffer_data_u8_slice(
+                    glow::ELEMENT_ARRAY_BUFFER, bytes(&primitive.indices), glow::STATIC_DRAW,
+                );
+            }
+            let stride = MODEL_VERTEX_STRIDE as i32;
+            for (location, size, offset) in [
+                (0, 3, MODEL_POSITION_OFFSET),
+                (1, 3, MODEL_NORMAL_OFFSET),
+                (2, 4, MODEL_TANGENT_OFFSET),
+                (3, 2, MODEL_UV0_OFFSET),
+                (4, 2, MODEL_UV1_OFFSET),
+                (5, 4, MODEL_COLOR_OFFSET),
+                (7, 4, MODEL_WEIGHTS_OFFSET),
+            ] {
+                gl.enable_vertex_attrib_array(location);
+                gl.vertex_attrib_pointer_f32(location, size, glow::FLOAT, false, stride, offset as i32);
+            }
+            gl.enable_vertex_attrib_array(6);
+            gl.vertex_attrib_pointer_i32(6, 4, glow::UNSIGNED_SHORT, stride, MODEL_JOINTS_OFFSET as i32);
+            gl.bind_vertex_array(none());
+            ok(result)
+        }
+    }
+
+    pub(super) fn draw(&self, &glow::Context gl, glow::NativeTexture poses) {
+        unsafe {
+            gl.active_texture(glow::TEXTURE7);
+            // A statically active sampler always needs a complete texture,
+            // even when a zero target count bypasses the morph loop.
+            gl.bind_texture(glow::TEXTURE_2D, some(unwrap_or(self.deltas, poses)));
+            gl.bind_vertex_array(some(self.vao));
+            if is_some(self.indices) {
+                gl.draw_elements(glow::TRIANGLES, self.index_count, glow::UNSIGNED_INT, 0);
+            } else {
+                gl.draw_arrays(glow::TRIANGLES, 0, self.vertex_count);
+            }
+        }
+    }
+
+    pub(super) fn destroy(&self, &glow::Context gl) {
+        unsafe {
+            gl.delete_vertex_array(self.vao);
+            gl.delete_buffer(self.vertices);
+            if let some(buffer) = self.indices { gl.delete_buffer(buffer); }
+            if let some(texture) = self.deltas { gl.delete_texture(texture); }
+        }
+    }
+}

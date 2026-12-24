@@ -1,0 +1,104 @@
+// Compact adjacency rows retain the authored port order followed by
+// edge ID order. Each node needs one cursor and one slot on the DFS stack.
+use native;
+use std math;
+
+// Return the edge which closes the first cycle, or the number of edges
+// for a DAG. An invalid table returns one past that sentinel. The caller
+// marks event nodes in reachable and gets back all nodes they can reach.
+export fn behavior_flow(native.U32View rows, native.U32View targets,
+                        native.Buffer reachable, native.U32Buffer scratch) -> int {
+    let flags = native.view(reachable);
+    let work = native.u32_view(scratch);
+    let count = native.length(flags);
+    let edges = native.u32_length(targets);
+    if count > 4294967295 || edges > 4294967293 ||
+       native.u32_length(rows) != count + 1 || native.u32_length(work) < count * 2 {
+        return edges + 1;
+    }
+    if native.u32_get(rows, 0) != 0 || native.u32_get(rows, count) != edges {
+        return edges + 1;
+    }
+    for i in 0..count {
+        if native.u32_get(rows, i) > native.u32_get(rows, i + 1) { return edges + 1; }
+    }
+    for i in 0..edges {
+        if native.u32_get(targets, i) >= count { return edges + 1; }
+    }
+
+    // A zero cursor means unseen. An open node has its next edge plus
+    // one. A finished node has the sentinel edges + 2, even for a sink.
+    let done = edges + 2;
+    for i in 0..count { native.u32_set(scratch, i, 0); }
+    let mut cycle = edges;
+    for root in 0..count {
+        if native.u32_get(work, root) != 0 { continue; }
+        let mut depth = 1;
+        native.u32_set(scratch, count, root);
+        native.u32_set(scratch, root, native.u32_get(rows, root) + 1);
+        while depth != 0 {
+            let node = native.u32_get(work, count + depth - 1);
+            let edge = native.u32_get(work, node) - 1;
+            if edge == native.u32_get(rows, node + 1) {
+                native.u32_set(scratch, node, done);
+                depth -= 1;
+                continue;
+            }
+            native.u32_set(scratch, node, edge + 2);
+            let next = native.u32_get(targets, edge);
+            let state = native.u32_get(work, next);
+            if state == 0 {
+                native.u32_set(scratch, count + depth, next);
+                native.u32_set(scratch, next, native.u32_get(rows, next) + 1);
+                depth += 1;
+            } else {
+                if state != done {
+                    cycle = edge;
+                    break;
+                }
+            }
+        }
+        if cycle != edges { break; }
+    }
+
+    // Reuse the stack for a multi-source queue. Mark on insertion so a
+    // shared successor or a loop cannot enqueue the same node twice.
+    let mut head = 0;
+    let mut tail = 0;
+    for i in 0..count {
+        if native.u8(flags, i) != 0 {
+            native.u32_set(scratch, tail, i);
+            tail += 1;
+        }
+    }
+    while head < tail {
+        let node = native.u32_get(work, head);
+        head += 1;
+        let begin = native.u32_get(rows, node);
+        let end = native.u32_get(rows, node + 1);
+        for edge in begin..end {
+            let next = native.u32_get(targets, edge);
+            if native.u8(flags, next) == 0 {
+                native.put_u8(reachable, next, 1);
+                native.u32_set(scratch, tail, next);
+                tail += 1;
+            }
+        }
+    }
+    return cycle;
+}
+
+// Timers are anchored at time zero. Coalesce missed intervals into one
+// firing, even after a long pause. Advancing one interval at a time can
+// stall forever once the interval is smaller than the clock's spacing.
+export fn behavior_next_timer(f64 now, f64 due, f64 interval) -> f64 {
+    if due > now { return due; }
+    let following = due + interval;
+    if following > now { return following; }
+    let phase = math.rem_euclid64(now, interval);
+    let next = now + (interval - phase);
+    if next > now { return next; }
+    // Clocks are finite and nonnegative. Choose the next representable
+    // timestamp when the remaining fraction rounds back to now.
+    return math.from_bits64(math.bits64(now) + 1);
+}

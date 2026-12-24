@@ -1,0 +1,127 @@
+use rust native;
+//! GPU skinning in WebGL 2. The two data textures have the same float4
+//! record layout as the storage buffers on SDL GPU. Color and shadow draws
+//! use one vertex shader so morphs and joints cannot drift between passes.
+
+pub(super) const MODEL_VERTEX_SHADER: &str = r#"#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+
+layout(location=0) in vec3 a_position;
+layout(location=1) in vec3 a_normal;
+layout(location=2) in vec4 a_tangent;
+layout(location=3) in vec2 a_uv0;
+layout(location=4) in vec2 a_uv1;
+layout(location=5) in vec4 a_color;
+layout(location=6) in uvec4 a_joints;
+layout(location=7) in vec4 a_weights;
+
+uniform mat4 u_model;
+uniform mat4 u_view_projection;
+uniform mat4 u_shadow_view_projection;
+// Pose offset in texels, joint count, target count, vertices per target.
+uniform ivec4 u_pose;
+uniform sampler2D u_poses;
+uniform sampler2D u_deltas;
+
+out vec3 v_world_position;
+out vec3 v_normal;
+out vec4 v_tangent;
+out vec2 v_uv;
+out vec2 v_uv1;
+out vec4 v_color;
+out vec4 v_shadow_position;
+
+vec4 record_at(sampler2D data, int index) {
+    int width = textureSize(data, 0).x;
+    return texelFetch(data, ivec2(index % width, index / width), 0);
+}
+
+vec3 normalized_direction(vec3 v) {
+    float peak = max(max(abs(v.x), abs(v.y)), abs(v.z));
+    if (peak <= 1e-12 || isinf(peak) || isnan(peak)) return vec3(0);
+    return normalize(v / peak);
+}
+
+// Match the cofactor transform and singular-matrix fallback in the
+// SDL GPU model pipeline. A mirrored frame also flips its tangent sign.
+vec3 transform_normal(mat3 m, vec3 normal, inout float sign_value) {
+    vec3 x = cross(m[1], m[2]);
+    float d = dot(m[0], x);
+    if (abs(d) <= 1e-8 || isinf(d) || isnan(d)) return m * normal;
+    sign_value *= sign(d);
+    return mat3(x, cross(m[2], m[0]), cross(m[0], m[1])) * normal / d;
+}
+
+void main() {
+    vec3 position = a_position;
+    vec3 normal = a_normal;
+    vec4 tangent = a_tangent;
+    int weights = u_pose.x + u_pose.y * 4;
+    for (int target = 0; target < u_pose.z; ++target) {
+        float influence = record_at(u_poses, weights + target / 4)[target % 4];
+        if (influence == 0.0) continue;
+        int delta = 3 * (target * u_pose.w + gl_VertexID);
+        position += influence * record_at(u_deltas, delta).xyz;
+        normal += influence * record_at(u_deltas, delta + 1).xyz;
+        tangent.xyz += influence * record_at(u_deltas, delta + 2).xyz;
+    }
+    if (u_pose.y > 0) {
+        mat4 skin = mat4(0.0);
+        float total = 0.0;
+        for (int lane = 0; lane < 4; ++lane) {
+            float weight = a_weights[lane];
+            int joint = int(a_joints[lane]);
+            if (weight <= 0.0 || joint >= u_pose.y) continue;
+            int offset = u_pose.x + joint * 4;
+            skin += weight * mat4(
+                record_at(u_poses, offset), record_at(u_poses, offset + 1),
+                record_at(u_poses, offset + 2), record_at(u_poses, offset + 3)
+            );
+            total += weight;
+        }
+        if (total > 1e-6) {
+            skin *= 1.0 / total;
+            position = (skin * vec4(position, 1.0)).xyz;
+            normal = transform_normal(mat3(skin), normal, tangent.w);
+            tangent.xyz = mat3(skin) * tangent.xyz;
+        }
+    }
+    vec4 world = u_model * vec4(position, 1.0);
+    v_world_position = world.xyz / max(abs(world.w), 1e-6);
+    v_normal = normalized_direction(transform_normal(mat3(u_model), normal, tangent.w));
+    v_tangent = vec4(normalized_direction(mat3(u_model) * tangent.xyz), tangent.w);
+    v_color = a_color;
+    v_uv = a_uv0;
+    v_uv1 = a_uv1;
+    v_shadow_position = u_shadow_view_projection * world;
+    gl_Position = u_view_projection * world;
+}
+"#;
+
+pub(super) const MODEL_SHADOW_FRAGMENT_SHADER: &str = concat!(
+    r#"#version 300 es
+precision highp float;
+"#,
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/shaders/material_sample.glsl")),
+    r#"
+in vec2 v_uv;
+in vec2 v_uv1;
+in vec4 v_color;
+uniform sampler2D u_albedo_texture;
+uniform int u_albedo_source;
+uniform ivec4 u_model_uv;
+uniform vec4 u_albedo_factor;
+uniform vec4 u_material_params;
+
+void main() {
+    if (u_material_params.w > 0.0) {
+        vec2 uv = u_model_uv.x == 1 ? v_uv1 : v_uv;
+        if (u_albedo_source == 2) uv.y = 1.0 - uv.y;
+        float coverage = lantern_sample(u_albedo_texture, uv).a * v_color.a * u_albedo_factor.a;
+        if (coverage < u_material_params.w) discard;
+    }
+}
+"#,
+);

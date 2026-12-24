@@ -1,0 +1,784 @@
+use rust native;
+use crate::{Color, Frame, FrameBlend};
+use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster, get_raster_width};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextFont {
+    /// Lantern's crisp built-in 5×7 game font.
+    #[default]
+    Pixel,
+    /// A compact anti-aliased Noto Sans Mono UI font.
+    Ui,
+    /// A slightly larger anti-aliased Noto Sans Mono raster for dense desktop
+    /// tools rendered at high logical resolutions.
+    UiReadable,
+    /// The full-size anti-aliased Noto Sans Mono raster for comfortable
+    /// desktop-tool text and accessibility layouts.
+    UiComfortable,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TextStyle {
+    pub TextFont font,
+    pub i32 scale,
+    pub i32 char_spacing,
+    pub i32 line_spacing,
+    pub option<Color> shadow,
+    pub TextAlign align,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextMetrics {
+    pub i32 width,
+    pub i32 height,
+}
+
+impl TextStyle {
+    pub const fn with_scale(i32 scale) -> Self {
+        Self {
+            font: TextFont::Pixel,
+            scale,
+            char_spacing: 1,
+            line_spacing: 1,
+            shadow: none(),
+            align: TextAlign::Left,
+        }
+    }
+
+    pub const fn ui(i32 scale) -> Self {
+        Self {
+            font: TextFont::Ui,
+            scale,
+            char_spacing: 0,
+            line_spacing: 1,
+            shadow: none(),
+            align: TextAlign::Left,
+        }
+    }
+
+    pub const fn ui_readable(i32 scale) -> Self {
+        Self {
+            font: TextFont::UiReadable,
+            scale,
+            char_spacing: 0,
+            line_spacing: 1,
+            shadow: none(),
+            align: TextAlign::Left,
+        }
+    }
+
+    pub const fn ui_comfortable(i32 scale) -> Self {
+        Self {
+            font: TextFont::UiComfortable,
+            scale,
+            char_spacing: 0,
+            line_spacing: 1,
+            shadow: none(),
+            align: TextAlign::Left,
+        }
+    }
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self::with_scale(1)
+    }
+}
+
+pub fn draw_text(&mut Frame frame, i32 x, i32 y, &str text, Color color) {
+    let _ = draw_text_styled(frame, x, y, text, color, TextStyle::default());
+}
+
+pub fn draw_text_scaled(&mut Frame frame, i32 x, i32 y, i32 scale, &str text, Color color) {
+    let _ = draw_text_styled(frame, x, y, text, color, TextStyle::with_scale(scale));
+}
+
+pub fn measure_text(&str text, i32 scale) -> (i32, i32) {
+    measure_text_styled(text, TextStyle::with_scale(scale))
+}
+
+/// A borrowed row of a built-in fixed-width font.
+///
+/// `source` is a slice of the original paragraph. For soft-wrapped text
+/// adjacent ASCII whitespace occupies one cell. Use [`Self::chars`] to
+/// enumerate the glyphs without allocating a normalized copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextLine<'a> {
+    pub &'a str source,
+    pub usize columns,
+    pub i32 width,
+    bool wrapped,
+}
+
+impl<'a> TextLine<'a> {
+    pub fn chars(self) -> impl Iterator<Item = char> + 'a {
+        let mut in_space = false;
+        self.source.chars().filter_map(move |ch| {
+            let space = self.wrapped && ch.is_ascii_whitespace();
+            let repeated = space && in_space;
+            in_space = space;
+            (!repeated).then_some(if space { ' ' } else { ch })
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CellSize {
+    i64 advance,
+    i64 gap,
+    i64 height,
+}
+
+impl CellSize {
+    fn new(TextStyle style) -> Self {
+        let scale = i64::from(style.scale);
+        let gap = i64::from(style.char_spacing) * scale;
+        Self {
+            advance: i64::from(glyph_width(style.font)) * scale + gap,
+            gap,
+            height: (i64::from(glyph_height(style.font)) + i64::from(style.line_spacing)) * scale,
+        }
+    }
+
+    fn width(self, usize columns) -> i32 {
+        if columns == 0 {
+            return 0;
+        }
+        let count = unwrap_or(i64::try_from(columns), i64::MAX);
+        (count.saturating_mul(self.advance) - self.gap).min(i64::from(i32::MAX)) as i32
+    }
+}
+
+/// Visit every row in reading order and report its combined text bounds.
+///
+/// A nonpositive width respects only explicit newlines. A positive width
+/// wraps on whole words and splits long words at UTF-8 scalar boundaries.
+/// When even one cell is too wide, each word stays intact on its own row.
+/// This visits blank and trailing lines too, uses constant working space,
+/// and saturates dimensions at `i32::MAX`.
+///
+/// ```
+/// use lantern_engine::{TextStyle, visit_text_lines};
+/// let mut rows = Vec::new();
+/// let size = visit_text_lines("Go   up now", 29, TextStyle::default(), |row| {
+///     rows.push(row.chars().collect::<String>());
+/// });
+/// assert_eq!(rows, ["Go up", "now"]);
+/// assert_eq!((size.width, size.height), (29, 16));
+/// ```
+pub fn visit_text_lines<'a>(
+    &'a str text,
+    i32 max_width,
+    TextStyle style,
+    mut impl FnMut(TextLine<'a>) visit,
+) -> TextMetrics {
+    let size = CellSize::new(normalized_style(style));
+    let capacity = ((i64::from(max_width.max(0)) + size.gap) / size.advance) as usize;
+    let mut metrics = TextMetrics {
+        width: 0,
+        height: 0,
+    };
+    let row_height = size.height.min(i64::from(i32::MAX)) as i32;
+    let mut row = |source: &'a str, columns: usize| {
+        let width = size.width(columns);
+        metrics.width = metrics.width.max(width);
+        metrics.height = metrics.height.saturating_add(row_height);
+        visit(TextLine {
+            source,
+            columns,
+            width,
+            wrapped: max_width > 0,
+        });
+    };
+    for paragraph in text.split('\n') {
+        if max_width <= 0 {
+            row(paragraph, paragraph.chars().count());
+        } else {
+            wrap_paragraph(paragraph, capacity, &mut row);
+        }
+    }
+    metrics
+}
+
+fn wrap_paragraph<'a>(&'a str paragraph, usize capacity, &mut impl FnMut(&'a str, usize) row) {
+    let (mut start, mut end, mut used) = (0, 0, 0);
+    for word in paragraph.split_ascii_whitespace() {
+        let mut columns = word.chars().count();
+        let mut offset = word.as_ptr() as usize - paragraph.as_ptr() as usize;
+        if used > 0 {
+            // The source contains at least one separator between these words.
+            if used + 1 + columns <= capacity {
+                end = offset + len(word);
+                used += 1 + columns;
+                continue;
+            }
+            row(&paragraph[start..end], used);
+        }
+        end = offset + len(word);
+        while capacity > 0 && columns > capacity {
+            let bytes = paragraph[offset..end]
+                .char_indices()
+                .nth(capacity)
+                .unwrap()
+                .0;
+            row(&paragraph[offset..offset + bytes], capacity);
+            offset += bytes;
+            columns -= capacity;
+        }
+        start = offset;
+        used = columns;
+    }
+    row(&paragraph[start..end], used);
+}
+
+pub fn measure_text_styled(&str text, TextStyle style) -> (i32, i32) {
+    let size = visit_text_lines(text, 0, style, |_| {});
+    (size.width, size.height)
+}
+
+pub fn measure_text_wrapped(&str text, i32 max_width, TextStyle style) -> TextMetrics {
+    visit_text_lines(text, max_width, style, |_| {})
+}
+
+pub fn draw_text_wrapped(
+    &mut Frame frame,
+    i32 x,
+    i32 y,
+    &str text,
+    i32 max_width,
+    Color color,
+    TextStyle style,
+) -> TextMetrics {
+    let style = normalized_style(style);
+    let size = CellSize::new(style);
+    let (width, height) = frame.logical_extent();
+    let mut top = i64::from(y);
+    let mut metrics = visit_text_lines(text, max_width, style, |line| {
+        let free = i64::from(max_width.max(0).saturating_sub(line.width).max(0));
+        let mut left = i64::from(x)
+            + match style.align {
+                TextAlign::Left => 0,
+                TextAlign::Center => free / 2,
+                TextAlign::Right => free,
+            };
+        let scale = i64::from(style.scale);
+        if top < height as i64 && top.saturating_add(size.height).saturating_add(scale) > 0 {
+            for ch in line.chars() {
+                if left >= width as i64 {
+                    break;
+                }
+                if left + size.advance + scale > 0 {
+                    if let some(shadow) = style.shadow {
+                        draw_glyph(
+                            frame,
+                            left + scale,
+                            top + scale,
+                            ch,
+                            shadow,
+                            style.scale,
+                            style.font,
+                        );
+                    }
+                    draw_glyph(frame, left, top, ch, color, style.scale, style.font);
+                }
+                left += size.advance;
+            }
+        }
+        top = top.saturating_add(size.height);
+    });
+    // Preserve the historical pen advance returned by unwrapped draws.
+    if max_width <= 0 && metrics.width > 0 {
+        metrics.width = metrics
+            .width
+            .saturating_add(size.gap.min(i64::from(i32::MAX)) as i32);
+    }
+    metrics
+}
+
+/// Draw without soft wrapping. The returned width is the final pen advance
+/// including the last character's spacing. [`measure_text_styled`] omits it.
+pub fn draw_text_styled(
+    &mut Frame frame,
+    i32 x,
+    i32 y,
+    &str text,
+    Color color,
+    TextStyle style,
+) -> TextMetrics {
+    draw_text_wrapped(frame, x, y, text, 0, color, style)
+}
+
+fn normalized_style(TextStyle style) -> TextStyle {
+    TextStyle {
+        font: style.font,
+        scale: style.scale.max(1),
+        char_spacing: style.char_spacing.max(0),
+        line_spacing: style.line_spacing.max(0),
+        shadow: style.shadow,
+        align: style.align,
+    }
+}
+
+fn glyph_width(TextFont font) -> i32 {
+    match font {
+        TextFont::Pixel => 5,
+        TextFont::Ui | TextFont::UiReadable | TextFont::UiComfortable => ui_dimension(
+            font,
+            get_raster_width(FontWeight::Regular, RasterHeight::Size16),
+        ) as i32,
+    }
+}
+
+fn glyph_height(TextFont font) -> i32 {
+    match font {
+        TextFont::Pixel => 7,
+        TextFont::Ui | TextFont::UiReadable | TextFont::UiComfortable => {
+            ui_dimension(font, RasterHeight::Size16.val()) as i32
+        }
+    }
+}
+
+const fn ui_dimension(TextFont font, usize source) -> usize {
+    match font {
+        TextFont::Ui => (source * 5).div_ceil(8),
+        TextFont::UiReadable => (source * 3).div_ceil(4),
+        TextFont::UiComfortable => source,
+        TextFont::Pixel => source,
+    }
+}
+
+fn draw_glyph(
+    &mut Frame frame,
+    i64 x,
+    i64 y,
+    char ch,
+    Color color,
+    i32 scale,
+    TextFont font,
+) {
+    match font {
+        TextFont::Pixel => draw_pixel_glyph(frame, x, y, ch, color, scale),
+        TextFont::Ui | TextFont::UiReadable | TextFont::UiComfortable => {
+            draw_ui_glyph(frame, x, y, ch, color, scale, font)
+        }
+    }
+}
+
+fn draw_pixel_glyph(&mut Frame frame, i64 x, i64 y, char ch, Color color, i32 scale) {
+    #[cfg(feature = "rustv")]
+    if let (ok(px), ok(py)) = (i32::try_from(x), i32::try_from(y))
+        && scale <= i32::MAX / 7
+    {
+        frame.draw_pixel_glyph(px, py, scale, &glyph(ch), color);
+        return;
+    }
+    plot_pixel_glyph(frame, x, y, ch, color, scale);
+}
+
+fn plot_pixel_glyph(&mut Frame frame, i64 x, i64 y, char ch, Color color, i32 scale) {
+    let rows = glyph(ch);
+    for (yy, row) in rows.iter().enumerate() {
+        for xx in 0..5 {
+            if row & (1 << (4 - xx)) != 0 {
+                mark(
+                    frame,
+                    x + i64::from(xx) * i64::from(scale),
+                    y + yy as i64 * i64::from(scale),
+                    scale,
+                    color,
+                    u8::MAX,
+                );
+            }
+        }
+    }
+}
+
+fn draw_ui_glyph(
+    &mut Frame frame,
+    i64 x,
+    i64 y,
+    char ch,
+    Color color,
+    i32 scale,
+    TextFont font,
+) {
+    let some(raster) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16)
+        .or_else(|| get_raster('?', FontWeight::Regular, RasterHeight::Size16))
+    else {
+        return;
+    };
+    let source = raster.raster();
+    let logical_width = ui_dimension(font, raster.width());
+    let logical_height = ui_dimension(font, raster.height());
+
+    for logical_y in 0..logical_height {
+        for logical_x in 0..logical_width {
+            let source_y_start = logical_y * raster.height() / logical_height;
+            let source_y_end = ((logical_y + 1) * raster.height()).div_ceil(logical_height);
+            let source_x_start = logical_x * raster.width() / logical_width;
+            let source_x_end = ((logical_x + 1) * raster.width()).div_ceil(logical_width);
+            let mut coverage = 0u32;
+            let mut samples = 0u32;
+            for row in source.iter().take(source_y_end).skip(source_y_start) {
+                for &sample in row.iter().take(source_x_end).skip(source_x_start) {
+                    coverage += sample as u32;
+                    samples += 1;
+                }
+            }
+            let alpha = ((coverage / samples.max(1)) * 5 / 4).min(u8::MAX as u32) as u8;
+            if alpha == 0 {
+                continue;
+            }
+            mark(
+                frame,
+                x + logical_x as i64 * i64::from(scale),
+                y + logical_y as i64 * i64::from(scale),
+                scale,
+                color,
+                alpha,
+            );
+        }
+    }
+}
+
+/// Map a covered font texel to one clipped logical rectangle. Intersect
+/// before narrowing so a large zoom or off-screen origin cannot wrap.
+#[inline]
+fn mark(&mut Frame frame, i64 left, i64 top, i32 scale, Color color, u8 alpha) {
+    let size = i64::from(scale);
+    if left + size <= 0
+        || top + size <= 0
+        || left > i64::from(i32::MAX)
+        || top > i64::from(i32::MAX)
+    {
+        return;
+    }
+    let (x, y) = (left as i32, top as i32);
+    if alpha == u8::MAX {
+        if scale == 1 {
+            frame.set(x, y, color);
+        } else {
+            frame.rect(x, y, scale, scale, color);
+        }
+    } else if scale == 1 {
+        frame.blend(x, y, color, alpha);
+    } else {
+        frame.blend_rect(x, y, scale, scale, FrameBlend::new(color, alpha));
+    }
+}
+
+fn glyph(char ch) -> [u32; 7] {
+    match ch {
+        'A' => [14, 17, 17, 31, 17, 17, 17],
+        'B' => [30, 17, 17, 30, 17, 17, 30],
+        'C' => [14, 17, 16, 16, 16, 17, 14],
+        'D' => [30, 17, 17, 17, 17, 17, 30],
+        'E' => [31, 16, 16, 30, 16, 16, 31],
+        'F' => [31, 16, 16, 30, 16, 16, 16],
+        'G' => [14, 17, 16, 23, 17, 17, 14],
+        'H' => [17, 17, 17, 31, 17, 17, 17],
+        'I' => [14, 4, 4, 4, 4, 4, 14],
+        'J' => [1, 1, 1, 1, 17, 17, 14],
+        'K' => [17, 18, 20, 24, 20, 18, 17],
+        'L' => [16, 16, 16, 16, 16, 16, 31],
+        'M' => [17, 27, 21, 21, 17, 17, 17],
+        'N' => [17, 25, 21, 19, 17, 17, 17],
+        'O' => [14, 17, 17, 17, 17, 17, 14],
+        'P' => [30, 17, 17, 30, 16, 16, 16],
+        'Q' => [14, 17, 17, 17, 21, 18, 13],
+        'R' => [30, 17, 17, 30, 20, 18, 17],
+        'S' => [15, 16, 16, 14, 1, 1, 30],
+        'T' => [31, 4, 4, 4, 4, 4, 4],
+        'U' => [17, 17, 17, 17, 17, 17, 14],
+        'V' => [17, 17, 17, 17, 17, 10, 4],
+        'W' => [17, 17, 17, 21, 21, 21, 10],
+        'X' => [17, 17, 10, 4, 10, 17, 17],
+        'Y' => [17, 17, 10, 4, 4, 4, 4],
+        'Z' => [31, 1, 2, 4, 8, 16, 31],
+        'a' => [0, 0, 14, 1, 15, 17, 15],
+        'b' => [16, 16, 30, 17, 17, 17, 30],
+        'c' => [0, 0, 14, 17, 16, 17, 14],
+        'd' => [1, 1, 15, 17, 17, 17, 15],
+        'e' => [0, 0, 14, 17, 31, 16, 14],
+        'f' => [6, 9, 8, 28, 8, 8, 8],
+        'g' => [0, 15, 17, 17, 15, 1, 14],
+        'h' => [16, 16, 22, 25, 17, 17, 17],
+        'i' => [4, 0, 12, 4, 4, 4, 14],
+        'j' => [2, 0, 6, 2, 2, 18, 12],
+        'k' => [16, 16, 18, 20, 24, 20, 18],
+        'l' => [12, 4, 4, 4, 4, 4, 14],
+        'm' => [0, 0, 26, 21, 21, 17, 17],
+        'n' => [0, 0, 22, 25, 17, 17, 17],
+        'o' => [0, 0, 14, 17, 17, 17, 14],
+        'p' => [0, 0, 30, 17, 30, 16, 16],
+        'q' => [0, 0, 15, 17, 15, 1, 1],
+        'r' => [0, 0, 22, 25, 16, 16, 16],
+        's' => [0, 0, 15, 16, 14, 1, 30],
+        't' => [8, 8, 28, 8, 8, 9, 6],
+        'u' => [0, 0, 17, 17, 17, 19, 13],
+        'v' => [0, 0, 17, 17, 17, 10, 4],
+        'w' => [0, 0, 17, 17, 21, 21, 10],
+        'x' => [0, 0, 17, 10, 4, 10, 17],
+        'y' => [0, 0, 17, 17, 15, 1, 14],
+        'z' => [0, 0, 31, 2, 4, 8, 31],
+        '0' => [14, 17, 19, 21, 25, 17, 14],
+        '1' => [4, 12, 4, 4, 4, 4, 14],
+        '2' => [14, 17, 1, 2, 4, 8, 31],
+        '3' => [30, 1, 1, 14, 1, 1, 30],
+        '4' => [18, 18, 18, 31, 2, 2, 2],
+        '5' => [31, 16, 16, 30, 1, 1, 30],
+        '6' => [14, 16, 16, 30, 17, 17, 14],
+        '7' => [31, 1, 2, 4, 8, 8, 8],
+        '8' => [14, 17, 17, 14, 17, 17, 14],
+        '9' => [14, 17, 17, 15, 1, 1, 14],
+        '!' => [4, 4, 4, 4, 4, 0, 4],
+        '.' => [0, 0, 0, 0, 0, 12, 12],
+        ',' => [0, 0, 0, 0, 6, 4, 8],
+        ':' => [0, 4, 4, 0, 4, 4, 0],
+        ';' => [0, 4, 4, 0, 4, 4, 0],
+        '?' => [14, 17, 1, 2, 4, 0, 4],
+        '\'' | '‘' | '’' => [4, 4, 8, 0, 0, 0, 0],
+        '"' | '“' | '”' => [10, 10, 10, 0, 0, 0, 0],
+        '-' | '–' | '—' | '−' => [0, 0, 0, 31, 0, 0, 0],
+        '=' => [0, 31, 0, 0, 31, 0, 0],
+        '+' => [0, 4, 4, 31, 4, 4, 0],
+        '_' => [0, 0, 0, 0, 0, 0, 31],
+        '#' => [10, 10, 31, 10, 31, 10, 10],
+        '$' => [4, 15, 20, 14, 5, 30, 4],
+        '%' => [25, 26, 2, 4, 8, 11, 19],
+        '&' => [12, 18, 20, 8, 21, 18, 13],
+        '*' => [0, 4, 21, 14, 21, 4, 0],
+        '<' => [2, 4, 8, 16, 8, 4, 2],
+        '>' => [8, 4, 2, 1, 2, 4, 8],
+        '@' => [14, 17, 23, 21, 23, 16, 15],
+        '^' => [4, 10, 17, 0, 0, 0, 0],
+        '`' => [8, 4, 2, 0, 0, 0, 0],
+        '{' => [3, 4, 4, 8, 4, 4, 3],
+        '|' => [4, 4, 4, 4, 4, 4, 4],
+        '}' => [24, 4, 4, 2, 4, 4, 24],
+        '~' => [0, 0, 9, 21, 18, 0, 0],
+        '·' => [0, 0, 0, 4, 0, 0, 0],
+        '…' => [0, 0, 0, 0, 0, 0, 21],
+        '×' => [0, 17, 10, 4, 10, 17, 0],
+        '÷' => [0, 4, 0, 31, 0, 4, 0],
+        '±' => [4, 4, 31, 4, 4, 0, 31],
+        '°' => [6, 9, 6, 0, 0, 0, 0],
+        '←' => [0, 4, 8, 31, 8, 4, 0],
+        '→' => [0, 4, 2, 31, 2, 4, 0],
+        '↑' => [4, 14, 21, 4, 4, 4, 0],
+        '↓' => [0, 4, 4, 4, 21, 14, 4],
+        '•' => [0, 0, 4, 14, 4, 0, 0],
+        '✓' => [0, 1, 2, 18, 12, 8, 0],
+        '◻' => [31, 17, 17, 17, 17, 17, 31],
+        '/' => [1, 2, 2, 4, 8, 8, 16],
+        ' ' | '\u{a0}' => [0, 0, 0, 0, 0, 0, 0],
+        '[' => [30, 16, 16, 16, 16, 16, 30],
+        ']' => [30, 2, 2, 2, 2, 2, 30],
+        '(' => [2, 4, 8, 8, 8, 4, 2],
+        ')' => [8, 4, 2, 2, 2, 4, 8],
+        '\\' => [16, 8, 8, 4, 2, 2, 1],
+        _ => [14, 17, 1, 2, 4, 0, 4],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        TextAlign, TextFont, TextStyle, draw_text_styled, draw_text_wrapped, glyph, measure_text,
+        measure_text_styled, measure_text_wrapped, visit_text_lines,
+    };
+    use crate::{Color, Frame};
+
+    #[test]
+    fn pixel_alphabet_covers_printable_ascii_and_hud_separators() {
+        let missing = super::glyph('?');
+        for ch in (' '..='~').chain("·–—−…".chars()) {
+            let rows = super::glyph(ch);
+            assert!(rows.iter().all(|row| *row < 32), "{ch}");
+            if ch != '?' {
+                assert_ne!(rows, missing, "{ch}");
+            }
+            assert_eq!(rows == [0; 7], ch == ' ', "{ch}");
+        }
+        assert_eq!(super::glyph('—'), super::glyph('-'));
+        assert_eq!(super::glyph('·'), [0, 0, 0, 4, 0, 0, 0]);
+        assert_eq!(super::glyph('☃'), missing);
+    }
+
+    #[cfg(feature = "rustv")]
+    #[test]
+    fn pixel_raster_matches_logical_plotting_across_densities_and_nested_clips() {
+        for (w, h) in [(41, 37), (82, 74), (67, 43), (29, 19), (1, 1), (0, 0)] {
+            let mut expected = Frame::new(w, h);
+            let mut actual = Frame::new(w, h);
+            for frame in [&mut expected, &mut actual] {
+                frame.set_logical_extent(41, 37);
+            }
+            for (x, y, scale, clip) in [
+                (1, 3, 1, none()),
+                (-2, -1, 2, none()),
+                (32, 20, 3, none()),
+                (7, 5, 4, some((11, 9, 13, 15))),
+                (-13, -8, 6, some((0, 0, 13, 14))),
+                (4, 7, 3, some((30, 30, 8, 5))),
+            ] {
+                for ch in (' '..='~').chain("✓◻·–—−…☃".chars()) {
+                    for frame in [&mut expected, &mut actual] {
+                        frame.clear(Color::BLACK);
+                        if let some((cx, cy, cw, ch)) = clip {
+                            frame.push_clip_rect(2, 2, 33, 29);
+                            frame.push_clip_rect(cx, cy, cw, ch);
+                        }
+                    }
+                    super::plot_pixel_glyph(&mut expected, x, y, ch, Color::WHITE, scale);
+                    super::draw_pixel_glyph(&mut actual, x, y, ch, Color::WHITE, scale);
+                    assert!(actual.pixels() == expected.pixels(), "{w} × {h} at {x},{y} × {scale}: {ch}");
+                    expected.restore_clip(none());
+                    actual.restore_clip(none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn default_pixel_metrics_remain_compatible() {
+        assert_eq!(measure_text("AB", 1), (11, 8));
+    }
+
+    #[test]
+    fn pixel_symbols_cover_ascii_and_common_controls() {
+        for ch in ('!'..='~').chain("·…×÷±°←→↑↓".chars()) {
+            let rows = glyph(ch);
+            assert!(rows.iter().all(|&r| r < 32));
+            assert!(rows != [0; 7], "{ch}");
+            if ch != '?' {
+                assert_ne!(rows, glyph('?'), "{ch}");
+            }
+        }
+        assert_eq!(glyph('\u{a0}'), glyph(' '));
+        assert_eq!(glyph('雪'), glyph('?'));
+    }
+
+    #[test]
+    fn soft_wrap_borrows_scalar_aligned_spans_and_preserves_blank_paragraphs() {
+        let input = "  é\t \t猫  abcdefg\n\n   \n";
+        let mut spans = Vec::new();
+        let size = visit_text_lines(input, 17, TextStyle::default(), |line| {
+            assert_eq!(line.chars().count(), line.columns);
+            push(spans, (line.source, line.chars().collect::<text>()));
+        });
+        assert_eq!(spans[0], ("é\t \t猫", "é 猫".to_owned()));
+        assert_eq!(
+            spans.iter().map(|row| row.0).collect::<Vec<_>>(),
+            ["é\t \t猫", "abc", "def", "g", "", "", ""]
+        );
+        assert_eq!((size.width, size.height), (17, 56));
+        let mut rows = Vec::new();
+        visit_text_lines("猫 猫猫", 1, TextStyle::default(), |line| {
+            push(rows, line.source)
+        });
+        assert_eq!(rows, ["猫", "猫猫"]);
+    }
+
+    #[test]
+    fn unwrapped_draws_keep_the_pen_advance_and_exact_spaces() {
+        let mut frame = Frame::new(40, 20);
+        let style = TextStyle::default();
+        let size = draw_text_styled(&mut frame, 0, 0, "A  B\n", Color::WHITE, style);
+        assert_eq!((size.width, size.height), (24, 16));
+        let mut rows = Vec::new();
+        let measure = visit_text_lines("A  B\n", 0, style, |line| {
+            push(rows, line.chars().collect::<text>());
+        });
+        assert_eq!((measure.width, measure.height), (23, 16));
+        assert_eq!(rows, ["A  B", ""]);
+    }
+
+    #[test]
+    fn large_text_and_extreme_scales_are_bounded_by_the_frame() {
+        let mut frame = Frame::new(9, 6);
+        let mut style = TextStyle::with_scale(i32::MAX);
+        style.shadow = some(Color::BLACK);
+        style.align = TextAlign::Right;
+        style.char_spacing = i32::MAX;
+        style.line_spacing = i32::MAX;
+        // The first column starts just outside the frame. Only the second
+        // pixel of the top stroke of T intersects it.
+        let result = draw_text_wrapped(
+            &mut frame,
+            i32::MIN,
+            0,
+            "T\nT",
+            i32::MAX,
+            Color::WHITE,
+            style,
+        );
+        assert_eq!((result.width, result.height), (i32::MAX, i32::MAX));
+        assert!(frame.pixels().iter().all(|&p| p == Color::WHITE.argb()));
+        let size = measure_text_wrapped(&"猫".repeat(100_000), 600_000, TextStyle::default());
+        assert_eq!((size.width, size.height), (599_999, 8));
+    }
+
+    #[test]
+    fn ui_font_has_compact_predictable_metrics() {
+        let style = TextStyle::ui(1);
+        assert_eq!(style.font, TextFont::Ui);
+        assert_eq!(measure_text_styled("ABC", style), (15, 11));
+    }
+
+    #[test]
+    fn readable_ui_font_has_larger_predictable_metrics() {
+        let style = TextStyle::ui_readable(1);
+        assert_eq!(style.font, TextFont::UiReadable);
+        assert_eq!(measure_text_styled("ABC", style), (18, 13));
+    }
+
+    #[test]
+    fn comfortable_ui_font_uses_the_full_antialiased_raster() {
+        let style = TextStyle::ui_comfortable(1);
+        assert_eq!(style.font, TextFont::UiComfortable);
+        assert_eq!(measure_text_styled("ABC", style), (21, 17));
+    }
+
+    #[test]
+    fn ui_font_renders_antialiased_coverage() {
+        let mut frame = Frame::new(16, 12);
+        frame.clear(Color::WHITE);
+        let _ = draw_text_styled(&mut frame, 1, 1, "A", Color::BLACK, TextStyle::ui(1));
+
+        assert!(
+            frame
+                .pixels()
+                .iter()
+                .any(|pixel| *pixel != Color::WHITE.argb())
+        );
+        assert!(
+            frame
+                .pixels()
+                .iter()
+                .any(|pixel| *pixel != Color::WHITE.argb() && *pixel != Color::BLACK.argb())
+        );
+    }
+
+    #[test]
+    fn ui_font_preserves_antialiased_alpha_on_transparent_frames() {
+        let mut frame = Frame::new(16, 12);
+        frame.clear_transparent();
+        let _ = draw_text_styled(&mut frame, 1, 1, "A", Color::WHITE, TextStyle::ui(1));
+
+        assert!(
+            frame
+                .pixels()
+                .iter()
+                .any(|pixel| (pixel >> 24) > 0 && (pixel >> 24) < u8::MAX as u32)
+        );
+    }
+}

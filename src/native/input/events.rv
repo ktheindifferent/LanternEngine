@@ -1,0 +1,178 @@
+use rust native;
+//! Preserve short input changes between SDL event polling and the final
+//! gamepad sample. Only the final sample determines which buttons stay down.
+use super::{
+    GAMEPAD_AXIS_COUNT, GAMEPAD_BUTTON_COUNT, GAMEPAD_DIGITAL_STICK_THRESHOLD,
+    GAMEPAD_TRIGGER_BUTTON_THRESHOLD, GamepadAxis, GamepadButton, PHYSICAL_GAMEPAD_BUTTON_COUNT,
+};
+
+type Axes = [f32; GAMEPAD_AXIS_COUNT];
+
+const VIRTUAL: [GamepadButton; GAMEPAD_BUTTON_COUNT - PHYSICAL_GAMEPAD_BUTTON_COUNT] = [
+    GamepadButton::LeftTrigger, GamepadButton::RightTrigger,
+    GamepadButton::LeftStickUp, GamepadButton::LeftStickDown,
+    GamepadButton::LeftStickLeft, GamepadButton::LeftStickRight,
+];
+
+#[cfg(feature = "rustv")]
+fn mask(Axes axes) -> u8 {
+    crate::rustv::rv_gamepad_buttons(
+        axes[GamepadAxis::LeftX as usize], axes[GamepadAxis::LeftY as usize],
+        axes[GamepadAxis::LeftTrigger as usize], axes[GamepadAxis::RightTrigger as usize],
+        GAMEPAD_DIGITAL_STICK_THRESHOLD, GAMEPAD_TRIGGER_BUTTON_THRESHOLD,
+    ) as u8
+}
+
+#[cfg(any(test, not(feature = "rustv")))]
+fn reference(Axes axes) -> u8 {
+    let x = axes[GamepadAxis::LeftX as usize];
+    let y = axes[GamepadAxis::LeftY as usize];
+    let stick = GAMEPAD_DIGITAL_STICK_THRESHOLD;
+    let trigger = GAMEPAD_TRIGGER_BUTTON_THRESHOLD;
+    let buttons = [
+        axes[GamepadAxis::LeftTrigger as usize] >= trigger,
+        axes[GamepadAxis::RightTrigger as usize] >= trigger,
+        y <= -stick, y >= stick, x <= -stick, x >= stick,
+    ];
+    buttons.into_iter().enumerate().fold(0, |bits, (i, down)| bits | (u8::from(down) << i))
+}
+
+#[cfg(not(feature = "rustv"))]
+use reference as mask;
+
+pub(super) fn virtual_buttons(Axes axes) -> impl Iterator<Item = (GamepadButton, bool)> {
+    let held = mask(axes);
+    VIRTUAL.into_iter().enumerate().map(move |(i, button)| (button, held & (1 << i) != 0))
+}
+
+#[derive(Default)]
+pub(crate) struct GamepadEvents {
+    Axes axes,
+    pub(crate) [bool; GAMEPAD_BUTTON_COUNT] pressed,
+    pub(crate) [bool; GAMEPAD_BUTTON_COUNT] released,
+}
+
+impl GamepadEvents {
+    pub(crate) fn new(Axes axes) -> Self {
+        Self { axes, ..Self::default() }
+    }
+
+    pub(crate) fn button(&mut self, usize index, bool down) {
+        if index < PHYSICAL_GAMEPAD_BUTTON_COUNT {
+            self.pressed[index] |= down;
+            self.released[index] |= !down;
+        }
+    }
+
+    pub(crate) fn motion(&mut self, usize axis, f32 value) {
+        if axis < GAMEPAD_AXIS_COUNT {
+            let mut next = self.axes;
+            next[axis] = value;
+            self.sample(next);
+        }
+    }
+
+    // Include the final hardware reading. An event filter can remove
+    // one half of a tap, or the value may change after the queue drains.
+    pub(crate) fn sample(&mut self, Axes axes) {
+        let before = mask(self.axes);
+        let after = mask(axes);
+        self.axes = axes;
+        if before == after { return; }
+        for (i, button) in VIRTUAL.iter().enumerate() {
+            let bit = 1 << i;
+            let index = *button as usize;
+            self.pressed[index] |= !before & after & bit != 0;
+            self.released[index] |= before & !after & bit != 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Input, InputFrame};
+
+    fn sync(&mut Input input, mut GamepadEvents events, Axes final_axes) {
+        events.sample(final_axes);
+        input.sync_gamepad_state(
+            true, some("Pad"), final_axes, [false; GAMEPAD_BUTTON_COUNT],
+            events.pressed, events.released,
+        );
+    }
+
+    #[test]
+    fn short_taps_end_up_released_and_replay_once() {
+        let mut events = GamepadEvents::default();
+        events.button(GamepadButton::South as usize, true);
+        events.button(GamepadButton::South as usize, false);
+        events.motion(GamepadAxis::LeftTrigger as usize, 1.0);
+        events.motion(GamepadAxis::LeftTrigger as usize, 0.0);
+        events.motion(GamepadAxis::LeftX as usize, -1.0);
+        events.motion(GamepadAxis::LeftX as usize, 1.0);
+        // Simulate a missing return-to-center event. The poll supplies it.
+        let mut input = Input::default();
+        sync(&mut input, events, [0.0; GAMEPAD_AXIS_COUNT]);
+        let mut replay = Input::default();
+        InputFrame::capture(&input, &[]).apply(&mut replay, &[]);
+        for state in [&mut input, &mut replay] {
+            let taps = [GamepadButton::South, GamepadButton::LeftTrigger,
+                        GamepadButton::LeftStickLeft, GamepadButton::LeftStickRight];
+            for button in taps {
+                assert!(state.gamepad_pressed(button), "{button:?}");
+                assert!(state.gamepad_released(button), "{button:?}");
+                assert!(!state.gamepad_down(button), "{button:?}");
+            }
+            state.consume_transient();
+            for button in taps {
+                assert!(!state.gamepad_pressed(button) && !state.gamepad_released(button));
+            }
+        }
+    }
+
+    #[test]
+    fn held_axes_do_not_repeat_and_invalid_events_are_ignored() {
+        let mut input = Input::default();
+        let held = [0.0, -GAMEPAD_DIGITAL_STICK_THRESHOLD, 0.0, 0.0, 0.0,
+                    GAMEPAD_TRIGGER_BUTTON_THRESHOLD];
+        sync(&mut input, GamepadEvents::default(), held);
+        input.begin_frame();
+        let mut events = GamepadEvents::new(input.gamepad_axes);
+        events.motion(usize::MAX, 1.0);
+        events.motion(GamepadAxis::LeftY as usize, -1.0);
+        events.motion(GamepadAxis::RightTrigger as usize, 1.0);
+        events.button(PHYSICAL_GAMEPAD_BUTTON_COUNT, true);
+        events.button(usize::MAX, true);
+        sync(&mut input, events, held);
+        assert!(input.gamepad_down(GamepadButton::RightTrigger));
+        assert!(input.gamepad_down(GamepadButton::LeftStickUp));
+        for button in GamepadButton::ALL {
+            assert!(!input.gamepad_pressed(button) && !input.gamepad_released(button));
+        }
+        let mut events = GamepadEvents::new(held);
+        events.motion(GamepadAxis::RightTrigger as usize, 0.0);
+        sync(&mut input, events, held);
+        assert!(input.gamepad_pressed(GamepadButton::RightTrigger));
+        assert!(input.gamepad_released(GamepadButton::RightTrigger));
+        assert!(input.gamepad_down(GamepadButton::RightTrigger));
+    }
+
+    #[cfg(feature = "rustv")]
+    #[test]
+    fn virtual_directions_match_at_the_thresholds() {
+        let d = GAMEPAD_DIGITAL_STICK_THRESHOLD;
+        let t = GAMEPAD_TRIGGER_BUTTON_THRESHOLD;
+        let stick = [-1.0, -d, -d.next_down(), 0.0, d.next_down(), d, 1.0];
+        let trigger = [0.0, t.next_down(), t, 1.0];
+        for x in stick {
+            for y in stick {
+                for l in trigger {
+                    for r in trigger {
+                        let axes = [x, y, 0.5, -0.5, l, r];
+                        assert_eq!(mask(axes), reference(axes), "{axes:?}");
+                    }
+                }
+            }
+        }
+    }
+}

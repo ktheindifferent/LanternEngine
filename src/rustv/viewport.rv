@@ -1,0 +1,67 @@
+// Orthographic 2D scene coordinates. Positive Y points down. The inverse
+// accepts off-screen positions so dragging across a window still works.
+use std math;
+
+copy struct TileRange(int first, int past);
+
+export fn scene_project(V2 focus, V2 size, f32 zoom, V2 point) -> V2 {
+    return add2(scale2(size, 0.5), scale2(sub2(point, focus), zoom));
+}
+
+export fn scene_unproject(V2 focus, V2 size, f32 zoom, V2 point) -> V2 {
+    return add2(focus, div2(sub2(point, scale2(size, 0.5)), zoom));
+}
+
+// Use the same rounded centers as sprite rendering. Computing floor of
+// an inverse coordinate instead can skip cells far from the world origin.
+fn tile_boundary(f32 origin, f32 tile, int count, f32 focus, f32 extent, f32 zoom,
+    bool upper) -> int {
+    let half = tile * zoom * 0.5;
+    let mut low = 0;
+    let mut high = count;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let world = origin + (math.from_int(middle) + 0.5) * tile;
+        let center = extent * 0.5 + (world - focus) * zoom;
+        let before = if upper { center - half <= extent } else { center + half < 0.0 };
+        if before { low = middle + 1; } else { high = middle; }
+    }
+    return low;
+}
+
+export fn visible_tiles(f32 origin, f32 tile, int count, f32 focus, f32 extent,
+    f32 zoom) -> TileRange {
+    if tile <= 0.0 || !math.finite(origin) || !math.finite(tile * zoom) {
+        return TileRange(0, 0);
+    }
+    return TileRange(tile_boundary(origin, tile, count, focus, extent, zoom, false),
+                     tile_boundary(origin, tile, count, focus, extent, zoom, true));
+}
+
+// Perform the fit in CSS pixels before rounding either axis. Retain f64
+// so fractional layout sizes land on the same even pixels as the browser.
+copy struct CanvasSize(int width, int height);
+
+fn canvas_edge(f64 size, f64 scale, int minimum, int maximum) -> int {
+    let pairs = math.saturating_int64(math.round64(size * scale * 0.5f64));
+    if pairs < minimum / 2 { return minimum; }
+    if pairs > maximum / 2 { return maximum; }
+    return pairs * 2;
+}
+
+export fn canvas_size(f64 width, f64 height, f64 density, int min_width, int min_height,
+                      int max_width, int max_height) -> CanvasSize {
+    if !math.finite64(width) || !math.finite64(height) || !math.finite64(density) ||
+        width < 1.0f64 || height < 1.0f64 || density <= 0.0f64 ||
+        min_width < 2 || min_height < 2 || min_width > max_width || min_height > max_height ||
+        (min_width & 1) != 0 || (min_height & 1) != 0 ||
+        (max_width & 1) != 0 || (max_height & 1) != 0 {
+        return CanvasSize(0, 0);
+    }
+    let x = math.real(max_width) / width;
+    let y = math.real(max_height) / height;
+    let limit = if x < y { x } else { y };
+    let scale = if density < limit { density } else { limit };
+    return CanvasSize(canvas_edge(width, scale, min_width, max_width),
+                      canvas_edge(height, scale, min_height, max_height));
+}

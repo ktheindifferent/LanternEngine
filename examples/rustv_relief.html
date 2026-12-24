@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#061621">
+  <link rel="icon" href="data:,">
+  <title>Relief · LanternEngine</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: radial-gradient(ellipse at top, #1a4252, #061621 70%);
+      color: #fcf7e7; font: 1rem/1.5 system-ui, sans-serif;
+      display: grid; place-items: center; min-height: 100vh; min-height: 100dvh;
+    }
+    main { width: min(92vw, 132dvh, 64rem); padding: 1rem 0; }
+    header, footer { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+    h1 { font-size: 1.15rem; letter-spacing: -.03em; margin: 0; }
+    header span { font: bold .73rem monospace; color: #7aeed1; letter-spacing: .09em; }
+    section {
+      position: relative; margin: 1.2rem 0; overflow: hidden; aspect-ratio: 16/9; border-radius: 1.3rem;
+      background: #0b1b31; box-shadow: 0 0 0 1px #b7eee928, 0 1.8rem 5rem #0004;
+    }
+    canvas {
+      display: block; width: 100% !important; height: 100% !important; touch-action: none;
+      user-select: none; -webkit-touch-callout: none; cursor: grab;
+    }
+    canvas:active { cursor: grabbing; }
+    canvas:focus-visible { outline: 2px solid #7aeed1; outline-offset: -2px; border-radius: 1.3rem; }
+    p { margin: 0; }
+    #status { position: absolute; inset: 45% 0 auto; text-align: center; pointer-events: none; }
+    footer { color: #bed5db; font-size: .95rem; }
+    kbd { font: bold .87em monospace; background: #1f4559; border-radius: .36rem; padding: .18em .5em; }
+    @media (max-width: 640px) {
+      footer { display: grid; }
+      header span { font-size: .64rem; }
+      section { border-radius: .8rem; }
+    }
+    @media (max-height: 530px) and (orientation: landscape) {
+      header, footer { display: none; }
+      main { width: min(100vw, 177.77dvh); padding: 0; }
+      section { margin: 0; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header><h1>LanternEngine</h1><span>RUSTV / TERRAIN</span></header>
+    <section>
+      <canvas id="canvas" width="800" height="450" tabindex="0" aria-label="A mountain island with an adjustable tide and orbit camera" aria-describedby="help keys"></canvas>
+      <p id="status" role="status">Loading Relief…</p>
+    </section>
+    <footer>
+      <p id="help">Drag to orbit. Use + or − to change the tide.</p>
+      <p id="keys"><kbd>← →</kbd> Turn &nbsp; <kbd>↑ ↓</kbd> Tide &nbsp; <kbd>Space</kbd> Next &nbsp; <kbd>R</kbd> Reset</p>
+    </footer>
+  </main>
+  <script>
+    const surface = document.getElementById("canvas");
+    const message = document.getElementById("status");
+    function failed() {
+      message.textContent = "Could not start Relief. Check the browser console.";
+      message.hidden = false;
+    }
+    surface.addEventListener("pointerdown", event => {
+      surface.focus({ preventScroll: true });
+      if (event.pointerType !== "mouse") event.preventDefault();
+    });
+    surface.addEventListener("keydown", event => {
+      if (["Space", "ArrowUp", "ArrowDown", "ArrowRight", "ArrowLeft"].includes(event.code)) {
+        event.preventDefault();
+      }
+    });
+    window.Module = {
+      canvas: surface,
+      onRuntimeInitialized() {
+        message.hidden = true;
+        surface.focus({ preventScroll: true });
+      },
+      onAbort: failed,
+    };
+  </script>
+  <script src="rustv_relief.js" onerror="failed()"></script>
+</body>
+</html>

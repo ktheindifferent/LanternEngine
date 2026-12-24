@@ -38,9 +38,31 @@ jobs:
             pkg-config
       - name: Install Rust quality components
         run: rustup component add clippy rustfmt
+      - name: Check out the RustV 0.1.0 development tools
+        uses: actions/checkout@v4
+        with:
+          repository: ktheindifferent/RustV
+          ref: b8fd2a6019b2cf2f0c58eca47f6ba262dc8a7dc6
+          path: .rustv-tools
+          persist-credentials: false
+      - name: Prepare matching RustV compiler and importer
+        run: |
+          make -C .rustv-tools build/rustv1 build/rustv-import build/sdk.version
+          echo "RUSTV_COMPILER=$GITHUB_WORKSPACE/.rustv-tools/build/rustv1" >> "$GITHUB_ENV"
       - name: Check formatting
         run: cargo fmt --all --check
-      - name: Test
-        run: cargo test --locked
+      - name: Check Android package selection
+        run: |
+          sh -n tools/android/build-apk.sh
+          python3 -B tools/android/test_stage.py
+      - name: Verify native RustV modules
+        run: '"$RUSTV_COMPILER" project verify src/native'
+      - name: Test both implementations
+        run: |
+          cargo test --locked
+          cargo test --locked --no-default-features
+          scripts/check-rustv.sh
       - name: Lint all targets
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --no-default-features -- -D warnings

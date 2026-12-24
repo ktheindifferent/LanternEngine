@@ -7,6 +7,16 @@ def lanternLabel = providers.gradleProperty('LANTERN_LABEL').get()
 def lanternVersion = providers.gradleProperty('LANTERN_VERSION').get()
 def lanternVersionCode = providers.gradleProperty('LANTERN_VERSION_CODE').get().toInteger()
 def lanternOrientation = providers.gradleProperty('LANTERN_ORIENTATION').get()
+// SDLActivity applies its own orientation policy when a resizable window
+// is created. Keep it in sync with the manifest's initial orientation.
+def sdlOrientations = [
+    landscape: 'LandscapeLeft',
+    sensorLandscape: 'LandscapeLeft LandscapeRight',
+    portrait: 'Portrait',
+    sensorPortrait: 'Portrait PortraitUpsideDown',
+    unspecified: 'LandscapeLeft LandscapeRight Portrait PortraitUpsideDown',
+]
+def verifier = file('libs/rustls-platform-verifier.aar')
 
 android {
     namespace = lanternApplicationId
@@ -14,13 +24,16 @@ android {
 
     defaultConfig {
         applicationId lanternApplicationId
-        minSdkVersion 21
+        // The verifier's Android library requires API 22. The shared SDL
+        // library and applications without the verifier still target 21.
+        minSdkVersion verifier.isFile() ? 22 : 21
         targetSdkVersion 35
         versionCode lanternVersionCode
         versionName lanternVersion
         manifestPlaceholders = [
             lanternLabel: lanternLabel,
             lanternOrientation: lanternOrientation,
+            lanternSDLOrientations: sdlOrientations[lanternOrientation],
         ]
     }
 
@@ -31,6 +44,8 @@ android {
     packagingOptions {
         jniLibs {
             useLegacyPackaging true
+            // stage.py strips and verifies the libraries before Gradle runs.
+            keepDebugSymbols += ['**/libSDL3.so', '**/libmain.so']
         }
     }
 
@@ -52,4 +67,10 @@ android {
 
 dependencies {
     implementation fileTree(include: ['*.jar'], dir: 'libs')
+    // The Android verifier's AAR comes from the resolved Cargo package.
+    // Its local POM does not declare the required Kotlin runtime.
+    if (verifier.isFile()) {
+        implementation files(verifier)
+        implementation 'org.jetbrains.kotlin:kotlin-stdlib:1.9.21'
+    }
 }

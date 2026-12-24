@@ -1,0 +1,129 @@
+use rust native;
+//! Camera color and depth attachments owned by the WebGL context.
+//! The texture handle still identifies an ordinary asset outside this submission.
+
+use glow::HasContext;
+
+use super::{WebGlContext, color_f32};
+use crate::{GraphicsRenderTexture, GraphicsResources};
+
+pub(super) struct CameraTarget {
+    (i32, i32) extent,
+    glow::NativeFramebuffer framebuffer,
+    glow::NativeRenderbuffer depth,
+    pub(super) glow::NativeTexture color,
+}
+
+impl CameraTarget {
+    fn new(&glow::Context gl, i32 width, i32 height) -> result<Self, text> {
+        unsafe {
+            let limit = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE)
+                .min(gl.get_parameter_i32(glow::MAX_RENDERBUFFER_SIZE));
+            if width > limit || height > limit {
+                return err(format!("WebGL camera extent {width}x{height} exceeds {limit}"));
+            }
+
+            let framebuffer = gl.create_framebuffer()?;
+            let color = gl.create_texture().inspect_err(|_| gl.delete_framebuffer(framebuffer))?;
+            let depth = gl.create_renderbuffer().inspect_err(|_| {
+                gl.delete_framebuffer(framebuffer);
+                gl.delete_texture(color);
+            })?;
+            let target = Self { extent: (width, height), framebuffer, depth, color };
+
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, some(color));
+            // The main scene applies exposure and tone mapping exactly once.
+            // Keep linear HDR where supported, otherwise use WebGL 2's
+            // guaranteed color-renderable normalized format.
+            let hdr = gl.supported_extensions().iter().any(|name| {
+                matches!(name.as_str(), "EXT_color_buffer_float" | "GL_EXT_color_buffer_float")
+            });
+            let format = if hdr { glow::RGBA16F } else { glow::RGBA8 };
+            gl.tex_storage_2d(glow::TEXTURE_2D, 1, format, width, height);
+            for parameter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, glow::LINEAR as i32);
+            }
+            for parameter in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, glow::CLAMP_TO_EDGE as i32);
+            }
+            gl.bind_texture(glow::TEXTURE_2D, none());
+            gl.bind_renderbuffer(glow::RENDERBUFFER, some(depth));
+            gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, width, height);
+            gl.bind_renderbuffer(glow::RENDERBUFFER, none());
+
+            gl.bind_framebuffer(glow::FRAMEBUFFER, some(framebuffer));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, some(color), 0,
+            );
+            gl.framebuffer_renderbuffer(
+                glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::RENDERBUFFER, some(depth),
+            );
+            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, none());
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                target.destroy(gl);
+                return err(format!("WebGL camera framebuffer is incomplete (0x{status:x})"));
+            }
+            ok(target)
+        }
+    }
+
+    fn destroy(&self, &glow::Context gl) {
+        unsafe {
+            gl.delete_framebuffer(self.framebuffer);
+            gl.delete_renderbuffer(self.depth);
+            gl.delete_texture(self.color);
+        }
+    }
+}
+
+impl WebGlContext {
+    pub(super) fn retain_cameras(&mut self, &[GraphicsRenderTexture] cameras) {
+        self.camera_targets.retain(|handle, target| {
+            let keep = cameras.iter().any(|view| {
+                view.texture() == *handle
+                    && (view.width() as i32, view.height() as i32) == target.extent
+            });
+            if !keep {
+                target.destroy(&self.gl);
+            }
+            keep
+        });
+    }
+
+    pub(super) fn draw_cameras(
+        &mut self,
+        &[GraphicsRenderTexture] cameras,
+        &GraphicsResources resources,
+    ) -> result<(), text> {
+        self.retain_cameras(cameras);
+        // GraphicsSubmission already checked dimensions, distinct handles,
+        // color-only bindings and the absence of feedback between cameras.
+        for view in cameras {
+            let width = view.width() as i32;
+            let height = view.height() as i32;
+            let handle = view.texture();
+            let target = match self.camera_targets.entry(handle) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(CameraTarget::new(&self.gl, width, height)?)
+                }
+            };
+            let framebuffer = target.framebuffer;
+            let packet = view.packet();
+            let clear = color_f32(packet.environment().clear_color);
+            unsafe {
+                self.gl.bind_framebuffer(glow::FRAMEBUFFER, some(framebuffer));
+                self.gl.depth_mask(true);
+                // Match the scene shader's conversion to linear light.
+                self.gl.clear_color(clear[0] * clear[0], clear[1] * clear[1], clear[2] * clear[2], 1.0);
+                self.gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+                let result = self.draw_scene(packet, resources, width, height, some(framebuffer));
+                self.gl.bind_framebuffer(glow::FRAMEBUFFER, none());
+                result.map_err(|error| format!("WebGL camera {handle}: {error}"))?;
+            }
+        }
+        ok(())
+    }
+}

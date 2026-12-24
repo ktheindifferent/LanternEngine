@@ -1,0 +1,116 @@
+// Stereo mixing over borrowed, interleaved f32 channels. The host owns the
+// queue and supplies exactly the output frames for this voice, including
+// any earlier voices already mixed into the same segment.
+use native;
+use std math;
+
+// Convert elapsed time to whole output frames. Keep the rounding error for
+// the next segment, so presenting the same ticks in batches gives equal audio.
+copy struct AudioSpan(int frames, f64 remainder);
+
+export fn audio_span(int rate, f32 seconds, f64 carried) -> AudioSpan {
+    if !math.finite(seconds) || seconds <= 0.0 || rate == 0 {
+        return AudioSpan(0, carried);
+    }
+    let exact = math.real(rate) * math.widen(seconds) + carried;
+    if exact < 0.5f64 { return AudioSpan(0, exact); }
+    let frames = math.saturating_int64(math.round64(exact));
+    return AudioSpan(frames, exact - math.real(frames));
+}
+
+export fn audio_peak(native.F32View samples) -> f32 {
+    let mut peak = 0.0;
+    for i in 0..native.f32_length(samples) {
+        peak = math.max(peak, math.abs(native.f32_get(samples, i)));
+    }
+    return peak;
+}
+
+export fn audio_rms(native.F32View samples) -> f32 {
+    let count = native.f32_length(samples);
+    if count == 0 { return 0.0; }
+    let mut energy = 0.0f64;
+    for i in 0..count {
+        let sample = math.widen(native.f32_get(samples, i));
+        energy += sample * sample;
+    }
+    return math.narrow(math.sqrt64(energy / math.real(count)));
+}
+
+fn audio_add(native.F32Buffer dst, int i, f32 left, f32 right) -> unit {
+    let mixed = native.f32_view(dst);
+    native.f32_set(dst, i, native.f32_get(mixed, i) + left);
+    native.f32_set(dst, i + 1, native.f32_get(mixed, i + 1) + right);
+}
+
+export fn audio_tone(native.F32Buffer dst, int duration, f32 rate, f32 hz, f32 gain, f32 volume) -> unit {
+    let frames = native.f32_length(native.f32_view(dst)) / 2;
+    for i in 0..frames {
+        let t = math.from_int(i) / rate;
+        let envelope = 1.0 - math.from_int(i) / math.from_int(duration);
+        let sample = math.sin(t * hz * 6.2831855) * gain * envelope * volume;
+        audio_add(dst, 2 * i, sample, sample);
+    }
+}
+
+export fn audio_noise(native.F32Buffer dst, int duration, int initial, f32 gain, f32 volume) -> unit {
+    let frames = native.f32_length(native.f32_view(dst)) / 2;
+    let mut seed = initial & 0xffffffff;
+    for i in 0..frames {
+        // xorshift32 wraps at 32 bits on every target.
+        seed = (seed ^ (seed << 13)) & 0xffffffff;
+        seed = seed ^ (seed >> 17);
+        seed = (seed ^ (seed << 5)) & 0xffffffff;
+        let noise = (math.from_int(seed & 0xffff) / 32768.0 - 1.0) * gain;
+        let envelope = 1.0 - math.from_int(i) / math.from_int(duration);
+        let sample = noise * envelope * volume;
+        audio_add(dst, 2 * i, sample, sample);
+    }
+}
+
+// Store whole frames separately from phase, in units of 1 / output_rate.
+// Splitting callbacks or changing the target rate must not add an extra
+// sample to the end of a clip.
+copy struct AudioVoice(f64 frame, f64 phase, f64 period, f64 step, f64 remainder,
+                       f32 left, f32 right, bool looping);
+copy struct AudioPosition(f64 frame, f64 phase, int written, bool finished);
+
+fn audio_lerp(native.F32View src, int a, int b, f32 fraction) -> f32 {
+    let value = native.f32_get(src, a);
+    let next = native.f32_get(src, b);
+    let delta = next - value;
+    if !math.finite(delta) { return value * (1.0 - fraction) + next * fraction; }
+    return value + delta * fraction;
+}
+
+export fn audio_mix(native.F32View src, native.F32Buffer dst, AudioVoice voice) -> AudioPosition {
+    let frames = native.f32_length(src) / 2;
+    let count = native.f32_length(native.f32_view(dst)) / 2;
+    let end = math.real(frames);
+    let mut position = voice.frame;
+    let mut phase = voice.phase;
+    if frames == 0 || voice.period <= 0.0f64 { return AudioPosition(0.0f64, 0.0f64, 0, true); }
+    if position >= end {
+        if !voice.looping { return AudioPosition(end, 0.0f64, 0, true); }
+        position = math.rem_euclid64(position, end);
+    }
+    for i in 0..count {
+        let first = math.saturating_int64(position);
+        let fraction = math.narrow(phase / voice.period);
+        let second = if first + 1 < frames { first + 1 } else if voice.looping { 0 } else { first };
+        let left = audio_lerp(src, first * 2, second * 2, fraction);
+        let right = audio_lerp(src, first * 2 + 1, second * 2 + 1, fraction);
+        audio_add(dst, 2 * i, left * voice.left, right * voice.right);
+        position += voice.step;
+        phase += voice.remainder;
+        if phase >= voice.period {
+            phase -= voice.period;
+            position += 1.0f64;
+        }
+        if position >= end {
+            if !voice.looping { return AudioPosition(end, 0.0f64, i + 1, true); }
+            position = math.rem_euclid64(position, end);
+        }
+    }
+    return AudioPosition(position, phase, count, false);
+}

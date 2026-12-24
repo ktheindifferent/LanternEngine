@@ -1,0 +1,1081 @@
+use rust native;
+mod wave;
+#[cfg(any(test, not(feature = "rustv")))]
+mod reference;
+#[cfg(all(test, feature = "rustv"))]
+mod comparison;
+#[cfg(not(feature = "rustv"))]
+use reference::{mix_noise, mix_tone, peak, rms};
+#[cfg(feature = "rustv")]
+use crate::rustv::{rv_audio_noise as mix_noise, rv_audio_peak as peak, rv_audio_rms as rms,
+                   rv_audio_tone as mix_tone};
+
+/// Decoded, interleaved stereo audio suitable for deterministic runtime mixing.
+///
+/// Lantern keeps decoded clips independent of the output device rate. `Audio`
+/// linearly resamples while mixing, which lets authoring retain a source master
+/// while packaged games choose the device format.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioClip {
+    u32 sample_rate,
+    u16 source_channels,
+    list<f32> samples,
+}
+
+impl AudioClip {
+    fn check_rate(u32 sample_rate) -> result<(), text> {
+        if !(8_000..=192_000).contains(&sample_rate) {
+            return err(format!(
+                "audio sample rate {sample_rate} is outside the supported 8000..=192000 Hz range"
+            ));
+        }
+        ok(())
+    }
+
+    /// Render exactly `frames` stereo pairs without opening an audio device.
+    ///
+    /// Every voice starts at the beginning of the clip. An empty mix yields
+    /// silence. Longer tones keep their original envelope and stop at the
+    /// requested boundary. A sampled voice advances only by the rendered time.
+    /// The final sum is clipped to [-1, 1] once, after all voices have mixed.
+    pub fn render(
+        u32 sample_rate, usize frames, impl FnOnce(&mut Audio) mix,
+    ) -> result<Self, text> {
+        Self::check_rate(sample_rate)?;
+        if frames == 0 {
+            return err("render a positive number of audio frames".to_string());
+        }
+        let channels = frames.checked_mul(2).ok_or("audio clip length overflow")?;
+        let mut queue = Vec::new();
+        queue.try_reserve_exact(channels).map_err(|_| "audio clip is too large")?;
+        queue.resize(channels, 0.0);
+        let mut audio = Audio::with_queue(sample_rate as i32, 1.0, queue);
+        audio.segment_active = true;
+        audio.segment_frames = frames;
+        audio.timeline_frames = frames;
+        audio.fixed_output = true;
+        mix(&mut audio);
+        audio.drain();
+        Self::from_stereo_samples(sample_rate, audio.queue)
+    }
+
+    /// Render an offline sequence one block at a time. The callback receives
+    /// the first frame index and the number of frames in this block. The
+    /// last block may be shorter. Procedural sounds can ring across blocks.
+    /// Keep one cursor per sampled voice and mix it in each active block.
+    pub fn render_blocks(
+        u32 sample_rate, usize frames, usize block_frames,
+        mut impl FnMut(&mut Audio, usize, usize) mix,
+    ) -> result<Self, text> {
+        if block_frames == 0 {
+            return err("render a positive number of frames per block".to_string());
+        }
+        Self::render(sample_rate, frames, |audio| {
+            let mut start = 0;
+            while start < frames {
+                let count = block_frames.min(frames - start);
+                audio.segment_start_frame = start;
+                audio.segment_frames = count;
+                mix(audio, start, count);
+                start += count;
+            }
+        })
+    }
+
+    pub fn from_stereo_samples(u32 sample_rate, list<f32> samples) -> result<Self, text> {
+        Self::check_rate(sample_rate)?;
+        if is_empty(samples) || !len(samples).is_multiple_of(2) {
+            return err("audio clip must contain complete interleaved stereo frames".to_string());
+        }
+        if samples.iter().any(|sample| !sample.is_finite()) {
+            return err("audio clip contains a non-finite sample".to_string());
+        }
+        ok(Self {
+            sample_rate,
+            source_channels: 2,
+            samples,
+        })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn source_channels(&self) -> u16 {
+        self.source_channels
+    }
+
+    pub fn frame_count(&self) -> usize {
+        len(self.samples) / 2
+    }
+
+    pub fn duration_seconds(&self) -> f32 {
+        self.frame_count() as f32 / self.sample_rate as f32
+    }
+
+    pub fn peak_amplitude(&self) -> f32 {
+        peak(&self.samples)
+    }
+
+    pub fn rms_amplitude(&self) -> f32 {
+        rms(&self.samples)
+    }
+
+    /// The decoded master, in interleaved left/right order at `sample_rate()`.
+    pub fn stereo_samples(&self) -> &[f32] {
+        &self.samples
+    }
+
+    /// Fill a waveform preview with the absolute peak across both channels.
+    /// A short clip repeats frames to fill every column. No frames are
+    /// skipped when several must share a column. Values retain headroom.
+    pub fn waveform_peaks(&self, &mut [f32] output) {
+        let count = len(output);
+        let boundary = |i: usize| (i as u128 * self.frame_count() as u128 / count as u128) as usize;
+        for (i, peak) in output.iter_mut().enumerate() {
+            let first = boundary(i);
+            let end = boundary(i + 1).max(first + 1);
+            *peak = self.samples[first * 2..end * 2]
+                .iter()
+                .fold(0.0_f32, |max, sample| max.max(sample.abs()));
+        }
+    }
+
+    /// Add this clip to an existing interleaved stereo block without
+    /// allocating or clipping. Returns the number of output frames mixed.
+    /// The tail stays unchanged if a non-looping clip ends inside the block.
+    /// A zero rate or incomplete stereo pair leaves both inputs untouched.
+    pub fn mix_into(
+        &self,
+        &mut AudioClipCursor cursor,
+        &mut [f32] output,
+        u32 output_rate,
+        AudioClipPlayback playback,
+    ) -> result<usize, text> {
+        if output_rate == 0 || !len(output).is_multiple_of(2) {
+            return err("mixing needs a positive rate and complete stereo frames".to_string());
+        }
+        ok(self.mix_frames(cursor, output, output_rate, playback))
+    }
+
+    fn mix_frames(
+        &self,
+        &mut AudioClipCursor cursor,
+        &mut [f32] output,
+        u32 output_rate,
+        AudioClipPlayback playback,
+    ) -> usize {
+        if is_empty(output) || (cursor.finished && !playback.looping) {
+            return 0;
+        }
+        let rate = if playback.rate.is_finite() {
+            playback.rate.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        // Keep the fractional source frame in units of 1 / output_rate.
+        // Dividing the step up front can add a spurious last sample even
+        // with compensated summation (e.g. 8,000 Hz into 44,056 Hz).
+        let period = f64::from(output_rate);
+        let stride = f64::from(self.sample_rate) * f64::from(rate);
+        let step = (stride / period).floor();
+        let remainder = stride - step * period;
+        if cursor.output_rate != output_rate {
+            cursor.phase = cursor.fraction() * period;
+            cursor.output_rate = output_rate;
+        }
+        let pan = if playback.pan.is_finite() {
+            playback.pan.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let gain = if playback.gain.is_finite() {
+            playback.gain.max(0.0)
+        } else {
+            0.0
+        };
+        let left = gain * (1.0 - pan.max(0.0));
+        let right = gain * (1.0 + pan.min(0.0));
+        if cursor.finish_or_wrap(self.frame_count() as f64, playback.looping) {
+            return 0;
+        }
+        #[cfg(feature = "rustv")]
+        {
+            use crate::rustv::{rv_AudioVoice, rv_audio_mix};
+            let position = rv_audio_mix(&self.samples, output, rv_AudioVoice {
+                p_frame: cursor.frame, p_phase: cursor.phase, p_period: period,
+                p_step: step, p_remainder: remainder, p_left: left, p_right: right,
+                p_looping: playback.looping,
+            });
+            cursor.frame = position.p_frame;
+            cursor.phase = position.p_phase;
+            cursor.finished = position.p_finished;
+            position.p_written as usize
+        }
+        #[cfg(not(feature = "rustv"))]
+        reference::mix(
+            self.stereo_frames(), output, cursor, (step, remainder), [left, right], playback.looping,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AudioClipCursor {
+    f64 frame,
+    f64 phase,
+    u32 output_rate,
+    bool finished,
+}
+
+impl AudioClipCursor {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn finished(self) -> bool {
+        self.finished
+    }
+
+    /// Current source frame, including the fractional resampling position.
+    pub fn position(self) -> f64 {
+        self.frame + self.fraction()
+    }
+
+    fn fraction(self) -> f64 {
+        self.phase / f64::from(self.output_rate.max(1))
+    }
+
+    /// Seek in source frames. Invalid positions leave the cursor unchanged.
+    /// The position immediately after the last frame is a valid end marker.
+    pub fn seek(&mut self, &AudioClip clip, f64 frame) -> bool {
+        let end = clip.frame_count() as f64;
+        if !(0.0..=end).contains(&frame) {
+            return false;
+        }
+        self.frame = frame.floor();
+        self.phase = frame - self.frame;
+        self.output_rate = 1;
+        self.finished = frame == end;
+        true
+    }
+
+    fn finish_or_wrap(&mut self, f64 end, bool looping) -> bool {
+        if self.frame >= end {
+            if looping {
+                self.frame %= end;
+            } else {
+                self.frame = end;
+                self.phase = 0.0;
+                self.finished = true;
+                return true;
+            }
+        }
+        self.finished = false;
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioClipPlayback {
+    pub f32 gain,
+    pub f32 pan,
+    pub f32 rate,
+    pub bool looping,
+}
+
+impl Default for AudioClipPlayback {
+    fn default() -> Self {
+        Self {
+            gain: 1.0,
+            pan: 0.0,
+            rate: 1.0,
+            looping: false,
+        }
+    }
+}
+
+pub struct Audio {
+    i32 sample_rate,
+    f32 volume,
+    list<f32> queue,
+    // The queue can hold unplayed voices beyond the current presentation.
+    // Segment offsets are relative to the first unconsumed frame.
+    usize head_frame,
+    f64 frame_remainder,
+    usize segment_start_frame,
+    usize segment_frames,
+    usize timeline_frames,
+    bool segment_active,
+    bool fixed_output,
+}
+
+impl Audio {
+    pub fn new(i32 sample_rate, f32 volume) -> Self {
+        let sample_rate = if sample_rate > 0 { sample_rate } else { 44_100 };
+        Self::with_queue(sample_rate, volume, Vec::with_capacity(sample_rate.min(192_000) as usize))
+    }
+
+    fn with_queue(i32 sample_rate, f32 volume, list<f32> queue) -> Self {
+        Self {
+            sample_rate,
+            volume: Self::level(volume),
+            queue,
+            head_frame: 0,
+            frame_remainder: 0.0,
+            segment_start_frame: 0,
+            segment_frames: 0,
+            timeline_frames: 0,
+            segment_active: false,
+            fixed_output: false,
+        }
+    }
+
+    pub fn sample_rate(&self) -> i32 {
+        self.sample_rate
+    }
+
+    fn level(f32 value) -> f32 {
+        if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    pub fn set_volume(&mut self, f32 volume) {
+        self.volume = Self::level(volume);
+    }
+
+    /// Opens one simulation-time mixing segment.
+    ///
+    /// Engine loops call this before each game update. Sounds emitted in that
+    /// update share the segment start instead of serializing behind one
+    /// another, while catch-up updates retain their chronological separation.
+    pub(crate) fn begin_update(&mut self, f32 seconds) {
+        self.segment_active = true;
+        self.segment_start_frame = self.timeline_frames;
+        self.segment_frames = 0;
+        if !seconds.is_finite() || seconds <= 0.0
+            || self.sample_rate as f64 * f64::from(seconds) >= (isize::MAX / 8) as f64
+        {
+            return;
+        }
+        #[cfg(feature = "rustv")]
+        let (frames, remainder) = {
+            let span = crate::rustv::rv_audio_span(self.sample_rate.max(0) as int, seconds, self.frame_remainder);
+            (span.p_frames as usize, span.p_remainder)
+        };
+        #[cfg(not(feature = "rustv"))]
+        let (frames, remainder) = reference::span(self.sample_rate, seconds, self.frame_remainder);
+        let some(end) = self.timeline_frames.checked_add(frames) else { return; };
+        if self.ensure_frames(end) {
+            self.frame_remainder = remainder;
+            self.segment_frames = frames;
+            self.timeline_frames = end;
+        }
+    }
+
+    pub fn tone(&mut self, f32 hz, f32 seconds, f32 gain) {
+        if !hz.is_finite() || !gain.is_finite() { return; }
+        let frames = self.seconds_to_frames(seconds);
+        let rate = self.sample_rate as f32;
+        let volume = self.volume;
+        mix_tone(self.voice_window(frames), frames as int, rate, hz, gain, volume);
+    }
+
+    pub fn noise_burst(&mut self, f32 seconds, f32 gain, u32 seed) {
+        if !gain.is_finite() { return; }
+        let frames = self.seconds_to_frames(seconds);
+        let volume = self.volume;
+        mix_noise(self.voice_window(frames), frames as int, seed as int, gain, volume);
+    }
+
+    /// Mixes a decoded clip into the current update segment and advances its
+    /// caller-owned cursor. Returning `false` means a non-looping clip ended,
+    /// including when its last frame exactly filled the output segment.
+    pub fn mix_clip(
+        &mut self,
+        &AudioClip clip,
+        &mut AudioClipCursor cursor,
+        f32 seconds,
+        AudioClipPlayback playback,
+    ) -> bool {
+        if cursor.finished && !playback.looping {
+            return false;
+        }
+        // Fixed-step games can deliberately cap simulation catch-up after a
+        // slow presentation. The engine opens a segment spanning wall-clock
+        // playback time in that case, so sampled voices remain continuous
+        // without forcing extra gameplay updates. Direct callers that have
+        // not opened a segment retain the explicit duration contract.
+        let output_frames = if self.segment_active {
+            self.segment_frames
+        } else {
+            self.seconds_to_frames(seconds)
+        };
+        if output_frames == 0 || clip.frame_count() == 0 {
+            return !cursor.finished;
+        }
+
+        let output_rate = self.sample_rate as u32;
+        let playback = AudioClipPlayback { gain: playback.gain * self.volume, ..playback };
+        clip.mix_frames(cursor, self.voice_window(output_frames), output_rate, playback);
+        !cursor.finished
+    }
+
+    fn seconds_to_frames(&self, f32 seconds) -> usize {
+        let frames = self.sample_rate.max(0) as f32 * seconds;
+        // Reject durations that cannot describe a stereo f32 slice before
+        // casting. Saturating an infinity to usize::MAX would wrap indices.
+        if !frames.is_finite() || frames > (isize::MAX as usize / 8) as f32 { return 0; }
+        frames as usize
+    }
+
+    fn ensure_frames(&mut self, usize frames) -> bool {
+        if frames > isize::MAX as usize / 8 { return false; }
+        // Reuse the consumed prefix before allocating more room. Sliding
+        // the head avoids copying the tail on every presentation.
+        if self.head_frame != 0 && self.head_frame + frames > self.queue.capacity() / 2 {
+            let consumed = self.head_frame * 2;
+            self.queue.copy_within(consumed.., 0);
+            self.queue.truncate(len(self.queue) - consumed);
+            self.head_frame = 0;
+        }
+        let needed = (self.head_frame + frames) * 2;
+        if needed > len(self.queue) {
+            if self.queue.try_reserve(needed - len(self.queue)).is_err() { return false; }
+            self.queue.resize(needed, 0.0);
+        }
+        true
+    }
+
+    fn voice_window(&mut self, usize frames) -> &mut [f32] {
+        if self.fixed_output {
+            let start = self.segment_start_frame;
+            let count = frames.min(self.timeline_frames - start);
+            return &mut self.queue[start * 2..(start + count) * 2];
+        }
+        let start = if self.segment_active {
+            self.segment_start_frame
+        } else {
+            len(self.queue) / 2 - self.head_frame
+        };
+        let some(end) = start.checked_add(frames) else { return &mut []; };
+        if !self.ensure_frames(end) { return &mut []; }
+        if !self.segment_active {
+            self.timeline_frames = end;
+        }
+        &mut self.queue[(self.head_frame + start) * 2..(self.head_frame + end) * 2]
+    }
+
+    pub(crate) fn drain(&mut self) -> &[f32] {
+        // A later update can still add to the tail. Clamp only the samples
+        // we are about to send to the device.
+        let start = self.head_frame * 2;
+        let ready = &mut self.queue[start..start + self.timeline_frames * 2];
+        for sample in ready.iter_mut() {
+            *sample = if sample.is_nan() { 0.0 } else { sample.clamp(-1.0, 1.0) };
+        }
+        ready
+    }
+
+    pub(crate) fn consume(&mut self) {
+        self.head_frame += self.timeline_frames;
+        if self.head_frame * 2 == len(self.queue) {
+            clear(self.queue);
+            self.head_frame = 0;
+        }
+        self.segment_start_frame = 0;
+        self.segment_frames = 0;
+        self.timeline_frames = 0;
+        self.segment_active = false;
+    }
+}
+
+include!("sdk/audio.rs");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_overlays_voices_and_clips_only_the_sum() {
+        let impulse = AudioClip::from_stereo_samples(8_000, list![0.75, -0.75, 0.125, -0.125]).unwrap();
+        let mut cursor = AudioClipCursor::default();
+        let clip = AudioClip::render(8_000, 4, |audio| {
+            let playback = AudioClipPlayback { gain: 2.0, ..AudioClipPlayback::default() };
+            assert!(!audio.mix_clip(&impulse, &mut cursor, 1.0, playback));
+            // Seed zero is stable and starts at -0.625 before the fade.
+            audio.noise_burst(0.0005, 0.625, 0);
+        }).unwrap();
+        assert_eq!(clip.source_channels(), 2);
+        assert_eq!(clip.sample_rate(), 8000);
+        assert_eq!(clip.stereo_frames(), &[
+            [0.875, -1.0], [-0.21875, -0.71875], [-0.3125; 2], [-0.15625; 2]
+        ]);
+        assert!(cursor.finished());
+        let rest = AudioClip::render(8_000, 3, |_| {}).unwrap();
+        assert_eq!(rest.stereo_frames(), &[[0.0; 2]; 3]);
+    }
+
+    #[test]
+    fn render_uses_a_bounded_window_and_preserves_long_envelopes() {
+        let clip = AudioClip::render(48_000, 47, |audio| {
+            let ptr = audio.queue.as_ptr();
+            audio.set_volume(0.75);
+            audio.tone(440.0, 0.25, 0.35);
+            audio.noise_burst(0.1, 0.45, 42);
+            assert_eq!(ptr, audio.queue.as_ptr());
+            assert_eq!(audio.queue.len(), 94);
+        }).unwrap();
+        let mut audio = Audio::new(48_000, 0.75);
+        audio.begin_update(0.01);
+        audio.tone(440.0, 0.25, 0.35);
+        audio.noise_burst(0.1, 0.45, 42);
+        assert_eq!(clip.frame_count(), 47);
+        assert_eq!(clip.samples, audio.drain()[..94]);
+    }
+
+    #[test]
+    fn render_continues_a_sampled_voice_across_offline_blocks() {
+        let clip = AudioClip::from_stereo_samples(44_100, list![0.75, 0.0, -0.25, 0.5]).unwrap();
+        let play = AudioClipPlayback { looping: true, rate: 0.75, ..AudioClipPlayback::default() };
+        let render = |frames, cursor: &mut AudioClipCursor| {
+            AudioClip::render(48_000, frames, |audio| {
+                assert!(audio.mix_clip(&clip, cursor, 0.0, play));
+            }).unwrap()
+        };
+        let mut split = AudioClipCursor::default();
+        let first = render(31, &mut split);
+        let second = render(106, &mut split);
+        let mut whole = AudioClipCursor::default();
+        let combined = render(137, &mut whole);
+        assert_eq!(first.samples, combined.samples[..62]);
+        assert_eq!(second.samples, combined.samples[62..]);
+        assert_eq!(split, whole);
+    }
+
+    #[test]
+    fn render_blocks_places_tails_in_the_same_queue_and_clips_only_after_mixing() {
+        let mut spans = Vec::new();
+        let mut address = none();
+        let result = AudioClip::render_blocks(8000, 43, 8, |audio, start, count| {
+            push(spans, (start, count));
+            assert_eq!(audio.queue.len(), 86);
+            assert_eq!(*address.get_or_insert(audio.queue.as_ptr()), audio.queue.as_ptr());
+            if start == 0 { audio.noise_burst(0.004, 2.0, 0); }
+            if start == 8 { audio.noise_burst(0.002, -1.0, 0); }
+            if start == 40 { audio.tone(1000.0, 0.1, 0.5); }
+        }).unwrap();
+        assert_eq!(spans, [(0, 8), (8, 8), (16, 8), (24, 8), (32, 8), (40, 3)]);
+        let pairs = result.stereo_frames();
+        assert_eq!(pairs[0], [-1.0; 2]);
+        assert_eq!(pairs[8], [-0.5; 2]);
+        assert_eq!(pairs[16], [-0.5; 2]);
+        assert_eq!(pairs[24], [-0.5; 2]);
+        assert!(pairs[32..=40].iter().all(|pair| *pair == [0.0; 2]));
+        assert!(pairs[42][0] > 0.49);
+    }
+
+    #[test]
+    fn render_blocks_and_render_agree_at_arbitrary_sampled_voice_boundaries() {
+        let source = AudioClip::from_stereo_samples(44100, list![0.25, -0.75, 0.9, -0.5]).unwrap();
+        let playback = AudioClipPlayback { looping: true, rate: 0.9, ..AudioClipPlayback::default() };
+        let mut target = AudioClipCursor::default();
+        let expected = AudioClip::render(48000, 257, |audio| {
+            audio.tone(440.0, 0.01, 0.15);
+            audio.mix_clip(&source, &mut target, 0.0, playback);
+        }).unwrap();
+        for width in [1, 2, 7, 128, 256, 257, usize::MAX] {
+            let mut cursor = AudioClipCursor::default();
+            let actual = AudioClip::render_blocks(48000, 257, width, |audio, start, count| {
+                if start == 0 { audio.tone(440.0, 0.01, 0.15); }
+                assert!(count <= width && start + count <= 257);
+                audio.mix_clip(&source, &mut cursor, 0.0, playback);
+            }).unwrap();
+            assert_eq!(actual, expected, "block size {width}");
+            assert_eq!(cursor, target);
+        }
+        for (frames, width) in [(0, 1), (1, 0), (0, 0), (usize::MAX, 2)] {
+            assert!(AudioClip::render_blocks(8000, frames, width, |_, _, _| panic!()).is_err());
+        }
+    }
+
+    #[test]
+    fn render_rejects_invalid_layouts_before_mixing() {
+        for (rate, frames) in [(7999, 8), (192_001, 4), (8000, 0), (8000, usize::MAX),
+                               (48_000, usize::MAX / 2)] {
+            assert!(AudioClip::render(rate, frames, |_| panic!("unexpected mix")).is_err());
+        }
+    }
+
+    #[test]
+    fn stream_direct_calls_append_and_empty_updates_keep_the_tail() {
+        let mut audio = Audio::new(8_000, 1.0);
+        audio.noise_burst(0.001, 0.5, 0);
+        audio.tone(220.0, 0.001, 1.0);
+        assert_eq!(audio.drain().len(), 32);
+        audio.consume();
+        audio.begin_update(0.0);
+        audio.noise_burst(0.002, 0.5, 0);
+        assert!(audio.drain().is_empty());
+        audio.consume();
+        audio.begin_update(0.001);
+        assert_eq!(audio.drain().len(), 16);
+        assert_eq!(audio.drain()[0], -0.5);
+        audio.consume();
+        audio.begin_update(0.001);
+        assert_eq!(audio.drain()[0], -0.25);
+        audio.consume();
+        assert!(audio.queue.is_empty());
+    }
+
+    #[test]
+    fn stream_long_tones_cannot_push_back_the_next_update() {
+        let mut audio = Audio::new(44_100, 1.0);
+        let mut frames = 0;
+        for tick in 0..120 {
+            audio.begin_update(1.0 / 60.0);
+            if tick % 6 == 0 {
+                audio.tone(220.0, 0.09, 0.5);
+            }
+            frames += audio.drain().len() / 2;
+            audio.consume();
+        }
+        assert_eq!(frames, 88_200);
+        assert!(audio.drain().is_empty());
+    }
+
+    #[test]
+    fn stream_accounts_for_fractional_samples_and_empty_updates() {
+        for rate in [-1, 0] {
+            let mut audio = Audio::new(rate, 1.0);
+            audio.begin_update(0.01);
+            assert_eq!(audio.sample_rate(), 44_100);
+            assert_eq!(audio.drain().len(), 882);
+        }
+        for rate in [8_000, 44_100, 48_000] {
+            for hz in [60, 120, 144] {
+                let mut audio = Audio::new(rate, 1.0);
+                let mut frames = 0;
+                for tick in 1..=hz {
+                    audio.begin_update(1.0 / hz as f32);
+                    frames += audio.drain().len() / 2;
+                    audio.consume();
+                    audio.begin_update(0.0);
+                    assert!(audio.drain().is_empty());
+                    audio.consume();
+                    let exact = rate as f64 * tick as f64 / hz as f64;
+                    assert!((frames as f64 - exact).abs() < 0.501);
+                }
+                assert_eq!(frames, rate as usize);
+            }
+        }
+    }
+
+    #[test]
+    fn stream_batches_preserve_tails_until_the_last_voice_is_mixed() {
+        let render = |batch: usize| {
+            let mut audio = Audio::new(8_000, 1.0);
+            let original = audio.queue.as_ptr();
+            let clip = AudioClip::from_stereo_samples(8_000, list![0.75, 0.5]).unwrap();
+            let mut cursor = AudioClipCursor::default();
+            let play = AudioClipPlayback { looping: true, ..AudioClipPlayback::default() };
+            let mut output = Vec::new();
+            for tick in 0..240 {
+                audio.begin_update(0.01);
+                if tick % 2 == 0 {
+                    audio.noise_burst(0.04, 2.0, 0);
+                } else {
+                    audio.mix_clip(&clip, &mut cursor, 0.01, play);
+                }
+                if tick % 5 == 4 {
+                    audio.tone(330.0, 0.035, 0.4);
+                }
+                if (tick + 1) % batch == 0 {
+                    output.extend_from_slice(audio.drain());
+                    audio.consume();
+                    assert!(audio.drain().is_empty());
+                    audio.consume();
+                    assert_eq!(original, audio.queue.as_ptr());
+                }
+            }
+            output
+        };
+        let samples = render(1);
+        assert_eq!(samples.len(), 38_400);
+        // Frame 80 of a -2.0 noise burst with 75% remaining plus the new clip.
+        assert_eq!(samples[160..162], [-0.75, -1.0]);
+        for batch in [2, 3, 8, 15] {
+            assert_eq!(samples, render(batch));
+        }
+    }
+
+    fn pcm16_wav(u16 channels, u32 sample_rate, &[[i16; 2]] frames) -> list<u8> {
+        let mut data = Vec::new();
+        for frame in frames {
+            data.extend_from_slice(&frame[0].to_le_bytes());
+            if channels == 2 {
+                data.extend_from_slice(&frame[1].to_le_bytes());
+            }
+        }
+        let riff_size = 36 + len(data) as u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_size.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        let block_align = channels * 2;
+        wav.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(len(data) as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        wav
+    }
+
+    #[test]
+    fn wav_decoder_duplicates_mono_and_retains_stereo() {
+        let mono =
+            AudioClip::from_wav_bytes(&pcm16_wav(1, 44_100, &[[16_384, 0], [-16_384, 0]])).unwrap();
+        assert_eq!(mono.sample_rate(), 44_100);
+        assert_eq!(mono.frame_count(), 2);
+        assert_eq!(mono.stereo_frames()[0], [0.5, 0.5]);
+        assert_eq!(mono.stereo_frames()[1], [-0.5, -0.5]);
+
+        let stereo = AudioClip::from_wav_bytes(&pcm16_wav(2, 22_050, &[[8_192, -8_192]])).unwrap();
+        assert_eq!(stereo.stereo_frames()[0], [0.25, -0.25]);
+    }
+
+    #[test]
+    fn fractional_update_frames_survive_device_flushes() {
+        let mut audio = Audio::new(44_100, 1.0);
+        let mut total = 0;
+        for _ in 0..120 {
+            audio.begin_update(1.0 / 120.0);
+            total += len(audio.drain()) / 2;
+            audio.consume();
+        }
+        assert_eq!(total, 44_100);
+        for _ in 0..4 {
+            audio.begin_update(0.25 / 44_100.0);
+        }
+        assert_eq!(audio.drain().len(), 2);
+    }
+
+    #[test]
+    fn exact_end_can_start_a_loop_or_seek_to_a_subframe() {
+        let clip = AudioClip::from_stereo_samples(8_000, list![1.0, 0.0, 0.0, -1.0]).unwrap();
+        let mut cursor = AudioClipCursor::default();
+        let mut audio = Audio::new(8_000, 1.0);
+        let settings = AudioClipPlayback::default();
+        assert!(!audio.mix_clip(&clip, &mut cursor, 2.0 / 8_000.0, settings));
+        assert_eq!(cursor.position(), 2.0);
+        assert!(cursor.finished());
+        let mut out = [0.25; 6];
+        assert_eq!(
+            clip.mix_into(&mut cursor, &mut out, 8_000, settings)
+                .unwrap(),
+            0
+        );
+        assert_eq!(out, [0.25; 6]);
+        let repeat = AudioClipPlayback {
+            looping: true,
+            ..settings
+        };
+        assert_eq!(
+            clip.mix_into(&mut cursor, &mut out, 8_000, repeat).unwrap(),
+            3
+        );
+        assert!(!cursor.finished());
+        assert_eq!(cursor.position(), 1.0);
+        assert_eq!(out, [1.25, 0.25, 0.25, -0.75, 1.25, 0.25]);
+        assert!(cursor.seek(&clip, 0.5));
+        for invalid in [f64::NAN, f64::INFINITY, -1.0, 3.0] {
+            assert!(!cursor.seek(&clip, invalid));
+            assert_eq!(cursor.position(), 0.5);
+        }
+        out.fill(0.0);
+        assert_eq!(
+            clip.mix_into(&mut cursor, &mut out, 8_000, settings)
+                .unwrap(),
+            2
+        );
+        assert_eq!(out, [0.5, -0.5, 0.0, -1.0, 0.0, 0.0]);
+        assert!(cursor.finished());
+    }
+
+    #[test]
+    fn invalid_mixer_inputs_leave_valid_state_and_finite_audio() {
+        let clip = AudioClip::from_stereo_samples(44_100, list![0.5, -0.25]).unwrap();
+        let mut cursor = AudioClipCursor::default();
+        let mut output = [0.25; 4];
+        let settings = AudioClipPlayback::default();
+        assert!(
+            clip.mix_into(&mut cursor, &mut output, 0, settings)
+                .is_err()
+        );
+        assert!(
+            clip.mix_into(&mut cursor, &mut output[..3], 44_100, settings)
+                .is_err()
+        );
+        assert_eq!(output, [0.25; 4]);
+        assert_eq!(cursor, AudioClipCursor::default());
+        let mut audio = Audio::new(-1, f32::NAN);
+        assert_eq!(audio.sample_rate(), 44_100);
+        for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::MAX] {
+            audio.begin_update(invalid);
+            audio.tone(440.0, invalid, 0.2);
+            audio.noise_burst(invalid, 0.1, 1);
+            assert!(audio.drain().is_empty());
+        }
+        audio.consume();
+        audio.set_volume(1.0);
+        let invalid = AudioClipPlayback {
+            gain: f32::INFINITY,
+            rate: f32::NAN,
+            pan: f32::NAN,
+            looping: true,
+        };
+        assert!(audio.mix_clip(&clip, &mut cursor, 0.01, invalid));
+        assert!(audio.drain().iter().all(|n| *n == 0.0));
+    }
+
+    #[test]
+    fn waveform_includes_both_channels_and_fills_short_previews() {
+        let clip =
+            AudioClip::from_stereo_samples(8_000, list![0.25, -0.5, 1.0, -0.5, 0.0, 0.125]).unwrap();
+        let mut out = [0.0; 6];
+        clip.waveform_peaks(&mut []);
+        clip.waveform_peaks(&mut out);
+        assert_eq!(out, [0.5, 0.5, 1.0, 1.0, 0.125, 0.125]);
+        clip.waveform_peaks(&mut out[..2]);
+        assert_eq!(out[..2], [0.5, 1.0]);
+        let loud = AudioClip::from_stereo_samples(8_000, list![f32::MAX, -f32::MAX]).unwrap();
+        assert_eq!(loud.rms_amplitude(), f32::MAX);
+    }
+
+    #[test]
+    fn nonintegral_resampling_matches_arbitrary_callback_boundaries() {
+        for (rate, target) in [
+            (8_000, 44_100),
+            (8_000, 44_056),
+            (44_100, 44_056),
+            (44_100, 48_000),
+            (48_000, 44_100),
+            (96_000, 22_050),
+        ] {
+            let samples: list<_> = (0..rate * 2).map(|n| (n % 13) as f32 / 16.0).collect();
+            let clip = AudioClip::from_stereo_samples(rate, samples).unwrap();
+            let settings = AudioClipPlayback::default();
+            let mut original = list![0.0; target as usize * 2];
+            let mut whole = AudioClipCursor::default();
+            let written = clip
+                .mix_into(&mut whole, &mut original, target, settings)
+                .unwrap();
+            assert_eq!(written, target as usize);
+            assert!(
+                whole.finished(),
+                "{rate} at {target} ended at {}",
+                whole.position()
+            );
+            let mut blocks = list![0.0; original.len()];
+            let mut split = AudioClipCursor::default();
+            for block in blocks.chunks_mut(2 * 137) {
+                clip.mix_into(&mut split, block, target, settings).unwrap();
+            }
+            assert_eq!(split, whole);
+            assert_eq!(blocks, original);
+            let repeat = AudioClipPlayback {
+                looping: true,
+                ..settings
+            };
+            for _ in 0..3 {
+                assert_eq!(
+                    clip.mix_into(&mut split, &mut blocks, target, repeat)
+                        .unwrap(),
+                    target as usize
+                );
+                assert_eq!(split.position(), 0.0);
+                assert!(!split.finished());
+            }
+        }
+    }
+
+    #[test]
+    fn rate_changes_preserve_fractional_seeks_and_wrap_large_steps() {
+        let clip = AudioClip::from_stereo_samples(8_000, list![0.0, 1.0, 1.0, 0.0]).unwrap();
+        let mut cursor = AudioClipCursor::default();
+        assert!(cursor.seek(&clip, 0.375));
+        let repeat = AudioClipPlayback {
+            looping: true,
+            ..AudioClipPlayback::default()
+        };
+        for (rate, before, after) in [
+            (16_000, 0.375, 0.875),
+            (32_000, 0.875, 1.125),
+            (1, 0.875, 1.125),
+            (8_000, 0.875, 0.125),
+        ] {
+            let mut block = [0.0; 2];
+            assert_eq!(clip.mix_into(&mut cursor, &mut block, rate, repeat), Ok(1));
+            assert_eq!(block, [before, 1.0 - before]);
+            assert_eq!(cursor.position(), after);
+        }
+    }
+
+    #[test]
+    fn update_segment_mixes_procedural_and_sampled_audio() {
+        let error = AudioClip::from_stereo_samples(4, list![0.25; 8]).unwrap_err();
+        assert!(error.contains("sample rate"));
+        let clip = AudioClip::from_stereo_samples(8_000, list![0.25; 16]).unwrap();
+        let mut cursor = AudioClipCursor::default();
+        let mut audio = Audio::new(8_000, 1.0);
+        audio.begin_update(0.001);
+        audio.tone(100.0, 0.001, 0.1);
+        assert!(audio.mix_clip(
+            &clip,
+            &mut cursor,
+            0.001,
+            AudioClipPlayback {
+                gain: 0.5,
+                looping: true,
+                ..AudioClipPlayback::default()
+            }
+        ));
+        assert_eq!(audio.drain().len(), 16);
+        assert!(audio.drain().iter().any(|sample| *sample > 0.125));
+    }
+
+    #[test]
+    fn sampled_voice_finishes_with_the_last_output_pair() {
+        let source = AudioClip::from_stereo_samples(8000, list![0.5, 0.25, -0.5, -0.25]).unwrap();
+        for (rate, count) in [(0.5, 4), (1.0, 2), (1.5, 2), (2.0, 1), (4.0, 1)] {
+            let voice = AudioClipPlayback { rate, ..AudioClipPlayback::default() };
+            let mut cursor = AudioClipCursor::default();
+            for i in 0..count {
+                let block = AudioClip::render(8000, 1, |audio| {
+                    let live = audio.mix_clip(&source, &mut cursor, 0.0, voice);
+                    assert_eq!(live, i + 1 < count, "rate {rate}, pair {i}");
+                }).unwrap();
+                if i == 0 { assert_eq!(block.stereo_frames()[0], [0.5, 0.25]); }
+                assert_eq!(cursor.finished(), i + 1 == count);
+            }
+            let done = cursor;
+            let muted = AudioClip::render(8000, 7, |audio| {
+                assert!(!audio.mix_clip(&source, &mut cursor, 0.0, voice));
+            }).unwrap();
+            assert_eq!(muted.samples, [0.0; 14]);
+            assert_eq!(cursor, done);
+            let looped = AudioClipPlayback { looping: true, ..voice };
+            let block = AudioClip::render(8000, 3, |audio| {
+                assert!(audio.mix_clip(&source, &mut cursor, 0.0, looped));
+            }).unwrap();
+            assert!(!cursor.finished());
+            assert!(block.peak_amplitude() > 0.0);
+            cursor.reset();
+            assert_eq!(cursor, AudioClipCursor::default());
+        }
+    }
+
+    #[test]
+    fn invalid_sounds_do_not_mask_a_valid_voice_or_extend_the_queue() {
+        let mut mixer = Audio::new(8000, 1.0);
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            mixer.tone(bad, 0.01, 0.25);
+            mixer.noise_burst(0.01, bad, 12);
+            mixer.tone(220.0, 0.02, bad);
+        }
+        assert!(mixer.drain().is_empty());
+        for time in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::MAX] {
+            mixer.tone(110.0, time, 0.25);
+            mixer.noise_burst(time, 0.25, 35);
+        }
+        let clip = AudioClip::from_stereo_samples(8000, list![0.5; 16]).unwrap();
+        let mut cursor = AudioClipCursor::default();
+        mixer.mix_clip(&clip, &mut cursor, f32::INFINITY, AudioClipPlayback::default());
+        assert_eq!(cursor, AudioClipCursor::default());
+        assert!(mixer.drain().is_empty());
+        mixer.begin_update(0.001);
+        mixer.mix_clip(&clip, &mut cursor, 0.001, AudioClipPlayback {
+            gain: f32::INFINITY, ..AudioClipPlayback::default()
+        });
+        mixer.noise_burst(0.001, 0.5, 0);
+        let mut expected = Audio::new(8000, 1.0);
+        expected.noise_burst(0.001, 0.5, 0);
+        assert_eq!(mixer.drain(), expected.drain());
+    }
+
+    #[test]
+    fn non_looping_cursor_reports_completion() {
+        let clip = AudioClip::from_stereo_samples(8_000, list![0.5; 16]).unwrap();
+        let mut cursor = AudioClipCursor::default();
+        let mut audio = Audio::new(8_000, 1.0);
+        audio.begin_update(0.002);
+        assert!(!audio.mix_clip(&clip, &mut cursor, 0.002, AudioClipPlayback::default()));
+        assert!(cursor.finished());
+    }
+
+    #[test]
+    fn stereo_frames_borrow_the_decoded_master_in_channel_order() {
+        let samples = list![0.75, -0.5, -0.25, 0.0];
+        let first = samples.as_ptr();
+        let clip = AudioClip::from_stereo_samples(48_000, samples).unwrap();
+        assert_eq!(clip.stereo_frames(), &[[0.75, -0.5], [-0.25, 0.0]]);
+        assert_eq!(clip.stereo_frames().len(), clip.frame_count());
+        assert_eq!(clip.stereo_frames().as_flattened().as_ptr(), first);
+    }
+
+    #[test]
+    fn repeated_stream_segments_reuse_the_mix_buffer() {
+        let clip = AudioClip::from_stereo_samples(8_000, list![0.25; 1_600]).unwrap();
+        let mut cursor = AudioClipCursor::default();
+        let mut audio = Audio::new(8_000, 1.0);
+        audio.begin_update(0.01);
+        audio.mix_clip(
+            &clip,
+            &mut cursor,
+            0.01,
+            AudioClipPlayback {
+                looping: true,
+                ..AudioClipPlayback::default()
+            },
+        );
+        let capacity = audio.queue.capacity();
+        for _ in 0..32 {
+            audio.consume();
+            audio.begin_update(0.01);
+            audio.mix_clip(
+                &clip,
+                &mut cursor,
+                0.01,
+                AudioClipPlayback {
+                    looping: true,
+                    ..AudioClipPlayback::default()
+                },
+            );
+            assert_eq!(audio.queue.capacity(), capacity);
+        }
+    }
+
+    #[test]
+    fn sampled_voice_fills_the_open_wall_clock_segment() {
+        let clip = AudioClip::from_stereo_samples(8_000, list![0.25; 3_200]).unwrap();
+        let mut cursor = AudioClipCursor::default();
+        let mut audio = Audio::new(8_000, 1.0);
+
+        audio.begin_update(0.02);
+        assert!(audio.mix_clip(
+            &clip,
+            &mut cursor,
+            0.01,
+            AudioClipPlayback {
+                looping: true,
+                ..AudioClipPlayback::default()
+            }
+        ));
+
+        assert_eq!(audio.drain().len(), 8_000 * 2 / 50);
+        assert_eq!(cursor.frame, 160.0);
+    }
+}

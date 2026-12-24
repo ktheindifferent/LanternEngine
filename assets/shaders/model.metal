@@ -62,7 +62,7 @@ struct LanternDrawUniform {
 };
 
 struct LanternModelDeformationUniform {
-    // Joint count, morph count, vertex count, selected UV set.
+    // Joint count, morph count, vertex count, base-color UV set for shadow coverage.
     uint4 counts;
     // Offset of packed morph-weight float4 records.
     uint4 layout;
@@ -95,6 +95,7 @@ struct LanternSceneVaryings {
     float4 color;
     float view_depth;
     float4 shadow_position;
+    float2 second_uv;
 };
 
 struct LanternDeformedVertex {
@@ -244,8 +245,8 @@ vertex LanternSceneVaryings lantern_model_vertex(
     output.tangent_sign = input.tangent.w
         * deformed.tangent_orientation
         * lantern_model_orientation_sign(model_direction);
-    output.uv = (deformation.counts.w == 1 ? input.uv1 : input.uv0)
-        * draw.pbr_factors.zw;
+    output.uv = input.uv0 * draw.pbr_factors.zw;
+    output.second_uv = input.uv1 * draw.pbr_factors.zw;
     output.color = input.color;
     output.view_depth = clip_position.w;
     output.shadow_position = frame.shadow_view_projection * world_position;

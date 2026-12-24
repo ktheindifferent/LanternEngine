@@ -1,0 +1,299 @@
+use rust native;
+//! Rounded panels, gradients and shadows share the same physical clip.
+//! Widen before adding extents, expanding a shadow or squaring a radius.
+use super::*;
+#[cfg(feature = "rustv")]
+use crate::rustv::{rv_Panel, rv_frame_gradient, rv_frame_panel, rv_panel_perpendicular};
+
+#[derive(Clone, Copy, Default)]
+struct Panel {
+    i64 x,
+    i64 y,
+    i64 w,
+    i64 h,
+    i64 radius,
+}
+
+impl Panel {
+    fn new(i64 x, i64 y, i64 w, i64 h, i64 radius) -> Self {
+        Self { x, y, w, h, radius: radius.min(w / 2).min(h / 2).max(0) }
+    }
+
+    fn bounds(&self, &Frame frame) -> option<FrameClip> {
+        let x = edge(self.x);
+        let y = edge(self.y);
+        let w = edge(self.x + self.w) - x;
+        let h = edge(self.y + self.h) - y;
+        let (left, top, right, bottom) = frame.logical_rect_bounds(x, y, w, h)?;
+        some(FrameClip { left, top, right, bottom })
+    }
+
+    #[cfg(feature = "rustv")]
+    fn portable(self) -> rv_Panel {
+        rv_Panel(self.x, self.y, self.w, self.h, self.radius)
+    }
+
+    #[cfg(not(feature = "rustv"))]
+    fn row(self, i64 y) -> (i64, i64) {
+        let row = (y - self.y).min(self.y + self.h - y - 1);
+        let inset = if row < self.radius {
+            let distance = (self.radius - row - 1) as f32 + 0.5;
+            let r = self.radius as f32;
+            (r - (r * r - distance * distance).max(0.0).sqrt()).ceil().max(0.0) as i64
+        } else { 0 };
+        (self.x + inset, self.x + self.w - inset)
+    }
+}
+
+fn edge(i64 x) -> i32 {
+    x.clamp(0, i64::from(i32::MAX)) as i32
+}
+
+// Return all visible logical cells along an axis. The sample interval
+// skips cells that map to zero physical pixels at fractional densities.
+fn cells(i32 start, i32 end, usize physical, usize logical) -> impl Iterator<Item = i32> {
+    let inverse = |p: i32| {
+        (((p as u128 + 1) * logical as u128 - 1) / physical as u128)
+            .min(i32::MAX as u128 - 1) as i32
+    };
+    logical_axis_samples(inverse(start), inverse(end - 1), physical, logical)
+}
+
+fn perpendicular(i64 radius, i64 offset) -> i64 {
+    #[cfg(feature = "rustv")]
+    { rv_panel_perpendicular(radius, offset) }
+    #[cfg(not(feature = "rustv"))]
+    { ((radius * radius - offset * offset) as f32).sqrt().round() as i64 }
+}
+
+impl Frame {
+    /// Fills a rectangle with a top-to-bottom color ramp in logical pixels.
+    /// Clipping a ramp preserves its original color at every visible row.
+    pub fn vertical_gradient_rect(
+        &mut self, i32 x, i32 y, i32 w, i32 h, Color top, Color bottom,
+    ) {
+        let some((left, t, right, b)) = self.logical_rect_bounds(x, y, w, h) else { return; };
+        #[cfg(feature = "rustv")]
+        {
+            let area = self.shape_area(FrameClip { left, top: t, right, bottom: b });
+            rv_frame_gradient(&mut self.pixels, area, y.into(), h.into(), top.argb().into(), bottom.argb().into());
+        }
+        #[cfg(not(feature = "rustv"))]
+        {
+            let _ = (left, right);
+            let denominator = (h - 1).max(1) as f32;
+            for row in cells(t, b, self.height, self.logical_height) {
+                self.rect(x, row, w, 1, top.mix(bottom, (row - y) as f32 / denominator));
+            }
+        }
+    }
+
+    /// Fills a rounded rectangle in logical coordinates. A zero radius is
+    /// pixel-identical to [`Self::rect`].
+    pub fn rounded_rect(&mut self, i32 x, i32 y, i32 w, i32 h, i32 radius, Color color) {
+        self.blend_rounded_rect(x, y, w, h, radius, FrameBlend::new(color, 255));
+    }
+
+    /// Blends a rounded rectangle. The radius cannot exceed either half-extent.
+    pub fn blend_rounded_rect(
+        &mut self, i32 x, i32 y, i32 w, i32 h, i32 radius, FrameBlend blend,
+    ) {
+        if w <= 0 || h <= 0 || blend.alpha == 0 { return; }
+        let outer = Panel::new(x.into(), y.into(), w.into(), h.into(), radius.into());
+        if outer.radius == 0 {
+            self.blend_rect(x, y, w, h, blend);
+        } else {
+            self.paint_panel(outer, Panel::default(), blend);
+        }
+    }
+
+    fn paint_panel(&mut self, Panel outer, Panel cutout, FrameBlend blend) {
+        let some(clip) = outer.bounds(self) else { return; };
+        #[cfg(feature = "rustv")]
+        {
+            let area = self.shape_area(clip);
+            rv_frame_panel(
+                &mut self.pixels, area, outer.portable(), cutout.portable(),
+                blend.color.argb().into(), blend.alpha.into(),
+            );
+        }
+        #[cfg(not(feature = "rustv"))]
+        for py in cells(clip.top, clip.bottom, self.height, self.logical_height) {
+            let mut span = |x0: i64, x1: i64| self.blend_rect(edge(x0), py, edge(x1) - edge(x0), 1, blend);
+            let y = i64::from(py);
+            let (left, right) = outer.row(y);
+            if y < cutout.y || y >= cutout.y + cutout.h {
+                span(left, right);
+            } else {
+                let (a, b) = cutout.row(y);
+                span(left, right.min(a));
+                span(left.max(b), right);
+            }
+        }
+    }
+
+    /// Draws a one-logical-pixel outline around a rounded rectangle.
+    pub fn rounded_rect_outline(
+        &mut self, i32 x, i32 y, i32 w, i32 h, i32 radius, Color color,
+    ) {
+        if w <= 0 || h <= 0 { return; }
+        let panel = Panel::new(x.into(), y.into(), w.into(), h.into(), radius.into());
+        let some(clip) = panel.bounds(self) else { return; };
+        let r = panel.radius;
+        if r == 0 { self.rect_outline(x, y, w, h, color); return; }
+        let (left, right) = (panel.x + r, panel.x + panel.w - r - 1);
+        let (top, bottom) = (panel.y + r, panel.y + panel.h - r - 1);
+
+        // Each axis samples both symmetric corners. Radius equal to half
+        // the extent puts the centers one cell apart in reverse order.
+        let cols = cells(clip.left, clip.right, self.width, self.logical_width);
+        let rows = cells(clip.top, clip.bottom, self.height, self.logical_height);
+        let mut dot = |px: i64, py: i64| {
+            if px >= 0 && py >= 0 && px < i64::from(i32::MAX) && py < i64::from(i32::MAX) {
+                self.set(px as i32, py as i32, color);
+            }
+        };
+        for col in cols {
+            let px = i64::from(col);
+            if (left.min(right)..=left.max(right)).contains(&px) {
+                dot(px, panel.y);
+                dot(px, panel.y + panel.h - 1);
+            }
+            for offset in [left - px, px - right] {
+                if (0..=r).contains(&offset) {
+                    let dy = perpendicular(r, offset);
+                    dot(px, top - dy);
+                    dot(px, bottom + dy);
+                }
+            }
+        }
+        for row in rows {
+            let py = i64::from(row);
+            if (top.min(bottom)..=top.max(bottom)).contains(&py) {
+                dot(panel.x, py);
+                dot(panel.x + panel.w - 1, py);
+            }
+            for offset in [top - py, py - bottom] {
+                if (0..=r).contains(&offset) {
+                    let dx = perpendicular(r, offset);
+                    dot(left - dx, py);
+                    dot(right + dx, py);
+                }
+            }
+        }
+    }
+
+    /// Paints a compact layered drop shadow around a rounded rectangle.
+    /// Callers normally draw the opaque panel after this method.
+    pub fn rounded_rect_shadow(&mut self, i32 x, i32 y, i32 w, i32 h, RoundedShadow shadow) {
+        let spread = i64::from(shadow.spread.clamp(0, 16));
+        if spread == 0 || shadow.peak_alpha == 0 || w <= 0 || h <= 0 { return; }
+        let radius = i64::from(shadow.radius);
+        let inner = Panel::new(x.into(), y.into(), w.into(), h.into(), radius);
+        for layer in (1..=spread).rev() {
+            let strength = (spread - layer + 1) as f32 / spread as f32;
+            let alpha = (f32::from(shadow.peak_alpha) * strength * strength).round() as u8;
+            if alpha == 0 { continue; }
+            let outer = Panel::new(
+                inner.x - layer, inner.y - layer + 1,
+                inner.w + layer * 2, inner.h + layer * 2, radius + layer,
+            );
+            self.paint_panel(outer, inner, FrameBlend::new(shadow.color, alpha));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOP: Color = Color::rgb(21, 41, 83);
+    const END: Color = Color::rgb(238, 173, 65);
+
+    #[test]
+    fn gradients_keep_the_original_origin_in_a_tiny_clip() {
+        let mut f = Frame::new(13, 7);
+        f.clear_transparent();
+        f.push_clip_rect(2, 1, 5, 3);
+        let y = -1_000_000_000;
+        f.vertical_gradient_rect(-5, y, i32::MAX, i32::MAX, TOP, END);
+        for row in 0..7 {
+            for col in 0..13 {
+                let want = if (1..4).contains(&row) && (2..7).contains(&col) {
+                    TOP.mix(END, (row as i32 - y) as f32 / (i32::MAX - 1) as f32).argb()
+                } else { 0 };
+                assert_eq!(f.pixels()[row * 13 + col], want);
+            }
+        }
+    }
+
+    #[test]
+    fn a_billion_pixel_radius_only_samples_visible_cells() {
+        let mut f = Frame::new(23, 15);
+        let r = 1_000_000_000;
+        f.clear_transparent();
+        f.rounded_rect(-r, -r, r * 2, r * 2, r, TOP);
+        f.rounded_rect_outline(-r, -r, r * 2, r * 2, r, END);
+        f.rounded_rect_shadow(-r, -r, r * 2, r * 2, RoundedShadow::new(r, 16, END, 255));
+        assert!(f.pixels().iter().all(|p| *p == TOP.argb()));
+    }
+
+    #[test]
+    fn a_shadow_can_reach_the_frame_even_if_its_panel_cannot() {
+        let mut expected = Frame::new(27, 33);
+        let mut actual = Frame::new(27, 33);
+        let shadow = RoundedShadow::new(0, 16, END, 170);
+        expected.clear_transparent();
+        actual.clear_transparent();
+        expected.rounded_rect_shadow(-200, 6, 199, 18, shadow);
+        actual.rounded_rect_shadow(i32::MIN, 6, i32::MAX, 18, shadow);
+        assert!(expected.pixels().iter().any(|p| *p != 0));
+        assert_eq!(actual.pixels(), expected.pixels());
+    }
+
+    #[test]
+    fn sparse_panels_sample_the_last_cell_of_each_physical_pixel() {
+        let (w, h) = (11, 7);
+        let mut actual = Frame::new(w, h);
+        let mut expected = Frame::new(w, h);
+        let size = i32::MAX;
+        actual.set_logical_extent(size as usize, size as usize);
+        actual.vertical_gradient_rect(0, 0, size, size, TOP, END);
+        for row in 0..h {
+            let source = ((row as u64 + 1) * size as u64 - 1) / h as u64;
+            let color = TOP.mix(END, source as f32 / (size - 1) as f32);
+            expected.rect(0, row as i32, w as i32, 1, color);
+        }
+        assert_eq!(actual.pixels(), expected.pixels());
+
+        // Only the bottom and right logical edges survive the scale change.
+        actual.rounded_rect_outline(0, 0, size, size, 8, TOP);
+        expected.rect(0, h as i32 - 1, w as i32 - 1, 1, TOP);
+        expected.rect(w as i32 - 1, 0, 1, h as i32 - 1, TOP);
+        assert_eq!(actual.pixels(), expected.pixels());
+        actual.blend_rounded_rect(0, 0, size, size, 8, FrameBlend::new(END, 83));
+        for row in 0..h {
+            for col in 0..w {
+                if row + 1 < h || col + 1 < w { expected.blend(col as i32, row as i32, END, 83); }
+            }
+        }
+        assert_eq!(actual.pixels(), expected.pixels());
+    }
+
+    #[test]
+    fn empty_or_offscreen_panels_preserve_the_frame() {
+        for (w, h) in [(0, 0), (0, 7), (7, 0), (12, 9)] {
+            let mut f = Frame::new(w, h);
+            f.clear(TOP);
+            for p in [i32::MIN, i32::MAX] {
+                f.vertical_gradient_rect(p, p, i32::MAX, i32::MAX, END, END);
+                f.rounded_rect(p, p, i32::MAX, i32::MAX, i32::MAX, END);
+                f.rounded_rect_outline(p, p, i32::MAX, i32::MAX, i32::MAX, END);
+                f.rounded_rect_shadow(p, p, 10, 20, RoundedShadow::new(i32::MAX, 16, END, 255));
+            }
+            f.rounded_rect(0, 0, -1, i32::MAX, 3, END);
+            f.blend_rounded_rect(0, 0, 12, 9, 3, FrameBlend::new(END, 0));
+            assert!(f.pixels().iter().all(|p| *p == TOP.argb()));
+        }
+    }
+}

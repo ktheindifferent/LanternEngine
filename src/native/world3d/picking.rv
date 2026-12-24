@@ -1,0 +1,117 @@
+use rust native;
+use super::*;
+use crate::{Camera3D, Ray3};
+
+pub fn camera_center_ray(Camera3D camera) -> Ray3 {
+    Ray3::new(camera.pos, camera.forward())
+}
+
+pub fn raycast_world_colliders(&World3D world, Ray3 ray, f32 max_dist) -> option<WorldRayHit> {
+    let mut best = none();
+    for collider in world.colliders() {
+        if let some(distance) = collider.bounds.ray_intersection(ray, max_dist) {
+            best = nearest_hit(
+                best,
+                some(WorldRayHit {
+                    id: collider.id.clone(),
+                    kind: WorldRayHitKind::Collider,
+                    distance,
+                    point: ray.point_at(distance),
+                    bounds: collider.bounds,
+                }),
+            );
+        }
+    }
+    best
+}
+
+pub fn raycast_world_entities(
+    &World3D world,
+    &VisualAssetCatalog visuals,
+    Ray3 ray,
+    f32 max_dist,
+) -> result<option<WorldRayHit>, text> {
+    raycast_entities(world.entities(), visuals, ray, max_dist)
+}
+
+pub fn raycast_world(
+    &World3D world,
+    &VisualAssetCatalog visuals,
+    Ray3 ray,
+    f32 max_dist,
+) -> result<option<WorldRayHit>, text> {
+    let collider_hit = raycast_world_colliders(world, ray, max_dist);
+    let entity_hit = raycast_world_entities(world, visuals, ray, max_dist)?;
+    ok(nearest_hit(collider_hit, entity_hit))
+}
+
+pub fn selection_marker_transform(&WorldRayHit hit, f32 size) -> Transform3D {
+    let size = size.max(0.001);
+    Transform3D {
+        position: hit.point,
+        rotation: Vec3::ZERO,
+        scale: Vec3::new(size, size, size),
+    }
+}
+
+pub fn build_world_selection_marker<'a>(
+    &WorldRayHit hit,
+    &str marker_visual,
+    &'a VisualAssetCatalog visuals,
+    &VisualMaterialCatalog materials,
+    &'a AssetRegistry textures,
+    VisualRenderConfig<'a> config,
+    f32 size,
+) -> result<MeshInstance<'a>, text> {
+    let asset = visuals
+        .find(marker_visual)
+        .ok_or_else(|| format!("selection marker references missing visual '{marker_visual}'"))?;
+    build_visual_instance(
+        asset,
+        selection_marker_transform(hit, size),
+        materials,
+        textures,
+        config,
+    )
+}
+
+pub(super) fn raycast_entities<'a>(
+    impl IntoIterator<Item = &'a WorldEntity> entities,
+    &VisualAssetCatalog visuals,
+    Ray3 ray,
+    f32 max_dist,
+) -> result<option<WorldRayHit>, text> {
+    let mut best = none();
+    for entity in entities {
+        let asset = visuals.find(&entity.visual).ok_or_else(|| {
+            format!(
+                "entity '{}' references missing visual '{}'",
+                entity.id, entity.visual
+            )
+        })?;
+        let bounds = collider_for_entity(entity, asset).bounds;
+        if let some(distance) = bounds.ray_intersection(ray, max_dist) {
+            best = nearest_hit(
+                best,
+                some(WorldRayHit {
+                    id: entity.id.clone(),
+                    kind: WorldRayHitKind::Entity,
+                    distance,
+                    point: ray.point_at(distance),
+                    bounds,
+                }),
+            );
+        }
+    }
+    ok(best)
+}
+
+pub(super) fn nearest_hit(option<WorldRayHit> a, option<WorldRayHit> b) -> option<WorldRayHit> {
+    match (a, b) {
+        (some(a), some(b)) if a.distance <= b.distance => some(a),
+        (some(_), some(b)) => some(b),
+        (some(a), none()) => some(a),
+        (none(), some(b)) => some(b),
+        (none(), none()) => none(),
+    }
+}

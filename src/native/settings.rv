@@ -1,0 +1,78 @@
+use rust native;
+use std::fs::{read_to_string, write};
+
+#[derive(Default)]
+pub struct Settings {
+    list<(text, text)> entries,
+}
+
+impl Settings {
+    pub fn load(&str path) -> Self {
+        read_to_string(path)
+            .ok()
+            .map(|text| Self::parse(&text))
+            .unwrap_or_default()
+    }
+
+    pub fn parse(&str text) -> Self {
+        let mut settings = Self::default();
+        for line in text.lines() {
+            let some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            settings.set(key.trim(), value.trim());
+        }
+        settings
+    }
+
+    pub fn get(&self, &str key) -> option<&str> {
+        self.entries
+            .iter()
+            .find(|(entry, _)| entry == key)
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub fn parse_value<T: std::str::FromStr>(&self, &str key, T fallback) -> T {
+        self.get(key)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(fallback)
+    }
+
+    pub fn set(&mut self, &str key, impl ToString value) {
+        if let some((_, slot)) = self.entries.iter_mut().find(|(entry, _)| entry == key) {
+            *slot = value.to_string();
+        } else {
+            push(self.entries, (key.to_string(), value.to_string()));
+        }
+    }
+
+    pub fn save(&self, &str path) -> result<(), text> {
+        write(path, self.to_text()).map_err(|err| err.to_string())
+    }
+
+    pub fn to_text(&self) -> text {
+        let mut text = String::new();
+        for (key, value) in &self.entries {
+            text.push_str(key);
+            push(text, '=');
+            text.push_str(value);
+            push(text, '\n');
+        }
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn settings_parse_and_update_values() {
+        let mut settings = Settings::parse("fullscreen=true\nscale=4\n");
+        assert_eq!(settings.get("fullscreen"), Some("true"));
+        assert_eq!(settings.parse_value("scale", 1), 4);
+        settings.set("scale", 5);
+        assert_eq!(settings.parse_value("scale", 1), 5);
+        assert_eq!(settings.to_text(), "fullscreen=true\nscale=5\n");
+    }
+}

@@ -1,0 +1,85 @@
+use std math;
+
+copy struct Ray(V3 origin, V3 dir);
+copy struct Bounds(V3 min, V3 max);
+copy struct Hit(bool found, f32 distance);
+
+// An arbitrarily short direction still defines a ray. Rescale only when
+// length3 overflows or underflows, preserving normal rounding in replays.
+export fn ray(V3 origin, V3 dir) -> Ray {
+    let length = length3(dir);
+    if math.finite(length) && length > 0.0001 {
+        return Ray(origin, div3(dir, length));
+    }
+    let largest = math.max(math.abs(dir.x), math.max(math.abs(dir.y), math.abs(dir.z)));
+    if !finite3(dir) || largest == 0.0 { return Ray(origin, dir); }
+    let unit = div3(dir, largest);
+    return Ray(origin, div3(unit, length3(unit)));
+}
+export fn point_at(Ray r, f32 t) -> V3 { return add3(r.origin, scale3(r.dir, t)); }
+
+export fn from_center_size(V3 center, V3 size) -> Bounds {
+    let half = scale3(size, 0.5);
+    return Bounds(sub3(center, half), add3(center, half));
+}
+
+export fn translated(Bounds b, V3 offset) -> Bounds {
+    return Bounds(add3(b.min, offset), add3(b.max, offset));
+}
+
+fn lower(V3 a, V3 b) -> V3 { return V3(math.min(a.x, b.x), math.min(a.y, b.y), math.min(a.z, b.z)); }
+fn upper(V3 a, V3 b) -> V3 { return V3(math.max(a.x, b.x), math.max(a.y, b.y), math.max(a.z, b.z)); }
+
+export fn bounds_union(Bounds a, Bounds b) -> Bounds {
+    return Bounds(lower(a.min, b.min), upper(a.max, b.max));
+}
+
+export fn center(Bounds b) -> V3 { return scale3(add3(b.min, b.max), 0.5); }
+export fn size(Bounds b) -> V3 { return sub3(b.max, b.min); }
+
+export fn corner(Bounds b, int index) -> V3 {
+    return V3(if (index & 1) == 0 { b.min.x } else { b.max.x },
+              if (index & 2) == 0 { b.min.y } else { b.max.y },
+              if (index & 4) == 0 { b.min.z } else { b.max.z });
+}
+
+fn at_most(V3 a, V3 b) -> bool { return a.x <= b.x && a.y <= b.y && a.z <= b.z; }
+
+export fn contains(Bounds b, V3 p) -> bool { return at_most(b.min, p) && at_most(p, b.max); }
+export fn intersects(Bounds a, Bounds b) -> bool { return at_most(a.min, b.max) && at_most(b.min, a.max); }
+
+fn component(V3 v, int axis) -> f32 {
+    if axis == 0 { return v.x; }
+    if axis == 1 { return v.y; }
+    return v.z;
+}
+
+export fn ray_intersection(Bounds b, Ray r, f32 max_dist) -> Hit {
+    if !finite3(b.min) || !finite3(b.max) || !at_most(b.min, b.max) ||
+       !finite3(r.origin) || !finite3(r.dir) || !(max_dist >= 0.0) {
+        return Hit(false, 0.0);
+    }
+    let mut near = 0.0f64;
+    let mut far = math.widen(max_dist);
+    for axis in 0..3 {
+        let pos = math.widen(component(r.origin, axis));
+        let dir = math.widen(component(r.dir, axis));
+        let low = math.widen(component(b.min, axis));
+        let high = math.widen(component(b.max, axis));
+        if dir == 0.0f64 {
+            if pos < low || pos > high { return Hit(false, 0.0); }
+        } else {
+            // A shallow ray can still hit a distant slab. Widen first so
+            // dividing by even the smallest nonzero f32 stays finite.
+            let left = (low - pos) / dir;
+            let right = (high - pos) / dir;
+            let enter = if dir < 0.0f64 { right } else { left };
+            let leave = if dir < 0.0f64 { left } else { right };
+            if enter > near { near = enter; }
+            if leave < far { far = leave; }
+            if near > far { return Hit(false, 0.0); }
+        }
+    }
+    if near > 3.4028234663852886e38f64 { return Hit(false, 0.0); }
+    return Hit(true, math.narrow(near));
+}

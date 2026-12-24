@@ -1,0 +1,310 @@
+use rust native;
+//! An owned SDL storage container for shared game data and save code.
+use super::{StorageBackend, storage_key_string, storage_prefix_string, validate_app_id};
+use crate::platform::sdl_error;
+use sdl3_sys::filesystem::{SDL_GlobFlags, SDL_PATHTYPE_DIRECTORY, SDL_PATHTYPE_FILE, SDL_PathInfo};
+use sdl3_sys::properties::SDL_PropertiesID;
+use sdl3_sys::stdinc::SDL_free;
+use sdl3_sys::storage::*;
+use std::ffi::{CStr, CString, c_char};
+use std::mem::MaybeUninit;
+use std::path::Path;
+use std::ptr::{NonNull, null};
+
+/// A single SDL container. Keep it alive while loading or saving.
+/// Drop closes the container. Call `close` explicitly to check the result.
+#[derive(Debug)]
+pub struct SdlStorage {
+    NonNull<SDL_Storage> handle,
+    bool writable,
+    usize read_limit,
+}
+
+fn native_path(&Path path) -> result<CString, text> {
+    // A rooted path without a drive can make SDL try to create an empty
+    // parent when writing a nested key. Bind it to the current drive at
+    // open time. Preserve relative paths, UNC names and explicit drives.
+    #[cfg(windows)]
+    let absolute;
+    #[cfg(windows)]
+    let path = if path.has_root() && !path.is_absolute() {
+        absolute = std::path::absolute(path).map_err(|error| error.to_string())?;
+        absolute.as_path()
+    } else {
+        path
+    };
+    let value = path.to_str().ok_or_else(|| "storage root must be UTF-8".to_string())?;
+    if is_empty(value) { return err("storage root cannot be empty".to_string()); }
+    CString::new(value).map_err(|_| "storage root contains a NUL byte".to_string())
+}
+
+fn entry(&str key) -> result<CString, text> {
+    CString::new(storage_key_string(key)?).map_err(|e| e.to_string())
+}
+
+impl SdlStorage {
+    fn opened(*mut SDL_Storage raw, bool writable) -> result<Self, text> {
+        let handle = NonNull::new(raw).ok_or_else(sdl_error)?;
+        ok(Self { handle, writable, read_limit: usize::MAX })
+    }
+
+    /// Open a writable directory. Supply an existing directory under your control.
+    pub fn directory(impl AsRef<Path> root) -> result<Self, text> {
+        let path = native_path(root.as_ref())?;
+        Self::opened(unsafe { SDL_OpenFileStorage(path.as_ptr()) }, true)
+    }
+
+    /// Open packaged game data for reading. Pass `none()` for SDL's default root.
+    pub fn title(option<&Path> root) -> result<Self, text> {
+        let path = root.map(native_path).transpose()?;
+        let base = path.as_ref().map_or(null(), |p| p.as_ptr());
+        Self::opened(unsafe { SDL_OpenTitleStorage(base, SDL_PropertiesID(0)) }, false)
+    }
+
+    /// Open the current user's container after platform initialization.
+    /// The provider may still be initializing. Check `is_ready` on a later update.
+    pub fn user(&str organization, &str app) -> result<Self, text> {
+        validate_app_id(organization)?;
+        validate_app_id(app)?;
+        let org = CString::new(organization).map_err(|e| e.to_string())?;
+        let app = CString::new(app).map_err(|e| e.to_string())?;
+        Self::opened(unsafe {
+            SDL_OpenUserStorage(org.as_ptr(), app.as_ptr(), SDL_PropertiesID(0))
+        }, true)
+    }
+
+    /// Reject larger files before allocating a read buffer.
+    pub fn with_read_limit(mut self, usize bytes) -> Self {
+        self.read_limit = bytes;
+        self
+    }
+
+    pub fn is_ready(&self) -> bool {
+        unsafe { SDL_StorageReady(self.handle.as_ptr()) }
+    }
+
+    /// Close once, reporting any failure during finalization.
+    pub fn close(self) -> result<(), text> {
+        let raw = self.handle.as_ptr();
+        // SDL consumes the handle even if finalization fails.
+        std::mem::forget(self);
+        if unsafe { SDL_CloseStorage(raw) } { ok(()) } else { err(sdl_error()) }
+    }
+
+    fn ready(&self, bool writing) -> result<*mut SDL_Storage, text> {
+        if writing && !self.writable { return err("title storage is read-only".to_string()); }
+        if !self.is_ready() { return err("SDL storage is not ready".to_string()); }
+        ok(self.handle.as_ptr())
+    }
+}
+
+impl Drop for SdlStorage {
+    fn drop(&mut self) {
+        unsafe { SDL_CloseStorage(self.handle.as_ptr()); }
+    }
+}
+
+// SDL owns one allocation containing the pointer table and all names.
+struct Names(*mut *mut c_char);
+
+impl Drop for Names {
+    fn drop(&mut self) {
+        unsafe { SDL_free(self.0.cast()); }
+    }
+}
+
+fn names(*mut SDL_Storage raw, &str folder) -> result<list<text>, text> {
+    let path = CString::new(folder).map_err(|e| e.to_string())?;
+    let mut count = 0;
+    let rows = unsafe {
+        SDL_GlobStorageDirectory(raw, path.as_ptr(), c"*".as_ptr(), SDL_GlobFlags(0), &raw mut count)
+    };
+    if rows.is_null() { return err(sdl_error()); }
+    let table = Names(rows);
+    let mut result = Vec::new();
+    for index in 0..count as usize {
+        let row = unsafe { CStr::from_ptr(*table.0.add(index)) };
+        let name = row.to_str().map_err(|e| e.to_string())?;
+        push(result, name.to_owned());
+    }
+    ok(result)
+}
+
+fn details(*mut SDL_Storage raw, &CStr key) -> result<option<SDL_PathInfo>, text> {
+    let mut info = MaybeUninit::uninit();
+    if unsafe { SDL_GetStoragePathInfo(raw, key.as_ptr(), info.as_mut_ptr()) } {
+        return ok(some(unsafe { info.assume_init() }));
+    }
+    // SDL does not distinguish a missing key from a failed lookup.
+    // Confirm absence without matching a platform-specific error message.
+    let reason = sdl_error();
+    let mut folder = String::new();
+    for part in key.to_str().map_err(|e| e.to_string())?.split('/') {
+        if !names(raw, &folder)?.iter().any(|name| name == part) {
+            return ok(none());
+        }
+        if !is_empty(folder) { push(folder, '/'); }
+        folder.push_str(part);
+    }
+    err(reason)
+}
+
+impl StorageBackend for SdlStorage {
+    fn write_bytes(&self, &str key, &[u8] bytes) -> result<(), text> {
+        let raw = self.ready(true)?;
+        let name = storage_key_string(key)?;
+        if let some((parent, _)) = name.rsplit_once('/') {
+            let folder = CString::new(parent).map_err(|e| e.to_string())?;
+            if !unsafe { SDL_CreateStorageDirectory(raw, folder.as_ptr()) } {
+                return err(sdl_error());
+            }
+        }
+        let path = CString::new(name).map_err(|e| e.to_string())?;
+        if !unsafe { SDL_WriteStorageFile(raw, path.as_ptr(), bytes.as_ptr().cast(), len(bytes) as int) } {
+            return err(sdl_error());
+        }
+        ok(())
+    }
+
+    fn read_bytes(&self, &str key) -> result<option<list<u8>>, text> {
+        let raw = self.ready(false)?;
+        let path = entry(key)?;
+        let some(info) = details(raw, &path)? else { return ok(none()); };
+        if info.r#type != SDL_PATHTYPE_FILE { return err("expected a file".to_string()); }
+        if info.size > self.read_limit as int { return err("file exceeds storage read limit".to_string()); }
+        let mut bytes = Vec::<u8>::new();
+        bytes.try_reserve_exact(info.size as usize).map_err(|e| e.to_string())?;
+        bytes.resize(info.size as usize, 0);
+        if !unsafe { SDL_ReadStorageFile(raw, path.as_ptr(), bytes.as_mut_ptr().cast(), info.size) } {
+            return err(sdl_error());
+        }
+        ok(some(bytes))
+    }
+
+    fn delete(&self, &str key) -> result<bool, text> {
+        let raw = self.ready(true)?;
+        let path = entry(key)?;
+        let some(info) = details(raw, &path)? else { return ok(false); };
+        if info.r#type != SDL_PATHTYPE_FILE { return err("expected a file".to_string()); }
+        if !unsafe { SDL_RemoveStoragePath(raw, path.as_ptr()) } { return err(sdl_error()); }
+        ok(true)
+    }
+
+    fn list_keys(&self, &str prefix) -> result<list<text>, text> {
+        let raw = self.ready(false)?;
+        let prefix = storage_prefix_string(prefix)?;
+        let folder = prefix.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let mut keys = Vec::new();
+        if !is_empty(folder) {
+            let path = entry(folder)?;
+            if !details(raw, &path)?.is_some_and(|info| info.r#type == SDL_PATHTYPE_DIRECTORY) {
+                return ok(keys);
+            }
+        }
+        // Start in the requested namespace. Skip unrelated directories
+        // before opening them, including unrelated asset packs.
+        let mut pending = vec![folder.to_string()];
+        while let some(parent) = pending.pop() {
+            for name in names(raw, &parent)? {
+                if name.contains(['/', '\\']) { continue; }
+                let key = if is_empty(parent) { name } else { format!("{parent}/{name}") };
+                if !key.starts_with(&prefix) { continue; }
+                let path = entry(&key)?;
+                let some(info) = details(raw, &path)? else { continue; };
+                if info.r#type == SDL_PATHTYPE_FILE {
+                    push(keys, key);
+                } else if info.r#type == SDL_PATHTYPE_DIRECTORY {
+                    push(pending, key);
+                }
+            }
+        }
+        keys.sort();
+        ok(keys)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{StorageDocument, StorageNamespace};
+
+    #[test]
+    fn sdl_directory_reopens_as_read_only_assets() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("test-data")
+            .join(format!("sdl-save-{}-夜", std::process::id()));
+        std::fs::create_dir_all(root.parent().unwrap()).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let file = SdlStorage::directory(&root).unwrap();
+        assert!(file.is_ready());
+        let slot = StorageNamespace::saves().key(r"夜\slot-1").unwrap();
+        assert_eq!(file.read_bytes(&slot).unwrap(), None);
+        assert!(!file.delete(&slot).unwrap());
+        assert!(file.list_keys("").unwrap().is_empty());
+        let data = [0u8, 97, 255, 0, 128];
+        file.write_bytes(&slot, &data).unwrap();
+        file.write_string("saves/夜/slot-2", "second").unwrap();
+        file.write_bytes("saves/empty", &[]).unwrap();
+        file.write_bytes("saves-archive", b"old").unwrap();
+        assert_eq!(file.read_bytes("saves/empty").unwrap(), Some(vec![]));
+        assert_eq!(file.read_bytes(r"saves\夜\slot-1").unwrap().unwrap(), data);
+        assert_eq!(file.list_keys("saves/").unwrap(),
+                   ["saves/empty", "saves/夜/slot-1", "saves/夜/slot-2"]);
+        assert_eq!(file.list_keys(r"saves\夜\slot").unwrap(),
+                   ["saves/夜/slot-1", "saves/夜/slot-2"]);
+        assert_eq!(file.list_keys("saves/夜/").unwrap(),
+                   ["saves/夜/slot-1", "saves/夜/slot-2"]);
+        assert_eq!(file.list_keys("s").unwrap(),
+                   ["saves-archive", "saves/empty", "saves/夜/slot-1", "saves/夜/slot-2"]);
+        assert!(file.list_keys("missing/tree/").unwrap().is_empty());
+        assert!(file.list_keys("saves-archive/").unwrap().is_empty());
+        assert!(file.delete("saves/empty").unwrap());
+        assert!(!file.delete("saves/empty").unwrap());
+        assert!(file.delete("saves/夜").is_err());
+        assert!(file.write_bytes("saves/../bad", b"x").is_err());
+        assert!(file.read_bytes(r"\bad").is_err());
+        let mut progress = StorageDocument::default();
+        progress.set("visits", 2);
+        progress.save(&file, "settings/progress").unwrap();
+        file.close().unwrap();
+
+        let assets = SdlStorage::title(some(root.as_path())).unwrap().with_read_limit(32);
+        assert!(assets.is_ready());
+        assert_eq!(assets.read_bytes(&slot).unwrap().unwrap(), data);
+        let read = StorageDocument::load(&assets, "settings/progress").unwrap().unwrap();
+        assert_eq!(read.parse_value("visits", 0u32), 2);
+        assert_eq!(assets.list_keys("saves/夜/slot-2").unwrap(), ["saves/夜/slot-2"]);
+        assert!(assets.write_string(&slot, "oops").is_err());
+        assert!(assets.delete(&slot).is_err());
+        assets.close().unwrap();
+
+        let tiny = SdlStorage::directory(&root).unwrap().with_read_limit(4);
+        assert!(tiny.read_bytes(&slot).unwrap_err().contains("limit"));
+        assert_eq!(tiny.read_string("saves-archive").unwrap().as_deref(), Some("old"));
+        drop(tiny);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn storage_roots_preserve_relative_and_qualified_paths() {
+        for name in ["data/夜", "local", r"C:\data\夜", r"\\host\share\assets"] {
+            assert_eq!(native_path(Path::new(name)).unwrap().as_bytes(), name.as_bytes());
+        }
+        #[cfg(windows)]
+        for name in [r"\data\夜", "/data/夜"] {
+            let root = native_path(Path::new(name)).unwrap();
+            let path = Path::new(root.to_str().unwrap());
+            assert!(path.is_absolute());
+            assert!(path.ends_with(r"data\夜"));
+        }
+        #[cfg(not(windows))]
+        assert_eq!(native_path(Path::new("/data/夜")).unwrap().as_bytes(), "/data/夜".as_bytes());
+    }
+
+    #[test]
+    fn sdl_rejects_ambiguous_roots_before_opening_a_provider() {
+        assert!(SdlStorage::directory("").is_err());
+        assert!(SdlStorage::directory("dir\0name").is_err());
+        assert!(SdlStorage::user(".", "Demo").is_err());
+        assert!(SdlStorage::user("Studio", "../bad").is_err());
+    }
+}

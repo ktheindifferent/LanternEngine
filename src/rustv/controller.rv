@@ -1,0 +1,150 @@
+// A single fixed update is split only where a game must answer a
+// collision or ground-height query. No scene data crosses the boundary.
+use std math;
+
+copy struct Speeds(f32 walk, f32 sprint, f32 jump, f32 crouch_scale);
+copy struct Acceleration(f32 gravity, f32 ground, f32 air);
+copy struct Motion(V3 velocity, bool grounded, bool crouched, Speeds speed, Acceleration accel);
+copy struct Posture(f32 height, f32 standing, f32 low, f32 speed, bool held);
+copy struct Eye(V3 pos, f32 height, bool check);
+copy struct Look(V2 mouse, f32 sensitivity, V2 stick, f32 speed, bool inverted);
+copy struct Body(V3 pos, V3 velocity, bool grounded);
+copy struct Step(Body body, V3 candidate, f32 dt);
+
+export fn gamepad_axis(f32 value, bool trigger) -> f32 {
+    if !math.finite(value) { return 0.0; }
+    return clamp(value, if trigger { 0.0 } else { -1.0 }, 1.0);
+}
+
+// Normalize SDL's signed axis range without losing the negative endpoint.
+// A trigger never reports a negative strength. Only a deliberate movement
+// selects another controller.
+copy struct PadSample(f32 value, bool active);
+export fn gamepad_sample(i64 raw, bool trigger) -> PadSample {
+    if trigger && raw < 0i64 { return PadSample(0.0, false); }
+    let scale = if raw < 0i64 { 32768.0 } else { 32767.0 };
+    let active = if trigger { raw > 4096i64 } else { raw < -8192i64 || raw > 8192i64 };
+    return PadSample(math.from_i64(raw) / scale, active);
+}
+
+// Six virtual buttons, in GamepadButton order starting at LeftTrigger.
+// The same comparisons apply to SDL events, a whole poll and replay input.
+export fn gamepad_buttons(f32 x, f32 y, f32 left, f32 right, f32 stick, f32 trigger) -> int {
+    let mut buttons = 0;
+    if left >= trigger { buttons = buttons | 1; }
+    if right >= trigger { buttons = buttons | 2; }
+    if y <= -stick { buttons = buttons | 4; }
+    if y >= stick { buttons = buttons | 8; }
+    if x <= -stick { buttons = buttons | 16; }
+    if x >= stick { buttons = buttons | 32; }
+    return buttons;
+}
+
+export fn radial_stick(f32 x, f32 y, f32 dead_zone, f32 fallback) -> V2 {
+    let raw = V2(gamepad_axis(x, false), gamepad_axis(y, false));
+    let inner = if math.finite(dead_zone) { clamp(dead_zone, 0.0, 0.95) } else { fallback };
+    let length = length2(raw);
+    if length <= inner || length <= 1.1920929e-7 { return V2(0.0, 0.0); }
+    let strength = clamp((math.min(length, 1.0) - inner) / (1.0 - inner), 0.0, 1.0);
+    return scale2(div2(raw, length), strength);
+}
+
+export fn turn(View view, Look look, f32 seconds) -> V2 {
+    let dt = math.max(seconds, 0.0);
+    let angles = mouse_look(view, look.mouse.x, look.mouse.y, look.sensitivity);
+    let speed = math.max(look.speed, 0.0);
+    let sign = if look.inverted { 1.0 } else { -1.0 };
+    let pitch = angles.y + look.stick.y * sign * speed * dt;
+    return V2(angles.x + look.stick.x * speed * dt, clamp(pitch, -1.5, 1.5));
+}
+
+fn approach(f32 current, f32 target, f32 limit) -> f32 {
+    return current + clamp(target - current, -limit, limit);
+}
+
+fn eye(V3 pos, Posture p, f32 height, bool check) -> Eye {
+    return Eye(V3(pos.x, pos.y - p.height + height, pos.z), height, check);
+}
+
+// A standing player can touch a wall. Only test headroom while rising.
+export fn standing(V3 pos, Posture p) -> Eye {
+    let full = math.max(p.standing, 0.1);
+    return eye(pos, p, full, !p.held && p.height < full - 0.01);
+}
+
+export fn posture(V3 pos, Posture p, f32 seconds, bool obstructed) -> Eye {
+    let full = math.max(p.standing, 0.1);
+    let target = if p.held || obstructed { clamp(p.low, 0.1, full) } else { full };
+    let height = approach(p.height, target, math.max(p.speed, 0.0) * math.max(seconds, 0.0));
+    return eye(pos, p, height, !(height <= p.height));
+}
+
+export fn crouched(Posture p, bool obstructed, f32 height) -> bool {
+    return p.held || obstructed || height < math.max(p.standing, 0.1) - 0.01;
+}
+
+export fn movement(bool left, bool right, bool up, bool down, V2 stick) -> V2 {
+    let x = (if right { 1.0 } else { 0.0 }) - (if left { 1.0 } else { 0.0 });
+    let y = (if up { 1.0 } else { 0.0 }) - (if down { 1.0 } else { 0.0 });
+    return V2(x + stick.x, y - stick.y);
+}
+
+fn horizontal(V3 v) -> V3 { return normalize3(V3(v.x, 0.0, v.z)); }
+
+fn travel(View view, V2 stick) -> V3 {
+    let v = if !finite2(stick) { V2(0.0, 0.0) }
+            else if length2(stick) > 1.0 { normalize2(stick) } else { stick };
+    let forward = horizontal(forward3(view));
+    let right = horizontal(right3(view));
+    let mut wish = add3(scale3(right, v.x), scale3(forward, v.y));
+    // Do not drift sideways along a collider at cardinal headings.
+    if math.abs(wish.x) < 1e-6 { wish.x = 0.0; }
+    if math.abs(wish.z) < 1e-6 { wish.z = 0.0; }
+    return wish;
+}
+
+export fn begin_move(View view, Motion m, f32 seconds, V2 stick, bool sprint, bool jump) -> Step {
+    let dt = clamp(seconds, 0.0, 0.1);
+    let speed = if m.crouched { m.speed.walk * clamp(m.speed.crouch_scale, 0.05, 1.0) }
+                else if sprint { m.speed.sprint } else { m.speed.walk };
+    let desired = scale3(travel(view, stick), speed);
+    let accel = if m.grounded { m.accel.ground } else { m.accel.air };
+    let limit = math.max(accel, 0.0) * dt;
+    let rising = m.grounded && jump;
+    let v = V3(approach(m.velocity.x, desired.x, limit),
+               (if rising { m.speed.jump } else { m.velocity.y }) - m.accel.gravity * dt,
+               approach(m.velocity.z, desired.z, limit));
+    let pos = view.pos;
+    return Step(Body(pos, v, m.grounded && !rising), V3(pos.x + v.x * dt, pos.y, pos.z), dt);
+}
+
+export fn after_x(Step step, bool blocked) -> Step {
+    let mut body = step.body;
+    if blocked { body.velocity.x = 0.0; } else { body.pos.x = step.candidate.x; }
+    let p = body.pos;
+    return Step(body, V3(p.x, p.y, p.z + body.velocity.z * step.dt), step.dt);
+}
+
+export fn after_z(Step step, bool blocked) -> Step {
+    let mut body = step.body;
+    if blocked { body.velocity.z = 0.0; } else { body.pos.z = step.candidate.z; }
+    let p = body.pos;
+    return Step(body, V3(p.x, p.y + body.velocity.y * step.dt, p.z), step.dt);
+}
+
+export fn after_y(Step step, bool blocked) -> Body {
+    let mut body = step.body;
+    if blocked { body.velocity.y = 0.0; } else { body.pos.y = step.candidate.y; }
+    return body;
+}
+
+export fn land(Body state, f32 ground, f32 height) -> Body {
+    let mut body = state;
+    let floor = ground + height;
+    body.grounded = math.finite(floor) && body.pos.y <= floor;
+    if body.grounded {
+        body.pos.y = floor;
+        body.velocity.y = 0.0;
+    }
+    return body;
+}

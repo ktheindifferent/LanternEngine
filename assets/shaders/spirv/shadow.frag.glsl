@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../material_sample.glsl"
 
 layout(location = 0) in vec2 lantern_uv;
 layout(location = 1) in float lantern_vertex_alpha;
@@ -15,7 +17,7 @@ void main() {
     bool textured = draw.alpha_parameters.z > 0.5;
     if (draw.model_parameters.x > 0.5) {
         float texture_alpha = textured
-            ? texture(lantern_base_color_texture, lantern_uv).a
+            ? lantern_sample(lantern_base_color_texture, lantern_uv).a
             : 1.0;
         float composed_alpha = clamp(draw.alpha_parameters.y, 0.0, 1.0)
             * clamp(lantern_vertex_alpha, 0.0, 1.0)
@@ -46,7 +48,7 @@ void main() {
         return;
     }
 
-    vec4 texel = texture(lantern_base_color_texture, lantern_uv);
+    vec4 texel = lantern_sample(lantern_base_color_texture, lantern_uv);
     if (alpha_cutoff > 0.0) {
         float cutoff_sample = texture_has_alpha
             ? texel.a

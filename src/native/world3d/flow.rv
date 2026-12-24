@@ -1,0 +1,337 @@
+use rust native;
+use super::*;
+use crate::{Camera3D, FirstPersonController};
+
+const DEFAULT_RECENT_EVENT_LIMIT: usize = 32;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldTransitionState {
+    pub text id,
+    pub WorldTransitionKind kind,
+    pub f32 elapsed,
+    pub f32 duration,
+}
+
+impl WorldTransitionState {
+    pub fn new(&WorldTransition transition) -> Self {
+        Self {
+            id: transition.id.clone(),
+            kind: transition.kind,
+            elapsed: 0.0,
+            duration: transition.duration.max(0.0),
+        }
+    }
+
+    pub fn update(&mut self, f32 dt) {
+        self.elapsed = (self.elapsed + dt.max(0.0)).min(self.duration);
+    }
+
+    pub fn progress(&self) -> f32 {
+        if self.duration <= 0.0 {
+            1.0
+        } else {
+            (self.elapsed / self.duration).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn alpha(&self) -> f32 {
+        match self.kind {
+            WorldTransitionKind::Fade => {
+                let progress = self.progress();
+                (1.0 - (progress * 2.0 - 1.0).abs()).clamp(0.0, 1.0)
+            }
+        }
+    }
+
+    pub fn finished(&self) -> bool {
+        self.elapsed >= self.duration
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldFlowEvent {
+    pub text source,
+    pub WorldCommand command,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ActiveWorldSequence {
+    text id,
+    f32 elapsed,
+    usize next_step,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldFlow {
+    option<text> active_camera_profile,
+    option<text> active_controller_profile,
+    option<text> pending_player_spawn,
+    option<WorldTransitionState> transition,
+    list<ActiveWorldSequence> active_sequences,
+    list<WorldEvent> recent_events,
+    usize recent_event_limit,
+}
+
+impl Default for WorldFlow {
+    fn default() -> Self {
+        Self {
+            active_camera_profile: none(),
+            active_controller_profile: none(),
+            pending_player_spawn: none(),
+            transition: none(),
+            active_sequences: Vec::new(),
+            recent_events: Vec::new(),
+            recent_event_limit: DEFAULT_RECENT_EVENT_LIMIT,
+        }
+    }
+}
+
+impl WorldFlow {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_profiles(
+        impl Into<text> camera_profile,
+        impl Into<text> controller_profile,
+    ) -> Self {
+        let mut flow = Self::new();
+        flow.active_camera_profile = some(camera_profile.into());
+        flow.active_controller_profile = some(controller_profile.into());
+        flow
+    }
+
+    pub fn active_camera_profile(&self) -> option<&str> {
+        self.active_camera_profile.as_deref()
+    }
+
+    pub fn active_controller_profile(&self) -> option<&str> {
+        self.active_controller_profile.as_deref()
+    }
+
+    pub fn transition(&self) -> option<&WorldTransitionState> {
+        self.transition.as_ref()
+    }
+
+    pub fn active_sequences(&self) -> impl Iterator<Item = &str> {
+        self.active_sequences
+            .iter()
+            .map(|sequence| sequence.id.as_str())
+    }
+
+    pub fn recent_events(&self) -> &[WorldEvent] {
+        &self.recent_events
+    }
+
+    pub fn clear_recent_events(&mut self) {
+        clear(self.recent_events);
+    }
+
+    pub fn set_camera_profile(
+        &mut self,
+        &World3D world,
+        impl Into<text> id,
+    ) -> result<(), text> {
+        let id = id.into();
+        if is_none(world.camera_profile(&id)) {
+            return err(format!("missing camera profile '{id}'"));
+        }
+        self.active_camera_profile = some(id);
+        ok(())
+    }
+
+    pub fn set_controller_profile(
+        &mut self,
+        &World3D world,
+        impl Into<text> id,
+    ) -> result<(), text> {
+        let id = id.into();
+        if is_none(world.controller_profile(&id)) {
+            return err(format!("missing controller profile '{id}'"));
+        }
+        self.active_controller_profile = some(id);
+        ok(())
+    }
+
+    pub fn camera(&self, &World3D world) -> result<option<Camera3D>, text> {
+        self.active_camera_profile
+            .as_deref()
+            .map(|id| world.camera_for_profile(id))
+            .transpose()
+    }
+
+    pub fn controller_config(&self, &World3D world) -> option<WorldControllerConfig> {
+        self.active_controller_profile
+            .as_deref()
+            .and_then(|id| world.controller_profile(id))
+            .map(|profile| profile.config)
+    }
+
+    pub fn first_person_controller(&self, &World3D world) -> option<FirstPersonController> {
+        self.active_controller_profile
+            .as_deref()
+            .and_then(|id| world.controller_profile(id))
+            .map(WorldControllerProfile::first_person_controller)
+    }
+
+    pub fn start_transition(
+        &mut self,
+        &World3D world,
+        impl Into<text> id,
+    ) -> result<(), text> {
+        let id = id.into();
+        let transition = world
+            .transition(&id)
+            .ok_or_else(|| format!("missing transition '{id}'"))?;
+        self.transition = some(WorldTransitionState::new(transition));
+        ok(())
+    }
+
+    pub fn update_transition(&mut self, f32 dt) {
+        if let some(transition) = &mut self.transition {
+            transition.update(dt);
+        }
+    }
+
+    pub fn transition_alpha(&self) -> f32 {
+        self.transition
+            .as_ref()
+            .map_or(0.0, WorldTransitionState::alpha)
+    }
+
+    pub fn clear_finished_transition(&mut self) {
+        if self
+            .transition
+            .as_ref()
+            .is_some_and(WorldTransitionState::finished)
+        {
+            self.transition = none();
+        }
+    }
+
+    pub fn run_sequence(&mut self, &World3D world, impl Into<text> id) -> result<(), text> {
+        let id = id.into();
+        if is_none(world.sequence(&id)) {
+            return err(format!("missing sequence '{id}'"));
+        }
+        self.active_sequences.retain(|sequence| sequence.id != id);
+        push(self.active_sequences, ActiveWorldSequence {
+            id,
+            elapsed: 0.0,
+            next_step: 0,
+        });
+        ok(())
+    }
+
+    pub fn update_sequences(
+        &mut self,
+        &World3D world,
+        f32 dt,
+    ) -> result<list<WorldEvent>, text> {
+        let mut events = Vec::new();
+        for active in &mut self.active_sequences {
+            active.elapsed += dt.max(0.0);
+            let sequence = world
+                .sequence(&active.id)
+                .ok_or_else(|| format!("missing sequence '{}'", active.id))?;
+            while let some(step) = sequence.steps.get(active.next_step) {
+                if step.time > active.elapsed {
+                    break;
+                }
+                push(events, WorldEvent {
+                    kind: WorldEventKind::SequenceFired,
+                    source: sequence.id.clone(),
+                    command: step.command.clone(),
+                });
+                active.next_step += 1;
+            }
+        }
+        self.active_sequences.retain(|active| {
+            world
+                .sequence(&active.id)
+                .is_some_and(|sequence| active.next_step < len(sequence.steps))
+        });
+        ok(events)
+    }
+
+    pub fn move_player_to_spawn(
+        &mut self,
+        &World3D world,
+        impl Into<text> spawn,
+    ) -> result<(), text> {
+        let spawn = spawn.into();
+        if is_none(world.spawn(&spawn)) {
+            return err(format!("missing spawn '{spawn}'"));
+        }
+        self.pending_player_spawn = some(spawn);
+        ok(())
+    }
+
+    pub fn take_player_spawn(&mut self) -> option<text> {
+        self.pending_player_spawn.take()
+    }
+
+    pub fn apply_event(
+        &mut self,
+        &World3D world,
+        &WorldEvent event,
+    ) -> result<option<WorldFlowEvent>, text> {
+        self.remember_event(event);
+        let applied = match &event.command {
+            WorldCommand::SetCameraProfile { id } => {
+                self.set_camera_profile(world, id.clone())?;
+                true
+            }
+            WorldCommand::SetControllerProfile { id } => {
+                self.set_controller_profile(world, id.clone())?;
+                true
+            }
+            WorldCommand::StartTransition { id } => {
+                self.start_transition(world, id.clone())?;
+                true
+            }
+            WorldCommand::RunSequence { id } => {
+                self.run_sequence(world, id.clone())?;
+                true
+            }
+            WorldCommand::MovePlayerToSpawn { spawn } => {
+                self.move_player_to_spawn(world, spawn.clone())?;
+                true
+            }
+            _ => false,
+        };
+
+        ok(applied.then(|| WorldFlowEvent {
+            source: event.source.clone(),
+            command: event.command.clone(),
+        }))
+    }
+
+    pub fn apply_events(
+        &mut self,
+        &World3D world,
+        &[WorldEvent] events,
+    ) -> result<list<WorldFlowEvent>, text> {
+        let mut flow_events = Vec::new();
+        for event in events {
+            if let some(flow_event) = self.apply_event(world, event)? {
+                push(flow_events, flow_event);
+            }
+        }
+        ok(flow_events)
+    }
+
+    fn remember_event(&mut self, &WorldEvent event) {
+        if self.recent_event_limit == 0 {
+            return;
+        }
+        push(self.recent_events, event.clone());
+        let overflow = self
+            .recent_events
+            .len()
+            .saturating_sub(self.recent_event_limit);
+        if overflow > 0 {
+            self.recent_events.drain(0..overflow);
+        }
+    }
+}

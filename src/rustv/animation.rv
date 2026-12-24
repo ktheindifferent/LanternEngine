@@ -1,0 +1,115 @@
+use native;
+use std math;
+
+// The native scene keeps the rig and pose buffers. Each step works on
+// small values so the same functions can also run without a renderer.
+copy struct LocalPose(V3 position, V3 rotation, V3 scale);
+
+export fn timer_remaining(f32 seconds) -> f32 {
+    return math.max(seconds, 0.0);
+}
+
+export fn timer_tick(f32 remaining, f32 dt) -> f32 {
+    return timer_remaining(remaining - dt);
+}
+
+export fn timer_fraction(f32 remaining, f32 duration) -> f32 {
+    if duration <= 0.0 { return 0.0; }
+    return clamp(remaining / duration, 0.0, 1.0);
+}
+
+export fn pulse(f32 time, f32 hz, f32 low, f32 high) -> f32 {
+    let cycle = time * hz * (math.pi() * 2.0);
+    let t = math.sin(cycle) * 0.5 + 0.5;
+    return low + (high - low) * t;
+}
+
+// Reject negative, zero and unordered inputs before handling infinity.
+export fn animation_smoothing(f32 response, f32 dt) -> f32 {
+    if !(response > 0.0 && dt > 0.0) { return 0.0; }
+    if !math.finite(response) || !math.finite(dt) { return 1.0; }
+    return clamp(1.0 - math.exp(-response * dt), 0.0, 1.0);
+}
+
+fn blend_angle(f32 start, f32 end, f32 amount) -> f32 {
+    let delta = math.rem_euclid(end - start + math.pi(), math.pi() * 2.0) - math.pi();
+    return start + delta * amount;
+}
+
+fn blend_vector(V3 start, V3 end, f32 amount) -> V3 {
+    return add3(start, scale3(sub3(end, start), amount));
+}
+
+export fn blend_transform(LocalPose start, LocalPose end, f32 t) -> LocalPose {
+    let amount = if math.finite(t) { clamp(t, 0.0, 1.0) } else { 0.0 };
+    let a = start.rotation;
+    let b = end.rotation;
+    let rotation = V3(blend_angle(a.x, b.x, amount),
+                      blend_angle(a.y, b.y, amount),
+                      blend_angle(a.z, b.z, amount));
+    return LocalPose(blend_vector(start.position, end.position, amount),
+                     rotation, blend_vector(start.scale, end.scale, amount));
+}
+
+// Playback and keyframe selection use the caller's original time slice.
+copy struct ClipStep(f32 time, bool playing);
+copy struct KeySpan(bool valid, int left, int right, f32 amount);
+
+export fn clip_seek(f32 current, f32 time, f32 duration) -> f32 {
+    if !math.finite(time) || !math.finite(duration) { return current; }
+    return clamp(time, 0.0, math.max(0.0, duration));
+}
+
+export fn clip_step(ClipStep clock, f32 speed, bool looping, f32 dt, f32 duration) -> ClipStep {
+    if !clock.playing || !math.finite(dt) || !math.finite(duration) || duration <= 0.0 {
+        return clock;
+    }
+    let next = clock.time + dt * speed;
+    if looping { return ClipStep(math.rem_euclid(next, duration), true); }
+    let finished = next <= 0.0 || next >= duration;
+    return ClipStep(clamp(next, 0.0, duration), !finished);
+}
+
+// Find the first key strictly after the requested time. An exact key
+// starts the next interval, which matters for step interpolation.
+export fn key_span(native.F32View keys, f32 time) -> KeySpan {
+    let count = native.f32_length(keys);
+    if count == 0 { return KeySpan(false, 0, 0, 0.0); }
+    if count == 1 || !math.finite(time) || time <= native.f32_get(keys, 0) {
+        return KeySpan(true, 0, 0, 0.0);
+    }
+    let last = count - 1;
+    if time >= native.f32_get(keys, last) {
+        return KeySpan(true, last, last, 0.0);
+    }
+    let mut low = 0;
+    let mut high = count;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if native.f32_get(keys, middle) <= time {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    if low == 0 || low == count { return KeySpan(false, 0, 0, 0.0); }
+    let start = native.f32_get(keys, low - 1);
+    let duration = native.f32_get(keys, low) - start;
+    let amount = if duration > 0.0 { clamp((time - start) / duration, 0.0, 1.0) } else { 0.0 };
+    return KeySpan(true, low - 1, low, amount);
+}
+
+// Check all three shapes before writing. The destination may be a live pose.
+export fn blend_weights(native.F32View start, native.F32View end, f32 amount,
+                        native.F32Buffer output) -> bool {
+    let count = native.f32_length(start);
+    if native.f32_length(end) != count || native.f32_length(native.f32_view(output)) != count {
+        return false;
+    }
+    for i in 0..count {
+        let a = native.f32_get(start, i);
+        let b = native.f32_get(end, i);
+        native.f32_set(output, i, a + (b - a) * amount);
+    }
+    return true;
+}

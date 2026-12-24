@@ -1,0 +1,193 @@
+use rust native;
+// Render all 32 choices of UV sets for the five PBR slots. The reference
+// scene uses one solid texture per swatch and only UV0. The second scene
+// selects the same swatches from two-color textures using UV0 and UV1.
+// All geometry, transforms and lights are otherwise identical.
+
+use std::collections::BTreeMap;
+use lantern_engine::prelude::*;
+
+const SWATCHES: [[Color; 2]; 5] = [
+    [Color::rgb(220, 114, 72), Color::rgb(78, 170, 241)],
+    [Color::rgb(125, 210, 32), Color::rgb(125, 98, 176)],
+    [Color::rgb(128, 128, 255), Color::rgb(194, 150, 234)],
+    [Color::rgb(62, 62, 62), Color::rgb(249, 249, 249)],
+    [Color::rgb(26, 47, 112), Color::rgb(142, 78, 40)],
+];
+
+fn tile(u8 mask) -> ModelPrimitiveAsset {
+    let x = f32::from(mask % 8) * 0.25 - 1.0;
+    let y = 1.0 - f32::from(mask / 8) * 0.5;
+    let mut vertices = Vec::new();
+    for (dx, dy) in [(0.0, 0.0), (0.25, 0.0), (0.0, 0.5), (0.25, 0.5)] {
+        let mut v = ModelVertex::new(
+            Vec3::new(x + dx, y - dy, 0.0), Vec3::Z, Vec2::new(0.25, 0.5),
+        );
+        v.tex_coord_1 = Vec2::new(0.75, 0.5);
+        push(vertices, v);
+    }
+    ModelPrimitiveAsset {
+        vertices,
+        indices: list![0, 2, 1, 1, 2, 3],
+        material: some(usize::from(mask)),
+        ..ModelPrimitiveAsset::default()
+    }
+}
+
+fn chart(bool baked) -> ModelAsset {
+    let mut materials = Vec::new();
+    for mask in 0..32_u8 {
+        let source = |slot: u8| {
+            let channel = (mask >> slot) & 1;
+            if baked {
+                some(PbrTextureRef::new(format!("{slot}-{channel}")))
+            } else {
+                some(PbrTextureRef::new(format!("{slot}-pair")).with_tex_coord(channel))
+            }
+        };
+        push(materials, PbrMaterialAsset {
+            base_color_texture: source(0),
+            metallic_roughness_texture: source(1),
+            normal_texture: source(2),
+            occlusion_texture: source(3),
+            emissive_texture: source(4),
+            emissive_factor: Vec3::new(0.4, 0.4, 0.4),
+            double_sided: true,
+            ..PbrMaterialAsset::default()
+        });
+    }
+    ModelAsset {
+        nodes: list![ModelNodeAsset { mesh: Some(0), ..ModelNodeAsset::default() }],
+        meshes: list![ModelMeshAsset {
+            primitives: (0_u8..32).map(tile).collect(),
+            ..ModelMeshAsset::default()
+        }],
+        materials,
+        ..ModelAsset::default()
+    }
+}
+
+struct MaterialChart {
+    GraphicsResources resources,
+    list<ScenePacket> scenes,
+    list<FrameCapture> frames,
+}
+
+impl MaterialChart {
+    fn new() -> Self {
+        let mut resources = GraphicsResources::new();
+        let mut handles = BTreeMap::new();
+        for (slot, [left, right]) in SWATCHES.into_iter().enumerate() {
+            for (name, colors) in [("0", [left, left]), ("1", [right, right]), ("pair", [left, right])] {
+                let mut image = TextureAsset::solid(2, 1, left);
+                image.pixels.copy_from_slice(&colors);
+                let texture = resources.insert_texture(image).expect("swatch");
+                handles.insert(format!("{slot}-{name}"), texture);
+            }
+        }
+        let models = [true, false].map(|baked| resources.insert_model(chart(baked)).expect("chart"));
+        let mut scenes = Vec::new();
+        for shadows in [false, true] {
+            for model in models {
+                let asset = resources.model(model).unwrap();
+                let bindings = ModelGraphicsBindings::resolve(
+                    asset, &resources, |id| handles.get(id).copied(),
+                ).expect("chart materials");
+                let mut encoder = SceneEncoder::new(&resources);
+                encoder.set_view(Mat4::IDENTITY, some(Vec3::new(0.0, 0.0, 4.0)))
+                    .set_directional_light(some(DirectionalLight {
+                        direction: Vec3::new(-0.3, -0.1, -1.0).normalized(),
+                        color: Color::WHITE,
+                        intensity: 1.4,
+                    }))
+                    .set_ambient_light(some(HemisphereLight {
+                        sky_color: Color::rgb(126, 147, 174),
+                        ground_color: Color::rgb(155, 123, 96),
+                        intensity: 0.85,
+                    }));
+                if shadows {
+                    let mut shadow = SceneShadow::directional(Mat4::IDENTITY);
+                    shadow.settings.resolution = 256;
+                    encoder.set_shadow(some(shadow));
+                }
+                encoder.draw_model(model, &bindings, &ModelPose::from_bind_pose(asset), Mat4::IDENTITY)
+                    .expect("encode chart");
+                push(scenes, encoder.finish().expect("chart packet"));
+            }
+        }
+        Self { resources, scenes, frames: Vec::new() }
+    }
+
+    fn verify(&self) {
+        assert_eq!(self.frames.len(), self.scenes.len());
+        for (pass, [expected, actual]) in self.frames.as_chunks::<2>().0.iter().enumerate() {
+            let shadows = pass != 0;
+            let (w, h) = (expected.width(), expected.height());
+            assert!(w >= 8 && h >= 4);
+            // Use the center of each tile so antialiasing or specular
+            // highlights on one face cannot hide a missing texture slot.
+            let colors = (0..32).map(|i| {
+                let x = (i % 8 * 2 + 1) * w / 16;
+                let y = (i / 8 * 2 + 1) * h / 8;
+                let start = 4 * (y * w + x);
+                &expected.rgba()[start..start + 3]
+            }).collect::<std::collections::BTreeSet<_>>();
+            assert!(colors.len() >= 16,
+                "PBR chart with shadows={shadows} has only {} distinct swatches",
+                colors.len());
+            assert_eq!((expected.width(), expected.height()), (actual.width(), actual.height()));
+            let changed = expected.rgba().iter().zip(actual.rgba()).filter(|(a, b)| a != b).count();
+            assert_eq!(changed, 0, "mixed UV mismatch with shadows={shadows}");
+        }
+    }
+}
+
+impl Game for MaterialChart {
+    fn update(&mut self, &Input _input, &mut Audio _audio, &mut EngineControl control, f32 _dt) {
+        if len(self.frames) < len(self.scenes) {
+            control.capture_frame_pixels();
+        } else {
+            control.quit();
+        }
+    }
+
+    fn render(&mut self, &mut Frame frame) { frame.clear(Color::BLACK); }
+
+    fn graphics_submission(&mut self) -> result<option<GraphicsSubmission<'_>>, text> {
+        let index = len(self.frames).min(len(self.scenes) - 1);
+        GraphicsSubmission::new(&self.resources, self.scenes[index].clone())
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+
+    fn frame_captured(&mut self, FrameCapture frame) {
+        push(self.frames, frame);
+        if len(self.frames) == len(self.scenes) {
+            self.verify();
+            println!("Matched 32 PBR texture selections with and without shadows");
+        }
+    }
+}
+
+#[test]
+fn chart_encodes_every_uv_combination() {
+    let game = MaterialChart::new();
+    for (i, packet) in game.scenes.iter().enumerate() {
+        assert_eq!(packet.model_draws().len(), 32);
+        for (mask, draw) in packet.model_draws().iter().enumerate() {
+            let actual = draw.material_binding.textures().fold(0, |mask, (slot, texture)| {
+                mask | (usize::from(texture.tex_coord) << (slot as u8))
+            });
+            assert_eq!(actual, if i % 2 == 0 { 0 } else { mask });
+        }
+    }
+}
+
+fn main() -> result<(), text> {
+    let mut config = EngineConfig::new("PBR texture coordinates", 512, 256);
+    config.scale = 1;
+    config.audio_enabled = false;
+    config.capture_mouse = false;
+    config.graphics_backend = GraphicsBackendKind::gpu();
+    Engine::from_config(config)?.play(MaterialChart::new())
+}

@@ -1,0 +1,218 @@
+// Scale already clipped physical rectangles. Offsets retain the original
+// pixel phase even when the destination begins outside the framebuffer.
+use native;
+
+copy struct BlitAxis(int source, int span, int skip, int count);
+copy struct BlitRegion(int start, int stride, BlitAxis x, BlitAxis y);
+copy struct BlitTap(int first, int second, int blend);
+
+// The native reference saturates the signed 64-bit product before
+// division. An axis span comes from the difference of two i32 edges.
+fn blit_ratio(int factor, int size, int bias, int divisor) -> int {
+    let limit = 0x7fffffffffffffff;
+    if factor != 0 && size > (limit - bias) / factor { return limit / divisor; }
+    return (factor * size + bias) / divisor;
+}
+
+fn nearest_cell(BlitAxis axis, int n) -> int {
+    return blit_ratio(axis.skip + n, axis.source, 0, axis.span);
+}
+
+export fn blit_tap(BlitAxis axis, int n) -> BlitTap {
+    if axis.source <= 1 { return BlitTap(0, 0, 0); }
+    let factor = (2 * (axis.skip + n) + 1) * 128;
+    let center = blit_ratio(factor, axis.source, axis.span / 2, axis.span);
+    if center <= 128 { return BlitTap(0, 1, 0); }
+    let fixed = center - 128;
+    let first = fixed >> 8;
+    let last = axis.source - 1;
+    if first >= last { return BlitTap(last, last, 0); }
+    return BlitTap(first, first + 1, fixed & 255);
+}
+
+// Put the three color channels into independent 16-bit lanes before
+// the weighted sum. A zero weight preserves all four bytes.
+fn packed_channels(int c) -> int {
+    return (c & 0xff00ff) | ((c & 0xff00) << 24);
+}
+
+fn blit_mix(int a, int b, int t) -> int {
+    let alpha = if a == b { a & 0xff000000 } else { 0xff000000 };
+    let rgb = (packed_channels(a) * (256 - t) + packed_channels(b) * t + 0x8000800080) >> 8;
+    return alpha | (rgb & 0xff00ff) | ((rgb >> 24) & 0xff00);
+}
+
+fn blit_copy(native.U32View source, native.U32Buffer target, int count) -> unit {
+    if native.u32_length(source) == count && native.u32_length(native.u32_view(target)) == count {
+        for x in 0..count { native.u32_set(target, x, native.u32_get(source, x)); }
+    }
+}
+
+// A sprite follows the frame's logical grid. Its origin can fall between
+// physical pixels. Each first coordinate is a numerator in physical units.
+copy struct BlitGrid(int first_x, int first_y, int step_x, int step_y, int height);
+
+fn blit_over(native.U32View source, native.U32Buffer target, int width) -> unit {
+    let background = native.u32_view(target);
+    if native.u32_length(source) == width && native.u32_length(background) == width {
+        for x in 0..width {
+            let color = native.u32_get(source, x);
+            if (color >> 24) == 255 {
+                native.u32_set(target, x, color);
+            } else if (color >> 24) != 0 {
+                native.u32_set(target, x, argb_over(color, native.u32_get(background, x)));
+            }
+        }
+    }
+}
+
+fn blit_samples(native.U32View source, native.U32Buffer target, native.U32View xs,
+    BlitAxis axis, bool alpha) -> unit {
+    let wide = axis.source > 0xffffffff;
+    let width = axis.count;
+    let background = native.u32_view(target);
+    if !alpha && !wide && native.u32_length(background) == width && native.u32_length(xs) >= width {
+        for x in 0..width {
+            native.u32_set(target, x, native.u32_get(source, native.u32_get(xs, x)));
+        }
+    } else {
+        for x in 0..width {
+            let cell = if wide { nearest_cell(axis, x) } else { native.u32_get(xs, x) };
+            let color = native.u32_get(source, cell);
+            if !alpha || (color >> 24) == 255 {
+                native.u32_set(target, x, color);
+            } else if (color >> 24) != 0 {
+                native.u32_set(target, x, argb_over(color, native.u32_get(background, x)));
+            }
+        }
+    }
+}
+
+export fn frame_sprite(native.U32View src, native.U32Buffer dst, BlitRegion region, BlitGrid grid,
+    native.U32Buffer offsets, bool alpha) -> unit {
+    let width = region.x.count;
+    let direct = grid.step_x == region.stride;
+    let first = grid.first_x / region.stride;
+    if !direct {
+        for x in 0..width {
+            native.u32_set(offsets, x, (grid.first_x + x * grid.step_x) / region.stride);
+        }
+    }
+    let xs = native.u32_view(offsets);
+    let mut previous = region.y.source;
+    for y in 0..region.y.count {
+        let line = (grid.first_y + y * grid.step_y) / grid.height;
+        let base = line * region.x.source;
+        let output = region.start + y * region.stride;
+        let target = native.u32_region(dst, output, width);
+        if !alpha && previous == line {
+            let last = native.u32_slice(native.u32_view(dst), output - region.stride, width);
+            blit_copy(last, target, width);
+        } else if direct {
+            let source = native.u32_slice(src, base + first, width);
+            if alpha { blit_over(source, target, width); }
+            else { blit_copy(source, target, width); }
+        } else {
+            let source = native.u32_slice(src, base, region.x.source);
+            blit_samples(source, target, xs, region.x, alpha);
+        }
+        previous = line;
+    }
+}
+
+export fn frame_nearest(native.U32View src, native.U32Buffer dst, BlitRegion region,
+    native.U32Buffer offsets, bool alpha) -> unit {
+    let wide = region.x.source > 0xffffffff;
+    let width = region.x.count;
+    if !wide {
+        for x in 0..width {
+            native.u32_set(offsets, x, nearest_cell(region.x, x));
+        }
+    }
+    let xs = native.u32_view(offsets);
+    let mut previous = region.y.source;
+    for y in 0..region.y.count {
+        let line = nearest_cell(region.y, y);
+        let output = region.start + y * region.stride;
+        let target = native.u32_region(dst, output, width);
+        if !alpha && previous == line {
+            let last = native.u32_slice(native.u32_view(dst), output - region.stride, width);
+            blit_copy(last, target, width);
+        } else {
+            let source = native.u32_slice(src, line * region.x.source, region.x.source);
+            blit_samples(source, target, xs, region.x, alpha);
+        }
+        previous = line;
+    }
+}
+
+fn blit_vertical(native.U32View a, native.U32View b, native.U32Buffer pixels, int width, int blend) -> unit {
+    if blend == 0 {
+        blit_copy(a, pixels, width);
+    } else if native.u32_length(a) == width && native.u32_length(b) == width
+        && native.u32_length(native.u32_view(pixels)) == width {
+        for x in 0..width {
+            native.u32_set(pixels, x, blit_mix(native.u32_get(a, x), native.u32_get(b, x), blend));
+        }
+    }
+}
+
+fn blit_row(native.U32View src, native.U32Buffer rows, native.U32View taps,
+    BlitAxis axis, int y) -> unit {
+    let data = native.u32_slice(src, y * axis.source, axis.source);
+    let out = native.u32_region(rows, (y & 1) * axis.count, axis.count);
+    let width = axis.count;
+    if native.u32_length(taps) < width || native.u32_length(native.u32_view(out)) != width { return; }
+    for x in 0..width {
+        let tap = if axis.source > 0x1000000 {
+            blit_tap(axis, x)
+        } else {
+            let word = native.u32_get(taps, x);
+            let first = word >> 8;
+            BlitTap(first, first + 1, word & 255)
+        };
+        let a = native.u32_get(data, tap.first);
+        let value = if tap.blend == 0 { a } else {
+            // Skip the channel arithmetic for a flat run. Compare the
+            // whole ARGB word because mixed samples become opaque.
+            let b = native.u32_get(data, tap.second);
+            if a == b { a } else { blit_mix(a, b, tap.blend) }
+        };
+        native.u32_set(out, x, value);
+    }
+}
+
+// The two vertical taps are equal or adjacent and advance monotonically.
+// Alternating slots keep the last pair. Shrinking an image can jump over
+// entire source rows, so only filter the rows the caller can actually see.
+export fn frame_linear(native.U32View src, native.U32Buffer dst, BlitRegion region,
+    native.U32Buffer taps, native.U32Buffer rows) -> unit {
+    let width = region.x.count;
+    // One 24-bit source index and an 8-bit weight fit in a column.
+    // For even wider sources compute the sample directly to avoid truncating.
+    if region.x.source <= 0x1000000 {
+        for x in 0..width {
+            let tap = blit_tap(region.x, x);
+            native.u32_set(taps, x, (tap.first << 8) | tap.blend);
+        }
+    }
+    let xs = native.u32_view(taps);
+    let mut next = 0;
+    for y in 0..region.y.count {
+        let vertical = blit_tap(region.y, y);
+        if vertical.first >= next {
+            blit_row(src, rows, xs, region.x, vertical.first);
+            next = vertical.first + 1;
+        }
+        if vertical.second >= next {
+            blit_row(src, rows, xs, region.x, vertical.second);
+            next = vertical.second + 1;
+        }
+        let a = (vertical.first & 1) * width;
+        let b = (vertical.second & 1) * width;
+        let output = region.start + y * region.stride;
+        let filtered = native.u32_view(rows);
+        blit_vertical(native.u32_slice(filtered, a, width), native.u32_slice(filtered, b, width),
+            native.u32_region(dst, output, width), width, vertical.blend);
+    }
+}

@@ -1,0 +1,569 @@
+use rust native;
+//! Per-window contact state. Keep backend device identifiers private.
+use super::*;
+use crate::{Input, Vec2};
+
+mod recorded;
+pub(crate) use recorded::RecordedPointers;
+
+const FOCUSED: rv_Focus = rv_Focus {
+    p_focused: true,
+    p_lost: false,
+    p_gained: false,
+};
+
+const MAX_CONTACTS: usize = 16;
+const NEUTRAL: rv_Axes = rv_Axes {
+    p_pressure: 0.0,
+    p_tilt_x: 0.0,
+    p_tilt_y: 0.0,
+};
+
+/// One finger or pen tip observed during the current simulation step.
+/// Positions and motion are in logical coordinates. A quick tap can have
+/// both `pressed` and `released` set. Cancellation also counts as release.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointerContact {
+    /// Window-local ID valid for one continuous stroke.
+    pub u32 id,
+    pub bool pen,
+    pub f32 x,
+    pub f32 y,
+    pub f32 dx,
+    pub f32 dy,
+    /// Normalized pressure from zero to one.
+    pub f32 pressure,
+    /// Pen tilt in degrees in the range -90 to 90.
+    pub f32 tilt_x,
+    pub f32 tilt_y,
+    pub bool eraser,
+    pub bool barrel,
+    pub bool pressed,
+    pub bool released,
+    pub bool canceled,
+}
+
+impl PointerContact {
+    /// Project a held contact onto a circular stick in logical coordinates.
+    /// The vector has length at most one, with positive Y pointing down.
+    /// The dead zone is a fraction of the radius. Releases, cancellations,
+    /// invalid coordinates and nonpositive radii all return zero.
+    pub fn virtual_stick(self, Vec2 center, f32 radius, f32 dead_zone) -> Vec2 {
+        if self.released || self.canceled {
+            return Vec2::new(0.0, 0.0);
+        }
+        let axis = rv_pointer_stick(
+            Vec2::new(self.x, self.y).into(), center.into(), radius, dead_zone,
+        );
+        Vec2::new(axis.p_x, axis.p_y)
+    }
+}
+
+impl From<rv_Contact> for PointerContact {
+    fn from(rv_Contact c) -> Self {
+        Self {
+            id: c.p_id as u32,
+            pen: c.p_tip.p_pen,
+            x: c.p_pos.p_x,
+            y: c.p_pos.p_y,
+            dx: c.p_delta.p_x,
+            dy: c.p_delta.p_y,
+            pressure: c.p_axes.p_pressure,
+            tilt_x: c.p_axes.p_tilt_x,
+            tilt_y: c.p_axes.p_tilt_y,
+            eraser: c.p_tip.p_eraser,
+            barrel: c.p_tip.p_barrel,
+            pressed: c.p_edges.p_pressed,
+            released: c.p_edges.p_released,
+            canceled: c.p_edges.p_canceled,
+        }
+    }
+}
+
+impl Input {
+    /// Active contacts and releases in press order. Reading never consumes
+    /// a contact. Edges and deltas last until the engine advances the input.
+    pub fn contacts(&self) -> impl ExactSizeIterator<Item = PointerContact> + '_ {
+        self.pointers.points.iter().map(|(_, c)| (*c).into())
+    }
+
+    /// Headless windows start focused until a focus change is reported.
+    pub fn window_focused(&self) -> bool {
+        self.pointers.focus.p_focused
+    }
+    /// True even when the window also regained focus before this update.
+    pub fn focus_lost(&self) -> bool {
+        self.pointers.focus.p_lost
+    }
+    /// True even when the window lost focus again before this update.
+    pub fn focus_gained(&self) -> bool {
+        self.pointers.focus.p_gained
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Touch(int, int),
+    Pen(u32),
+    Recorded,
+}
+
+#[derive(Clone)]
+pub(crate) struct Pointers {
+    rv_Focus focus,
+    u32 next,
+    list<(Source, rv_Contact)> points,
+    // Pen axes may arrive before the first tip-down event.
+    list<(u32, rv_Axes)> pens,
+}
+
+impl Default for Pointers {
+    fn default() -> Self {
+        Self {
+            focus: FOCUSED,
+            next: 0,
+            points: Vec::new(),
+            pens: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Phase {
+    Press,
+    Motion,
+    Release,
+    Cancel,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Pen {
+    pub u32 id,
+    pub Vec2 position,
+    pub Phase phase,
+    pub bool eraser,
+    pub bool barrel,
+    pub option<(int, f32)> axis,
+}
+
+impl Pointers {
+    pub(crate) fn has_activity(&self) -> bool {
+        // The final sample remains observable until advance removes it.
+        !self.points.is_empty() || self.focus.p_lost || self.focus.p_gained
+    }
+
+    pub(crate) fn advance(&mut self) {
+        self.focus = rv_focus_next(self.focus);
+        self.points.retain_mut(|(_, c)| {
+            if c.p_edges.p_released {
+                return false;
+            }
+            *c = rv_pointer_next(*c);
+            true
+        });
+    }
+
+    pub(crate) fn set_focus(&mut self, bool focused) {
+        self.focus = rv_focus_change(self.focus, focused);
+        if !focused {
+            for (_, c) in &mut self.points {
+                if !c.p_edges.p_released {
+                    *c = rv_cancel_contact(*c);
+                }
+            }
+            clear(self.pens);
+        }
+    }
+
+    fn live(&mut self, Source source) -> option<&mut rv_Contact> {
+        self.points
+            .iter_mut()
+            .find(|(id, c)| *id == source && !c.p_edges.p_released)
+            .map(|(_, c)| c)
+    }
+
+    fn contact(&mut self, Source source, Phase phase, Vec2 pos) -> option<&mut rv_Contact> {
+        if !self.focus.p_focused {
+            return none();
+        }
+        if phase != Phase::Press {
+            return self.live(source);
+        }
+        if !pos.is_finite() {
+            return none();
+        }
+        if let some(c) = self.live(source) {
+            *c = rv_cancel_contact(*c);
+        }
+        // Never recycle an identifier or slot while its release is pending.
+        if len(self.points) >= MAX_CONTACTS {
+            return none();
+        }
+        loop {
+            self.next = self.next.wrapping_add(1).max(1);
+            if !self
+                .points
+                .iter()
+                .any(|(_, c)| c.p_id == u64::from(self.next))
+            {
+                break;
+            }
+        }
+        let c = rv_new_contact(
+            self.next.into(),
+            matches!(source, Source::Pen(_)),
+            pos.into(),
+        );
+        push(self.points, (source, c));
+        self.points.last_mut().map(|(_, c)| c)
+    }
+
+    pub(crate) fn touch(
+        &mut self,
+        int device,
+        int finger,
+        Phase phase,
+        Vec2 pos,
+        f32 pressure,
+    ) {
+        if let some(c) = self.contact(Source::Touch(device, finger), phase, pos) {
+            *c = rv_touch_move(
+                *c,
+                pos.into(),
+                pressure,
+                phase == Phase::Release,
+                phase == Phase::Cancel,
+            );
+        }
+    }
+
+    pub(crate) fn pen(&mut self, Pen pen) {
+        if !self.focus.p_focused {
+            return;
+        }
+        let slot = self.pens.iter().position(|(id, _)| *id == pen.id);
+        let mut axes = unwrap_or(slot.map(|i| self.pens[i].1), NEUTRAL);
+        if let some((axis, value)) = pen.axis {
+            if !value.is_finite() {
+                return;
+            }
+            axes = rv_pen_axes(axes, axis, value);
+            if let some(i) = slot {
+                self.pens.remove(i);
+            }
+            if len(self.pens) >= MAX_CONTACTS {
+                self.pens.remove(0);
+            }
+            push(self.pens, (pen.id, axes));
+        }
+        if let some(c) = self.contact(Source::Pen(pen.id), pen.phase, pen.position) {
+            *c = rv_pointer_move(
+                *c,
+                pen.position.into(),
+                axes,
+                pen.eraser,
+                pen.barrel,
+                pen.phase == Phase::Release,
+            );
+        }
+    }
+
+    pub(crate) fn pen_left(&mut self, u32 id) {
+        if let some(c) = self.live(Source::Pen(id)) {
+            *c = rv_cancel_contact(*c);
+        }
+        self.pens.retain(|(device, _)| *device != id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn touch(&mut Input input, int device, f32 x, Phase phase) {
+        input
+            .pointers
+            .touch(device, 2026, phase, Vec2::new(x, 2.0 * x), 1.5);
+    }
+
+    #[test]
+    fn virtual_sticks_preserve_drag_direction_and_release_to_neutral() {
+        let mut input = Input::default();
+        touch(&mut input, 1, 30.0, Phase::Press);
+        let point = input.contacts().next().unwrap();
+        let zero = Vec2::new(0.0, 0.0);
+        let origin = Vec2::new(0.0, 20.0);
+        let far = point.virtual_stick(origin, 10.0, 0.2);
+        assert!((far.x - 0.6).abs() < 0.00001);
+        assert!((far.y - 0.8).abs() < 0.00001);
+        let near = point.virtual_stick(origin, 100.0, 0.2);
+        assert!((near.x - 0.225).abs() < 0.00001);
+        assert!((near.y - 0.300).abs() < 0.00001);
+        assert_eq!(point.virtual_stick(origin, 100.0, 0.5), zero);
+        for invalid in [-1.0, 0.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(point.virtual_stick(origin, invalid, 0.0), zero);
+        }
+        assert_eq!(point.virtual_stick(Vec2::new(f32::NAN, 1.0), 10.0, 0.0), zero);
+        touch(&mut input, 1, 30.0, Phase::Release);
+        let up = input.contacts().next().unwrap();
+        assert_eq!(up.virtual_stick(origin, 10.0, 0.0), zero);
+        assert_eq!(PointerContact { canceled: true, ..point }.virtual_stick(origin, 10.0, 0.0), zero);
+    }
+
+    fn pen(Phase phase, option<(int, f32)> axis) -> Pen {
+        Pen {
+            id: 4056,
+            position: Vec2::new(1.0, 2.0),
+            phase,
+            eraser: true,
+            barrel: true,
+            axis,
+        }
+    }
+
+    #[test]
+    fn window_local_ids_and_non_consuming_snapshots() {
+        let mut a = Input::default();
+        let mut b = Input::default();
+        touch(&mut a, 12, 10.0, Phase::Press);
+        touch(&mut a, 13, 20.0, Phase::Press);
+        touch(&mut b, 12, 90.0, Phase::Press);
+        touch(&mut a, 12, 17.0, Phase::Motion);
+        touch(&mut a, 12, 15.0, Phase::Release);
+        let samples = a.contacts().collect::<list<_>>();
+        assert_eq!(samples, a.contacts().collect::<Vec<_>>());
+        assert_eq!(samples.len(), 2);
+        assert_eq!((samples[0].id, samples[1].id), (1, 2));
+        assert_eq!((samples[0].dx, samples[0].dy), (5.0, 10.0));
+        assert!(samples[0].pressed && samples[0].released && !samples[0].canceled);
+        let other = b.contacts().next().unwrap();
+        assert_eq!((other.id, other.x, other.pressure), (1, 90.0, 1.0));
+        a.consume_transient();
+        assert_eq!(a.contacts().len(), 1);
+        let remaining = a.contacts().next().unwrap();
+        assert!(!remaining.pressed && !remaining.released);
+        assert_eq!((remaining.id, remaining.dx), (2, 0.0));
+        assert!(b.contacts().next().unwrap().pressed);
+    }
+
+    #[test]
+    fn frame_activity_includes_contacts_until_their_last_edge_is_consumed() {
+        let mut input = Input::default();
+        assert!(!input.has_frame_activity());
+        touch(&mut input, 3, 1.0, Phase::Press);
+        assert!(input.has_frame_activity());
+        input.consume_transient();
+        assert!(input.has_frame_activity());
+        touch(&mut input, 3, 1.0, Phase::Release);
+        assert!(input.has_frame_activity());
+        input.consume_transient();
+        assert!(!input.has_frame_activity());
+
+        input.pointers.pen(pen(Phase::Motion, some((0, 0.5))));
+        assert!(!input.has_frame_activity(), "a cached axis is not a contact");
+        input.pointers.pen(pen(Phase::Press, none()));
+        input.consume_transient();
+        assert!(input.has_frame_activity());
+        input.pointers.pen_left(4056);
+        assert!(input.has_frame_activity());
+        input.consume_transient();
+        assert!(!input.has_frame_activity());
+    }
+
+    #[test]
+    fn frame_activity_wakes_on_focus_edges_without_continuous_background_work() {
+        let mut input = Input::default();
+        for focused in [false, true] {
+            input.pointers.set_focus(focused);
+            assert!(input.has_frame_activity());
+            input.consume_transient();
+            assert!(!input.has_frame_activity());
+            input.pointers.set_focus(focused);
+            assert!(!input.has_frame_activity());
+        }
+        input.pointers.set_focus(false);
+        input.pointers.set_focus(true);
+        assert!(input.has_frame_activity());
+        input.consume_transient();
+        assert!(!input.has_frame_activity());
+    }
+
+    #[test]
+    fn focus_edges_survive_until_the_simulation_tick() {
+        let mut input = Input::default();
+        touch(&mut input, 1000, 1.0, Phase::Press);
+        input.pointers.set_focus(false);
+        input.pointers.set_focus(false);
+        touch(&mut input, 2000, 2.0, Phase::Press);
+        input.pointers.set_focus(true);
+        assert!(input.window_focused() && input.focus_lost() && input.focus_gained());
+        assert_eq!(input.contacts().len(), 1);
+        let canceled = input.contacts().next().unwrap();
+        assert!(canceled.canceled && canceled.released);
+        assert_eq!(canceled.pressure, 0.0);
+        input.consume_transient();
+        assert!(input.window_focused() && !input.focus_lost() && !input.focus_gained());
+        assert_eq!(input.contacts().len(), 0);
+        input.pointers.set_focus(true);
+        assert!(!input.focus_gained());
+    }
+
+    #[test]
+    fn pen_pressure_precedes_contact_and_expires_on_exit() {
+        let mut input = Input::default();
+        for (index, value) in [(0, 0.4), (1, -98.0), (2, 30.0), (2, f32::NAN)] {
+            input.pointers.pen(pen(Phase::Motion, some((index, value))));
+        }
+        assert_eq!(input.contacts().len(), 0);
+        input.pointers.pen(pen(Phase::Press, none()));
+        let p = input.contacts().next().unwrap();
+        assert!(p.pen && p.eraser && p.barrel && p.pressed);
+        assert_eq!((p.pressure, p.tilt_x, p.tilt_y), (0.4, -90.0, 30.0));
+        input.pointers.pen_left(4056);
+        assert!(input.contacts().next().unwrap().canceled);
+        input.consume_transient();
+        input.pointers.pen(pen(Phase::Press, none()));
+        let second = input.contacts().next().unwrap();
+        assert_eq!(
+            (second.pressure, second.tilt_x, second.tilt_y),
+            (0.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn bounded_slots_keep_pending_releases_and_skip_zero_ids() {
+        let mut input = Input::default();
+        touch(&mut input, 1, 4.0, Phase::Press);
+        input.pointers.next = u32::MAX;
+        touch(&mut input, 1, 5.0, Phase::Press);
+        for device in 2..40 {
+            touch(&mut input, device, 7.0, Phase::Press);
+        }
+        let all = input.contacts().collect::<list<_>>();
+        assert_eq!(all.len(), MAX_CONTACTS);
+        assert!(all[0].canceled);
+        assert_eq!((all[0].id, all[1].id), (1, 2));
+        input.consume_transient();
+        touch(&mut input, 1, f32::NAN, Phase::Release);
+        let released = input.contacts().next().unwrap();
+        assert!(released.released && released.x == 5.0);
+        input.consume_transient();
+        touch(&mut input, 41, 10.0, Phase::Press);
+        assert_eq!(input.contacts().len(), MAX_CONTACTS - 1);
+    }
+
+    #[test]
+    fn contact_recording_keeps_press_order_taps_pen_axes_and_focus_transitions() {
+        use crate::{InputReplay, Key};
+        let mut replay = InputReplay::default();
+        let keys = [Key::A];
+        let mut original = Input::default();
+        let mut expected = Vec::new();
+        let mut record = |input: &Input| {
+            replay.record_input(input, &keys);
+            expected.push(input.clone());
+        };
+
+        record(&original);
+        original.set_key_down(Key::A, true);
+        touch(&mut original, 21, 10.0, Phase::Press);
+        touch(&mut original, 24, 25.0, Phase::Press);
+        original.pointers.pen(pen(Phase::Press, some((0, 0.75))));
+        original.pointers.pen(pen(Phase::Motion, some((1, -43.25))));
+        original.pointers.pen(pen(Phase::Motion, some((2, 82.0))));
+        record(&original);
+
+        original.begin_frame();
+        touch(&mut original, 24, 14.5, Phase::Motion);
+        touch(&mut original, 21, 45.0, Phase::Motion);
+        touch(&mut original, 24, 18.0, Phase::Release);
+        touch(&mut original, 32, 55.0, Phase::Press);
+        touch(&mut original, 32, 55.0, Phase::Release);
+        record(&original);
+        original.begin_frame();
+        original.pointers.set_focus(false);
+        record(&original);
+        original.begin_frame();
+        record(&original);
+        original.begin_frame();
+        original.pointers.set_focus(true);
+        original.pointers.set_focus(false);
+        original.pointers.set_focus(true);
+        record(&original);
+        original.begin_frame();
+        record(&original);
+
+        let data = replay.to_text();
+        assert_eq!(data.lines().count(), 7);
+        assert_eq!(data.matches(" | p1 ").count(), 5);
+        let mut restored = InputReplay::from_text(&data).unwrap();
+        assert_eq!(restored.to_text(), data);
+        let mut actual = Input::default();
+        for _ in 0..2 {
+            restored.rewind();
+            touch(&mut actual, 223, 1.0, Phase::Press);
+            for prior in &expected {
+                assert!(restored.play_next(&mut actual, &keys));
+                assert_eq!(actual.down(Key::A), prior.down(Key::A));
+                assert_eq!(actual.window_focused(), prior.window_focused());
+                assert_eq!(actual.focus_lost(), prior.focus_lost());
+                assert_eq!(actual.focus_gained(), prior.focus_gained());
+                assert!(actual.contacts().eq(prior.contacts()));
+            }
+            actual.mouse_x = 88;
+            assert!(!restored.play_next(&mut actual, &keys));
+            assert_eq!(actual.mouse_x, 88);
+        }
+    }
+
+    #[test]
+    fn synthetic_contacts_validate_the_whole_frame_before_replacing_live_input() {
+        let mut input = Input::default();
+        touch(&mut input, 1, 0.0, Phase::Press);
+        let point = input.contacts().next().unwrap();
+        let mut other = PointerContact { id: 2, x: 10.0, ..point };
+        for invalid in [
+            point,
+            PointerContact { id: 0, ..other },
+            PointerContact { x: f32::INFINITY, ..other },
+            PointerContact { dy: f32::NAN, ..other },
+            PointerContact { pressure: -0.1, ..other },
+            PointerContact { pressure: 1.1, ..other },
+            PointerContact { pen: true, tilt_y: 91.0, ..other },
+            PointerContact { tilt_x: 10.0, ..other },
+            PointerContact { barrel: true, ..other },
+            PointerContact { canceled: true, released: true, ..other },
+            PointerContact { canceled: true, pressure: 0.0, ..other },
+        ] {
+            assert!(input.set_contacts(&[point, invalid]).is_err());
+            assert!(input.contacts().eq([point]));
+        }
+
+        let mut full = Vec::new();
+        for id in 1..=MAX_CONTACTS as u32 + 1 {
+            other.id = id;
+            full.push(other);
+        }
+        assert!(input.set_contacts(&full).is_err());
+        input.set_contacts(&full[..MAX_CONTACTS]).unwrap();
+        assert!(input.contacts().eq(full.iter().take(MAX_CONTACTS).copied()));
+        input.set_contacts(&[]).unwrap();
+        assert_eq!(input.contacts().len(), 0);
+    }
+
+    #[test]
+    fn malformed_contact_extensions_report_the_correct_line() {
+        use crate::InputReplay;
+        let base = "0 0 0 0 0";
+        let point = "9 8 10 20 1 2 0.5 0 0";
+        for invalid in [
+            "p2 1 0", "p1 8 0", "p1 3 0", "p1 1 17", "p1 1 0 extra", "p1 0 1",
+            "p1 1 1 9 64 0 0 0 0 1 0 0", "p1 1 1 9 8 10 20 NaN 2 1 0 0",
+            &format!("p1 0 1 {point}"), &format!("p1 1 2 {point} {point}"),
+        ] {
+            let data = format!("{base}\n{base} | {invalid}\n");
+            let error = InputReplay::from_text(&data).err().expect("accepted invalid contact");
+            assert!(error.contains("line 2"), "{error}");
+        }
+    }
+}

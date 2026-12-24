@@ -1,0 +1,169 @@
+use rust native;
+// Compare channel bits and the precise position carried into the next call.
+use super::{AudioClipCursor, mix_noise, mix_tone, peak, reference, rms};
+use crate::rustv::{rv_AudioVoice, rv_audio_mix};
+
+#[test]
+fn output_clock_preserves_fractional_time_through_variable_updates() {
+    for rate in [0, 8_000, 22_050, 44_100, 48_000, 96_000, 192_000] {
+        let mut carried = 0.0;
+        for tick in 0..16_384 {
+            let seconds = match tick % 89 {
+                0 => 0.0,
+                1 => -0.25,
+                2 => f32::NAN,
+                3 => f32::INFINITY,
+                4 => 1.0 / 120.0,
+                5 => 1.0 / 1024.0,
+                _ => ((tick * 61) % 2500) as f32 / 10000.0,
+            };
+            let expected = reference::span(rate, seconds, carried);
+            let span = crate::rustv::rv_audio_span(rate as int, seconds, carried);
+            assert_eq!(span.p_frames as usize, expected.0);
+            assert_eq!(span.p_remainder.to_bits(), expected.1.to_bits());
+            assert!(span.p_remainder.abs() <= 0.5);
+            carried = span.p_remainder;
+        }
+    }
+}
+
+fn compare(usize case, &[f32] actual, &[f32] expected) {
+    assert_eq!(actual.len(), expected.len());
+    for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "case {case}, channel {i}: {a} vs {b}");
+    }
+}
+
+fn samples(usize count, mut u32 seed) -> list<f32> {
+    (0..count).map(|_| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed as i32) as f32 / 2_147_483_648.0
+    }).collect()
+}
+
+#[test]
+fn procedural_voices_and_levels_match_channel_bits() {
+    for case in 0..1024 {
+        let frames = [0, 1, 2, 3, 9, 24, 65, 257, 511][case % 9];
+        let duration = (frames + case % 11) as int;
+        let rate = [8000.0, 22050.0, 44100.0, 48000.0, 192000.0][case % 5];
+        let hz = [0.0, -30.0, 110.0, 440.0, 523.25, 7000.0, 12134.5][case % 7];
+        let gain = (case % 29) as f32 / 13.0;
+        let volume = (case % 31) as f32 / 30.0;
+        let seed = (case as u32).wrapping_mul(0x9e37_79b9);
+        let mut out = samples(2 * frames, seed);
+        let mut expected = out.clone();
+        reference::mix_tone(&mut expected, duration, rate, hz, gain, volume);
+        mix_tone(&mut out, duration, rate, hz, gain, volume);
+        compare(case, &out, &expected);
+        reference::mix_noise(&mut expected, duration, seed as int, gain, volume);
+        mix_noise(&mut out, duration, seed as int, gain, volume);
+        compare(case, &out, &expected);
+        if frames != 0 {
+            assert_eq!(peak(&out).to_bits(), reference::peak(&expected).to_bits());
+            assert_eq!(rms(&out).to_bits(), reference::rms(&expected).to_bits());
+        }
+    }
+}
+
+#[test]
+fn stereo_resampling_matches_each_update_at_loop_boundaries() {
+    for case in 0..2048 {
+        let frames = [1, 2, 3, 7, 32, 81, 257][case % 7];
+        let src = samples(frames * 2, case as u32);
+        let step = [1.0 / 96.0, 0.25, 0.5, 1.0, 44100.0 / 48000.0, 48000.0 / 44100.0,
+                    1.5, 4.0, 96.0][case % 9];
+        let start = [0.0, 0.125, frames as f64 - 0.5, frames as f64, frames as f64 + 0.25][case % 5];
+        let looping = case % 2 == 1;
+        let gain = [[0.0, 1.0], [1.0, 0.0], [0.5, 0.5], [0.125, 1.75]][(case / 2) % 4];
+        let period = 48_000.0;
+        let step: f64 = step;
+        let start: f64 = start;
+        let advance = (step.floor(), step.fract() * period);
+        let mut cursor = AudioClipCursor {
+            frame: start.floor(), phase: start.fract() * period,
+            output_rate: period as u32, finished: false,
+        };
+        let mut voice = rv_AudioVoice {
+            p_frame: cursor.frame, p_phase: cursor.phase, p_period: period,
+            p_step: advance.0, p_remainder: advance.1,
+            p_left: gain[0], p_right: gain[1], p_looping: looping,
+        };
+        for count in [0, 1, 19, 64, 253] {
+            let mut out = samples(2 * count, !(case as u32));
+            let mut expected = out.clone();
+            let written = if cursor.finish_or_wrap(frames as f64, looping) {
+                0
+            } else {
+                reference::mix(src.as_chunks::<2>().0, &mut expected, &mut cursor, advance, gain, looping)
+            };
+            let position = rv_audio_mix(&src, &mut out, voice);
+            compare(case, &out, &expected);
+            assert_eq!(cursor.frame.to_bits(), position.p_frame.to_bits(), "case {case}");
+            assert_eq!(cursor.finished, position.p_finished, "case {case}");
+            assert_eq!(cursor.phase.to_bits(), position.p_phase.to_bits(), "case {case}");
+            assert_eq!(written, position.p_written as usize, "case {case}");
+            if cursor.finished { break; }
+            voice.p_frame = position.p_frame;
+            voice.p_phase = position.p_phase;
+        }
+    }
+}
+
+#[test]
+fn wave_conversion_matches_signed_mono_stereo_and_float_channel_bits() {
+    use crate::rustv::{rv_wave_stereo, rv_wave_floats};
+    for (width, real) in [(2usize, false), (3, false), (4, false), (4, true)] {
+        let mut input = Vec::new();
+        for i in 0..65536u32 {
+            let bits = if real {
+                ((i as i32 - 32768) as f32 / 27183.0).to_bits()
+            } else if width == 2 {
+                i
+            } else {
+                i.wrapping_mul(0x9e3779b9).wrapping_add(0x810020ee)
+            };
+            input.extend_from_slice(&bits.to_le_bytes()[..width]);
+        }
+        for channels in [1usize, 2] {
+            let count = 2 * (len(input) / width / channels);
+            let mut decoded = list![7.0; count + 2];
+            let mut expected = list![0.0; count];
+            assert!(reference::wave_stereo(
+                &input, channels as u16, (width * 8) as u16,
+                if real { 3 } else { 1 }, &mut expected,
+            ));
+            assert!(rv_wave_stereo(&input, channels as u64, width as u64, real, &mut decoded[1..=count]));
+            compare(width, &decoded[1..=count], &expected);
+            assert_eq!((decoded[0], decoded[count + 1]), (7.0, 7.0));
+
+            let size = count * 4;
+            let mut bytes = list![0xba; size + 2];
+            let mut baseline = list![0; size];
+            assert!(reference::wave_floats(&expected, &mut baseline));
+            assert!(rv_wave_floats(&decoded[1..=count], &mut bytes[1..=size]));
+            assert_eq!(&bytes[1..=size], baseline);
+            assert_eq!((bytes[0], bytes[size + 1]), (0xba, 0xba));
+        }
+    }
+}
+
+#[test]
+fn wave_conversion_requires_exact_slices_and_supported_widths() {
+    use crate::rustv::{rv_wave_stereo, rv_wave_floats};
+    let pcm = [0u8; 16];
+    let mut floats = [5.0; 8];
+    for (width, channels, real) in [(0, 1, false), (1, 2, false), (5, 1, false),
+                                    (2, 0, false), (2, 3, false), (2, 2, true)] {
+        assert!(!rv_wave_stereo(&pcm, channels, width, real, &mut floats));
+    }
+    assert!(!rv_wave_stereo(&pcm[..15], 2, 2, false, &mut floats));
+    assert!(!rv_wave_stereo(&pcm, 2, 2, false, &mut floats[..7]));
+    assert!(!rv_wave_stereo(&pcm, 2, 4, true, &mut floats));
+    assert_eq!(floats, [5.0; 8]);
+    let mut bytes = [29u8; 33];
+    assert!(!rv_wave_floats(&floats, &mut bytes));
+    assert!(!rv_wave_floats(&floats, &mut bytes[..31]));
+    assert!(!rv_wave_floats(&floats[..7], &mut bytes[..28]));
+    assert_eq!(bytes, [29u8; 33]);
+}

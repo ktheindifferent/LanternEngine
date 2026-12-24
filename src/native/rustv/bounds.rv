@@ -1,0 +1,77 @@
+use rust native;
+use super::*;
+use crate::{Aabb, Ray3, Vec3};
+
+impl From<Ray3> for rv_Ray {
+    fn from(Ray3 ray) -> Self {
+        Self {
+            p_origin: ray.origin.into(),
+            p_dir: ray.dir.into(),
+        }
+    }
+}
+
+impl From<rv_Ray> for Ray3 {
+    fn from(rv_Ray ray) -> Self {
+        // The direction has already been normalized by RustV.
+        Self {
+            origin: ray.p_origin.into(),
+            dir: ray.p_dir.into(),
+        }
+    }
+}
+
+impl From<Aabb> for rv_Bounds {
+    fn from(Aabb bounds) -> Self {
+        Self {
+            p_min: bounds.min.into(),
+            p_max: bounds.max.into(),
+        }
+    }
+}
+
+impl From<rv_Bounds> for Aabb {
+    fn from(rv_Bounds bounds) -> Self {
+        Self::new(bounds.p_min.into(), bounds.p_max.into())
+    }
+}
+
+impl Ray3 {
+    pub fn new(Vec3 origin, Vec3 dir) -> Self {
+        rv_ray(origin.into(), dir.into()).into()
+    }
+    pub fn point_at(self, f32 t) -> Vec3 {
+        rv_point_at(self.into(), t).into()
+    }
+}
+
+impl Aabb {
+    pub fn from_center_size(Vec3 center, Vec3 size) -> Self {
+        rv_from_center_size(center.into(), size.into()).into()
+    }
+    pub fn translated(self, Vec3 offset) -> Self {
+        rv_translated(self.into(), offset.into()).into()
+    }
+    pub fn union(self, Self other) -> Self {
+        rv_bounds_union(self.into(), other.into()).into()
+    }
+    pub fn center(self) -> Vec3 {
+        rv_center(self.into()).into()
+    }
+    pub fn size(self) -> Vec3 {
+        rv_size(self.into()).into()
+    }
+    pub fn corners(self) -> [Vec3; 8] {
+        std::array::from_fn(|i| rv_corner(self.into(), i as int).into())
+    }
+    pub fn contains(self, Vec3 point) -> bool {
+        rv_contains(self.into(), point.into())
+    }
+    pub fn intersects(self, Self other) -> bool {
+        rv_intersects(self.into(), other.into())
+    }
+    pub fn ray_intersection(self, Ray3 ray, f32 max_dist) -> option<f32> {
+        let hit = rv_ray_intersection(self.into(), ray.into(), max_dist);
+        hit.p_found.then_some(hit.p_distance)
+    }
+}

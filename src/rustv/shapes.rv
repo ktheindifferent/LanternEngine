@@ -1,0 +1,97 @@
+// Antialiased primitives sample logical cells but write only the physical
+// pixels inside the active clip, including at fractional window densities.
+use native;
+use std math;
+
+copy struct ShapeArea(Screen physical, Screen logical, int left, int top, int right, int bottom);
+copy struct RoundStroke(V2 start, V2 end, f32 radius, f32 half_width, bool outline);
+copy struct ShapePoint(i64 x, i64 y);
+copy struct ShapeEdge(V2 origin, V2 delta);
+
+fn shape_visible(ShapeArea area, int count) -> bool {
+    return frame_fits(area.physical, count) && area.left < area.right && area.top < area.bottom
+        && area.right <= area.physical.width && area.bottom <= area.physical.height
+        && area.logical.width > 0 && area.logical.height > 0
+        && area.logical.width <= 0xffffffffffffffff / area.right
+        && area.logical.height <= 0xffffffffffffffff / area.bottom;
+}
+
+// The frame maps each logical edge with floor(i * physical / logical).
+// Invert that mapping without sampling logical cells that have no pixels.
+fn shape_cell(int p, int logical, int physical) -> f32 {
+    if logical == physical { return math.from_int(p); }
+    return math.from_int(((p + 1) * logical - 1) / physical);
+}
+
+fn shape_blend(native.U32Buffer dst, int index, int color, int alpha) -> unit {
+    if alpha == 0 { return; }
+    let ink = (alpha << 24) | (color & 0xffffff);
+    let result = if alpha == 255 { ink } else {
+        argb_over(ink, native.u32_get(native.u32_view(dst), index))
+    };
+    native.u32_set(dst, index, result);
+}
+
+// Coincident endpoints describe a disk. The outline flag draws a
+// ring around its circumference instead of filling the interior.
+export fn frame_stroke(native.U32Buffer dst, ShapeArea area, RoundStroke stroke, int color) -> unit {
+    if !shape_visible(area, native.u32_length(native.u32_view(dst))) { return; }
+    let delta = sub2(stroke.end, stroke.start);
+    let length_squared = dot2(delta, delta);
+    for row in area.top..area.bottom {
+        let y = shape_cell(row, area.logical.height, area.physical.height) + 0.5;
+        for col in area.left..area.right {
+            let x = shape_cell(col, area.logical.width, area.physical.width) + 0.5;
+            let sample = V2(x, y);
+            let nearest = if length_squared == 0.0 { stroke.start } else {
+                let along = dot2(sub2(sample, stroke.start), delta) / length_squared;
+                add2(stroke.start, scale2(delta, clamp(along, 0.0, 1.0)))
+            };
+            let distance = length2(sub2(sample, nearest));
+            let coverage = if !stroke.outline { stroke.radius + 0.5 - distance } else {
+                stroke.half_width + 0.5 - math.abs(distance - stroke.radius)
+            };
+            if coverage > 0.0 {
+                let alpha = math.saturating_int(math.round(math.min(coverage, 1.0) * 255.0));
+                shape_blend(dst, row * area.physical.width + col, color, alpha);
+            }
+        }
+    }
+}
+
+fn shape_edge(ShapePoint a, ShapePoint b) -> ShapeEdge {
+    return ShapeEdge(V2(math.from_i64(a.x), math.from_i64(a.y)),
+                     V2(math.from_i64(b.x - a.x), math.from_i64(b.y - a.y)));
+}
+
+fn shape_inside(ShapeEdge edge, f32 x, f32 y, f32 sign) -> bool {
+    let side = (x - edge.origin.x) * edge.delta.y - (y - edge.origin.y) * edge.delta.x;
+    return side * sign <= 0.0;
+}
+
+fn triangle_sample(ShapeEdge a, ShapeEdge b, ShapeEdge c, f32 sign, f32 x, f32 y) -> int {
+    return if shape_inside(a, x, y, sign) && shape_inside(b, x, y, sign)
+           && shape_inside(c, x, y, sign) { 1 } else { 0 };
+}
+
+export fn frame_triangle(native.U32Buffer dst, ShapeArea area, ShapePoint a, ShapePoint b,
+                         ShapePoint c, int color) -> unit {
+    if !shape_visible(area, native.u32_length(native.u32_view(dst))) { return; }
+    let ab = shape_edge(a, b);
+    let bc = shape_edge(b, c);
+    let ca = shape_edge(c, a);
+    let cross = ab.delta.y * ca.delta.x - ab.delta.x * ca.delta.y;
+    if cross == 0.0 { return; }
+    let sign = if cross < 0.0 { -1.0 } else { 1.0 };
+    for row in area.top..area.bottom {
+        let y = shape_cell(row, area.logical.height, area.physical.height);
+        for col in area.left..area.right {
+            let x = shape_cell(col, area.logical.width, area.physical.width);
+            let samples = triangle_sample(ab, bc, ca, sign, x + 0.25, y + 0.25)
+                        + triangle_sample(ab, bc, ca, sign, x + 0.75, y + 0.25)
+                        + triangle_sample(ab, bc, ca, sign, x + 0.25, y + 0.75)
+                        + triangle_sample(ab, bc, ca, sign, x + 0.75, y + 0.75);
+            shape_blend(dst, row * area.physical.width + col, color, samples * 255 / 4);
+        }
+    }
+}

@@ -1,0 +1,62 @@
+use std math;
+
+// Pack colors into the engine's 0xAARRGGBB format for the framebuffer.
+// Clamp before narrowing so negative light and NaN become black.
+fn channel(f32 intensity) -> int { return math.saturating_int(clamp(intensity, 0.0, 255.0)); }
+
+fn blend_channel(int a, int b, f32 t) -> int {
+    let from = math.from_int(a & 255);
+    return channel(from + (math.from_int(b & 255) - from) * t);
+}
+
+fn product_channel(int a, int b) -> int { return ((a & 255) * (b & 255)) / 255; }
+
+export fn argb(int r, int g, int b) -> int {
+    return 0xff000000 | ((r & 255) << 16) | ((g & 255) << 8) | (b & 255);
+}
+
+export fn color_mix(int a, int b, f32 amount) -> int {
+    let t = clamp(amount, 0.0, 1.0);
+    return argb(blend_channel(a >> 16, b >> 16, t), blend_channel(a >> 8, b >> 8, t), blend_channel(a, b, t));
+}
+
+export fn color_multiply(int a, int b) -> int {
+    return argb(product_channel(a >> 16, b >> 16), product_channel(a >> 8, b >> 8), product_channel(a, b));
+}
+
+export fn color_shade(int a, f32 amount) -> int {
+    return argb(channel(math.from_int((a >> 16) & 255) * amount),
+                channel(math.from_int((a >> 8) & 255) * amount),
+                channel(math.from_int(a & 255) * amount));
+}
+
+// Blend straight-alpha ARGB. On opaque backgrounds preserve the exact
+// f32 truncation of the software renderer. On transparent backgrounds,
+// normalize by the combined alpha before rounding each channel.
+fn over_channel(int front, int back, int fg, int bg, int bias, int inverse) -> int {
+    let sum = (front & 255) * fg + (back & 255) * bg + bias;
+    return (sum * inverse) >> 40;
+}
+
+export fn argb_over(int front, int back) -> int {
+    let a = front >> 24;
+    if a == 0 { return back; }
+    if a == 255 { return front; }
+    let b = back >> 24;
+    if b == 0 { return front; }
+    let fg = a * 255;
+    let bg = b * (255 - a);
+    let scale = fg + bg;
+    let alpha = ((scale + 127) / 255) << 24;
+    if ((front ^ back) & 0xffffff) == 0 { return alpha | (front & 0xffffff); }
+    if b == 255 { return color_mix(back, front, math.from_int(a) / 255.0); }
+
+    // The three channels have the same divisor. With scale < 2^16
+    // and each biased sum < 2^24, rounding 2^40 / scale up introduces
+    // an error below 1 / scale. Truncating gives the exact quotient.
+    let inverse = (0xffffffffff / scale) + 1;
+    let r = over_channel(front >> 16, back >> 16, fg, bg, scale / 2, inverse);
+    let g = over_channel(front >> 8, back >> 8, fg, bg, scale / 2, inverse);
+    let blue = over_channel(front, back, fg, bg, scale / 2, inverse);
+    return alpha | (r << 16) | (g << 8) | blue;
+}

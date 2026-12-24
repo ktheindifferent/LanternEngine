@@ -1,0 +1,27 @@
+// Rasterize a 5 × 7 pixel glyph directly into the caller's framebuffer.
+// The host maps each cell edge to the target's physical pixel grid once.
+// Adjacent edges can coincide after clipping or downscaling.
+use native;
+
+export fn frame_glyph(native.U32Buffer pixels, int stride, native.U32View xs,
+    native.U32View ys, native.U32View rows, int color) -> unit {
+    for row in 0..7 {
+        let bits = native.u32_get(rows, row);
+        if bits != 0 {
+            let top = native.u32_get(ys, row);
+            let bottom = native.u32_get(ys, row + 1);
+            for col in 0..5 {
+                if (bits & (16 >> col)) != 0 {
+                    let left = native.u32_get(xs, col);
+                    let right = native.u32_get(xs, col + 1);
+                    for y in top..bottom {
+                        let offset = y * stride;
+                        for x in left..right {
+                            native.u32_set(pixels, offset + x, color);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

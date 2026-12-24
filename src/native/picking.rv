@@ -1,0 +1,248 @@
+use rust native;
+//! Exact screen-space queries for triangles and texture coordinates.
+//!
+//! A single pick can be reused across every primitive in a scene. Supply the
+//! same clip-space transform and vertex positions used by the renderer.
+use crate::{Mat4, Mesh, Vec2, Vec3};
+
+/// A viewport-local sample in the engine's normalized device coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenPick {
+    f64 x,
+    f64 y,
+}
+
+/// A two-sided hit on the visible part of a projected triangle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProjectedTriangleHit {
+    /// Normalized depth in `-1..=1`. Smaller values are nearer.
+    pub f32 depth,
+    /// Perspective-correct weights in the original vertex order.
+    pub [f32; 3] weights,
+}
+
+impl ProjectedTriangleHit {
+    /// Interpolate texture coordinates without wrapping or clamping them.
+    pub fn uv(self, Vec2 a, Vec2 b, Vec2 c) -> Vec2 {
+        let [u, v, w] = self.weights;
+        a * u + b * v + c * w
+    }
+
+    /// Interpolate a position or other three-component attribute.
+    /// Normalize the result when interpolating unit normals.
+    pub fn interpolate(self, Vec3 a, Vec3 b, Vec3 c) -> Vec3 {
+        let [u, v, w] = self.weights;
+        a * u + b * v + c * w
+    }
+}
+
+impl ScreenPick {
+    /// Coordinates have a top-left origin. Pass `(x + 0.5, y + 0.5)` to
+    /// sample the center of a pixel, just like the software rasterizer.
+    pub fn new(Vec2 point, Vec2 viewport) -> option<Self> {
+        if !point.is_finite()
+            || !viewport.is_finite()
+            || point.x < 0.0
+            || point.y < 0.0
+            || point.x >= viewport.x
+            || point.y >= viewport.y
+        {
+            return none();
+        }
+        some(Self {
+            x: 2.0 * f64::from(point.x) / f64::from(viewport.x) - 1.0,
+            y: 1.0 - 2.0 * f64::from(point.y) / f64::from(viewport.y),
+        })
+    }
+
+    /// Test three homogeneous clip positions before perspective division.
+    ///
+    /// Clipping and depth use the same six planes as the software renderer.
+    /// Vertices may cross the eye plane. Only the sampled point needs to
+    /// be in view. Degenerate triangles and nonfinite coordinates miss.
+    pub fn triangle(self, [f32; 4] a, [f32; 4] b, [f32; 4] c) -> option<ProjectedTriangleHit> {
+        // At the sample, the weighted sum of (X - xW, Y - yW) is zero.
+        // Solve the two equations directly in homogeneous space. This
+        // avoids dividing by a vertex W that can be negative or zero.
+        let relative = |[x, y, _, w]: [f32; 4]| {
+            (
+                f64::from(x) - self.x * f64::from(w),
+                f64::from(y) - self.y * f64::from(w),
+            )
+        };
+        let (ax, ay) = relative(a);
+        let (bx, by) = relative(b);
+        let (cx, cy) = relative(c);
+        let u = bx * cy - by * cx;
+        let v = cx * ay - cy * ax;
+        let w = ax * by - ay * bx;
+        let det = u + v + w;
+        if !det.is_finite()
+            || det == 0.0
+            || (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0)
+        {
+            return none();
+        }
+        let blend = |i: usize| u * f64::from(a[i]) + v * f64::from(b[i]) + w * f64::from(c[i]);
+        let clip_w = blend(3);
+        let z = blend(2);
+        if !clip_w.is_finite()
+            || !z.is_finite()
+            || clip_w == 0.0
+            || clip_w.is_sign_negative() != det.is_sign_negative()
+            || z.abs() > clip_w.abs()
+        {
+            return none();
+        }
+        some(ProjectedTriangleHit {
+            depth: (z / clip_w) as f32,
+            weights: [(u / det) as f32, (v / det) as f32, (w / det) as f32],
+        })
+    }
+
+    /// Select the nearest indexed face without building temporary polygons.
+    /// The transform maps mesh positions to homogeneous clip space. Ties
+    /// keep the earliest face. Missing indices and incomplete faces are skipped.
+    ///
+    /// This tests geometry only. Material alpha, culling and other meshes
+    /// are left to the caller.
+    pub fn mesh(self, &Mesh mesh, Mat4 transform) -> option<(usize, ProjectedTriangleHit)> {
+        let mut best: option<(usize, ProjectedTriangleHit)> = none();
+        let clip = |i| {
+            mesh.vertices()
+                .get(i)
+                .map(|vertex: &crate::Vertex| transform.transform_point(vertex.pos))
+        };
+        for (face, indices) in mesh.indices().as_chunks::<3>().0.iter().enumerate() {
+            let (some(a), some(b), some(c)) =
+                (clip(indices[0]), clip(indices[1]), clip(indices[2]))
+            else {
+                continue;
+            };
+            if let some(hit) = self.triangle(a, b, c)
+                && best.is_none_or(|(_, previous)| hit.depth < previous.depth)
+            {
+                best = some((face, hit));
+            }
+        }
+        best
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Color, Vertex};
+
+    fn center() -> ScreenPick {
+        ScreenPick::new(Vec2::new(100.0, 50.0), Vec2::new(200.0, 100.0)).unwrap()
+    }
+
+    #[test]
+    fn input_coordinates_are_viewport_local_and_finite() {
+        let size = Vec2::new(640.0, 480.0);
+        for p in [
+            Vec2::new(f32::NAN, 0.0),
+            Vec2::new(0.0, -0.5),
+            Vec2::new(640.0, 0.0),
+            Vec2::new(0.0, 480.0),
+        ] {
+            assert!(ScreenPick::new(p, size).is_none());
+        }
+        assert!(ScreenPick::new(Vec2::default(), Vec2::new(1.0, f32::INFINITY)).is_none());
+        assert!(ScreenPick::new(Vec2::default(), Vec2::default()).is_none());
+        let p = ScreenPick::new(Vec2::new(0.5, 0.5), Vec2::new(2.0, 2.0)).unwrap();
+        assert_eq!((p.x, p.y), (-0.5, 0.5));
+    }
+
+    #[test]
+    fn division_by_w_preserves_original_texture_weights() {
+        let a = [-1.0, -1.0, -1.0, 1.0];
+        let b = [2.0, -2.0, 0.0, 2.0];
+        let c = [0.0, 4.0, 4.0, 4.0];
+        let hit = center().triangle(a, b, c).unwrap();
+        assert_eq!(hit.weights, [0.5, 0.25, 0.25]);
+        assert_eq!(hit.depth, 0.25);
+        assert_eq!(
+            hit.uv(Vec2::default(), Vec2::new(2.0, 0.0), Vec2::new(0.0, 4.0)),
+            Vec2::new(0.5, 1.0)
+        );
+        assert_eq!(
+            hit.interpolate(Vec3::X, Vec3::Y, Vec3::Z),
+            Vec3::new(0.5, 0.25, 0.25)
+        );
+        let reverse = center().triangle(c, b, a).unwrap();
+        assert_eq!(reverse.weights, [0.25, 0.25, 0.5]);
+        assert_eq!(reverse.depth, hit.depth);
+    }
+
+    #[test]
+    fn a_vertex_at_or_behind_the_eye_can_leave_a_visible_surface() {
+        let a = [-1.0, -1.0, 0.0, 2.0];
+        let b = [1.0, -1.0, 0.0, 2.0];
+        for w in [-1.0, 0.0, 1.0] {
+            let hit = center().triangle(a, b, [0.0, 1.0, 0.0, w]).unwrap();
+            assert_eq!(hit.weights, [0.25, 0.25, 0.5]);
+        }
+        for w in [-2.0, -3.0] {
+            assert!(center().triangle(a, b, [0.0, 1.0, 0.0, w]).is_none());
+        }
+    }
+
+    #[test]
+    fn clip_depth_and_shared_edges_are_inclusive() {
+        for z in [-1.0, 0.0, 1.0] {
+            let a = [-1.0, -1.0, z, 1.0];
+            let b = [1.0, 1.0, z, 1.0];
+            let h = center().triangle(a, b, [1.0, -1.0, z, 1.0]).unwrap();
+            assert_eq!(h.depth, z);
+            assert_eq!(h.weights, [0.5, 0.5, 0.0]);
+            assert!(center().triangle(a, b, [-1.0, 1.0, z, 1.0]).is_some());
+        }
+        for z in [-1.0001, 1.0001, f32::INFINITY, f32::NAN] {
+            assert!(
+                center()
+                    .triangle(
+                        [-1.0, -1.0, z, 1.0],
+                        [1.0, -1.0, z, 1.0],
+                        [0.0, 1.0, z, 1.0]
+                    )
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn degenerate_and_nonfinite_inputs_miss_at_every_scale() {
+        for s in [f32::from_bits(1), 1.0, f32::MAX] {
+            let a = [-s, -s, s, s];
+            let b = [s, -s, s, s];
+            let c = [0.0, s, s, s];
+            assert_eq!(
+                center().triangle(a, b, c).unwrap().weights,
+                [0.25, 0.25, 0.5]
+            );
+            assert!(center().triangle(a, a, c).is_none());
+            for i in 0..4 {
+                let mut bad = b;
+                bad[i] = f32::NAN;
+                assert!(center().triangle(a, bad, c).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_selection_preserves_indices_and_closest_depth() {
+        let vertices = [0.8, -0.1]
+            .into_iter()
+            .flat_map(|z| {
+                [(-1.0, -1.0), (1.0, -1.0), (0.0, 1.0)]
+                    .map(|(x, y)| Vertex::new(Vec3::new(x, y, z), Color::rgb(1, 2, 3)))
+            })
+            .collect::<list<_>>();
+        let mesh = Mesh::new(vertices, [0, 1, 99, 0, 1, 2, 3, 4, 5, 5, 4, 3, 0, 1]);
+        let (face, hit) = center().mesh(&mesh, Mat4::IDENTITY).unwrap();
+        assert_eq!(face, 2);
+        assert_eq!(hit.depth, -0.1);
+    }
+}
