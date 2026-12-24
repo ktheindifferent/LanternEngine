@@ -1,6 +1,6 @@
 # LanternEngine Agent Notes
 
-LanternEngine is the reusable Rust game engine split from MrWane.
+LanternEngine is the reusable RustV game engine split from MrWane.
 
 ## Project Role
 
@@ -17,9 +17,9 @@ LanternEngine is the reusable Rust game engine split from MrWane.
 ## Workflow
 
 - Use `cargo fmt --all` and `cargo test` before committing engine changes.
-- If an API is public, export it from `src/lib.rs`; export from `src/prelude.rs` when it is commonly useful to games.
+- If an API is public, export it from `src/native/lib.rv` and from `src/native/prelude.rv` when it is commonly useful to games. The Cargo entry point loads the generated module tree.
 - Keep tests close to the module that owns behavior.
-- Do not break MrWane silently. After changing exported APIs, run MrWane tests from the stable checkout at `/Users/calebsmith/Documents/MrWane` if that repo is available.
+- Do not break MrWane silently. After changing exported APIs, run MrWane tests from its stable checkout when available.
 
 ## Repository Relationship
 

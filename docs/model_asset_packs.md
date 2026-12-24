@@ -2,7 +2,7 @@
 
 Lantern's `.lmodel` pack stores a complete validated `ModelAsset` so a game can
 load an offline-authored character without rebuilding its mesh, rig, morphs, or
-animation curves in Rust during startup. Version 1 is deterministic,
+animation curves at startup. Version 1 is deterministic,
 little-endian, checksummed, and preserves:
 
 - node names, parent relationships, local translation/rotation/scale, mesh and

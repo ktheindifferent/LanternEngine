@@ -2,9 +2,14 @@
 
 Lantern’s default build combines the [native RustV engine](../src/native/lib.rv) with [portable RustV modules](../src/rustv). Applications keep the public Cargo API, including `Frame`, `Vec3`, `Mat4`, `Camera3D`, `Aabb` and `Color`.
 
+- [Build the engine](#build-and-test) or [run an SDK scene](#build-a-scene-with-the-lantern-sdk)
+- [Start a game](#start-a-game-on-desktop-and-in-a-browser) and [choose a scene budget](#choose-a-scene-budget-at-startup)
+- [SDL builds](#build-with-a-local-rustv-sdl-checkout), [WebGL](#keep-webgl-input-responsive) and [Android](#android-from-linux)
+- [Source map](#where-to-change-the-engine), [engine reference](engine.md) and [change review](#check-a-change)
+
 ## Build and test
 
-Install the [native prerequisites](../README.md) and a matching `rustv1` and `rustv-import` pair from [RustV 0.1.0-dev](https://github.com/ktheindifferent/RustV/tree/b8fd2a6019b2cf2f0c58eca47f6ba262dc8a7dc6). Use the SDK for your **build machine** even when targeting another platform. Keep both executables together. Build the pair in the RustV checkout with `make build/rustv1 build/rustv-import build/sdk.version`. Put them on `PATH`, point `RUSTV_SDK` at the SDK directory, or select the compiler directly with `RUSTV_COMPILER`.
+Install the [native prerequisites](../README.md#native-prerequisites) and a matching `rustv1` and `rustv-import` pair from [RustV 0.1.0-dev](https://github.com/ktheindifferent/RustV/tree/6442193713ce6aef57d7d359fe7252292b639ce1). Use the SDK for your **build machine** even when targeting another platform. Keep both executables together. Build the pair in the RustV checkout with `make build/rustv1 build/rustv-import build/sdk.version`. Put them on `PATH`, point `RUSTV_SDK` at the SDK directory, or select the compiler directly with `RUSTV_COMPILER`.
 
 ```sh
 export RUSTV_COMPILER=/absolute/path/to/rustv1
@@ -18,6 +23,7 @@ For a headless comparison, run
 
 ```sh
 cargo test --locked --no-default-features
+cargo test --locked --lib --features gltf-import
 scripts/check-rustv.sh
 ```
 
@@ -25,7 +31,7 @@ Both configurations require RustV. The `rustv` feature is enabled by default. Di
 
 ## Build a scene with the Lantern SDK
 
-If you have a Linux x86-64 RustV SDK with this LanternEngine revision
+If you have a Linux Lantern SDK with this LanternEngine revision
 built in, use the [scene builder](../scripts/rustv-example.sh). It uses
 the engine, SDL and dependencies installed in the SDK. You can build a
 scene offline without invoking Cargo. This path runs the installed engine.
@@ -67,6 +73,16 @@ fn main() {
 }
 ```
 
+The 0.1.0 development SDK accepts this file directly. For a native project,
+pass the directory containing `main.rv` instead.
+
+```sh
+mkdir -p target/rustv
+"$RUSTV_SDK/rustv1" build --lantern-host swatch.rv -o target/rustv/swatch
+target/rustv/swatch
+```
+
+The scene helper also accepts names of bundled examples, `--logic` and `--test`.
 Run `scripts/rustv-example.sh swatch.rv` followed by
 `target/rustv/swatch`. It prints `19 41 83`. The scene can return unit
 or a `result<(), E>` with a displayable error. The [startup module](../scripts/sdk/start.rv)
@@ -333,13 +349,15 @@ separately. For the CPU canvas and WebGL the method returns `none()`.
 The Cargo build works with the SDL version in `Cargo.lock`. If you have
 a matching RustV-SDL checkout, you can also build the SDL implementation
 directly from its RustV modules. Use the regular RustV 0.1.0-dev driver on a
-Linux x86-64 host with Ninja, CMake 3.20 or later and a matching Rust backend.
+Linux x86-64, ARM64 or RV64GC host with glibc, Ninja, CMake 3.20 or later
+and a matching Rust backend. For the same SDL declarations and device set
+as the native RustV SDK, select the full profile and enable bindings.
 
 ```sh
 export RUSTV_COMPILER=/absolute/path/to/rustv1
 export RUSTV_SDL_DIR=/absolute/path/to/RustV-SDL
-export RUSTV_SDL_DIRECT=1
-"$RUSTV_SDL_DIR/tools/cargo.sh" test --locked --lib
+export RUSTV_SDL_DIRECT=1 RUSTV_SDL_BINDINGS=1 RUSTV_SDL_PROFILE=full
+"$RUSTV_SDL_DIR/tools/cargo.sh" test --locked --lib --features gltf-import
 ```
 
 Lantern uses `sdl3_sys` for the window, renderer, textures, audio stream
@@ -1295,6 +1313,12 @@ and set `LANTERN_ANDROID_ABI=x86_64`. The direct build keeps its intermediate
 SDL libraries in a separate directory for each architecture.
 
 ## Where to change the engine
+
+Start with [lib.rv](../src/native/lib.rv) for public exports. Put reusable
+imports in the [prelude](../src/native/prelude.rv). The files in
+[src/native/sdk](../src/native/sdk) are the source for the four generated
+Rust declarations kept for older SDKs. After changing those declarations,
+refresh the compatibility files with `scripts/rustv-api.sh --write`.
 
 | Engine behavior | RustV implementation |
 | --- | --- |

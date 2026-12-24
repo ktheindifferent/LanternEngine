@@ -42,7 +42,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ktheindifferent/RustV
-          ref: b8fd2a6019b2cf2f0c58eca47f6ba262dc8a7dc6
+          ref: 6442193713ce6aef57d7d359fe7252292b639ce1
           path: .rustv-tools
           persist-credentials: false
       - name: Prepare matching RustV compiler and importer
@@ -57,10 +57,11 @@ jobs:
           python3 -B tools/android/test_stage.py
       - name: Verify native RustV modules
         run: '"$RUSTV_COMPILER" project verify src/native'
-      - name: Test both implementations
+      - name: Compare the RustV and reference calculations
         run: |
           cargo test --locked
           cargo test --locked --no-default-features
+          cargo test --locked --lib --features gltf-import
           scripts/check-rustv.sh
       - name: Lint all targets
         run: |

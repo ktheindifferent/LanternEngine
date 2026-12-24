@@ -6,9 +6,17 @@ the README. Keep engine work game-agnostic, attach acceptance criteria to work
 before implementation, and move reusable behavior out of applications only
 after at least two consumers agree on the abstraction.
 
-Last audited: 2026-08-27.
+## RustV integration
 
-## Current baseline
+The engine lives in [native](src/native) and [portable](src/rustv) RustV
+modules. The Cargo entry point maintains compatibility for existing games.
+Use the [source map](docs/rustv.md#where-to-change-the-engine) when planning
+changes. Update the RustV submodule pin after publishing engine changes.
+
+The audit below dates from 2026-08-27. Its build results and consumer
+versions describe that snapshot. Use the [current guide](README.md) for setup.
+
+## August baseline
 
 - Native Linux builds use a pinned, statically linked SDL3 and handwritten
   Vulkan shaders; macOS has a Metal shader pack and unsupported native GPU
@@ -225,7 +233,7 @@ widget in the same change, and keyboard-only use is covered by tests.
 
 ## Consumer migration audit
 
-| Consumer | Current local relationship | Target |
+| Consumer | Relationship at the August audit | Target |
 | --- | --- | --- |
 | LanternStudio | sibling path with `gltf-import` | keep path for coordinated development; CI also tests an immutable revision |
 | MrWane | Git submodule plus path dependency | advance submodule to each promoted engine revision |

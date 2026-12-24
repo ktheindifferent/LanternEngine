@@ -14,7 +14,7 @@ cp build-support/linux-sdl.cmake "$tmp/sdk/build-support/"
 cp -R src assets "$tmp/sdk/"
 # Cargo metadata can silently omit a missing target. Exercise the same
 # library build as the SDK and reuse this checkout's dependency cache.
-cargo check --locked --offline --lib --manifest-path "$tmp/sdk/Cargo.toml" \
+cargo check --locked --offline --lib --features gltf-import --manifest-path "$tmp/sdk/Cargo.toml" \
     --target-dir "${CARGO_TARGET_DIR:-target}"
 cargo run --locked --no-default-features --example rustv_trace -- rust > "$tmp/rust"
 cargo run --locked --example rustv_trace -- rustv > "$tmp/rustv"

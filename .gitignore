@@ -1,4 +1,7 @@
 /target/
+/.rustv-tools/
+__pycache__/
+*.pyc
 *.ppm
 !examples/assets/textures/*.ppm
 *.sav
