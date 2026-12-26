@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Only built for authoring. The renderer consumes normalized PNG textures.
+use native;
+
+copy struct ImportRead(int width, int height, int bytes, int work, int channels, bool animated);
+
+// Check the actual signature and header instead of trusting the declared
+// MIME type. Keep transparency, including palette colors beneath zero alpha.
+export fn image_import_layout(native.View file) -> ImportRead {
+    let some(info) = native.photo_layout(file) else { return ImportRead(0,0,0,0,0,false); };
+    let channels = if info.alpha { 4 } else if info.grayscale { 1 } else { 3 };
+    ImportRead(info.width,info.height,info.pixels,info.scratch,channels,info.animated)
+}
+
+// Return 0 for a complete frame, 1 for a rejected file or the exact number
+// of work bytes to retry a large entropy map. Compact the completed RGBA
+// frame forward. The destination of each sample precedes its next source.
+export fn image_import_decode(native.View file, native.Buffer pixels, native.Buffer work) -> int {
+    let info = image_import_layout(file);
+    if info.width == 0 || info.animated || info.bytes != native.capacity(pixels) { return 1; }
+    let some(more) = native.photo_decode(file,pixels,work) else { return 1; };
+    if more != 0 { return more; }
+    if info.channels < 4 {
+        let source = native.view(pixels);
+        for i in 0..(info.bytes/4) {
+            for channel in 0..info.channels {
+                native.put_u8(pixels,i*info.channels+channel,native.u8(source,i*4+channel));
+            }
+        }
+    }
+    0
+}

@@ -80,3 +80,23 @@ that need crash-atomic replacement should write a sibling staging path and
 rename it after success. The filesystem helpers require the target platform's
 ordinary file APIs. Browser/wasm games should load pack bytes through their
 asset transport and call `decode_model_asset_pack`.
+
+## Prepare textures for the game
+
+Build the importer with `--features gltf-import`. It selects the file
+format from the image bytes, including textures referenced through
+`EXT_texture_webp`. It preserves existing PNG files. For still JPEG and
+WebP it uses [the RustV reader](../src/rustv/image_import.rv) and emits
+a PNG beside the model. Keep the exported textures with the pack. A game
+loading those files can leave `gltf-import` disabled.
+
+The reader returns eight bits per channel. It scales higher precision
+predictive JPEG samples and preserves transparency in WebP. Animated WebP
+is rejected. Each edge must fit 65,535 pixels and the whole image must
+fit 67,108,864 pixels. The importer checks the RGBA frame and the decoder
+workspace separately against a 512 MiB limit. It releases the workspace
+before retrying a larger WebP table or encoding the PNG.
+
+Run `cargo test --locked --lib --features gltf-import authoring_` to
+exercise the allocation limit and compare decoded samples, including
+alpha, after the PNG round trip.

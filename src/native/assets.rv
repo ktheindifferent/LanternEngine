@@ -1,10 +1,11 @@
 use rust native;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::path::Path;
 
 use crate::Color;
 
+pub(crate) mod png;
 mod queue;
 pub use queue::{AssetBytes, AssetQueue, AssetRead};
 
@@ -58,6 +59,24 @@ impl TextureLoadLimits {
     }
 }
 
+// Check both the metadata and the bytes actually read. Grow at most
+// one byte past the caller's limit to detect a file that changed.
+fn read_texture(&Path path, TextureLoadLimits limits) -> result<list<u8>, text> {
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    limits.inspect_file(&file)?;
+    let mut bytes = Vec::new();
+    file.take(limits.max_source_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if len(bytes) as int > limits.max_source_bytes {
+        return err(format!(
+            "texture source exceeds the configured {}-byte limit",
+            limits.max_source_bytes
+        ));
+    }
+    ok(bytes)
+}
+
 #[derive(Clone)]
 pub struct TextureAsset {
     pub usize width,
@@ -92,18 +111,7 @@ impl TextureAsset {
     }
 
     pub fn load_ppm_with_limits(&str path, TextureLoadLimits limits) -> result<Self, text> {
-        let file = File::open(path).map_err(|error| error.to_string())?;
-        limits.inspect_file(&file)?;
-        let mut bytes = Vec::new();
-        file.take(limits.max_source_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        if len(bytes) as int > limits.max_source_bytes {
-            return err(format!(
-                "texture source exceeds the configured {}-byte limit",
-                limits.max_source_bytes
-            ));
-        }
+        let bytes = read_texture(Path::new(path), limits)?;
         let mut cursor = 0;
         let magic = ok_or(next_ppm_token(&bytes, &mut cursor), "missing ppm magic")?;
         if magic != "P6" && magic != "P3" {
@@ -176,9 +184,7 @@ impl TextureAsset {
     }
 
     pub(crate) fn load_png_path(&Path path, TextureLoadLimits limits) -> result<Self, text> {
-        let file = File::open(path).map_err(|err| err.to_string())?;
-        limits.inspect_file(&file)?;
-        Self::decode_png(BufReader::new(file.take(limits.max_source_bytes.saturating_add(1))), limits)
+        Self::decode_png(&read_texture(path, limits)?, limits)
     }
 
     /// Decode a trusted PNG packaged with the application, such as
@@ -196,29 +202,25 @@ impl TextureAsset {
         #[cfg(all(feature = "rustv", any(not(target_arch = "wasm32"), target_os = "emscripten")))]
         { embedded::decode(bytes, limits) }
         #[cfg(not(all(feature = "rustv", any(not(target_arch = "wasm32"), target_os = "emscripten"))))]
-        { Self::decode_png(std::io::Cursor::new(bytes), limits) }
+        { Self::decode_png(bytes, limits) }
     }
 
-    fn decode_png(impl std::io::BufRead + std::io::Seek input, TextureLoadLimits limits) -> result<Self, text> {
-        let mut decoder = png::Decoder::new(input);
-        decoder.set_transformations(png::Transformations::normalize_to_color8());
-        let mut reader = decoder.read_info().map_err(|err| err.to_string())?;
-        let header = reader.info();
-        limits.validate_dimensions(header.width as usize, header.height as usize)?;
-        let buffer_size = reader
-            .output_buffer_size()
-            .ok_or_else(|| "png output buffer is too large".to_string())?;
-        let mut bytes = list![0; buffer_size];
-        let info = reader
-            .next_frame(&mut bytes)
-            .map_err(|err| err.to_string())?;
-        let (pixels, alpha) = png_pixels_to_colors(&bytes[..info.buffer_size()], info.color_type)?;
-        ok(Self {
-            width: info.width as usize,
-            height: info.height as usize,
-            pixels,
-            alpha,
-        })
+    // Store opaque textures without an alpha plane. Allocate the plane
+    // lazily and fill earlier opaque pixels only if transparency occurs.
+    fn decode_png(&[u8] input, TextureLoadLimits limits) -> result<Self, text> {
+        let (width, height, rgba) = png::decode(input, limits)?;
+        let mut pixels = Vec::new();
+        let mut alpha = Vec::new();
+        pixels.try_reserve_exact(width*height).map_err(|_| "PNG color storage is too large".to_string())?;
+        for &[r,g,b,a] in rgba.as_chunks::<4>().0 {
+            if a != 255 && is_empty(alpha) {
+                alpha.try_reserve_exact(width*height).map_err(|_| "PNG opacity storage is too large".to_string())?;
+                alpha.resize(len(pixels), 255);
+            }
+            if a != 255 || !is_empty(alpha) { push(alpha,a); }
+            push(pixels,Color::rgb(r,g,b));
+        }
+        ok(Self { width, height, pixels, alpha })
     }
 
     pub fn sample_nearest(&self, f32 u, f32 v) -> Color {
@@ -884,35 +886,6 @@ fn linear_to_srgb(f32 value) -> u8 {
     (encoded * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
-fn png_pixels_to_colors(
-    &[u8] bytes,
-    png::ColorType color_type,
-) -> result<(list<Color>, list<u8>), text> {
-    let channels = color_type.samples();
-    if channels == 0 || !len(bytes).is_multiple_of(channels) {
-        return err("png data has an invalid channel count".to_string());
-    }
-    let mut pixels = Vec::with_capacity(len(bytes) / channels);
-    let mut alpha = Vec::with_capacity(len(bytes) / channels);
-    for pixel in bytes.chunks_exact(channels) {
-        let (color, opacity) = match color_type {
-            png::ColorType::Grayscale => (Color::rgb(pixel[0], pixel[0], pixel[0]), 255),
-            png::ColorType::GrayscaleAlpha => (Color::rgb(pixel[0], pixel[0], pixel[0]), pixel[1]),
-            png::ColorType::Rgb => (Color::rgb(pixel[0], pixel[1], pixel[2]), 255),
-            png::ColorType::Rgba => (Color::rgb(pixel[0], pixel[1], pixel[2]), pixel[3]),
-            png::ColorType::Indexed => {
-                return err("indexed png data was not expanded".to_string());
-            }
-        };
-        push(pixels, color);
-        push(alpha, opacity);
-    }
-    if alpha.iter().all(|value| *value == 255) {
-        clear(alpha);
-    }
-    ok((pixels, alpha))
-}
-
 fn next_ppm_token(&[u8] bytes, &mut usize cursor) -> option<text> {
     loop {
         while *cursor < len(bytes) && bytes[*cursor].is_ascii_whitespace() {
@@ -1247,58 +1220,91 @@ mod tests {
         );
     }
 
-    fn png_pair(png::ColorType format, png::BitDepth depth, &[u8] raster) -> list<u8> {
-        let mut bytes = Vec::new();
-        let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
-        encoder.set_color(format);
-        encoder.set_depth(depth);
-        if format == png::ColorType::Indexed {
-            encoder.set_palette([10, 40, 20, 12, 33, 81].as_slice());
-            encoder.set_trns([0, 75].as_slice());
-        }
-        let mut writer = encoder.write_header().unwrap();
-        writer.write_image_data(raster).unwrap();
-        writer.finish().unwrap();
-        bytes
-    }
+    // Independent 2x1 zlib fixtures, including a 4-bit palette with tRNS
+    // and 16-bit RGB whose low bytes would change rounded sample values.
+    const RGB: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\
+        \x00\x00\x01\x08\x02\x00\x00\x00\x7b\x40\xe8\xdd\x00\x00\x00\x0f\x49\x44\x41\x54\x78\
+        \x9c\x63\x60\x64\x62\x66\x61\x65\x03\x00\x00\x3f\x00\x16\x21\xba\xd4\x54\x00\x00\x00\
+        \x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+    const CUTOUT: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\
+        \x00\x00\x01\x08\x06\x00\x00\x00\xf4\x22\x7f\x8a\x00\x00\x00\x11\x49\x44\x41\x54\x78\
+        \x9c\x63\x60\xa8\x77\x60\xf8\xaf\xa0\xf9\x1f\x00\x0a\xaf\x03\x07\xe1\x1a\x29\x22\x00\
+        \x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+    const PARTIAL: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\
+        \x00\x00\x01\x08\x06\x00\x00\x00\xf4\x22\x7f\x8a\x00\x00\x00\x11\x49\x44\x41\x54\x78\
+        \x9c\x63\x60\x64\x62\xfe\xcf\xc2\xca\x56\x0f\x00\x05\xd6\x01\x94\xf5\xf3\x65\xf3\x00\
+        \x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+    const OPAQUE: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\
+        \x00\x00\x01\x08\x06\x00\x00\x00\xf4\x22\x7f\x8a\x00\x00\x00\x11\x49\x44\x41\x54\x78\
+        \x9c\x63\x60\x64\x62\xfe\xcf\xc2\xca\xf6\x1f\x00\x06\x56\x02\x14\x84\x9b\xd0\x8b\x00\
+        \x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+    const GRAY: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\
+        \x00\x00\x01\x08\x00\x00\x00\x00\xd1\x49\x20\x56\x00\x00\x00\x0b\x49\x44\x41\x54\x78\
+        \x9c\x63\x70\x68\x00\x00\x01\x03\x00\xc1\xd4\x21\xe0\xfa\x00\x00\x00\x00\x49\x45\x4e\
+        \x44\xae\x42\x60\x82";
+    const GRAY_ALPHA: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\
+        \x00\x00\x01\x08\x04\x00\x00\x00\x5e\x2b\xb7\x01\x00\x00\x00\x0d\x49\x44\x41\x54\x78\
+        \x9c\x63\x10\xfd\x6f\xc4\x00\x00\x03\xba\x01\x47\x58\xb2\x43\x47\x00\x00\x00\x00\x49\
+        \x45\x4e\x44\xae\x42\x60\x82";
+    const PALETTE: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\
+        \x00\x00\x01\x04\x03\x00\x00\x00\x06\x0c\x62\xb9\x00\x00\x00\x06\x50\x4c\x54\x45\x0a\
+        \x28\x14\x0c\x21\x51\xb3\xdf\xb3\x41\x00\x00\x00\x02\x74\x52\x4e\x53\x00\x4b\x97\x9d\
+        \x55\x20\x00\x00\x00\x0a\x49\x44\x41\x54\x78\x9c\x63\x10\x00\x00\x00\x12\x00\x11\xa5\
+        \x56\xc7\x4e\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+    const RGB16: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\
+        \x00\x00\x01\x10\x02\x00\x00\x00\x2b\xd0\x34\x9e\x00\x00\x00\x15\x49\x44\x41\x54\x78\
+        \x9c\x63\x60\xf8\xcf\xf8\x8f\xe9\x2f\xf3\x1f\x96\xdf\xac\xbf\x00\x23\xf8\x05\xfb\x0f\
+        \x82\xd1\x91\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+    const RED_GREEN: &[u8] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\
+        \x00\x00\x01\x08\x06\x00\x00\x00\xf4\x22\x7f\x8a\x00\x00\x00\x0f\x49\x44\x41\x54\x78\
+        \x9c\x63\xf8\xcf\xc0\xf0\x1f\x08\x1b\x00\x10\x79\x03\x7e\x7d\x63\xce\xd7\x00\x00\x00\
+        \x00\x49\x45\x4e\x44\xae\x42\x60\x82";
 
     #[test]
     fn packaged_png_matches_the_file_decoder_without_a_window() {
-        use png::BitDepth::{Eight, Four, Sixteen};
-        use png::ColorType::{Grayscale, GrayscaleAlpha, Indexed, Rgb, Rgba};
-        for (format, depth, raster) in [
-            (Rgb, Eight, &[1, 2, 3, 4, 5, 6][..]),
-            (Rgba, Eight, &[0, 127, 64, 0, 255, 32, 41, 255]),
-            (Rgba, Eight, &[1, 2, 3, 255, 4, 5, 6, 127]),
-            (Rgba, Eight, &[1, 2, 3, 255, 4, 5, 6, 255]),
-            (Grayscale, Eight, &[64, 128]),
-            (GrayscaleAlpha, Eight, &[21, 255, 50, 0]),
-            (Indexed, Four, &[0x10]),
-            (Rgb, Sixteen, &[0, 255, 1, 254, 2, 253, 3, 252, 4, 251, 5, 250]),
+        for (bytes, expected) in [
+            (RGB, [1,2,3,255,4,5,6,255]),
+            (CUTOUT, [0,127,64,0,255,32,41,255]),
+            (PARTIAL, [1,2,3,255,4,5,6,127]),
+            (OPAQUE, [1,2,3,255,4,5,6,255]),
+            (GRAY, [64,64,64,255,128,128,128,255]),
+            (GRAY_ALPHA, [21,21,21,255,50,50,50,0]),
+            (PALETTE, [12,33,81,75,10,40,20,0]),
+            (RGB16, [0,1,2,255,3,4,5,255]),
         ] {
-            let bytes = png_pair(format, depth, raster);
-            let asset = TextureAsset::from_embedded_png(&bytes).unwrap();
-            let file = TextureAsset::decode_png(
-                std::io::Cursor::new(bytes), TextureLoadLimits::default(),
-            ).unwrap();
+            let asset = TextureAsset::from_embedded_png(bytes).unwrap();
+            let file = TextureAsset::decode_png(bytes, TextureLoadLimits::default()).unwrap();
             assert_eq!((asset.width, asset.height), (2, 1));
-            assert_eq!(asset.pixels, file.pixels, "{format:?} {depth:?}");
-            assert_eq!(asset.alpha, file.alpha, "{format:?} {depth:?}");
+            assert_eq!(asset.pixels, file.pixels);
+            assert_eq!(asset.alpha, file.alpha);
+            for (i, &[r,g,b,a]) in expected.as_chunks::<4>().0.iter().enumerate() {
+                assert_eq!(file.pixels[i], Color::rgb(r,g,b));
+                assert_eq!(file.alpha.get(i).copied().unwrap_or(255), a);
+            }
+            let opaque = is_empty(file.alpha);
+            assert_eq!(opaque, expected[3] == 255 && expected[7] == 255);
         }
     }
 
     #[test]
     fn packaged_png_checks_size_before_decoding_pixels() {
-        let bytes = png_pair(png::ColorType::Rgb, png::BitDepth::Eight, &[1, 2, 3, 4, 5, 6]);
+        let bytes = RGB;
         let limits = TextureLoadLimits { max_source_bytes: len(bytes) as int, max_edge: 2, max_pixels: 2 };
-        assert!(TextureAsset::from_embedded_png_with_limits(&bytes, limits).is_ok());
+        assert!(TextureAsset::from_embedded_png_with_limits(bytes, limits).is_ok());
         for too_small in [
             TextureLoadLimits { max_source_bytes: limits.max_source_bytes - 1, ..limits },
             TextureLoadLimits { max_edge: 1, ..limits },
             TextureLoadLimits { max_pixels: 1, ..limits },
         ] {
-            let error = TextureAsset::from_embedded_png_with_limits(&bytes, too_small).err().unwrap();
+            let error = TextureAsset::from_embedded_png_with_limits(bytes, too_small).err().unwrap();
             assert!(error.contains("limit"), "{error}");
+            assert!(TextureAsset::decode_png(bytes,too_small).is_err());
+        }
+        for cut in 0..len(bytes) {
+            assert!(TextureAsset::decode_png(&bytes[..cut],limits).is_err());
+            let mut bad = bytes.to_vec();
+            bad[cut] ^= 1;
+            assert!(TextureAsset::decode_png(&bad,limits).is_err());
         }
         for invalid in [&[][..], b"hello", &bytes[..32], &bytes[..33]] {
             assert!(TextureAsset::from_embedded_png(invalid).is_err());
@@ -1308,15 +1314,7 @@ mod tests {
     #[test]
     fn png_loader_decodes_rgba_pixels() {
         let path = test_asset_path("lantern-texture-test.png");
-        let file = std::fs::File::create(&path).unwrap();
-        let mut encoder = png::Encoder::new(file, 2, 1);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().unwrap();
-        writer
-            .write_image_data(&[255, 0, 0, 255, 0, 255, 0, 128])
-            .unwrap();
-        writer.finish().unwrap();
+        std::fs::write(&path, RED_GREEN).unwrap();
 
         let texture = TextureAsset::load(&path.to_string_lossy()).unwrap();
 

@@ -409,7 +409,7 @@ const UI_SOURCE: &[u8; 10640] = include_bytes!(concat!(
 #[cfg(any(test, not(feature = "rustv")))]
 fn reference_ui_atlas(usize width, usize height) -> Vec<u8> {
     let mut pixels = Vec::with_capacity(95 * width * height);
-    for raster in UI_SOURCE.chunks_exact(112) {
+    for raster in UI_SOURCE.as_chunks::<112>().0 {
         for y in 0..height {
             let first = y * 16 / height;
             let end = ((y + 1) * 16).div_ceil(height);
@@ -418,7 +418,7 @@ fn reference_ui_atlas(usize width, usize height) -> Vec<u8> {
                 let right = ((x + 1) * 7).div_ceil(width);
                 let mut coverage = 0u32;
                 let mut samples = 0u32;
-                for row in raster.chunks_exact(7).take(end).skip(first) {
+                for row in &raster.as_chunks::<7>().0[first..end] {
                     for &sample in &row[left..right] {
                         coverage += sample as u32;
                         samples += 1;

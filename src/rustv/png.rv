@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Use the same bounded PNG codec for files, glTF and captures on native
+// and windowless builds. The host owns each slice for just one call.
+use native;
+
+copy struct PngRead(int width, int height, int bytes, int work, int color, int depth);
+copy struct PngWrite(int bytes, int work);
+
+// A zero width means the image framing is invalid. Inspect the layout
+// and apply the caller's limits before reserving any output storage.
+export fn image_png_layout(native.View file) -> PngRead {
+    let some(info) = native.png_layout(file) else { return PngRead(0,0,0,0,0,0); };
+    PngRead(info.width, info.height, info.pixels, info.scratch, info.color, info.depth)
+}
+
+// Keep high bytes for 16-bit samples to match existing Lantern textures.
+export fn image_png_decode(native.View file, native.Buffer rgba, native.Buffer work) -> bool {
+    native.png_decode(file, true, rgba, work)
+}
+
+// Preflight an 8-bit grayscale, gray/alpha, RGB or RGBA image. Both
+// sizes include any row and compression workspace used by the writer.
+export fn image_png_space(int width, int height, int channels) -> PngWrite {
+    let some(space) = native.png_space(width,height,channels) else { return PngWrite(0,0); };
+    PngWrite(space.output,space.scratch)
+}
+
+// Return the exact number of bytes in the file or zero on failure.
+// Retain grayscale and RGB when importing assets without an alpha plane.
+export fn image_png_encode(native.View src, int width, int height, int channels,
+                           native.Buffer file, native.Buffer work) -> int {
+    let some(size) = native.png_encode(src,width,height,channels,file,work) else { return 0; };
+    size
+}

@@ -8,7 +8,6 @@ use rust native;
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use gltf::animation::util::ReadOutputs;
@@ -621,10 +620,9 @@ fn load_images(
         };
         let bytes = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             bytes
-        } else if is_webp(&bytes) {
-            webp_to_png(image.index(), &bytes)?
-        } else if is_jpeg(&bytes) {
-            jpeg_to_png(image.index(), &bytes)?
+        } else if is_webp(&bytes) || is_jpeg(&bytes) {
+            crate::assets::png::import(&bytes, MAX_DECODED_IMAGE_BYTES)
+                .map_err(|message| GltfImportError::ImageDecode { index: image.index(), message })?
         } else {
             return err(GltfImportError::UnsupportedImageMime {
                 index: image.index(),
@@ -667,162 +665,6 @@ fn is_webp(&[u8] bytes) -> bool {
 
 fn is_jpeg(&[u8] bytes) -> bool {
     bytes.starts_with(&[0xff, 0xd8, 0xff])
-}
-
-fn webp_to_png(usize index, &[u8] bytes) -> result<list<u8>, GltfImportError> {
-    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|error| {
-        GltfImportError::ImageDecode {
-            index,
-            message: error.to_string(),
-        }
-    })?;
-    if decoder.is_animated() {
-        return err(GltfImportError::ImageDecode {
-            index,
-            message: "animated WebP textures are unsupported".to_string(),
-        });
-    }
-    let (width, height) = decoder.dimensions();
-    let decoded_length =
-        decoder
-            .output_buffer_size()
-            .ok_or_else(|| GltfImportError::ImageDecode {
-                index,
-                message: "decoded texture size overflowed".to_string(),
-            })?;
-    if decoded_length > MAX_DECODED_IMAGE_BYTES {
-        return err(GltfImportError::ImageDecode {
-            index,
-            message: format!(
-                "decoded texture requires {decoded_length} bytes; the authoring limit is {MAX_DECODED_IMAGE_BYTES} bytes"
-            ),
-        });
-    }
-    let has_alpha = decoder.has_alpha();
-    let mut decoded = list![0; decoded_length];
-    decoder
-        .read_image(&mut decoded)
-        .map_err(|error| GltfImportError::ImageDecode {
-            index,
-            message: error.to_string(),
-        })?;
-
-    let mut png_bytes = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
-        encoder.set_color(if has_alpha {
-            png::ColorType::Rgba
-        } else {
-            png::ColorType::Rgb
-        });
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|error| GltfImportError::ImageDecode {
-                index,
-                message: error.to_string(),
-            })?;
-        writer
-            .write_image_data(&decoded)
-            .map_err(|error| GltfImportError::ImageDecode {
-                index,
-                message: error.to_string(),
-            })?;
-    }
-    ok(png_bytes)
-}
-
-fn jpeg_to_png(usize index, &[u8] bytes) -> result<list<u8>, GltfImportError> {
-    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
-    decoder.set_max_decoding_buffer_size(MAX_DECODED_IMAGE_BYTES);
-    decoder
-        .read_info()
-        .map_err(|error| GltfImportError::ImageDecode {
-            index,
-            message: error.to_string(),
-        })?;
-    let info = decoder.info().ok_or_else(|| GltfImportError::ImageDecode {
-        index,
-        message: "JPEG metadata is missing".to_string(),
-    })?;
-    if info.pixel_format == jpeg_decoder::PixelFormat::L16 {
-        return err(GltfImportError::ImageDecode {
-            index,
-            message: "16-bit grayscale JPEG textures are unsupported".to_string(),
-        });
-    }
-    let expected_length = usize::from(info.width)
-        .checked_mul(usize::from(info.height))
-        .and_then(|pixels| pixels.checked_mul(info.pixel_format.pixel_bytes()))
-        .ok_or_else(|| GltfImportError::ImageDecode {
-            index,
-            message: "decoded JPEG size overflowed".to_string(),
-        })?;
-    if expected_length > MAX_DECODED_IMAGE_BYTES {
-        return err(GltfImportError::ImageDecode {
-            index,
-            message: format!(
-                "decoded texture requires {expected_length} bytes; the authoring limit is {MAX_DECODED_IMAGE_BYTES} bytes"
-            ),
-        });
-    }
-    let decoded = decoder
-        .decode()
-        .map_err(|error| GltfImportError::ImageDecode {
-            index,
-            message: error.to_string(),
-        })?;
-    if len(decoded) != expected_length {
-        return err(GltfImportError::ImageDecode {
-            index,
-            message: format!(
-                "decoded JPEG returned {} bytes, expected {expected_length}",
-                decoded.len()
-            ),
-        });
-    }
-
-    let mut converted = Vec::new();
-    let (color_type, image_data): (png::ColorType, &[u8]) = match info.pixel_format {
-        jpeg_decoder::PixelFormat::L8 => (png::ColorType::Grayscale, &decoded),
-        jpeg_decoder::PixelFormat::RGB24 => (png::ColorType::Rgb, &decoded),
-        jpeg_decoder::PixelFormat::CMYK32 => {
-            converted.reserve(len(decoded) / 4 * 3);
-            for pixel in decoded.as_chunks::<4>().0 {
-                let key = u16::from(pixel[3]);
-                for component in &pixel[..3] {
-                    let value = ((255 - u16::from(*component)) * (255 - key) + 127) / 255;
-                    push(converted, value as u8);
-                }
-            }
-            (png::ColorType::Rgb, &converted)
-        }
-        jpeg_decoder::PixelFormat::L16 => unreachable!("L16 was rejected above"),
-    };
-
-    let mut png_bytes = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(
-            &mut png_bytes,
-            u32::from(info.width),
-            u32::from(info.height),
-        );
-        encoder.set_color(color_type);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|error| GltfImportError::ImageDecode {
-                index,
-                message: error.to_string(),
-            })?;
-        writer
-            .write_image_data(image_data)
-            .map_err(|error| GltfImportError::ImageDecode {
-                index,
-                message: error.to_string(),
-            })?;
-    }
-    ok(png_bytes)
 }
 
 fn texture_asset_id(&str prefix, usize image_index) -> text {
@@ -1656,13 +1498,11 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let mut webp_bytes = Vec::new();
-        image_webp::WebPEncoder::new(&mut webp_bytes)
-            .encode(&[24, 96, 192, 255], 1, 1, image_webp::ColorType::Rgba8)
-            .unwrap();
+        // A 1×1 VP8L fixture with an entropy map and three prefix groups.
+        let webp_bytes = b"\x52\x49\x46\x46\x2a\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x4c\x1d\x00\x00\x00\x2f\x00\x00\x00\x00\x84\x0a\x44\xf4\x3f\x2a\x50\x9e\x26\xf4\x3f\x3a\xd0\x9e\x2a\xf4\x3f\x4a\x50\x9f\x2e\xf4\x3f\x00\x00";
         fs::write(
             &path,
-            textured_triangle_glb(&webp_bytes, "image/webp", true),
+            textured_triangle_glb(webp_bytes, "image/webp", true),
         )
         .unwrap();
 
@@ -1796,15 +1636,7 @@ mod tests {
     }
 
     fn minimal_textured_triangle_glb() -> (list<u8>, list<u8>) {
-        let mut png_bytes = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut png_bytes, 1, 1);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder.write_header().unwrap();
-            writer.write_image_data(&[204, 153, 102, 255]).unwrap();
-        }
-
+        let png_bytes = crate::assets::png::encode(1,1,4,&[204,153,102,255]).unwrap();
         let glb = textured_triangle_glb(&png_bytes, "image/png", false);
         (glb, png_bytes)
     }

@@ -91,16 +91,7 @@ impl FrameCapture {
             && len(self.rgba) <= i32::MAX as usize - self.height - 57 {
             return png_output::encode(self);
         }
-        let mut bytes = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut bytes, self.width as u32, self.height as u32);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder.write_header().map_err(Error::other)?;
-            writer.write_image_data(&self.rgba).map_err(Error::other)?;
-            writer.finish().map_err(Error::other)?;
-        }
-        ok(bytes)
+        crate::assets::png::encode(self.width, self.height, 4, &self.rgba).map_err(Error::other)
     }
 
     /// Writes a PNG, including alpha, without needing a window.
@@ -487,13 +478,12 @@ mod tests {
     }
 
     fn decode_png(&[u8] png) -> (u32, u32, list<u8>) {
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
-        let mut rgba = list![0; decoder.output_buffer_size().unwrap()];
-        let info = decoder.next_frame(&mut rgba).unwrap();
-        assert_eq!(info.color_type, png::ColorType::Rgba);
-        assert_eq!(info.bit_depth, png::BitDepth::Eight);
-        rgba.truncate(info.buffer_size());
-        (info.width, info.height, rgba)
+        let limits = crate::TextureLoadLimits {
+            max_edge: 65_537, ..crate::TextureLoadLimits::default()
+        };
+        let (width, height, rgba) = crate::assets::png::decode(png, limits).unwrap();
+        assert_eq!(crate::assets::png::format(png), (6,8));
+        (width as u32, height as u32, rgba)
     }
 
     #[test]

@@ -9,7 +9,7 @@ Lantern’s default build combines the [native RustV engine](../src/native/lib.r
 
 ## Build and test
 
-Install the [native prerequisites](../README.md#native-prerequisites) and a matching `rustv1` and `rustv-import` pair from [RustV 0.1.0-dev](https://github.com/ktheindifferent/RustV/tree/6442193713ce6aef57d7d359fe7252292b639ce1). Use the SDK for your **build machine** even when targeting another platform. Keep both executables together. Build the pair in the RustV checkout with `make build/rustv1 build/rustv-import build/sdk.version`. Put them on `PATH`, point `RUSTV_SDK` at the SDK directory, or select the compiler directly with `RUSTV_COMPILER`.
+Install the [native prerequisites](../README.md#native-prerequisites) and a matching `rustv1` and `rustv-import` pair from [RustV 0.1.0-dev](https://github.com/ktheindifferent/RustV/tree/a5a03b0cdc91d57b3c1ed95a097ac50243d0e307). Use the SDK for your **build machine** even when targeting another platform. Keep both executables together. Build the pair in the RustV checkout with `make build/rustv1 build/rustv-import build/sdk.version`. Put them on `PATH`, point `RUSTV_SDK` at the SDK directory, or select the compiler directly with `RUSTV_COMPILER`.
 
 ```sh
 export RUSTV_COMPILER=/absolute/path/to/rustv1
@@ -341,7 +341,7 @@ separately. For the CPU canvas and WebGL the method returns `none()`.
 
 * Files in [src/native](../src/native) start with `use rust native;`. This profile preserves ownership, traits, macros, platform bindings and target-specific configuration. It uses the Rust backend and Cargo dependencies. Edit these files for the engine, examples and tests. For example, `"$RUSTV_COMPILER" project lower src/native/engine.rv` displays the generated code for one module.
 * The [build script](../build.rs) uses `project emit --modules-only` to generate the native module tree in Cargo’s `OUT_DIR`. The small Cargo entry points include that output. [The SDK-facing declarations](../src/native/sdk) are RustV too. Older binding builders read four specific `src/*.rs` files directly from the Git archive. After editing a declaration under `src/native/sdk`, run `scripts/rustv-api.sh --write` to refresh those generated copies. `scripts/check-rustv.sh` checks that the copies match. Cargo executes the code lowered from the RustV modules.
-* The `rustv` feature compiles the portable source group with `emit-sync --slices`. The adapter modules in [src/native/rustv](../src/native/rustv) translate records, borrow scratch storage and supply callbacks. The public API stays usable from Cargo games without a second graphics loop or runtime interpreter.
+* Every build compiles [the PNG kernels](../src/rustv/png.rv) with `emit-sync --slices`. The `gltf-import` feature adds [JPEG and WebP import](../src/rustv/image_import.rv). The `rustv` feature compiles the rest of the portable group. The adapter modules in [src/native/rustv](../src/native/rustv) translate records, borrow scratch storage and supply callbacks. The public API stays usable from Cargo games without a second graphics loop or runtime interpreter.
 * The normal Cargo build uses the platform’s configured SDL dependency. A Lantern-enabled RustV SDK can select its own SDL implementation when it builds the binding. Check that choice with `rustv1 --sdl`.
 
 ## Build with a local RustV-SDL checkout
@@ -725,10 +725,10 @@ decodes the image. Lantern reads RGB rows at their actual stride, expands
 palettes and keeps an alpha plane only for textures that need one. The
 temporary surface and stream are released before the function returns.
 The reference build and WebAssembly targets without SDL use the file
-decoder on an in-memory buffer.
+decoder on an in-memory buffer. It runs the same RustV PNG checks as a desktop file load.
 
 Use `TextureAsset::load_png_with_limits(path, limits)` for user-supplied
-files. It keeps the file decoder's source and decoded-size checks. Run
+files. Lantern bounds the file read, checks dimensions and allocates separate pixel and scratch buffers for `native.png_decode`. The codec accepts up to 67,108,864 pixels. A smaller `TextureLoadLimits` budget takes precedence. Run
 `cargo test --locked --lib packaged_png` to check color channels, alpha,
 indexed and 16-bit images, truncated inputs and the size limits.
 
@@ -757,7 +757,8 @@ fn screenshot(&FrameCapture frame) -> result<list<u8>, text> {
 
 The [SDL encoder](../src/native/capture/png_output.rv) reads the owned
 RGBA pixels without opening a window. The reference build, targets
-without SDL and images outside SDL 3.4.14's size limits use the PNG crate.
+without SDL and images outside SDL 3.4.14's size limits use the
+[RustV PNG writer](../src/rustv/png.rv) with caller-owned buffers.
 Both `Frame` and `FrameCapture` also have a `write_png(path)` method.
 
 For a sequence, save frames with zero-padded numbers such as `001.png`

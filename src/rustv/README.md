@@ -1,0 +1,7 @@
+# Portable game kernels
+
+[build.rs](../../build.rs) compiles these RustV sources with `emit-sync --slices`. Start with [raster.rv](raster.rv) for software pixels, [controller.rv](controller.rv) for movement, [audio.rv](audio.rv) for sound and [ui_font.rv](ui_font.rv) for glyph coverage.
+
+[png.rv](png.rv) shares the SDK codec between both builds. The caller checks file limits and provides separate output and scratch buffers. For `gltf-import`, [image_import.rv](image_import.rv) decodes still JPEG or WebP and packs grayscale, RGB or RGBA samples before PNG export. Match changes to the [host adapters](../native/rustv/README.md) and compare both builds.
+
+[Back to src](../README.md)

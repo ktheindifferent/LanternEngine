@@ -112,13 +112,21 @@ fn compile_rustv() {
         println!("cargo:rerun-if-changed={}", compiler.display());
     }
     lower_native(&compiler);
-    if env::var_os("CARGO_FEATURE_RUSTV").is_none() {
-        return;
-    }
+    // Both implementations use the SDK's portable PNG reader and writer.
+    // Add the still-image import adapter to authoring builds only.
+    let all = env::var_os("CARGO_FEATURE_RUSTV").is_some();
+    let authoring = env::var_os("CARGO_FEATURE_GLTF_IMPORT").is_some();
     let mut inputs = fs::read_dir("src/rustv")
         .expect("read Lantern RustV sources")
         .map(|entry| entry.expect("read RustV module").path())
         .filter(|path| path.extension().is_some_and(|suffix| suffix == "rv"))
+        .filter(|path| {
+            if path.ends_with("image_import.rv") {
+                authoring
+            } else {
+                all || path.ends_with("png.rv")
+            }
+        })
         .collect::<Vec<_>>();
     inputs.sort();
     assert!(!inputs.is_empty(), "missing Lantern RustV sources");

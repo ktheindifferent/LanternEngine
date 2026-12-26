@@ -1,0 +1,138 @@
+use rust native;
+//! Adapt RustV's caller-owned PNG windows to Lantern files and captures.
+//! The portable kernels implement the format, checksums and compression.
+use super::TextureLoadLimits;
+
+#[cfg(feature = "rustv")]
+use crate::rustv as codec;
+#[cfg(not(feature = "rustv"))]
+mod portable {
+    include!(concat!(env!("OUT_DIR"), "/lantern.rs"));
+}
+#[cfg(not(feature = "rustv"))]
+use portable::rustv as codec;
+
+// Convert checked byte counts before allocating, including on wasm32.
+// Reserve fallibly so a rejected image never becomes a partial texture.
+fn window(int count) -> result<list<u8>, text> {
+    let size = usize::try_from(count).map_err(|_| "image buffer size overflow".to_string())?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(|_| "image buffer allocation failed".to_string())?;
+    bytes.resize(size, 0);
+    ok(bytes)
+}
+
+// Preflight the file before allocating full rows. A file can change
+// between metadata inspection and reading, so also check the actual size.
+pub(crate) fn decode(&[u8] file, TextureLoadLimits limits) -> result<(usize, usize, list<u8>), text> {
+    if len(file) as int > limits.max_source_bytes {
+        return err(format!("texture source exceeds the configured {}-byte limit", limits.max_source_bytes));
+    }
+    let info = codec::rv_image_png_layout(file);
+    if info.p_width == 0 { return err("invalid PNG layout or checksum".to_string()); }
+    let width = info.p_width as usize;
+    let height = info.p_height as usize;
+    limits.validate_dimensions(width, height)?;
+    let mut pixels = window(info.p_bytes)?;
+    let mut work = window(info.p_work)?;
+    if !codec::rv_image_png_decode(file, &mut pixels, &mut work) {
+        return err("invalid PNG pixel data".to_string());
+    }
+    ok((width, height, pixels))
+}
+
+// Only return the complete file prefix. The fallback capture path can
+// encode strips wider or taller than a 16-bit surface dimension.
+pub(crate) fn encode(usize width, usize height, int channels, &[u8] src) -> result<list<u8>, text> {
+    let space = codec::rv_image_png_space(width as int, height as int, channels);
+    if space.p_bytes == 0 || len(src) != width * height * channels as usize {
+        return err("invalid PNG dimensions or channel count".to_string());
+    }
+    let mut file = window(space.p_bytes)?;
+    let mut work = window(space.p_work)?;
+    let used = codec::rv_image_png_encode(src, width as int, height as int,
+        channels, &mut file, &mut work);
+    if used == 0 { return err("PNG encoding failed".to_string()); }
+    file.truncate(used as usize);
+    ok(file)
+}
+
+// Expose the original color mode to tests without widening the public API.
+#[cfg(test)]
+pub(crate) fn format(&[u8] file) -> (int, int) {
+    let info = codec::rv_image_png_layout(file);
+    (info.p_color, info.p_depth)
+}
+
+// Normalize an authoring texture to the PNG format used in exported
+// catalogs. Check each allocation against the budget, and release the
+// first workspace before attempting the optional WebP table retry.
+#[cfg(feature = "gltf-import")]
+pub(crate) fn import(&[u8] file, usize max_bytes) -> result<list<u8>, text> {
+    let info = codec::rv_image_import_layout(file);
+    if info.p_width == 0 { return err("invalid JPEG or WebP layout".to_string()); }
+    if info.p_animated { return err("animated WebP textures are unsupported".to_string()); }
+    if info.p_bytes > max_bytes as int || info.p_work > max_bytes as int {
+        return err(format!("decoded texture exceeds the authoring limit of {max_bytes} bytes"));
+    }
+    let mut pixels = window(info.p_bytes)?;
+    let mut needed = info.p_work;
+    for _ in 0..2 {
+        let more = {
+            let mut work = window(needed)?;
+            codec::rv_image_import_decode(file, &mut pixels, &mut work)
+        };
+        if more == 0 {
+            let used = info.p_bytes as usize / 4 * info.p_channels as usize;
+            pixels.truncate(used);
+            return encode(info.p_width as usize, info.p_height as usize, info.p_channels, &pixels);
+        }
+        if more <= needed { return err("invalid JPEG or WebP pixels".to_string()); }
+        if more > max_bytes as int {
+            return err(format!("texture workspace exceeds the authoring limit of {max_bytes} bytes"));
+        }
+        needed = more;
+    }
+    err("inconsistent texture workspace".to_string())
+}
+
+#[cfg(all(test, feature = "gltf-import"))]
+mod tests {
+    use super::*;
+
+    // Exercise the exact expansion and retry boundary independently of
+    // the container importer. The third group contains the only pixel.
+    #[test]
+    fn authoring_webp_budget_and_alpha() {
+        let groups = b"\x52\x49\x46\x46\x2a\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x4c\x1d\x00\x00\x00\x2f\x00\x00\x00\x00\x84\x0a\x44\xf4\x3f\x2a\x50\x9e\x26\xf4\x3f\x3a\xd0\x9e\x2a\xf4\x3f\x4a\x50\x9f\x2e\xf4\x3f\x00\x00";
+        let image = import(groups, 28452).unwrap();
+        let (w, h, rgba) = decode(&image, TextureLoadLimits::default()).unwrap();
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(rgba, [62, 4, 11, 255]);
+        assert!(import(groups, 28451).unwrap_err().contains("workspace"));
+        assert!(import(groups, 24827).unwrap_err().contains("authoring limit"));
+
+        let palette = b"\x52\x49\x46\x46\x34\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x4c\x28\x00\x00\x00\x2f\x05\x40\x00\x10\x85\x82\xb6\x51\xa0\xd3\xf1\x02\xfe\x75\xe2\xe1\xf6\xff\x02\x01\x82\x0c\xff\x6b\x42\x04\x02\x84\x11\xff\x7b\x0e\x14\xa1\xfa\x0e\x2b\xd2\x3f";
+        let image = import(palette, 32768).unwrap();
+        assert_eq!(format(&image), (6, 8));
+        let (_, _, rgba) = decode(&image, TextureLoadLimits::default()).unwrap();
+        assert_eq!(&rgba[..8], &[20, 30, 55, 255, 32, 33, 5, 0]);
+        let animated = b"\x52\x49\x46\x46\x6c\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x58\x0a\x00\x00\x00\x12\x00\x00\x00\x08\x00\x00\x04\x00\x00\x41\x4e\x49\x4d\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x41\x4e\x4d\x46\x40\x00\x00\x00\x01\x00\x00\x01\x00\x00\x05\x00\x00\x01\x00\x00\x64\x00\x00\x02\x56\x50\x38\x4c\x28\x00\x00\x00\x2f\x05\x40\x00\x10\x85\x82\xb6\x51\xa0\xd3\xf1\x02\xfe\x75\xe2\xe1\xf6\xff\x02\x01\x82\x0c\xff\x6b\x42\x04\x02\x84\x11\xff\x7b\x0e\x14\xa1\xfa\x0e\x2b\xd2\x3f";
+        assert!(import(animated, 32768).unwrap_err().contains("animated"));
+    }
+
+    // This RGB JPEG uses the fifth predictor, with a restart every row.
+    // Check RGB packing and the final decoded alpha without opening SDL.
+    #[test]
+    fn authoring_lossless_jpeg_is_pixel_exact() {
+        let source = b"\xff\xd8\xff\xee\x00\x0e\x41\x64\x6f\x62\x65\x00\x64\x00\x00\x00\x00\x00\xff\xc3\x00\x11\x08\x00\x02\x00\x03\x03\x52\x11\x00\x47\x11\x00\x42\x11\x00\xff\xc4\x00\x18\x00\x01\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07\x08\x05\x04\x06\xff\xdd\x00\x04\x00\x03\xff\xda\x00\x0c\x03\x52\x00\x47\x00\x42\x00\x05\x00\x00\x17\xf3\xe8\x18\xe4\x12\x0b\xfb\xfd\xfb\xff\xd0\x00\x00\x02\xbf\xbb\xfb\xe0\x0c\xfc\xdf\xff\xd9";
+        let image = import(source, 32768).unwrap();
+        assert_eq!(format(&image), (2, 8));
+        let (w, h, rgba) = decode(&image, TextureLoadLimits::default()).unwrap();
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(rgba.as_slice(), b"\x18\x60\xc0\xff\x00\x01\x02\xff\x7f\x80\xff\xff\x01\x01\x03\xff\xff\x10\x12\xff\x00\x00\x00\xff");
+        for end in 0..source.len() {
+            assert!(import(&source[..end], 32768).is_err());
+        }
+    }
+}
