@@ -110,7 +110,7 @@ fn accessor(&Field field, &[Span] views) -> Read<Accessor> {
     if normalized && kind >= 5125 { return err(invalid("invalid normalized accessor")); }
     let (rows,cols) = shape(field.require("type")?.string()?)?;
     let width = if cols == 1 { rows*unit } else { (rows*unit).next_multiple_of(4)*cols };
-    let dense = if field.get("bufferView")?.is_some() {
+    let dense = if field.member("bufferView")?.is_some() {
         some(lane(field,views,count,width,unit,false)?)
     } else {
         if unwrap_or(field.number("byteOffset")?,0) != 0 {
@@ -118,7 +118,7 @@ fn accessor(&Field field, &[Span] views) -> Read<Accessor> {
         }
         none()
     };
-    let sparse = if let some(s) = field.get("sparse")? {
+    let sparse = if let some(s) = field.member("sparse")? {
         let updates = s.index("count")?;
         let indices = s.require("indices")?;
         let base = indices.index("componentType")?;
@@ -133,7 +133,7 @@ fn accessor(&Field field, &[Span] views) -> Read<Accessor> {
         })
     } else { none() };
     for name in ["min","max"] {
-        if let some(bound) = field.get(name)? {
+        if let some(bound) = field.member(name)? {
             if len(bound.items()?) != rows*cols { return err(invalid("invalid accessor bound")); }
             for value in bound.items()? { value.scalar()?; }
         }

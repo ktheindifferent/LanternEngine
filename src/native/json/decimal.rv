@@ -1,0 +1,90 @@
+use rust native;
+// SPDX-License-Identifier: GPL-3.0-only
+//! Stable game exports use shortest round-trip decimals, choosing the
+//! even last digit for exact ties. Expand common exponents in place.
+
+use super::Error;
+use std::io::Write;
+
+/// Correct an exact halfway case without estimating a decimal distance.
+/// A reduced binary fraction m / 2^k with odd m is a half-integer after
+/// d decimal shifts exactly when k == d + 1. At powers of two the lower
+/// rounding interval can be shorter, so check the candidate still fits.
+fn round_tie(&mut [u8] digits, f64 value, i32 places, usize last, bool single) {
+    if places <= 0 || digits[last] & 1 == 0 { return; }
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) as i32;
+    let mantissa = bits & ((1 << 52) - 1);
+    let significand = if exponent == 0 { mantissa } else { mantissa | (1 << 52) };
+    let denominator = 1075 - exponent.max(1) - significand.trailing_zeros() as i32;
+    if denominator != places + 1 { return; }
+
+    // The shortest formatter rounds exact ties up. An odd final digit
+    // therefore has an even predecessor at the same decimal precision.
+    digits[last] -= 1;
+    if mantissa == 0 {
+        let candidate = std::str::from_utf8(digits).expect("ASCII decimal");
+        let fits = if single {
+            candidate.parse::<f32>().ok() == some(value as f32)
+        } else {
+            candidate.parse::<f64>().ok() == some(value)
+        };
+        if !fits { digits[last] += 1; }
+    }
+}
+
+/// Write a finite number with the fixed-point windows of published maps.
+/// A single-precision input widens exactly before reaching this function.
+pub(super) fn decimal(&mut list<u8> out, f64 number, bool single) -> result<(), Error> {
+    if !number.is_finite() { return err(Error("nonfinite number")); }
+    if number.is_sign_negative() { out.push(b'-'); }
+    let value = number.abs();
+    if value == 0.0 {
+        out.extend_from_slice(b"0.0");
+        return ok(());
+    }
+
+    // The longest magnitude is 17 digits, a point and a signed exponent.
+    // Write the backend's shortest scientific form into a stack buffer.
+    let mut buffer = [0u8; 32];
+    let mut free = &mut buffer[..];
+    if single {
+        write!(free, "{:e}", value as f32)
+    } else {
+        write!(free, "{value:e}")
+    }.map_err(|_| Error("number formatting failed"))?;
+    let count = 32 - free.len();
+    let digits = &mut buffer[..count];
+    let at = digits.iter().position(|&c| c == b'e').ok_or(Error("missing decimal exponent"))?;
+    let exponent = std::str::from_utf8(&digits[at+1..]).ok()
+        .and_then(|s| s.parse::<i32>().ok()).ok_or(Error("bad decimal exponent"))?;
+    let length = if at == 1 { 1 } else { at - 1 };
+    round_tie(digits, value, length as i32 - 1 - exponent, at - 1, single);
+
+    let fixed = if single { (-6..13).contains(&exponent) } else { (-5..16).contains(&exponent) };
+    if !fixed {
+        out.extend_from_slice(&digits[..=at]);
+        if exponent >= 0 { out.push(b'+'); }
+        out.extend_from_slice(&digits[at+1..]);
+        return ok(());
+    }
+    if at > 1 { digits.copy_within(2..at,1); }
+    let significant = &digits[..length];
+    if exponent < 0 {
+        out.extend_from_slice(b"0.");
+        out.resize(out.len() + (-exponent - 1) as usize, b'0');
+        out.extend_from_slice(significant);
+    } else {
+        let point = exponent as usize + 1;
+        if point < length {
+            out.extend_from_slice(&significant[..point]);
+            out.push(b'.');
+            out.extend_from_slice(&significant[point..]);
+        } else {
+            out.extend_from_slice(significant);
+            out.resize(out.len() + point - length,b'0');
+            out.extend_from_slice(b".0");
+        }
+    }
+    ok(())
+}

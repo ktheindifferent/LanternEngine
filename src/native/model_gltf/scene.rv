@@ -9,15 +9,15 @@ use crate::rustv as kernel;
 /// Read either a column-major affine matrix or separate TRS components.
 /// Mixed representations are ambiguous even if one looks like identity.
 fn local_pose(&Field node) -> Read<TransformTrs> {
-    if node.get("matrix")?.is_none() {
+    if node.member("matrix")?.is_none() {
         return ok(TransformTrs {
             translation: Vec3::from(node.vector("translation", [0.0;3])?),
             rotation: Quat::from(node.vector("rotation", [0.0,0.0,0.0,1.0])?).normalized(),
             scale: Vec3::from(node.vector("scale", [1.0;3])?),
         });
     }
-    if node.get("translation")?.is_some() || node.get("rotation")?.is_some()
-        || node.get("scale")?.is_some() {
+    if node.member("translation")?.is_some() || node.member("rotation")?.is_some()
+        || node.member("scale")?.is_some() {
         return err(invalid("a node may use matrix or TRS"));
     }
     let m = node.vector("matrix", [0.0;16])?;
@@ -61,7 +61,7 @@ pub(super) fn import_nodes(&Field doc, &Data<'_> data) -> Read<list<ModelNodeAss
     let mut output = Vec::with_capacity(len(nodes));
     for (index, node) in nodes.iter().enumerate() {
         let mesh = node.reference("mesh", len(meshes))?;
-        let weights = match (node.get("weights")?, mesh) {
+        let weights = match (node.member("weights")?, mesh) {
             (some(field), _) => field.items()?,
             (none(), some(id)) => meshes[id].many("weights")?,
             (none(), none()) => &[],

@@ -2,7 +2,10 @@
 
 [build.rs](../../build.rs) compiles these RustV sources with `emit-sync --slices`. Start with [raster.rv](raster.rv) for software pixels, [controller.rv](controller.rv) for movement, [audio.rv](audio.rv) for sound and [ui_font.rv](ui_font.rv) for glyph coverage.
 
-[gltf_document.rv](gltf_document.rv) checks container chunks, JSON tokens,
+[packet.rv](packet.rv) exposes the SDK token index and string decoder to the
+[game JSON reader](../native/json/README.md) in both build profiles.
+
+[gltf_document.rv](gltf_document.rv) checks container chunks,
 local resource URIs and attribute ranges. [gltf_transform.rv](gltf_transform.rv)
 extracts rotation and signed scale for the [scene importer](../native/model_gltf/README.md).
 These kernels are compiled only for `gltf-import`.

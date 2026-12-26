@@ -129,6 +129,7 @@ fn compile_rustv() {
                 authoring
             } else {
                 all || path.ends_with("png.rv")
+                    || path.ends_with("packet.rv")
                     || (authoring && (path.ends_with("vector.rv") || path.ends_with("rotation.rv")))
                     || path
                         .file_stem()

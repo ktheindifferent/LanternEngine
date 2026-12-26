@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Packet and asset decoding share RustV's bounded JSON token index.
+use native;
+
+copy struct PacketSpan(int start, int end, int next);
+
+// Report exact index bytes for a valid document, or zero on failure.
+export fn packet_index(native.View data, native.Buffer table) -> int {
+    let some(layout) = native.json_index(data,table) else { return 0; };
+    return layout.bytes;
+}
+
+// A successful span always advances. Invalid or truncated tables return
+// the empty sentinel and cannot trap a caller in a traversal loop.
+export fn packet_token(native.View data, native.View table, int index) -> PacketSpan {
+    let some(t) = native.json_token(data,table,index) else { return PacketSpan(0,0,0); };
+    return PacketSpan(t.start,t.end,t.next);
+}
+
+// Decode one complete scalar string. The caller reserves at most its
+// quoted byte length, so an error cannot be mistaken for an empty string.
+export fn packet_string(native.View quoted, native.Buffer output) -> int {
+    let some(size) = native.json_string(quoted,output) else { return ~0; };
+    return size;
+}

@@ -1,0 +1,228 @@
+use rust native;
+// SPDX-License-Identifier: GPL-3.0-only
+//! The checked token index guarantees a maximum depth of 64. Copy a
+//! string only once and reject duplicate decoded object member names.
+
+use super::{BTreeMap, Error, MAX_BYTES, MAX_TOKENS, Value};
+use crate::rustv as kernels;
+
+/// Convert an owned JSON value to an application record. Implementations
+/// can move buffers out of the input and check all fields before commit.
+pub trait Decode: Sized {
+    /// Accept a single complete, validated tree.
+    fn decode(Value value) -> result<Self, Error>;
+}
+
+impl Decode for Value {
+    /// Keep a validated packet as a tree.
+    fn decode(Value value) -> result<Self, Error> { ok(value) }
+}
+
+impl<T: Decode> Decode for list<T> {
+    /// Decode every item or fail the entire array.
+    fn decode(Value value) -> result<Self, Error> {
+        let Value::Array(values) = value else { return err(Error("expected array")); };
+        values.into_iter().map(T::decode).collect()
+    }
+}
+
+/// Read one document, including optional surrounding JSON whitespace.
+pub fn from_slice<T: Decode>(&[u8] bytes) -> result<T, Error> {
+    T::decode(parse_bounded(bytes, MAX_BYTES, MAX_TOKENS)?)
+}
+
+/// Decode a UTF-8 document with the same limits as a byte packet.
+pub fn from_str<T: Decode>(&str input) -> result<T, Error> {
+    from_slice(input.as_bytes())
+}
+
+/// Require the document to fit both caller budgets before allocating its
+/// token table. Use a separate, explicit budget for large offline assets.
+pub fn parse_bounded(&[u8] bytes, usize byte_limit, usize token_limit) -> result<Value, Error> {
+    if len(bytes) > byte_limit { return err(Error("JSON input too large")); }
+    let required = kernels::rv_packet_index(bytes, &mut []);
+    if required < 20 || required > usize::MAX as int || (required-8)/12 > token_limit as int {
+        return err(Error("invalid JSON or token limit exceeded"));
+    }
+    let mut index = list![0u8; required as usize];
+    if kernels::rv_packet_index(bytes, &mut index) != required {
+        return err(Error("JSON index size changed"));
+    }
+    let (value, _) = decode(bytes, &index, 0)?;
+    ok(value)
+}
+
+/// Preserve the entire integer range. A negative zero or a number with
+/// a fraction or exponent remains a float even when it represents zero.
+fn number(&[u8] bytes) -> result<Value, Error> {
+    let input = std::str::from_utf8(bytes).map_err(|_| Error("invalid number"))?;
+    if let ok(unsigned) = input.parse::<u64>() { return ok(Value::Unsigned(unsigned)); }
+    if input.starts_with('-') && input != "-0" && let ok(signed) = input.parse::<i64>() {
+        return ok(Value::Signed(signed));
+    }
+    input.parse::<f64>().ok().filter(|v| v.is_finite())
+        .map(Value::Number).ok_or(Error("number outside finite range"))
+}
+
+/// Read one token and return the position after its complete subtree.
+fn decode(&[u8] bytes, &[u8] index, int position) -> result<(Value, int), Error> {
+    let token = kernels::rv_packet_token(bytes, index, position);
+    if token.p_next <= position { return err(Error("invalid JSON index")); }
+    let slice = &bytes[token.p_start as usize..token.p_end as usize];
+    let end = token.p_next;
+    let mut i = position + 1;
+    let value = match slice[0] {
+        b'{' => {
+            let mut fields = BTreeMap::new();
+            while i < end {
+                let (Value::Text(key), at) = decode(bytes, index, i)? else {
+                    return err(Error("expected JSON member name"));
+                };
+                let (child, next) = decode(bytes, index, at)?;
+                if fields.insert(key, child).is_some() {
+                    return err(Error("duplicate JSON member name"));
+                }
+                i = next;
+            }
+            Value::Object(fields)
+        }
+        b'[' => {
+            let mut values = Vec::new();
+            while i < end {
+                let (child, next) = decode(bytes, index, i)?;
+                push(values, child);
+                i = next;
+            }
+            Value::Array(values)
+        }
+        b'"' => {
+            let mut text_bytes = list![0u8; slice.len()-2];
+            let used = kernels::rv_packet_string(slice, &mut text_bytes);
+            if used > len(text_bytes) as int { return err(Error("bad JSON string")); }
+            text_bytes.truncate(used as usize);
+            Value::Text(String::from_utf8(text_bytes).map_err(|_| Error("invalid UTF-8"))?)
+        }
+        b't' => Value::Boolean(true),
+        b'f' => Value::Boolean(false),
+        b'n' => Value::Null,
+        _ => number(slice)?,
+    };
+    ok((value, end))
+}
+
+impl<T: Decode, const N: usize> Decode for [T; N] {
+    /// Reject the wrong number of lanes before decoding any elements.
+    fn decode(Value value) -> result<Self, Error> {
+        if value.as_array().is_none_or(|a| a.len() != N) {
+            return err(Error("wrong JSON array length"));
+        }
+        let lane_values: list<T> = Decode::decode(value)?;
+        lane_values.try_into().map_err(|_| Error("wrong JSON array length"))
+    }
+}
+
+impl<T: Decode> Decode for option<T> {
+    /// Decode an explicit null as an absent value.
+    fn decode(Value value) -> result<Self, Error> {
+        if value.is_null() { ok(none()) } else { T::decode(value).map(Some) }
+    }
+}
+
+impl Decode for text {
+    /// Move the decoded text out of its tree node.
+    fn decode(Value value) -> result<Self, Error> {
+        let Value::Text(contents) = value else { return err(Error("expected JSON string")); };
+        ok(contents)
+    }
+}
+
+impl Decode for bool {
+    /// Require a Boolean literal.
+    fn decode(Value value) -> result<Self, Error> { value.as_bool().ok_or(Error("expected JSON Boolean")) }
+}
+
+impl Decode for int {
+    /// Require a nonnegative integer in the full unsigned range.
+    fn decode(Value value) -> result<Self, Error> { value.as_u64().ok_or(Error("expected unsigned integer")) }
+}
+
+impl Decode for i64 {
+    /// Require an exact signed integer.
+    fn decode(Value value) -> result<Self, Error> { value.as_i64().ok_or(Error("expected signed integer")) }
+}
+
+impl Decode for f64 {
+    /// Accept finite numbers, including integers converted to double precision.
+    fn decode(Value value) -> result<Self, Error> {
+        value.as_f64().filter(|n| n.is_finite()).ok_or(Error("expected finite number"))
+    }
+}
+
+impl Decode for f32 {
+    /// Reject coordinates outside the finite single-precision range.
+    fn decode(Value value) -> result<Self, Error> {
+        let number = f64::decode(value)? as f32;
+        if number.is_finite() { ok(number) } else { err(Error("number outside f32 range")) }
+    }
+}
+
+impl Value {
+    /// Move an object into a record decoder. Unknown keys may be ignored
+    /// or explicitly rejected by the caller after consuming known fields.
+    pub fn into_fields(self) -> result<BTreeMap<text, Value>, Error> {
+        let Self::Object(fields) = self else { return err(Error("expected JSON object")); };
+        ok(fields)
+    }
+}
+
+/// Remove and decode a required field without including its value in errors.
+pub fn take<T: Decode>(&mut BTreeMap<text, Value> fields, &str name) -> result<T, Error> {
+    T::decode(fields.remove(name).ok_or(Error("missing JSON field"))?)
+}
+
+// A counter or enum ordinal must be an integer token in the destination
+// range. Never accept a rounded float as a layer, mask or object handle.
+macro_rules! narrow {
+    ($read:ident, $($number:ty),+) => {
+        $(impl Decode for $number {
+            /// Check signedness and range before narrowing an exact integer.
+            fn decode(value: Value) -> Result<Self, Error> {
+                value.$read().and_then(|n| Self::try_from(n).ok())
+                    .ok_or(Error("integer out of range"))
+            }
+        })+
+    };
+}
+narrow!(as_i64, i8, i16, i32, isize);
+narrow!(as_u64, u8, u16, u32, usize);
+
+impl<T: Decode> Decode for BTreeMap<text, T> {
+    /// Preserve deterministic key order while checking each item.
+    fn decode(Value value) -> result<Self, Error> {
+        value.into_fields()?.into_iter()
+            .map(|(key, item)| T::decode(item).map(|v| (key, v)))
+            .collect()
+    }
+}
+
+// Match the fixed arities supported by the writer. Consume each element
+// once, and leave no surplus items in an accepted packet.
+macro_rules! tuple {
+    ($($item:ident),+) => {
+        impl<$($item: Decode),+> Decode for ($($item),+) {
+            /// Require the exact tuple length and field order.
+            fn decode(value: Value) -> Result<Self, Error> {
+                let Value::Array(values) = value else { return Err(Error("expected tuple")); };
+                let mut items = values.into_iter();
+                let decoded = ($($item::decode(items.next().ok_or(Error("short tuple"))?)?),+);
+                if items.next().is_some() { return Err(Error("long tuple")); }
+                Ok(decoded)
+            }
+        }
+    };
+}
+tuple!(A, B);
+tuple!(A, B, C);
+tuple!(A, B, C, D);
+tuple!(A, B, C, D, E);
+tuple!(A, B, C, D, E, F);

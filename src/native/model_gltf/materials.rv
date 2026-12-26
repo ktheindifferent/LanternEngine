@@ -13,8 +13,8 @@ fn texture_sources(&Field doc) -> Read<list<usize>> {
     for texture in doc.many("textures")? {
         texture.reference("sampler", samplers)?;
         let fallback = texture.reference("source", count)?;
-        let webp = match texture.get("extensions")? {
-            some(ext) => ext.get("EXT_texture_webp")?,
+        let webp = match texture.member("extensions")? {
+            some(ext) => ext.member("EXT_texture_webp")?,
             none() => none(),
         };
         let id = match webp {
@@ -28,7 +28,7 @@ fn texture_sources(&Field doc) -> Read<list<usize>> {
 
 /// Translate glTF texture indices to Lantern's stable image asset identifiers.
 fn texture(&Field owner, &str name, &[usize] sources, &str prefix) -> Read<option<PbrTextureRef>> {
-    let some(info) = owner.get(name)? else { return ok(none()); };
+    let some(info) = owner.member(name)? else { return ok(none()); };
     let id = info.index("index")?;
     let image = sources.get(id).ok_or_else(|| invalid("invalid glTF texture reference"))?;
     let uv = unwrap_or(info.number("texCoord")?, 0);
@@ -42,11 +42,11 @@ pub(super) fn import_materials(&Field doc, &GltfImportOptions options) -> Read<l
     let empty = Field::Object(Default::default());
     let mut materials = Vec::new();
     for (index, material) in doc.many("materials")?.iter().enumerate() {
-        let pbr = unwrap_or(material.get("pbrMetallicRoughness")?, &empty);
-        let normal = unwrap_or(material.get("normalTexture")?, &empty);
-        let occlusion = unwrap_or(material.get("occlusionTexture")?, &empty);
-        let extensions = unwrap_or(material.get("extensions")?, &empty);
-        let emission = unwrap_or(extensions.get("KHR_materials_emissive_strength")?, &empty);
+        let pbr = unwrap_or(material.member("pbrMetallicRoughness")?, &empty);
+        let normal = unwrap_or(material.member("normalTexture")?, &empty);
+        let occlusion = unwrap_or(material.member("occlusionTexture")?, &empty);
+        let extensions = unwrap_or(material.member("extensions")?, &empty);
+        let emission = unwrap_or(extensions.member("KHR_materials_emissive_strength")?, &empty);
         let alpha_mode = match unwrap_or(material.label("alphaMode")?, "OPAQUE") {
             "OPAQUE" => PbrAlphaMode::Opaque,
             "MASK" => PbrAlphaMode::Mask { cutoff: material.factor("alphaCutoff", 0.5)? },

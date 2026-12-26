@@ -5,7 +5,6 @@ use native;
 use std math;
 
 copy struct GlbParts(int json_at, int json_bytes, int blob_at, int blob_bytes);
-copy struct GlbSpan(int start, int end, int next);
 
 // Accept standalone JSON or a version-2 GLB. First comes JSON, then
 // optional BIN. Skip later unknown chunks only after checking each size.
@@ -38,26 +37,6 @@ export fn gltf_parts(native.View file) -> GlbParts {
         at += width;
     }
     GlbParts(20,json,bin,size)
-}
-
-// Report exact index bytes for a valid document, or zero on failure.
-export fn gltf_index(native.View data, native.Buffer table) -> int {
-    let some(layout) = native.json_index(data,table) else { return 0; };
-    return layout.bytes;
-}
-
-// A successful span always advances. Invalid or truncated tables return
-// the empty sentinel and cannot trap a caller in a traversal loop.
-export fn gltf_token(native.View data, native.View table, int index) -> GlbSpan {
-    let some(t) = native.json_token(data,table,index) else { return GlbSpan(0,0,0); };
-    return GlbSpan(t.start,t.end,t.next);
-}
-
-// Decode one complete scalar string. The caller reserves at most its
-// quoted byte length, so an error cannot be mistaken for an empty string.
-export fn gltf_string(native.View quoted, native.Buffer output) -> int {
-    let some(size) = native.json_string(quoted,output) else { return ~0; };
-    return size;
 }
 
 // Validate an entire strided lane using subtraction and division before

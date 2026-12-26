@@ -1,0 +1,353 @@
+use rust native;
+// SPDX-License-Identifier: GPL-3.0-only
+//! Emit a single complete JSON value. A failed encode rolls a reusable
+//! byte buffer back to its original length, including nested field errors.
+
+use super::{Error, MAX_BYTES, MAX_TOKENS, Value, from_slice};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+
+/// Serialize a game record directly into the caller's buffer.
+pub trait Encode {
+    /// Consume exactly one output position, for example with Encoder::object.
+    fn encode(&self, Encoder<'_> slot) -> result<(), Error>;
+}
+
+/// A single value position inside a packet.
+pub struct Encoder<'a> {
+    &'a mut list<u8> bytes,
+    usize limit,
+    &'a mut usize tokens,
+    usize depth,
+    bool pretty,
+    bool tree,
+}
+
+/// Fields of an object, emitted in insertion order.
+pub struct Object<'a, 'key> {
+    Encoder<'a> slot,
+    BTreeSet<&'key str> names,
+    bool incomplete,
+}
+
+/// Append to a byte buffer. Keep the caller's prefix intact on any error.
+pub fn to_writer<T: Encode + ?Sized>(&mut list<u8> bytes, &T value) -> result<(), Error> {
+    append(bytes, value, false, false)
+}
+
+/// Return a compact UTF-8 document.
+pub fn to_vec<T: Encode + ?Sized>(&T value) -> result<list<u8>, Error> {
+    let mut bytes = Vec::new();
+    to_writer(&mut bytes, value)?;
+    ok(bytes)
+}
+
+/// Serialize compact JSON without adding a trailing newline.
+pub fn to_string<T: Encode + ?Sized>(&T value) -> result<text, Error> {
+    String::from_utf8(to_vec(value)?).map_err(|_| Error("invalid encoded text"))
+}
+
+/// Indent arrays and objects by two spaces per level.
+pub fn to_string_pretty<T: Encode + ?Sized>(&T value) -> result<text, Error> {
+    let mut bytes = Vec::new();
+    append(&mut bytes, value, true, false)?;
+    String::from_utf8(bytes).map_err(|_| Error("invalid encoded text"))
+}
+
+/// Inspect a serializable message as a validated tree.
+pub fn to_value<T: Encode>(T value) -> result<Value, Error> {
+    let mut bytes = Vec::new();
+    append(&mut bytes, &value, false, true)?;
+    from_slice(&bytes)
+}
+
+/// Limit a single message independently of any earlier writes.
+fn append<T: Encode + ?Sized>(&mut list<u8> bytes, &T value, bool pretty, bool tree) -> result<(), Error> {
+    let before = len(bytes);
+    let limit = before.saturating_add(MAX_BYTES);
+    let mut tokens = MAX_TOKENS - 1;
+    let slot = Encoder { bytes, limit, tokens: &mut tokens, depth: 0, pretty, tree };
+    slot.value(value)
+}
+
+impl Encoder<'_> {
+    /// Verify even user-defined encoders filled the value position. Restore
+    /// the start of each nested call on failure, so a caller ignoring its
+    /// result can never turn an unfinished container into a valid packet.
+    fn checked(mut self, impl FnOnce(Encoder<'_>) -> result<(), Error> write) -> result<(), Error> {
+        let old = self.bytes.len();
+        if let err(reason) = write(self.lend()) {
+            self.bytes.truncate(old);
+            return err(reason);
+        }
+        if self.bytes.len() == old { return err(Error("empty JSON value")); }
+        if self.bytes.len() > self.limit {
+            self.bytes.truncate(old);
+            return err(Error("JSON output too large"));
+        }
+        ok(())
+    }
+
+    /// Check a custom encoder before returning control to its caller.
+    fn value<T: Encode + ?Sized>(self, &T value) -> result<(), Error> {
+        self.checked(|slot| value.encode(slot))
+    }
+
+    /// Reborrow a buffer for the duration of one child.
+    fn lend(&mut self) -> Encoder<'_> {
+        Encoder { bytes: self.bytes, limit: self.limit, tokens: self.tokens, depth: self.depth, pretty: self.pretty, tree: self.tree }
+    }
+
+    /// Reserve each child once, including keys, as the token scanner does.
+    fn reserve(&mut self, usize count) -> result<(), Error> {
+        if *self.tokens < count { return err(Error("JSON token limit exceeded")); }
+        *self.tokens -= count;
+        ok(())
+    }
+
+    /// Delegate this value to another type's implementation.
+    pub fn emit<T: Encode + ?Sized>(self, &T value) -> result<(), Error> {
+        self.value(value)
+    }
+
+    /// Emit the JSON null literal.
+    pub fn null(self) -> result<(), Error> {
+        self.bytes.extend_from_slice(b"null");
+        ok(())
+    }
+
+    /// Keep nesting compatible with the standard library's token scanner.
+    fn enter(&mut self, u8 bracket) -> result<(), Error> {
+        if self.depth == 64 { return err(Error("JSON nesting limit exceeded")); }
+        self.bytes.push(bracket);
+        self.depth += 1;
+        ok(())
+    }
+
+    /// Insert a separator and indent nonempty containers.
+    fn separate(&mut self, bool comma) {
+        if comma { self.bytes.push(b','); }
+        if self.pretty {
+            self.bytes.push(b'\n');
+            self.bytes.resize(self.bytes.len() + self.depth * 2, b' ');
+        }
+    }
+
+    /// Close an array or object at its parent's indentation level.
+    fn close(&mut self, u8 bracket, bool populated) {
+        self.depth -= 1;
+        if self.pretty && populated { self.separate(false); }
+        self.bytes.push(bracket);
+    }
+
+    /// Emit a record. Duplicate field names abort the entire message.
+    pub fn object<'key>(self, impl FnOnce(&mut Object<'_, 'key>) -> result<(), Error> fill) -> result<(), Error> {
+        self.checked(|mut slot| {
+            slot.enter(b'{')?;
+            let mut out = Object { slot, names: BTreeSet::new(), incomplete: false };
+            fill(&mut out)?;
+            if out.incomplete { return err(Error("unfinished JSON field")); }
+            out.slot.close(b'}', !out.names.is_empty());
+            ok(())
+        })
+    }
+
+    /// Emit an array from an iterator, without an intermediate tree.
+    pub fn array<T: Encode>(self, impl IntoIterator<Item=T> values) -> result<(), Error> {
+        self.checked(|mut slot| {
+            slot.enter(b'[')?;
+            let mut populated = false;
+            for value in values {
+                slot.reserve(1)?;
+                slot.separate(populated);
+                slot.lend().value(&value)?;
+                populated = true;
+            }
+            slot.close(b']', populated);
+            ok(())
+        })
+    }
+
+    /// Copy intact UTF-8 spans, escaping only JSON metacharacters and controls.
+    fn quoted(&mut self, &str input) -> result<(), Error> {
+        let data = input.as_bytes();
+        if len(data) > self.limit.saturating_sub(self.bytes.len()) {
+            return err(Error("JSON output too large"));
+        }
+        self.bytes.push(b'"');
+        let mut start = 0;
+        for (at, &byte) in data.iter().enumerate() {
+            if byte >= 32 && byte != b'"' && byte != b'\\' { continue; }
+            self.bytes.extend_from_slice(&data[start..at]);
+            self.bytes.push(b'\\');
+            match byte {
+                b'"' | b'\\' => self.bytes.push(byte),
+                b'\n' => self.bytes.push(b'n'),
+                b'\r' => self.bytes.push(b'r'),
+                b'\t' => self.bytes.push(b't'),
+                8 => self.bytes.push(b'b'),
+                12 => self.bytes.push(b'f'),
+                _ => {
+                    const HEX: &[u8] = b"0123456789abcdef";
+                    self.bytes.extend_from_slice(b"u00");
+                    self.bytes.push(HEX[usize::from(byte >> 4)]);
+                    self.bytes.push(HEX[usize::from(byte & 15)]);
+                }
+            }
+            if self.bytes.len() > self.limit { return err(Error("JSON output too large")); }
+            start = at + 1;
+        }
+        self.bytes.extend_from_slice(&data[start..]);
+        self.bytes.push(b'"');
+        ok(())
+    }
+}
+
+impl<'key> Object<'_, 'key> {
+    /// Write one unique key and its typed value in a record.
+    pub fn field<T: Encode + ?Sized>(&mut self, &'key str key, &T value) -> result<(), Error> {
+        // Latch errors so even a custom encoder discarding a field result
+        // cannot commit half a field and still return a successful packet.
+        if self.incomplete { return err(Error("unfinished JSON field")); }
+        self.incomplete = true;
+        self.slot.reserve(2)?;
+        if !self.names.insert(key) { return err(Error("duplicate JSON field")); }
+        self.slot.separate(self.names.len() > 1);
+        self.slot.quoted(key)?;
+        self.slot.bytes.push(b':');
+        if self.slot.pretty { self.slot.bytes.push(b' '); }
+        self.slot.lend().value(value)?;
+        self.incomplete = false;
+        ok(())
+    }
+}
+
+impl<T: Encode + ?Sized> Encode for &T {
+    /// Forward borrowed values without taking ownership.
+    fn encode(&self, Encoder<'_> slot) -> result<(), Error> { (*self).encode(slot) }
+}
+
+impl Encode for Value {
+    /// Emit a tree with sorted object keys.
+    fn encode(&self, Encoder<'_> slot) -> result<(), Error> {
+        match self {
+            Self::Null => slot.null(),
+            Self::Text(value) => slot.emit(value),
+            Self::Boolean(value) => slot.emit(value),
+            Self::Unsigned(value) => slot.emit(value),
+            Self::Signed(value) => slot.emit(value),
+            Self::Number(value) => slot.emit(value),
+            Self::Array(values) => slot.emit(values),
+            Self::Object(fields) => slot.emit(fields),
+        }
+    }
+}
+
+impl<T: Encode> Encode for BTreeMap<text, T> {
+    /// Preserve deterministic key order.
+    fn encode(&self, Encoder<'_> slot) -> result<(), Error> {
+        slot.object(|out| {
+            for (key, value) in self { out.field(key, value)?; }
+            ok(())
+        })
+    }
+}
+
+impl<T: Encode> Encode for option<T> {
+    /// Missing values serialize as null. Omit the field in the record
+    /// encoder instead when the protocol distinguishes omission from null.
+    fn encode(&self, Encoder<'_> slot) -> result<(), Error> {
+        if let some(value) = self { slot.emit(value) } else { slot.null() }
+    }
+}
+
+impl<T: Encode> Encode for [T] {
+    /// Walk a borrowed slice in order.
+    fn encode(&self, Encoder<'_> slot) -> result<(), Error> { slot.array(self) }
+}
+
+impl<T: Encode, const N: usize> Encode for [T; N] {
+    /// Emit a fixed-size array without a heap conversion.
+    fn encode(&self, Encoder<'_> slot) -> result<(), Error> { slot.array(self) }
+}
+
+impl<T: Encode> Encode for list<T> {
+    /// Emit the populated part of a list.
+    fn encode(&self, Encoder<'_> slot) -> result<(), Error> { slot.array(self) }
+}
+
+impl Encode for str {
+    /// Quote a borrowed UTF-8 string.
+    fn encode(&self, mut Encoder<'_> slot) -> result<(), Error> { slot.quoted(self) }
+}
+
+impl Encode for text {
+    /// Borrow and quote the string contents.
+    fn encode(&self, mut Encoder<'_> slot) -> result<(), Error> { slot.quoted(self) }
+}
+
+impl Encode for bool {
+    /// Emit an unquoted Boolean literal.
+    fn encode(&self, Encoder<'_> slot) -> result<(), Error> {
+        slot.bytes.extend_from_slice(if *self { b"true" } else { b"false" });
+        ok(())
+    }
+}
+
+// The backend's integer formatter handles the signed minimum directly.
+macro_rules! integer {
+    ($($number:ty),+) => {
+        $(impl Encode for $number {
+            /// Emit all digits without a float conversion.
+            fn encode(&self, slot: Encoder<'_>) -> Result<(), Error> {
+                write!(slot.bytes, "{}", self).map_err(|_| Error("integer formatting failed"))
+            }
+        })+
+    };
+}
+integer!(u8, i8, u16, i16, u32, i32, u64, i64, usize, isize);
+
+impl Encode for f64 {
+    /// Nonfinite geometry has no JSON representation.
+    fn encode(&self, Encoder<'_> slot) -> result<(), Error> {
+        super::decimal::decimal(slot.bytes, *self, false)
+    }
+}
+
+impl Encode for f32 {
+    /// Keep the source precision when emitting engine coordinates.
+    fn encode(&self, Encoder<'_> slot) -> result<(), Error> {
+        // Tree numbers have double precision. Retain the exact f32
+        // magnitude when constructing a Value for later re-encoding.
+        super::decimal::decimal(slot.bytes, f64::from(*self), !slot.tree)
+    }
+}
+
+// Heterogeneous tuples form fixed-size arrays on the wire.
+macro_rules! tuple {
+    ($first:ident: $index:tt, $($item:ident: $next:tt),+) => {
+        impl<$first: Encode, $($item: Encode),+> Encode for ($first, $($item),+) {
+            /// Serialize the tuple in field order with no intermediate allocation.
+            fn encode(&self, slot: Encoder<'_>) -> Result<(), Error> {
+                slot.checked(|mut slot| {
+                    slot.enter(b'[')?;
+                    slot.reserve(1)?;
+                    slot.separate(false);
+                    slot.lend().value(&self.$index)?;
+                    $(
+                        slot.reserve(1)?;
+                        slot.separate(true);
+                        slot.lend().value(&self.$next)?;
+                    )+
+                    slot.close(b']',true);
+                    Ok(())
+                })
+            }
+        }
+    };
+}
+tuple!(A:0, B:1);
+tuple!(A:0, B:1, C:2);
+tuple!(A:0, B:1, C:2, D:3);
+tuple!(A:0, B:1, C:2, D:3, E:4);
+tuple!(A:0, B:1, C:2, D:3, E:4, F:5);

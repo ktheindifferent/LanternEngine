@@ -1,0 +1,153 @@
+use rust native;
+// SPDX-License-Identifier: GPL-3.0-only
+//! Typed access never coerces strings or rounded decimals into identifiers.
+use super::{BTreeMap, Value};
+use std::ops::{Index, IndexMut};
+
+/// An object member name or an array position.
+pub trait Key {
+    /// Borrow the requested value without allocating a missing entry.
+    fn value(self, &Value root) -> option<&Value>;
+}
+
+impl Key for &str {
+    /// Look up an unescaped object member.
+    fn value(self, &Value root) -> option<&Value> { root.as_object()?.get(self) }
+}
+
+impl Key for &text {
+    /// Look up an owned string by reference.
+    fn value(self, &Value root) -> option<&Value> { self.as_str().value(root) }
+}
+
+impl Key for usize {
+    /// Check array bounds without growing the array.
+    fn value(self, &Value root) -> option<&Value> { root.as_array()?.get(self) }
+}
+
+impl Value {
+    /// Distinguish an absent field or index from a present null.
+    pub fn get(&self, impl Key key) -> option<&Self> { key.value(self) }
+
+    /// Return true only for the JSON null literal.
+    pub fn is_null(&self) -> bool { matches!(self, Self::Null) }
+
+    /// Return true for a decoded string, including the empty string.
+    pub fn is_string(&self) -> bool { matches!(self, Self::Text(_)) }
+
+    /// Check the node kind without borrowing its children.
+    pub fn is_object(&self) -> bool { matches!(self, Self::Object(_)) }
+
+    /// Check for an array of any length.
+    pub fn is_array(&self) -> bool { matches!(self, Self::Array(_)) }
+
+    /// Read a JSON Boolean.
+    pub fn as_bool(&self) -> option<bool> {
+        if let Self::Boolean(value) = self { some(*value) } else { none() }
+    }
+
+    /// Borrow the decoded UTF-8 contents of a string.
+    pub fn as_str(&self) -> option<&str> {
+        if let Self::Text(value) = self { some(value) } else { none() }
+    }
+
+    /// Read a nonnegative integer without converting a decimal or exponent.
+    pub fn as_u64(&self) -> option<int> {
+        match self {
+            Self::Unsigned(value) => some(*value),
+            Self::Signed(value) => u64::try_from(*value).ok(),
+            _ => none(),
+        }
+    }
+
+    /// Read an integer only when the signed representation is exact.
+    pub fn as_i64(&self) -> option<i64> {
+        match self {
+            Self::Signed(value) => some(*value),
+            Self::Unsigned(value) => i64::try_from(*value).ok(),
+            _ => none(),
+        }
+    }
+
+    /// Convert a number to floating point. Large integers can lose precision.
+    pub fn as_f64(&self) -> option<f64> {
+        match self {
+            Self::Number(value) => some(*value),
+            Self::Signed(value) => some(*value as f64),
+            Self::Unsigned(value) => some(*value as f64),
+            _ => none(),
+        }
+    }
+
+    /// Borrow an array without cloning any children.
+    pub fn as_array(&self) -> option<&list<Value>> {
+        if let Self::Array(items) = self { some(items) } else { none() }
+    }
+
+    /// Borrow a sorted object without copying its keys.
+    pub fn as_object(&self) -> option<&BTreeMap<text, Value>> {
+        if let Self::Object(fields) = self { some(fields) } else { none() }
+    }
+
+    /// Borrow mutable fields only when the existing node is an object.
+    pub fn as_object_mut(&mut self) -> option<&mut BTreeMap<text, Value>> {
+        if let Self::Object(fields) = self { some(fields) } else { none() }
+    }
+
+    /// Borrow a mutable array without changing its size.
+    pub fn as_array_mut(&mut self) -> option<&mut list<Value>> {
+        if let Self::Array(items) = self { some(items) } else { none() }
+    }
+}
+
+impl<K: Key> Index<K> for Value {
+    type Output = Self;
+
+    /// Read a path with a null fallback. Use get to distinguish absence.
+    fn index(&self, K key) -> &Self { self.get(key).unwrap_or(&Value::Null) }
+}
+
+impl IndexMut<&str> for Value {
+    /// Insert into an object or null. Panics on a different node kind.
+    fn index_mut(&mut self, &str key) -> &mut Self {
+        if self.is_null() { *self = Self::Object(BTreeMap::new()); }
+        self.as_object_mut().expect("object required").entry(key.into()).or_default()
+    }
+}
+
+impl IndexMut<usize> for Value {
+    /// Mutate an existing array index. Panics for a non-array or missing index.
+    fn index_mut(&mut self, usize index) -> &mut Self {
+        &mut self.as_array_mut().expect("array required")[index]
+    }
+}
+
+impl PartialEq<&str> for Value {
+    /// Compare a string value with a borrowed string.
+    fn eq(&self, &&str other) -> bool { self.as_str() == some(*other) }
+}
+
+impl PartialEq<bool> for Value {
+    /// Compare a Boolean node with a Boolean.
+    fn eq(&self, &bool other) -> bool { self.as_bool() == some(*other) }
+}
+
+impl PartialEq<text> for Value {
+    /// Compare a string node without allocating.
+    fn eq(&self, &text other) -> bool { self.as_str() == some(other.as_str()) }
+}
+
+impl PartialEq<f64> for Value {
+    /// Compare numeric nodes after conversion to double precision.
+    fn eq(&self, &f64 other) -> bool { self.as_f64() == some(*other) }
+}
+
+impl PartialEq<i32> for Value {
+    /// Compare an integer node with a signed 32-bit counter.
+    fn eq(&self, &i32 other) -> bool { self.as_i64() == some(i64::from(*other)) }
+}
+
+impl PartialEq<int> for Value {
+    /// Compare an integer node with an unsigned 64-bit identifier.
+    fn eq(&self, &int other) -> bool { self.as_u64() == some(*other) }
+}

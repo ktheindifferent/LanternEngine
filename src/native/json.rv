@@ -1,0 +1,66 @@
+use rust native;
+// SPDX-License-Identifier: GPL-3.0-only
+//! JSON for game messages, saves and assets. Parsing uses the RustV
+//! standard library scanner. Integer identifiers never pass through a
+//! floating-point conversion, and conflicting keys fail before delivery.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+mod access;
+mod decimal;
+mod read;
+mod write;
+
+pub use access::Key;
+pub use read::{Decode, from_slice, from_str, parse_bounded, take};
+pub use write::{Encode, Encoder, Object, to_string, to_string_pretty, to_value, to_vec, to_writer};
+
+/// Protect packet readers against huge flat arrays as well as oversized strings.
+pub const MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Object keys count as tokens. The scanner independently limits nesting to 64.
+pub const MAX_TOKENS: usize = 1024 * 1024;
+
+/// A diagnostic without packet contents. Suitable for network error reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Error(&'static str);
+
+impl Error {
+    /// Construct a static diagnostic for an application's field validator.
+    pub fn new(&'static str reason) -> Self { Self(reason) }
+}
+
+impl fmt::Display for Error {
+    /// Print the reason without logging the potentially sensitive input.
+    fn fmt(&self, &mut fmt::Formatter<'_> out) -> fmt::Result { out.write_str(self.0) }
+}
+
+impl std::error::Error for Error {}
+
+/// An owned JSON tree. Parsed objects sort by key for deterministic exports.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Value {
+    #[default]
+    Null,
+    Boolean(bool),
+    Unsigned(int),
+    Signed(i64),
+    Number(f64),
+    Text(text),
+    Array(list<Value>),
+    Object(BTreeMap<text, Value>),
+}
+
+impl fmt::Display for Value {
+    /// Display a diagnostic for a manually constructed invalid tree.
+    /// Use the fallible to_string function when sending packets.
+    fn fmt(&self, &mut fmt::Formatter<'_> out) -> fmt::Result {
+        match to_string(self) {
+            ok(document) => out.write_str(&document),
+            err(_) => out.write_str("<invalid JSON>"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

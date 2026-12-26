@@ -1,0 +1,220 @@
+use rust native;
+// SPDX-License-Identifier: GPL-3.0-only
+//! Boundary cases for the game packet reader and writer.
+use super::*;
+
+#[test]
+fn identifiers_survive_beyond_float_precision() {
+    let input = r#"{"counters":[0,9007199254740993,18446744073709551615,-9223372036854775808,-0,5.0,1e0]}"#;
+    let value = from_str::<Value>(input).unwrap();
+    let numbers = &value["counters"];
+    assert_eq!(numbers[1].as_u64(), Some(9007199254740993));
+    assert_eq!(numbers[2].as_u64(), Some(u64::MAX));
+    assert_eq!(numbers[2].as_i64(), None);
+    assert_eq!(numbers[3].as_i64(), Some(i64::MIN));
+    assert_eq!(numbers[3].as_u64(), None);
+    assert!(numbers[4].as_f64().unwrap().is_sign_negative());
+    for index in 4..=6 { assert_eq!(numbers[index].as_u64(), None); }
+    assert_eq!(from_slice::<Value>(&to_vec(&value).unwrap()).unwrap(), value);
+    assert_eq!(value.get("missing"), None);
+    assert_eq!(numbers.get(7), None);
+    assert!(numbers[7]["other"].is_null());
+}
+
+#[test]
+fn packet_structure_and_budgets_are_exact() {
+    let bytes = br#"{"items":[1,true,null]}"#;
+    assert!(parse_bounded(bytes,bytes.len(),6).is_ok());
+    assert!(parse_bounded(bytes,bytes.len(),5).is_err());
+    assert!(parse_bounded(bytes,bytes.len()-1,6).is_err());
+    for bad in [b"".as_slice(), b"[1,]", b"{]", b"null false", b"\xef\xbb\xbf[]",
+        b"\"\\udc00\"", b"\"\\uD800z\"", b"\"\xff\"", b"1e1000",
+        br#"{"id":1,"\u0069d":2}"#, br#"[{"key":3,"key":3}]"#] {
+        assert!(from_slice::<Value>(bad).is_err());
+    }
+    let mut tree = Value::Null;
+    for _ in 0..64 { tree = Value::Array(vec![tree]); }
+    let encoded = to_string(&tree).unwrap();
+    assert_eq!(from_str::<Value>(&encoded).unwrap(), tree);
+    assert!(from_str::<Value>(&format!("[{encoded}]")).is_err());
+    assert!(to_string(&[tree]).is_err());
+}
+
+#[test]
+fn quoted_unicode_and_control_bytes_round_trip() {
+    let mut all = (0u8..=127).map(char::from).collect::<text>();
+    all.push_str("déjà 雪 🐞");
+    let value = Value::Text(all);
+    let written = to_string(&value).unwrap();
+    assert!(!written.as_bytes().iter().any(|&c| c < 32));
+    assert_eq!(from_str::<Value>(&written).unwrap(), value);
+    let escaped = from_str::<Value>(r#""\ud83d\udc1e""#).unwrap();
+    assert_eq!(escaped, "🐞");
+}
+
+struct Position {
+    int id,
+    option<[f32; 2]> location,
+}
+
+impl Encode for Position {
+    /// Keep declaration order and support an explicit null position.
+    fn encode(&self, Encoder<'_> slot) -> result<(), Error> {
+        slot.object(|map| {
+            map.field("id",&self.id)?;
+            map.field("location",&self.location)
+        })
+    }
+}
+
+#[test]
+fn named_fields_and_indented_output_follow_the_same_schema() {
+    let position = Position { id: 42, location: some([2.5, -7.0]) };
+    let compact = to_string(&position).unwrap();
+    assert_eq!(compact, r#"{"id":42,"location":[2.5,-7.0]}"#);
+    assert_eq!(to_string_pretty(&position).unwrap(),
+        "{\n  \"id\": 42,\n  \"location\": [\n    2.5,\n    -7.0\n  ]\n}");
+    let mut missing = to_value(Position { id: 8, location: none() }).unwrap();
+    assert!(missing.get("location").unwrap().is_null());
+    missing["location"] = Value::Array(vec![Value::Boolean(true)]);
+    missing["location"][0] = Value::Boolean(false);
+    assert_eq!(missing["location"][0],false);
+    assert_eq!(to_vec(&missing).unwrap(),br#"{"id":8,"location":[false]}"#);
+}
+
+struct Repeated;
+
+impl Encode for Repeated {
+    /// A custom record cannot produce conflicting members.
+    fn encode(&self, Encoder<'_> slot) -> result<(), Error> {
+        slot.object(|map| {
+            map.field("score",&true)?;
+            map.field("score",&false)
+        })
+    }
+}
+
+#[test]
+fn invalid_or_oversized_records_leave_existing_bytes_alone() {
+    let mut prefix = b"keep".to_vec();
+    assert!(to_writer(&mut prefix,&Repeated).is_err());
+    assert!(to_writer(&mut prefix,&[1.0, f64::INFINITY]).is_err());
+    assert!(to_writer(&mut prefix,&Position { id: 0, location: Some([f32::NAN,1.0]) }).is_err());
+    assert!(to_writer(&mut prefix,&"x".repeat(MAX_BYTES)).is_err());
+    assert_eq!(prefix,b"keep");
+    to_writer(&mut prefix,&[1,2,3]).unwrap();
+    assert_eq!(prefix,b"keep[1,2,3]");
+}
+
+struct Discard;
+
+impl Encode for Discard {
+    /// Simulate a user encoder that forgets to propagate a child error.
+    fn encode(&self, Encoder<'_> slot) -> result<(), Error> {
+        slot.object(|map| {
+            let _ = map.field("invalid",&f64::NAN);
+            let _ = map.field("later",&1);
+            ok(())
+        })
+    }
+}
+
+#[test]
+fn ignored_child_errors_and_oversized_arrays_cannot_commit() {
+    assert!(to_string(&Discard).is_err());
+    let over = vec![0u8; MAX_TOKENS];
+    assert!(to_vec(&over).is_err());
+}
+
+impl Decode for Position {
+    /// Consume both fields without cloning data.
+    fn decode(Value value) -> result<Self, Error> {
+        let mut fields = value.into_fields()?;
+        ok(Self { id: take(&mut fields,"id")?, location: take(&mut fields,"location")? })
+    }
+}
+
+#[test]
+fn typed_records_validate_array_shape_and_precision() {
+    let p = from_str::<Position>(r#"{"location":[-0.25,4],"id":18446744073709551615}"#).unwrap();
+    assert_eq!(p.id,u64::MAX);
+    assert_eq!(p.location,Some([-0.25,4.0]));
+    for bad in [r#"{"id":0}"#, r#"{"id":"1","location":null}"#, r#"{"id":0,"location":[]}"#,
+        r#"{"id":0,"location":[1,2,3]}"#, r#"{"id":0,"location":[1,1e100]}"#] {
+        assert!(from_str::<Position>(bad).is_err());
+    }
+    assert_eq!(to_string(&("mode",12,true,-1.0,[1,2],Some(4))).unwrap(),
+        r#"["mode",12,true,-1.0,[1,2],4]"#);
+}
+
+struct IgnoreContainer(u8);
+
+impl Encode for IgnoreContainer {
+    /// All arms deliberately ignore the result of writing an entire value.
+    fn encode(&self, Encoder<'_> slot) -> result<(), Error> {
+        match self.0 {
+            0 => { let _ = slot.array([0.0,f64::NAN]); }
+            1 => { let _ = slot.object(|map| map.field("bad", &f32::INFINITY)); }
+            2 => { let _ = slot.emit(&Discard); }
+            3 => { let _ = (0, f64::NAN).encode(slot); }
+            _ => { let _ = slot.object(|_| err(Error::new("abort"))); }
+        }
+        ok(())
+    }
+}
+
+#[test]
+fn swallowed_container_errors_cannot_publish_partial_json() {
+    let mut buffer = b"prefix".to_vec();
+    for kind in 0..5 {
+        let ignored = IgnoreContainer(kind);
+        assert!(to_writer(&mut buffer,&ignored).is_err());
+        assert!(to_writer(&mut buffer,&(1,&ignored)).is_err());
+        assert_eq!(buffer,b"prefix");
+    }
+}
+
+#[test]
+fn typed_collections_check_integer_ranges_and_tuple_lengths() {
+    let packet = (u8::MAX,i8::MIN,u16::MAX,i16::MIN,u32::MAX,i32::MIN);
+    let bytes = to_vec(&packet).unwrap();
+    type Lanes = (u8,i8,u16,i16,u32,i32);
+    assert_eq!(from_slice::<Lanes>(&bytes).unwrap(),packet);
+    for bad in ["-1","256","255.0","1e2","null",r#""23""#] {
+        assert!(from_str::<u8>(bad).is_err());
+    }
+    assert!(from_str::<i16>("32768").is_err());
+    assert!(from_str::<i16>("-32769").is_err());
+    for bad in ["null","[]","[false]","[true,70000]","[true,1,2]"] {
+        assert!(from_str::<(bool,u16)>(bad).is_err());
+    }
+    type Deck = BTreeMap<text,(usize,isize)>;
+    let deck = from_str::<Deck>(r#"{"b":[3,4],"a":[2,-5]}"#).unwrap();
+    assert_eq!(to_string(&deck).unwrap(),r#"{"a":[2,-5],"b":[3,4]}"#);
+    assert!(from_str::<Deck>(r#"{"bad":[-1,3]}"#).is_err());
+}
+
+#[test]
+fn diagnostics_never_format_invalid_data_as_a_packet() {
+    let invalid = Value::Number(f64::NAN);
+    assert!(to_string(&invalid).is_err());
+    assert_eq!(invalid.to_string(),"<invalid JSON>");
+    assert_eq!(Value::Text("ok".into()).to_string(),r#""ok""#);
+}
+
+#[test]
+fn stable_map_decimals_and_camera_tree_precision() {
+    let coordinates = [-2475.0_f32 - 17.0/32.0, 2941.0 + 13.0/32.0, -0.0, 0.000001, 1e13];
+    assert_eq!(to_string(&coordinates).unwrap(), "[-2475.5312,2941.4062,-0.0,0.000001,1e+13]");
+    let times = [562949953421312.0_f64 + 0.25, 1.0 / 33554432.0, 1e-5, 1e16];
+    assert_eq!(to_string(&times).unwrap(), "[562949953421312.2,2.9802322387695312e-8,0.00001,1e+16]");
+    let point = 642.0314_f32;
+    assert_eq!(to_string(&point).unwrap(), "642.0314");
+    let view = to_value(point).unwrap();
+    assert_eq!(view.as_f64(),Some(f64::from(point)));
+    assert_eq!(to_string(&view).unwrap(),"642.0313720703125");
+    for magnitude in [f32::from_bits(1), f32::MIN_POSITIVE, f32::MAX] {
+        let encoded = to_vec(&magnitude).unwrap();
+        assert_eq!(from_slice::<f32>(&encoded).unwrap(),magnitude);
+    }
+}

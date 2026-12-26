@@ -689,7 +689,7 @@ fn import_meshes(&Field doc, &Data<'_> data, &mut GltfImportReport report) -> Re
     let materials = len(doc.many("materials")?);
     let mut meshes = Vec::new();
     for (mesh_index, mesh) in doc.many("meshes")?.iter().enumerate() {
-        let morph_target_names = morph_names(mesh.get("extras")?);
+        let morph_target_names = morph_names(mesh.member("extras")?);
         let source = mesh.require("primitives")?.items()?;
         if is_empty(source) { return err(invalid("empty glTF mesh")); }
         let mut primitives = Vec::with_capacity(len(source));
