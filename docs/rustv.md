@@ -1339,6 +1339,7 @@ refresh the compatibility files with `scripts/rustv-api.sh --write`.
 | Stick filtering, camera look, crouch clearance, acceleration and gravity | [controller.rv](../src/rustv/controller.rv) |
 | Pointer motion, pressure, tilt, focus changes and cancellations | [pointer.rv](../src/rustv/pointer.rv) |
 | Pixel text, scaled bitmap cells and clipped drawing | [pixel.rv](../src/rustv/pixel.rv) and [text.rv](../src/native/text.rv) |
+| Built-in label sizes, coverage and contrast | [ui_font.rv](../src/rustv/ui_font.rv) and [source rasters](../assets/fonts/README.md) |
 | Proportional text, ordered fallback fonts, clip bounds and the glyph cache | [typeface.rv](../src/native/typeface.rv) |
 | Framebuffer colors, multiplication, shading and blending | [color.rv](../src/rustv/color.rv) |
 | Small previews and data textures | [texture.rv](../src/rustv/texture.rv) and [example](#make-a-small-texture-preview) |

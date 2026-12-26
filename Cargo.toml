@@ -8,7 +8,6 @@ build = "build.rs"
 
 [dependencies]
 fontdue = "0.9.4"
-noto-sans-mono-bitmap = { version = "0.3.2", default-features = false, features = ["regular", "size_16", "unicode-basic-latin"] }
 png = "0.18.1"
 gltf = { version = "1.4.1", default-features = false, features = ["extras", "KHR_materials_emissive_strength", "names", "utils"], optional = true }
 image-webp = { version = "0.2.4", optional = true }

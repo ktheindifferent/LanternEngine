@@ -1,6 +1,6 @@
 use rust native;
 use crate::{Color, Frame, FrameBlend};
-use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster, get_raster_width};
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub enum TextAlign {
@@ -330,10 +330,7 @@ fn normalized_style(TextStyle style) -> TextStyle {
 fn glyph_width(TextFont font) -> i32 {
     match font {
         TextFont::Pixel => 5,
-        TextFont::Ui | TextFont::UiReadable | TextFont::UiComfortable => ui_dimension(
-            font,
-            get_raster_width(FontWeight::Regular, RasterHeight::Size16),
-        ) as i32,
+        TextFont::Ui | TextFont::UiReadable | TextFont::UiComfortable => ui_dimension(font, 7) as i32,
     }
 }
 
@@ -341,7 +338,7 @@ fn glyph_height(TextFont font) -> i32 {
     match font {
         TextFont::Pixel => 7,
         TextFont::Ui | TextFont::UiReadable | TextFont::UiComfortable => {
-            ui_dimension(font, RasterHeight::Size16.val()) as i32
+            ui_dimension(font, 16) as i32
         }
     }
 }
@@ -401,6 +398,76 @@ fn plot_pixel_glyph(&mut Frame frame, i64 x, i64 y, char ch, Color color, i32 sc
     }
 }
 
+// The source contains 95 printable Basic Latin glyphs in code point order.
+// The font license and the raster attribution are next to the byte data.
+const UI_SOURCE: &[u8; 10640] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"), "/assets/fonts/regular-16.bin"
+));
+
+// Keep the original per-cell calculation available for comparisons and
+// no-default-feature builds. It uses the same raw samples as the portable path.
+#[cfg(any(test, not(feature = "rustv")))]
+fn reference_ui_atlas(usize width, usize height) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity(95 * width * height);
+    for raster in UI_SOURCE.chunks_exact(112) {
+        for y in 0..height {
+            let first = y * 16 / height;
+            let end = ((y + 1) * 16).div_ceil(height);
+            for x in 0..width {
+                let left = x * 7 / width;
+                let right = ((x + 1) * 7).div_ceil(width);
+                let mut coverage = 0u32;
+                let mut samples = 0u32;
+                for row in raster.chunks_exact(7).take(end).skip(first) {
+                    for &sample in &row[left..right] {
+                        coverage += sample as u32;
+                        samples += 1;
+                    }
+                }
+                pixels.push(((coverage / samples) * 5 / 4).min(255) as u8);
+            }
+        }
+    }
+    pixels
+}
+
+// The three caches store at most 22,230 bytes of coverage in total. The
+// engine only allocates the sizes a game actually draws.
+fn ui_atlas(TextFont font) -> &'static [u8] {
+    static COMPACT: OnceLock<Vec<u8>> = OnceLock::new();
+    static READABLE: OnceLock<Vec<u8>> = OnceLock::new();
+    static COMFORTABLE: OnceLock<Vec<u8>> = OnceLock::new();
+    let cache = match font {
+        TextFont::Ui => &COMPACT,
+        TextFont::UiReadable => &READABLE,
+        TextFont::UiComfortable => &COMFORTABLE,
+        TextFont::Pixel => return &[],
+    };
+    cache.get_or_init(|| {
+        let width = glyph_width(font) as usize;
+        let height = glyph_height(font) as usize;
+        #[cfg(feature = "rustv")]
+        {
+            let mut pixels = vec![0; 95 * width * height];
+            let valid = crate::rustv::rv_ui_font_atlas(
+                UI_SOURCE, width as u64, height as u64, &mut pixels,
+            );
+            assert!(valid, "invalid built-in UI font dimensions");
+            pixels
+        }
+        #[cfg(not(feature = "rustv"))]
+        reference_ui_atlas(width, height)
+    })
+}
+
+// Unsupported scalars use the original question-mark fallback.
+fn ui_glyph(TextFont font, char ch) -> &'static [u8] {
+    let code = if (' '..='~').contains(&ch) { ch } else { '?' };
+    let cells = (glyph_width(font) * glyph_height(font)) as usize;
+    let start = (code as usize - 32) * cells;
+    &ui_atlas(font)[start..start + cells]
+}
+
 fn draw_ui_glyph(
     &mut Frame frame,
     i64 x,
@@ -410,30 +477,12 @@ fn draw_ui_glyph(
     i32 scale,
     TextFont font,
 ) {
-    let some(raster) = get_raster(ch, FontWeight::Regular, RasterHeight::Size16)
-        .or_else(|| get_raster('?', FontWeight::Regular, RasterHeight::Size16))
-    else {
-        return;
-    };
-    let source = raster.raster();
-    let logical_width = ui_dimension(font, raster.width());
-    let logical_height = ui_dimension(font, raster.height());
-
+    let alpha_cells = ui_glyph(font, ch);
+    let logical_width = glyph_width(font) as usize;
+    let logical_height = glyph_height(font) as usize;
     for logical_y in 0..logical_height {
         for logical_x in 0..logical_width {
-            let source_y_start = logical_y * raster.height() / logical_height;
-            let source_y_end = ((logical_y + 1) * raster.height()).div_ceil(logical_height);
-            let source_x_start = logical_x * raster.width() / logical_width;
-            let source_x_end = ((logical_x + 1) * raster.width()).div_ceil(logical_width);
-            let mut coverage = 0u32;
-            let mut samples = 0u32;
-            for row in source.iter().take(source_y_end).skip(source_y_start) {
-                for &sample in row.iter().take(source_x_end).skip(source_x_start) {
-                    coverage += sample as u32;
-                    samples += 1;
-                }
-            }
-            let alpha = ((coverage / samples.max(1)) * 5 / 4).min(u8::MAX as u32) as u8;
+            let alpha = alpha_cells[logical_y * logical_width + logical_x];
             if alpha == 0 {
                 continue;
             }
@@ -725,6 +774,42 @@ mod tests {
         assert!(frame.pixels().iter().all(|&p| p == Color::WHITE.argb()));
         let size = measure_text_wrapped(&"猫".repeat(100_000), 600_000, TextStyle::default());
         assert_eq!((size.width, size.height), (599_999, 8));
+    }
+
+    #[test]
+    fn ui_atlas_preserves_every_glyph_and_fallback() {
+        for font in [TextFont::Ui, TextFont::UiReadable, TextFont::UiComfortable] {
+            let width = super::glyph_width(font) as usize;
+            let height = super::glyph_height(font) as usize;
+            let expected = super::reference_ui_atlas(width, height);
+            let mut all = expected.chunks_exact(width * height);
+            for ch in ' '..='~' {
+                assert_eq!(super::ui_glyph(font, ch), all.next().unwrap(), "{ch}");
+            }
+            assert!(all.next().is_none());
+            for ch in ['\0', '\u{1f}', '\u{7f}', '猫', '\u{10ffff}'] {
+                assert_eq!(super::ui_glyph(font, ch), super::ui_glyph(font, '?'));
+            }
+        }
+    }
+
+    #[cfg(feature = "rustv")]
+    #[test]
+    fn ui_atlas_validates_both_slices_before_writing() {
+        use crate::rustv::rv_ui_font_atlas;
+        let source = super::UI_SOURCE;
+        let mut bytes = vec![0x5a; 95 * 5 * 10 + 2];
+        let end = bytes.len() - 1;
+        for (w, h) in [(0, 10), (5, 0), (6, 10), (u64::MAX, 16), (5, u64::MAX)] {
+            assert!(!rv_ui_font_atlas(source, w, h, &mut bytes[1..end]));
+        }
+        assert!(!rv_ui_font_atlas(&source[..source.len() - 1], 5, 10, &mut bytes[1..end]));
+        assert!(!rv_ui_font_atlas(source, 5, 10, &mut bytes[2..end]));
+        assert!(!rv_ui_font_atlas(source, 5, 10, &mut bytes[1..]));
+        assert!(bytes.iter().all(|&b| b == 0x5a));
+        assert!(rv_ui_font_atlas(source, 5, 10, &mut bytes[1..end]));
+        assert_eq!((bytes[0], bytes[end]), (0x5a, 0x5a));
+        assert_eq!(&bytes[1..end], super::ui_atlas(TextFont::Ui));
     }
 
     #[test]

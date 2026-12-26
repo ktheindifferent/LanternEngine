@@ -1,0 +1,41 @@
+// Build a row-major opacity atlas for one of the three built-in UI sizes.
+// The 95 printable Basic Latin glyphs share a 7 by 16 source cell. Validate
+// both borrowed buffers before writing, including for the full-size copy.
+use native;
+
+// Cover all source samples touched by a logical pixel. Preserve the original
+// integer mean before applying the extra contrast used for small labels.
+fn ui_alpha(native.View source, int base, int width, int height, int x, int y) -> int {
+    let left = x * 7 / width;
+    let right = ((x + 1) * 7 + width - 1) / width;
+    let top = y * 16 / height;
+    let bottom = ((y + 1) * 16 + height - 1) / height;
+    let mut sum = 0;
+    for row in top..bottom {
+        for col in left..right {
+            sum += native.u8(source, base + row * 7 + col);
+        }
+    }
+    let mean = sum / ((right - left) * (bottom - top));
+    let alpha = mean * 5 / 4;
+    if alpha > 255 { return 255; }
+    alpha
+}
+
+// A mismatched size or truncated asset leaves the entire output untouched.
+export fn ui_font_atlas(native.View source, int width, int height, native.Buffer output) -> bool {
+    if (width != 5 || height != 10) && (width != 6 || height != 12) &&
+       (width != 7 || height != 16) { return false; }
+    if native.length(source) != 95 * 7 * 16 ||
+       native.capacity(output) != 95 * width * height { return false; }
+    for glyph in 0..95 {
+        let base = glyph * 7 * 16;
+        for y in 0..height {
+            let row = (glyph * height + y) * width;
+            for x in 0..width {
+                native.put_u8(output, row + x, ui_alpha(source, base, width, height, x, y));
+            }
+        }
+    }
+    true
+}

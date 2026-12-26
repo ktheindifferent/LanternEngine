@@ -35,6 +35,24 @@ Empty text, an empty text clip and nonpositive or nonfinite sizes return
 zero dimensions. At fractional display scales, physical rounding can make
 the size returned by drawing differ from a logical `measure` call.
 
+## Built-in labels
+
+Use `draw_text_styled` with the same style passed to
+`measure_text_styled`. For compact counters, menu labels and dialog text
+the built-in styles need no font file at runtime.
+
+| Style at scale one | Logical cell | Line advance |
+| --- | --- | --- |
+| `TextStyle::ui(1)` | 5 × 10 | 11 |
+| `TextStyle::ui_readable(1)` | 6 × 12 | 13 |
+| `TextStyle::ui_comfortable(1)` | 7 × 16 | 17 |
+
+The [coverage atlas](../src/rustv/ui_font.rv) is prepared once for each
+size you draw. All three sizes together store 22,230 bytes of opacity
+values. Scaling a label reuses its atlas. The [built-in rasters](../assets/fonts/README.md)
+cover space through tilde and use a question mark for missing characters.
+Use the font stack below for additional scripts.
+
 ## Loading a fallback face
 
 Load the font once and reuse it across frames. Pass faces in priority order.
