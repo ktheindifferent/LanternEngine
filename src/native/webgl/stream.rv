@@ -113,9 +113,108 @@ fn shares_pose(&SceneModelDraw left, &SceneModelDraw right) -> bool {
     }
 }
 
+// Three frame slots with room for four separate runs of the same mesh.
+// More fragmented streams recycle the least recently bound layout.
+const MAX_LAYOUTS: usize = 12;
+
+/// Keep a mesh's VAOs in recency order, oldest first. Only byte offsets
+/// from the shared instance buffer belong in this key. Buffer contents,
+/// materials and draw order can all change independently of the layout.
+pub(crate) struct InstanceLayouts<T> {
+    Vec<(usize, T)> entries,
+}
+
+impl<T: Copy> InstanceLayouts<T> {
+    /// Start with the layout used to upload the mesh's two static buffers.
+    pub(crate) fn new(T first) -> Self {
+        Self { entries: vec![(0, first)] }
+    }
+
+    /// Check the last column before binding any part of a layout. A
+    /// failed conversion must leave both the GL object and its key intact.
+    pub(crate) fn select(
+        &mut self,
+        usize offset,
+        impl FnOnce() -> result<T, text> allocate,
+    ) -> result<(T, LayoutChange), text> {
+        if offset > (i32::MAX as usize) - 64 {
+            return err("WebGL instance UV offset exceeds i32".to_string());
+        }
+        if let some(index) = self.entries.iter().rposition(|entry| entry.0 == offset) {
+            let array = self.entries[index].1;
+            self.entries[index..].rotate_left(1);
+            return ok((array, LayoutChange::Reuse));
+        }
+        if len(self.entries) < MAX_LAYOUTS {
+            let array = allocate()?;
+            self.entries.push((offset, array));
+            return ok((array, LayoutChange::Initialize));
+        }
+        let array = self.entries[0].1;
+        self.entries.rotate_left(1);
+        self.entries[MAX_LAYOUTS - 1] = (offset, array);
+        ok((array, LayoutChange::Rebind))
+    }
+
+    /// Hot reload and context disposal must delete every owned VAO once.
+    pub(crate) fn arrays(&self) -> impl Iterator<Item = T> + '_ {
+        self.entries.iter().map(|entry| entry.1)
+    }
+}
+
+/// Static attributes are immutable. Recycling a VAO updates just the
+/// instance matrix and texture transform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayoutChange {
+    Reuse,
+    Initialize,
+    Rebind,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webgl_layouts_reuse_every_ring_slot_and_bound_fragmented_streams() {
+        use LayoutChange::*;
+        let mut layouts = InstanceLayouts::new(0);
+        for index in 1..MAX_LAYOUTS {
+            let created = layouts.select(index * 72, || ok(index)).unwrap();
+            assert_eq!(created, (index, Initialize));
+        }
+        for _ in 0..20 {
+            for index in 0..MAX_LAYOUTS {
+                assert_eq!(layouts.select(index * 72, || panic!()).unwrap(), (index, Reuse));
+            }
+        }
+        // Refresh zero. The first recycled slot must now be one.
+        assert_eq!(layouts.select(0, || panic!()).unwrap(), (0, Reuse));
+        assert_eq!(layouts.select(4096, || panic!()).unwrap(), (1, Rebind));
+        assert_eq!(layouts.select(4096, || panic!()).unwrap(), (1, Reuse));
+        assert_eq!(layouts.select(72, || panic!()).unwrap(), (2, Rebind));
+        for offset in 0..4096 {
+            layouts.select(offset, || panic!()).unwrap();
+        }
+        let mut owned = layouts.arrays().collect::<Vec<_>>();
+        owned.sort_unstable();
+        assert_eq!(owned, (0..MAX_LAYOUTS).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn webgl_layouts_reject_invalid_offsets_and_failed_allocations_before_mutation() {
+        let mut layouts = InstanceLayouts::new(7);
+        let failed = layouts.select(72, || err("allocation failed".to_string()));
+        assert!(failed.is_err());
+        let last = (i32::MAX as usize) - 64;
+        assert!(layouts.select(last + 1, || panic!()).is_err());
+        assert!(layouts.select(usize::MAX, || panic!()).is_err());
+        assert_eq!(layouts.arrays().collect::<Vec<_>>(), [7]);
+        assert_eq!(layouts.select(0, || panic!()).unwrap(), (7, LayoutChange::Reuse));
+        let created = layouts.select(last, || ok(9)).unwrap();
+        assert_eq!(created, (9, LayoutChange::Initialize));
+        assert_eq!(layouts.arrays().collect::<Vec<_>>(), [7, 9]);
+    }
 
     #[test]
     fn webgl_pose_rows_cover_the_last_partial_texel_and_reject_overflow() {

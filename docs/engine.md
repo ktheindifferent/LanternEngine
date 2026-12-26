@@ -75,11 +75,13 @@ Lantern's WebGL renderer uses GPU vertex/index buffers and `bufferSubData`, not
 client-side arrays or mapped buffers. Downstream builds should leave Emscripten
 `FULL_ES2`/`FULL_ES3` emulation disabled while retaining WebGL 2 support; that
 compatibility layer adds otherwise unnecessary state queries to VAO binding.
-Instance attribute enables and divisors are initialized once per cached mesh
-VAO. The renderer tracks each VAO's instance-ring offset so the color pass can
-reuse shadow-pass bindings when the run is unchanged. This avoids redundant
-browser validation without changing geometry, materials, or draw order; see
-Mozilla's [VAO guidance](https://developer.mozilla.org/en-US/docs/Web/API/WebGL_API/WebGL_best_practices#avoid_changing_vao_attachments_vertexattribpointer_disableenablevertexattribarray).
+Each mesh retains up to twelve vertex array objects (VAOs), keyed by
+byte offset in the instance ring. A repeated offset needs only a bind,
+including across shadow and color passes or later trips around the ring.
+New VAOs initialize attribute enables and divisors once. A thirteenth
+distinct offset reuses the least recently used VAO and updates its
+instance pointers. Evicting a mesh retires every VAO it owns. This keeps
+the cache bounded while preserving draw order. See Mozilla's [VAO guidance](https://developer.mozilla.org/en-US/docs/Web/API/WebGL_API/WebGL_best_practices#avoid_changing_vao_attachments_vertexattribpointer_disableenablevertexattribarray).
 Consecutive mesh runs also retain matching material handle/revision bindings
 within each color or shadow pass. A pass boundary always invalidates this
 local state, so sky/overlay samplers and first-use texture uploads cannot leak
