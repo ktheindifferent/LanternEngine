@@ -223,6 +223,7 @@ impl TextureAsset {
         ok(Self { width, height, pixels, alpha })
     }
 
+    #[inline]
     pub fn sample_nearest(&self, f32 u, f32 v) -> Color {
         self.nearest_index(u, v)
             .map_or(Color::WHITE, |index| self.pixels[index])
