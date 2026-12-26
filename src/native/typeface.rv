@@ -5,15 +5,9 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Mutex;
 
-use fontdue::layout::{
-    CoordinateSystem, GlyphPosition, GlyphRasterConfig, Layout, LayoutSettings,
-    TextStyle as FontdueTextStyle,
-};
-use fontdue::{Font, FontSettings};
-
+use crate::rustv as shape;
 use crate::{Color, Frame};
 
-const MEASURE_WIDTH: f32 = 1_000_000.0;
 const MAX_CACHED_GLYPHS: usize = 8_192;
 const MAX_FACES: usize = 8;
 const MAX_FACE_BYTES: usize = 32 * 1024 * 1024;
@@ -66,6 +60,8 @@ pub struct TrueTypeTextMetrics {
 }
 
 struct CachedGlyph {
+    i32 x,
+    i32 y,
     usize width,
     usize height,
     list<u8> coverage,
@@ -90,14 +86,14 @@ impl GlyphCache {
     fn with_bitmap(
         &mut self,
         GlyphRasterConfig key,
-        impl FnOnce() -> CachedGlyph rasterize,
+        impl FnOnce() -> option<CachedGlyph> rasterize,
         impl FnOnce(&CachedGlyph) paint,
     ) {
         if let some(bitmap) = self.entries.get(&key) {
             paint(bitmap);
             return;
         }
-        let bitmap = rasterize();
+        let some(bitmap) = rasterize() else { return; };
         paint(&bitmap);
         let size = bitmap.coverage.capacity();
         if size > MAX_COVERAGE_BYTES {
@@ -115,35 +111,134 @@ impl GlyphCache {
     }
 }
 
+struct Font {
+    list<u8> bytes,
+    shape::rv_SfntFace face,
+}
+
+impl Font {
+    // Face offsets are checked against these exact bytes on each read.
+    fn lookup_glyph_index(&self, char character) -> u16 {
+        shape::rv_type_index(&self.bytes, self.face, character as int) as u16
+    }
+
+    fn has_glyph(&self, char character) -> bool {
+        self.lookup_glyph_index(character) != 0
+    }
+}
+
+// The cache belongs to one immutable stack. An ordinal distinguishes
+// two faces even when both reuse the same glyph number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct GlyphRasterConfig {
+    u16 glyph_index,
+    u32 px,
+    usize face,
+}
+
+#[derive(Default)]
 struct TypefaceState {
-    TextLayout layout,
+    FontWorkspace work,
     GlyphCache glyphs,
 }
 
-impl Default for TypefaceState {
-    fn default() -> Self {
-        Self {
-            layout: TextLayout {
-                primary: Layout::new(CoordinateSystem::PositiveYDown),
-                mixed: Vec::new(),
-            },
-            glyphs: GlyphCache::default(),
+#[derive(Default)]
+struct FontWorkspace {
+    list<u8> points,
+    list<u8> edges,
+    list<u8> sums,
+}
+
+#[derive(Clone, Copy)]
+struct Placement {
+    i32 x,
+    i32 y,
+    i32 left,
+    i32 top,
+    i32 right,
+    i32 bottom,
+}
+
+impl Placement {
+    // Clip before allocating coverage. The pen origin can be far off
+    // either edge when an editor scrolls a very long line.
+    fn ranges(self, i32 x, i32 y, usize width, usize height) -> (Range<usize>, Range<usize>) {
+        (
+            visible_range(self.x.saturating_add(x), width, self.left, self.right - self.left),
+            visible_range(self.y.saturating_add(y), height, self.top, self.bottom - self.top),
+        )
+    }
+
+    fn paint(self, &mut Frame frame, Color color, &CachedGlyph bitmap) {
+        let (columns, rows) = self.ranges(bitmap.x, bitmap.y, bitmap.width, bitmap.height);
+        let x = self.x.saturating_add(bitmap.x);
+        let y = self.y.saturating_add(bitmap.y);
+        for row in rows {
+            for column in columns.clone() {
+                frame.blend_pixel_physical(
+                    x.saturating_add(column as i32),
+                    y.saturating_add(row as i32),
+                    color,
+                    bitmap.coverage[row * bitmap.width + column],
+                );
+            }
         }
     }
 }
 
-struct TextLayout {
-    Layout primary,
-    list<GlyphPosition> mixed,
+// Keep allocation failure local to a glyph. The decoder has a separate
+// work budget even if a file describes thousands of overlapping edges.
+fn font_resize(&mut list<u8> data, usize size) -> bool {
+    if len(data) < size {
+        if data.try_reserve_exact(size - len(data)).is_err() { return false; }
+        data.resize(size, 0);
+    }
+    true
 }
 
-impl TextLayout {
-    fn glyphs(&self) -> &[GlyphPosition] {
-        if is_empty(self.mixed) {
-            self.primary.glyphs()
-        } else {
-            &self.mixed
+fn font_grow(&mut list<u8> data, usize bound) -> bool {
+    let next = (len(data) * 2).clamp(1024, bound);
+    next > len(data) && font_resize(data, next)
+}
+
+impl FontWorkspace {
+    // Retry only the window reported short by the portable decoder.
+    fn outline(&mut self, &Font font, u16 glyph) -> option<shape::rv_SfPath> {
+        loop {
+            let path = shape::rv_type_outline(
+                &font.bytes, font.face, glyph as int, &mut self.points, &mut self.edges,
+            );
+            match path.p_status {
+                0 => return some(path),
+                2 if font_grow(&mut self.points, 131_072 * 12) => {}
+                3 if font_grow(&mut self.edges, 262_144 * 16) => {}
+                _ => return none(),
+            }
         }
+    }
+
+    // Only the finished byte mask enters the cache. Reuse the larger
+    // floating-point workspace across visible glyphs of every face.
+    fn bitmap(&mut self, &Font font, GlyphRasterConfig key, Placement place) -> option<CachedGlyph> {
+        let path = self.outline(font, key.glyph_index)?;
+        let bounds = shape::rv_type_box(path, font.face.p_units, f32::from_bits(key.px));
+        let width = usize::try_from(bounds.p_width).ok()?;
+        let height = usize::try_from(bounds.p_height).ok()?;
+        let size = width.checked_mul(height)?;
+        if size == 0 || size > MAX_COVERAGE_BYTES { return none(); }
+        let x = bounds.p_x as i32;
+        let y = bounds.p_y as i32;
+        let (columns, rows) = place.ranges(x, y, width, height);
+        if is_empty(columns) || is_empty(rows) || !font_resize(&mut self.sums, (size + 4) * 4) {
+            return none();
+        }
+        if !shape::rv_type_mask(&self.edges, path, bounds, &mut self.sums) {
+            return none();
+        }
+        let mut coverage = Vec::new();
+        coverage.try_reserve_exact(size).ok()?;
+        coverage.extend_from_slice(&self.sums[..size]);
+        some(CachedGlyph { x, y, width, height, coverage })
     }
 }
 
@@ -159,8 +254,17 @@ pub struct TrueTypeFont {
 
 impl TrueTypeFont {
     fn parse_font(&[u8] bytes) -> result<Font, text> {
-        Font::from_bytes(bytes, FontSettings::default())
-            .map_err(|error| format!("could not parse font: {error}"))
+        if is_empty(bytes) || len(bytes) > MAX_FACE_BYTES {
+            return err("could not parse font: expected 1 byte to 32 MiB".into());
+        }
+        let face = shape::rv_type_open(bytes);
+        if face.p_glyphs == 0 {
+            return err("could not parse font: unsupported or invalid SFNT face".into());
+        }
+        let mut owned = Vec::new();
+        owned.try_reserve_exact(len(bytes)).map_err(|_| "could not allocate font".to_string())?;
+        owned.extend_from_slice(bytes);
+        ok(Font { bytes: owned, face })
     }
 
     fn with_fonts(list<Font> fonts) -> Self {
@@ -201,7 +305,7 @@ impl TrueTypeFont {
         }
     }
 
-    /// Release retained layout and glyph memory while keeping the faces loaded.
+    /// Release retained work buffers and glyph memory while keeping the faces loaded.
     pub fn clear_cache(&self) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         *state = TypefaceState::default();
@@ -217,8 +321,7 @@ impl TrueTypeFont {
         if is_empty(text) || !px.is_finite() || px <= 0.0 {
             return TrueTypeTextMetrics::default();
         }
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        layout(&mut state.layout, &self.fonts, 0, 0, text, px)
+        layout(&self.fonts, text, px, |_, _| {})
     }
 
     /// Draws antialiased text with the supplied top-left origin.
@@ -261,137 +364,57 @@ impl TrueTypeFont {
         if !size.is_finite() {
             return TrueTypeTextMetrics::default();
         }
+        let clip = frame.logical_rect_bounds(clip.x, clip.y, clip.width, clip.height);
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let physical_metrics = layout(
-            &mut state.layout,
-            &self.fonts,
-            physical_origin.0,
-            physical_origin.1,
-            text,
-            size,
-        );
-        let metrics = TrueTypeTextMetrics {
-            width: (physical_metrics.width as f32 / scale_x.max(f32::EPSILON)).ceil() as i32,
-            height: (physical_metrics.height as f32 / scale_y.max(f32::EPSILON)).ceil() as i32,
-        };
-        let some((left, top, right, bottom)) =
-            frame.logical_rect_bounds(clip.x, clip.y, clip.width, clip.height)
-        else {
-            return metrics;
-        };
-        // Borrow the reusable layout and bitmap cache separately. A clipped
-        // label needs neither a copy of every glyph nor rasters off its edge.
-        let TypefaceState { layout, glyphs } = &mut *state;
-        for glyph in layout.glyphs() {
-            // fontdue positions line-break and other control characters so it
-            // can advance the layout, but some fonts map those characters to
-            // their visible `.notdef` box. Controls affect layout only; they
-            // must never paint a replacement glyph into editor text.
-            if glyph.parent.is_control() {
-                continue;
-            }
-            let glyph_x = glyph.x as i32;
-            let glyph_y = glyph.y as i32;
-            let columns = visible_range(glyph_x, glyph.width, left, right - left);
-            let rows = visible_range(glyph_y, glyph.height, top, bottom - top);
-            if is_empty(columns) || is_empty(rows) {
-                continue;
-            }
-            // A glyph needs a full coverage mask even if only its corner is
-            // visible. Never request an unbounded allocation from the rasterizer.
-            if glyph.width.saturating_mul(glyph.height) > MAX_COVERAGE_BYTES {
-                continue;
-            }
+        let TypefaceState { work, glyphs } = &mut *state;
+        let physical = layout(&self.fonts, text, size, |key, run| {
+            let some((left, top, right, bottom)) = clip else { return; };
+            let place = Placement {
+                x: physical_origin.0.saturating_add(run.p_x as i32),
+                y: physical_origin.1.saturating_add(run.p_y as i32),
+                left,
+                top,
+                right,
+                bottom,
+            };
             glyphs.with_bitmap(
-                glyph.key,
-                || {
-                    let (metrics, coverage) =
-                        self.fonts[glyph.font_index].rasterize_config(glyph.key);
-                    CachedGlyph {
-                        width: metrics.width,
-                        height: metrics.height,
-                        coverage,
-                    }
-                },
-                |bitmap| {
-                    for row in rows.start..rows.end.min(bitmap.height) {
-                        for column in columns.start..columns.end.min(bitmap.width) {
-                            frame.blend_pixel_physical(
-                                glyph_x + column as i32,
-                                glyph_y + row as i32,
-                                color,
-                                bitmap.coverage[row * bitmap.width + column],
-                            );
-                        }
-                    }
-                },
+                key,
+                || work.bitmap(&self.fonts[key.face], key, place),
+                |bitmap| place.paint(frame, color, bitmap),
             );
+        });
+        TrueTypeTextMetrics {
+            width: (physical.width as f32 / scale_x.max(f32::EPSILON)).ceil() as i32,
+            height: (physical.height as f32 / scale_y.max(f32::EPSILON)).ceil() as i32,
         }
-        metrics
     }
 }
 
+// Walk the UTF-8 string once. Measurements need neither the glyph
+// cache nor an allocation proportional to the number of characters.
 fn layout(
-    &mut TextLayout state,
     &[Font] fonts,
-    i32 x,
-    i32 y,
     &str text,
     f32 px,
+    mut impl FnMut(GlyphRasterConfig, shape::rv_SfRun) visit,
 ) -> TrueTypeTextMetrics {
-    let TextLayout {
-        primary: layout,
-        mixed,
-    } = state;
-    clear(mixed);
-    let px = px.max(1.0);
-    layout.reset(&LayoutSettings {
-        x: x as f32,
-        y: y as f32,
-        max_width: some(MEASURE_WIDTH),
-        ..LayoutSettings::default()
-    });
-    layout.append(fonts, &FontdueTextStyle::new(text, px, 0));
-    // Appending every script run separately makes fontdue lay out all earlier
-    // runs again. Adjust advances once per line, and keep primary-only labels
-    // on the allocation-free path.
-    if len(fonts) > 1
-        && layout
-            .glyphs()
-            .iter()
-            .any(|g| g.key.glyph_index == 0 && !g.parent.is_control())
-    {
-        mixed.extend_from_slice(layout.glyphs());
-    }
-    let mut width = 0;
-    for line in layout.lines().into_iter().flatten() {
-        let mut shift = 0.0;
-        if let some(run) = mixed.get_mut(line.glyph_start..=line.glyph_end) {
-            for glyph in run {
-                glyph.x += shift;
-                if glyph.key.glyph_index != 0 || glyph.parent.is_control() {
-                    continue;
-                }
-                let (index, code) = fallback(fonts, glyph.parent);
-                let face = &fonts[index];
-                let missing = fonts[0].metrics_indexed(0, px);
-                let metrics = face.metrics_indexed(code, px);
-                glyph.font_index = index;
-                glyph.key.glyph_index = code;
-                glyph.key.font_hash = face.file_hash();
-                glyph.x += metrics.bounds.xmin.floor() - missing.bounds.xmin.floor();
-                glyph.y = line.baseline_y + (-metrics.bounds.height - metrics.bounds.ymin).floor();
-                glyph.width = metrics.width;
-                glyph.height = metrics.height;
-                shift += metrics.advance_width.ceil() - missing.advance_width.ceil();
-            }
+    let mut run = shape::rv_type_start(fonts[0].face, px);
+    if run.p_px == 0.0 || is_empty(text) { return TrueTypeTextMetrics::default(); }
+    for character in text.chars() {
+        let primary = fonts[0].lookup_glyph_index(character);
+        let (face, glyph_index) = if primary == 0 && len(fonts) > 1 && !character.is_control() {
+            fallback(fonts, character)
+        } else {
+            (0, primary)
+        };
+        let font = &fonts[face];
+        let advance = shape::rv_type_advance(&font.bytes, font.face, glyph_index as int);
+        run = shape::rv_type_place(run, character as int, font.face.p_units, advance);
+        if !character.is_control() {
+            visit(GlyphRasterConfig { glyph_index, px: run.p_px.to_bits(), face }, run);
         }
-        width = width.max((MEASURE_WIDTH - line.padding + shift).ceil() as i32);
     }
-    TrueTypeTextMetrics {
-        width,
-        height: layout.height().ceil() as i32,
-    }
+    TrueTypeTextMetrics { width: run.p_width as i32, height: run.p_height as i32 }
 }
 
 fn fallback(&[Font] fonts, char scalar) -> (usize, u16) {
@@ -484,13 +507,15 @@ mod tests {
     fn key(usize index) -> GlyphRasterConfig {
         GlyphRasterConfig {
             glyph_index: index as u16,
-            px: 12.,
-            font_hash: 1,
+            px: 12.0f32.to_bits(),
+            face: 1,
         }
     }
 
     fn bitmap(usize bytes) -> CachedGlyph {
         CachedGlyph {
+            x: 0,
+            y: 0,
             width: bytes,
             height: 1,
             coverage: list![0; bytes],
@@ -501,7 +526,7 @@ mod tests {
     fn glyph_count_limit_keeps_other_entries_and_reuses_hits() {
         let mut cache = GlyphCache::default();
         for i in 0..=MAX_CACHED_GLYPHS {
-            cache.with_bitmap(key(i), || bitmap(1), |_| {});
+            cache.with_bitmap(key(i), || some(bitmap(1)), |_| {});
         }
         assert_eq!(cache.entries.len(), MAX_CACHED_GLYPHS);
         assert_eq!(cache.bytes, MAX_CACHED_GLYPHS);
@@ -523,7 +548,7 @@ mod tests {
         for (index, bytes) in [half, half, 1, half].into_iter().enumerate() {
             cache.with_bitmap(
                 key(index),
-                || bitmap(bytes),
+                || some(bitmap(bytes)),
                 |glyph| assert_eq!(glyph.width, bytes),
             );
             assert!(cache.bytes <= MAX_COVERAGE_BYTES);
@@ -534,7 +559,7 @@ mod tests {
         let mut oversized = bitmap(MAX_COVERAGE_BYTES + 1);
         oversized.coverage.truncate(1);
         oversized.width = 1;
-        cache.with_bitmap(key(4), || oversized, |glyph| assert_eq!(glyph.width, 1));
+        cache.with_bitmap(key(4), || some(oversized), |glyph| assert_eq!(glyph.width, 1));
         assert_eq!(cache.order, [key(2), key(3)]);
         assert_eq!(cache.bytes, half + 1);
     }
@@ -567,6 +592,112 @@ mod tests {
         let error = TrueTypeFont::from_bytes(b"not a font").err().unwrap();
         assert!(error.starts_with("could not parse font:"));
         assert!(TrueTypeFont::from_faces(std::iter::empty::<&[u8]>()).is_err());
+    }
+
+    // Replace the fixture's glyf record with a CFF table containing
+    // three character descriptions and a single global subroutine.
+    // Glyph 1 draws the same 200 by 400 rectangle as Primary.ttf.
+    fn cff_fixture(&[u8] glyph, &[u8] sub) -> list<u8> {
+        assert!(glyph.len() < 240 && sub.len() < 80);
+        let mut file = PRIMARY.to_vec();
+        let offset = len(file);
+        let record = 12 + file[12..].as_chunks::<16>().0.iter()
+            .position(|table| &table[..4] == b"glyf").unwrap() * 16;
+        file[..4].copy_from_slice(b"OTTO");
+        file[record..record+4].copy_from_slice(b"CFF ");
+        file[record+8..record+12].copy_from_slice(&(offset as u32).to_be_bytes());
+        file.extend_from_slice(&[
+            1, 0, 4, 1, 0, 1, 1, 1, 2, b'F', 0, 1, 1, 1, 3,
+            139 + 24 + len(sub) as u8, 17, 0, 0, 0, 1, 1, 1, 1 + len(sub) as u8,
+        ]);
+        file.extend_from_slice(sub);
+        file.extend_from_slice(&[0, 3, 1, 1, 2, 2 + len(glyph) as u8, 3 + len(glyph) as u8, 14]);
+        file.extend_from_slice(glyph);
+        file.push(14);
+        let size = (len(file) - offset) as u32;
+        file[record+12..record+16].copy_from_slice(&size.to_be_bytes());
+        file
+    }
+
+    #[test]
+    fn cff_subroutine_matches_the_true_type_outline() {
+        // rmoveto, callgsubr -107, endchar. The subroutine draws
+        // vertical, horizontal and vertical lines then returns.
+        let glyph = [139, 139, 21, 32, 29, 14];
+        let line = [248, 36, 247, 92, 252, 36, 7, 11];
+        let data = cff_fixture(&glyph, &line);
+        let a = TrueTypeFont::from_bytes(PRIMARY).unwrap();
+        let b = TrueTypeFont::from_bytes(&data).unwrap();
+        for size in [1.0, 12.375, 20.0, 50.0, 98.75] {
+            let mut first = Frame::new(120, 130);
+            let mut second = Frame::new(120, 130);
+            let m = a.draw(&mut first, -3, 1, "AAA\nAA", size, Color::WHITE);
+            let n = b.draw(&mut second, -3, 1, "AAA\nAA", size, Color::WHITE);
+            assert_eq!(m, n);
+            assert_eq!(first.pixels(), second.pixels());
+            if size > 1.0 { assert!(first.pixels().iter().any(|p| *p != 0)); }
+        }
+        for end in 0..len(data) {
+            assert!(TrueTypeFont::from_bytes(&data[..end]).is_err(), "{end}");
+        }
+    }
+
+    #[test]
+    fn rejected_outlines_cannot_seed_the_cache_or_paint_a_prefix() {
+        let mut cyclic = PRIMARY.to_vec();
+        let face = super::shape::rv_type_open(PRIMARY);
+        let start = face.p_glyf as usize + 22;
+        // Mark the second glyph as a component of itself, using byte
+        // translations. It has enough data for the component header.
+        cyclic[start..start+2].fill(255);
+        cyclic[start+10..start+16].copy_from_slice(&[0, 2, 0, 1, 0, 0]);
+        let mut excessive = vec![139u8; 49];
+        excessive.extend_from_slice(&[21, 14]);
+        let recursive = [32, 29, 11];
+        let invalid = [
+            cyclic,
+            cff_fixture(&[139, 139, 21, 32, 29, 14], &recursive),
+            cff_fixture(&excessive, &[11]),
+            cff_fixture(&[139, 139, 21, 250, 55, 7, 255], &[11]),
+            cff_fixture(&[139, 139, 1, 19], &[11]),
+            cff_fixture(&[139, 139, 21, 140, 140, 140, 31, 14], &[11]),
+        ];
+        for data in invalid {
+            let font = TrueTypeFont::from_bytes(&data).unwrap();
+            let mut frame = Frame::new(60, 60);
+            let metrics = font.draw(&mut frame, 0, 0, "AA", 50.0, Color::WHITE);
+            assert_eq!(metrics.width, 30);
+            assert!(frame.pixels().iter().all(|p| *p == 0));
+            assert_eq!(font.cache_stats().glyphs, 0);
+        }
+    }
+
+    #[test]
+    fn workspace_limits_and_oversized_glyphs_preserve_advance() {
+        use super::shape;
+        let face = shape::rv_type_open(PRIMARY);
+        let mut points = [0; 256];
+        let mut edges = [0; 128];
+        for (work, room, status) in [(0, 128, 2), (256, 15, 3), (256, 128, 0)] {
+            let path = shape::rv_type_outline(PRIMARY, face, 1, &mut points[..work], &mut edges[..room]);
+            assert_eq!(path.p_status, status);
+            if status != 0 { assert_eq!(path.p_count, 0); }
+        }
+        let path = shape::rv_type_outline(PRIMARY, face, 1, &mut points, &mut edges);
+        let bounds = shape::rv_type_box(path, face.p_units, 50.0);
+        assert_eq!((bounds.p_width, bounds.p_height), (10, 20));
+        let mut sums = [17; 816];
+        assert!(!shape::rv_type_mask(&edges, path, bounds, &mut sums[..815]));
+        assert_eq!(sums, [17; 816]);
+        assert!(shape::rv_type_mask(&edges, path, bounds, &mut sums));
+        assert_eq!(&sums[..200], &[255; 200]);
+        let font = TrueTypeFont::from_bytes(PRIMARY).unwrap();
+        let mut frame = Frame::new(12, 16);
+        let metrics = font.draw(&mut frame, 0, -9000, "A", 30000.0, Color::WHITE);
+        assert_eq!(metrics, font.measure("A", 30000.0));
+        assert_eq!(metrics.width, 9000);
+        assert_eq!(font.cache_stats().coverage_bytes, 0);
+        assert!(frame.pixels().iter().all(|p| *p == 0));
     }
 
     #[test]

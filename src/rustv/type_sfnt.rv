@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// OpenType table directory, horizontal metrics and Unicode maps. Offsets
+// always refer to the immutable file. The host retains it for this face.
+use native;
+use std math;
+
+copy struct SfntFace(int units, int glyphs, int metrics, int hmtx, int cmap,
+    int map_size, int loca, int glyf, int size, int offset_size, int cff, int cff_size,
+    f32 ascent, f32 descent, f32 gap);
+
+// Read big-endian fields after the enclosing table or record was checked.
+fn sf16(native.View file, int at) -> int {
+    return (native.u8(file,at)<<8) | native.u8(file,at+1);
+}
+
+// Join two words without depending on host byte order.
+fn sf32(native.View file, int at) -> int {
+    return (sf16(file,at)<<16) | sf16(file,at+2);
+}
+
+// Convert a signed FWord exactly without a sign-extending host cast.
+fn sf_signed(int value) -> f32 {
+    if value >= 32768 { return math.from_int(value)-65536.0; }
+    return math.from_int(value);
+}
+
+// Resolve the first face of a collection. Table offsets inside a TTC
+// are relative to the whole collection, not the face directory.
+fn sf_directory(native.View file) -> option<native.View> {
+    let length = native.length(file);
+    if length < 12 || length > 33554432 { return none(); }
+    let mut start = 0;
+    if sf32(file,0) == 0x74746366 {
+        let count = sf32(file,8);
+        if count == 0 || count > (length-12)/4 { return none(); }
+        start = sf32(file,12);
+        if !native.contains_range(length,start,12) { return none(); }
+    }
+    let kind = sf32(file,start);
+    if kind != 0x00010000 && kind != 0x4f54544f && kind != 0x74727565 { return none(); }
+    let count = sf16(file,start+4);
+    if count == 0 || count > 4096 || !native.contains_range(length,start+12,count*16) {
+        return none();
+    }
+    return some(native.slice(file,start+12,count*16));
+}
+
+copy struct SfTable(int start, int size);
+
+// A table view cannot escape the original file, even when its declared
+// size would wrap a 32-bit addition.
+fn sf_table(native.View file, native.View dir, int tag) -> SfTable {
+    for i in 0..(native.length(dir)/16) {
+        let at = i*16;
+        if sf32(dir,at) == tag {
+            let offset = sf32(dir,at+8);
+            let size = sf32(dir,at+12);
+            if offset >= 12 && native.contains_range(native.length(file),offset,size) {
+                return SfTable(offset,size);
+            }
+            break;
+        }
+    }
+    return SfTable(0,0);
+}
+
+// Choose the same horizontal line metrics for every run, including
+// missing glyphs. OS/2 version 4 introduced USE_TYPO_METRICS.
+fn sf_lines(native.View file, int header, SfTable os) -> (f32,f32,f32) {
+    let mut up = sf_signed(sf16(file,header+4));
+    let mut down = sf_signed(sf16(file,header+6));
+    let mut gap = sf_signed(sf16(file,header+8));
+    if os.size >= 78 {
+        let at = os.start;
+        let preferred = sf16(file,at) >= 4 && (sf16(file,at+62)&128) != 0;
+        let a = sf_signed(sf16(file,at+68));
+        let d = sf_signed(sf16(file,at+70));
+        if preferred || up == 0.0 || down == 0.0 {
+            gap = if preferred || a != 0.0 || d != 0.0 { sf_signed(sf16(file,at+72)) } else { 0.0 };
+        }
+        if preferred || up == 0.0 {
+            up = if preferred || a != 0.0 { a } else { math.from_int(sf16(file,at+74)) };
+        }
+        if preferred || down == 0.0 {
+            down = if preferred || d != 0.0 { d } else { -math.from_int(sf16(file,at+76)) };
+        }
+    }
+    return (up,down,gap);
+}
+
+// Keep table arithmetic out of the render loop. Check the full horizontal
+// metrics array and every glyph range once, before exposing a face.
+fn sf_parse(native.View file) -> option<SfntFace> {
+    let dir = sf_directory(file)?;
+    let head = sf_table(file,dir,0x68656164);
+    let hhea = sf_table(file,dir,0x68686561);
+    let maxp = sf_table(file,dir,0x6d617870);
+    if head.size < 54 || hhea.size < 36 || maxp.size < 6 { return none(); }
+    let units = sf16(file,head.start+18);
+    let long = sf16(file,head.start+50);
+    let glyphs = sf16(file,maxp.start+4);
+    let metrics = sf16(file,hhea.start+34);
+    let hmtx = sf_table(file,dir,0x686d7478);
+    let cmap = sf_table(file,dir,0x636d6170);
+    if units < 16 || units > 16384 || long > 1 || glyphs == 0 || metrics == 0 ||
+        metrics > glyphs || hmtx.size < 2*(glyphs+metrics) || cmap.size < 4 { return none(); }
+    let maps = sf16(file,cmap.start+2);
+    if sf16(file,cmap.start) != 0 || maps == 0 || maps > 256 ||
+        maps*8+4 > cmap.size { return none(); }
+    let loca = sf_table(file,dir,0x6c6f6361);
+    let glyf = sf_table(file,dir,0x676c7966);
+    let cff = sf_table(file,dir,0x43464620);
+    let stride = 2+long*2;
+    if glyf.start != 0 {
+        if loca.size < stride*(glyphs+1) { return none(); }
+        let mut previous = 0;
+        for i in 0..(glyphs+1) {
+            let at = loca.start+i*stride;
+            let end = if long == 1 { sf32(file,at) } else { sf16(file,at)*2 };
+            if end < previous || end > glyf.size { return none(); }
+            previous = end;
+        }
+    } else if cff.size > 0 {
+        if is_none(cf_open(native.slice(file,cff.start,cff.size),0,glyphs)) { return none(); }
+    } else {
+        // Bitmap-only faces can supply advances even without outlines.
+        if sf_table(file,dir,0x43424454).size < 4 && sf_table(file,dir,0x73626978).size < 4 {
+            return none();
+        }
+    }
+    let (up,down,gap) = sf_lines(file,hhea.start,sf_table(file,dir,0x4f532f32));
+    return some(SfntFace(units,glyphs,metrics,hmtx.start,cmap.start,cmap.size,
+        loca.start,glyf.start,glyf.size,stride,cff.start,cff.size,up,down,gap));
+}
+
+// A zero glyph count is an invalid face. Glyph index zero inside a valid
+// face is the ordinary .notdef fallback.
+export fn type_open(native.View file) -> SfntFace {
+    let some(face) = sf_parse(file) else {
+        return SfntFace(0,0,0,0,0,0,0,0,0,0,0,0,0.0,0.0,0.0);
+    };
+    return face;
+}
+
+// Lookup format 4 by lower-bounding the segment end. The glyph pointer is
+// relative to its own range-offset word. Apply delta only to nonzero IDs.
+fn sf_segment(native.View table, int c) -> int {
+    let length = native.length(table);
+    if c >= 65535 || length < 16 { return 0; }
+    let count = sf16(table,6)/2;
+    if count == 0 || 8*count+16 > length { return 0; }
+    let mut lo = 0;
+    let mut hi = count;
+    while lo < hi {
+        let mid = (lo+hi)/2;
+        if sf16(table,14+mid*2) < c { lo = mid+1; } else { hi = mid; }
+    }
+    if lo >= count { return 0; }
+    let first = sf16(table,16+count*2+lo*2);
+    if c < first { return 0; }
+    let delta = sf16(table,16+count*4+lo*2);
+    let origin = 16+count*6+lo*2;
+    let offset = sf16(table,origin);
+    if offset == 0 { return (c+delta)&65535; }
+    let at = origin+offset+2*(c-first);
+    if (offset&1) != 0 || at+2 > length { return 0; }
+    let index = sf16(table,at);
+    if index == 0 { return 0; }
+    return (index+delta)&65535;
+}
+
+// Format 2 divides mixed one- and two-byte codes into subheaders.
+fn sf_mixed(native.View table, int c) -> int {
+    if native.length(table) < 526 || c > 65535 { return 0; }
+    let high = c>>8;
+    let key = sf16(table,6+2*(if high == 0 { c } else { high }));
+    if (key&7) != 0 || (key == 0) != (high == 0) { return 0; }
+    let at = 518+key;
+    if at+8 > native.length(table) { return 0; }
+    let start = sf16(table,at);
+    let low = c&255;
+    if low < start || low-start >= sf16(table,at+2) { return 0; }
+    let pos = at+6+sf16(table,at+6)+2*(low-start);
+    if pos+2 > native.length(table) { return 0; }
+    let index = sf16(table,pos);
+    if index == 0 { return 0; }
+    return (index+sf16(table,at+4))&65535;
+}
+
+// Formats 12 and 13 share the same full-Unicode range index.
+fn sf_group(native.View table, int c, bool many) -> int {
+    if native.length(table) < 16 { return 0; }
+    let mut hi = sf32(table,12);
+    if hi > (native.length(table)-16)/12 { return 0; }
+    let mut lo = 0;
+    while lo < hi {
+        let mid = (lo+hi)/2;
+        let at = 16+mid*12;
+        let first = sf32(table,at);
+        if c < first { hi = mid; }
+        else if c > sf32(table,at+4) { lo = mid+1; }
+        else {
+            let glyph = sf32(table,at+8);
+            if many { return glyph; }
+            return glyph+(c-first);
+        }
+    }
+    return 0;
+}
+
+// Bound every lookup to the subtable itself, including the shortened
+// array formats. Format 14 requires a separate variation selector.
+fn sf_subtable(native.View cmap, int at, int c) -> int {
+    if !native.contains_range(native.length(cmap),at,8) { return 0; }
+    let format = sf16(cmap,at);
+    let length = if format >= 8 { sf32(cmap,at+4) } else { sf16(cmap,at+2) };
+    if length < 6 || !native.contains_range(native.length(cmap),at,length) { return 0; }
+    let table = native.slice(cmap,at,length);
+    if format == 0 && c < 256 && length >= 262 { return native.u8(table,c+6); }
+    if format == 2 { return sf_mixed(table,c); }
+    if format == 4 { return sf_segment(table,c); }
+    if format == 6 && length >= 10 {
+        let start = sf16(table,6);
+        if c >= start && c-start < sf16(table,8) && 12+2*(c-start) <= length {
+            return sf16(table,10+2*(c-start));
+        }
+    }
+    if format == 10 && length >= 20 {
+        let start = sf32(table,12);
+        if c >= start && c-start < sf32(table,16) && 22+2*(c-start) <= length {
+            return sf16(table,20+2*(c-start));
+        }
+    }
+    if format == 12 || format == 13 { return sf_group(table,c,format == 13); }
+    return 0;
+}
+
+// Scan in reverse directory order. A later matching mapping replaces
+// an earlier one. Missing entries can still fall back to another table.
+export fn type_index(native.View file, SfntFace face, int scalar) -> int {
+    if scalar > 0x10ffff || (scalar >= 0xd800 && scalar <= 0xdfff) || face.map_size < 4 ||
+        !native.contains_range(native.length(file),face.cmap,face.map_size) { return 0; }
+    let cmap = native.slice(file,face.cmap,face.map_size);
+    let count = sf16(cmap,2);
+    if count > 256 || count*8+4 > face.map_size { return 0; }
+    for i in 0..count {
+        let glyph = sf_subtable(cmap,sf32(cmap,(count-i)*8),scalar);
+        if glyph != 0 && glyph < face.glyphs { return glyph; }
+    }
+    return 0;
+}
+
+// Bearings come from the outline. Advances after the last long metric
+// use its width, as specified by the horizontal metrics table.
+export fn type_advance(native.View file, SfntFace face, int glyph) -> f32 {
+    if glyph >= face.glyphs || face.metrics == 0 || face.metrics > 65535 ||
+        !native.contains_range(native.length(file),face.hmtx,face.metrics*4) { return 0.0; }
+    let index = if glyph < face.metrics { glyph } else { face.metrics-1 };
+    return math.from_int(sf16(file,face.hmtx+index*4));
+}

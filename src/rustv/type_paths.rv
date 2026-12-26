@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Convert an outline into non-horizontal edges at a fixed tolerance
+// in design units. The same edges can be rendered at many pixel sizes.
+use native;
+use std math;
+
+copy struct SfPath(int status, int count, f32 left, f32 right, f32 low, f32 high,
+    f32 winding, f32 tolerance);
+
+// Status zero means a complete outline. 1 is invalid, 2 asks for a
+// larger point buffer and 3 asks for a larger edge buffer.
+fn sf_empty(int status, int units) -> SfPath {
+    return SfPath(status,0,0.0,0.0,0.0,0.0,0.0,6.0*(math.from_int(units)/40.0));
+}
+
+// Track the actual flattened bounds. A blank glyph has no ink but can
+// still advance the pen. Keep the edge budget independent of pixel size.
+fn sf_edge(native.Buffer edges, mut SfPath path, SfPoint a, SfPoint b) -> SfPath {
+    if path.status != 0 || a.y == b.y { return path; }
+    if path.count >= 262144 { path.status = 1; return path; }
+    let at = path.count*16;
+    if at+16 > native.capacity(edges) { path.status = 3; return path; }
+    sf_store(edges,at,a);
+    sf_store(edges,at+8,b);
+    if path.count == 0 {
+        path.left = a.x;
+        path.right = a.x;
+        path.low = a.y;
+        path.high = a.y;
+    }
+    path.left = math.min(path.left,math.min(a.x,b.x));
+    path.right = math.max(path.right,math.max(a.x,b.x));
+    path.low = math.min(path.low,math.min(a.y,b.y));
+    path.high = math.max(path.high,math.max(a.y,b.y));
+    path.winding += (b.y-a.y)*(b.x+a.x);
+    path.count += 1;
+    return path;
+}
+
+// Find the implied on-curve point between consecutive control points.
+fn sf_half(SfPoint a, SfPoint b) -> SfPoint {
+    return SfPoint((a.x+b.x)*0.5,(a.y+b.y)*0.5);
+}
+
+copy struct SfQuad(SfPoint a, SfPoint b, SfPoint c);
+
+// Bisect the interval until the chord and midpoint enclose little
+// enough area. Visit the right half first for stable accumulation order.
+fn sf_split_quad(native.Buffer edges, SfPath path, SfQuad q,
+    SfPoint a, SfPoint b, f32 start, f32 end, int depth) -> SfPath {
+    let t = (start+end)*0.5;
+    let s = 1.0-t;
+    let u = s*s;
+    let v = 2.0*s*t;
+    let w = t*t;
+    let middle = SfPoint(u*q.a.x+v*q.b.x+w*q.c.x,u*q.a.y+v*q.b.y+w*q.c.y);
+    let area = (middle.x-a.x)*(b.y-a.y)-(b.x-a.x)*(middle.y-a.y);
+    if depth >= 14 || math.abs(area) <= path.tolerance {
+        return sf_edge(edges,path,a,b);
+    }
+    let right = sf_split_quad(edges,path,q,middle,b,t,end,depth+1);
+    if right.status != 0 { return right; }
+    return sf_split_quad(edges,right,q,a,middle,start,t,depth+1);
+}
+
+// Walk one cyclic contour. An initial off-curve point reappears just
+// before closing the path. Two leading controls imply their midpoint.
+fn sf_contour(native.View work, native.Buffer edges, mut SfPath path, int start, int end) -> SfPath {
+    let count = end-start;
+    if count <= 1 { return path; }
+    let first = sf_point(work,start*12);
+    let mut origin = first;
+    let mut skip = 1;
+    let mut take = count-1;
+    if (native.u8(work,start*12+8)&1) == 0 {
+        let second = sf_point(work,start*12+12);
+        if (native.u8(work,start*12+20)&1) == 0 {
+            origin = sf_half(first,second);
+            take = count;
+        } else {
+            origin = second;
+            skip = 2;
+        }
+    }
+    let mut control = origin;
+    let mut curve = false;
+    let mut a = origin;
+    for i in 0..(take+1) {
+        let pos = 12*(start+(i+skip)%count);
+        let p = if i == take { origin } else { sf_point(work,pos) };
+        let on = i == take || (native.u8(work,pos+8)&1) != 0;
+        if curve {
+            let b = if on { p } else { sf_half(control,p) };
+            path = sf_split_quad(edges,path,SfQuad(a,control,b),a,b,0.0,1.0,0);
+            a = b;
+        } else if on {
+            path = sf_edge(edges,path,a,p);
+            a = p;
+        }
+        if path.status != 0 { return path; }
+        control = p;
+        curve = !on;
+    }
+    return path;
+}
+
+// The caller owns three disjoint windows. Interpret the point flags
+// only after a complete decode, and never return a partial edge count.
+export fn type_outline(native.View file, SfntFace face, int index,
+    native.Buffer points, native.Buffer edges) -> SfPath {
+    let invalid = sf_empty(1,0);
+    if face.units < 16 || face.units > 16384 || index >= face.glyphs ||
+        native.overlaps(file,native.view(points)) || native.overlaps(file,native.view(edges)) ||
+        native.overlaps(native.view(points),native.view(edges)) { return invalid; }
+    let mut path = sf_empty(0,face.units);
+    if face.glyf == 0 {
+        if face.cff != 0 {
+            let some(shape) = cf_outline(file,face,index,points,edges) else { return invalid; };
+            return shape;
+        }
+        return path;
+    }
+    let some(listing) = sf_points(file,face,index,points,SfList(0,0,false),0) else { return invalid; };
+    if listing.short { return sf_empty(2,face.units); }
+    let raw = native.view(points);
+    let mut start = 0;
+    for i in 0..listing.points {
+        if (native.u8(raw,12*i+8)&2) != 0 {
+            path = sf_contour(raw,edges,path,start,i+1);
+            if path.status != 0 { return sf_empty(path.status,face.units); }
+            start = i+1;
+        }
+    }
+    if start != listing.points { return invalid; }
+    return path;
+}

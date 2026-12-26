@@ -75,15 +75,38 @@ fn load_faces(primary: &[u8], fallback: &[u8]) -> Result<TrueTypeFont, String> {
 This is per-character fallback. Applications that need bidirectional
 reordering or script-specific shaping should handle those separately.
 
+## Outline formats
+
+Both builds use Lantern's [RustV text implementation](../src/rustv/README.md).
+Load a TrueType or OpenType file, or the first face of a collection.
+The reader accepts [Unicode cmap](https://learn.microsoft.com/en-us/typography/opentype/spec/cmap)
+formats 0, 2, 4, 6, 10, 12 and 13. The unhinted rasterizer handles simple
+and composite TrueType outlines and [CFF 1](https://adobe-type-tools.github.io/font-tech-notes/pdfs/5176.CFF.pdf)
+fonts with [Type 2](https://adobe-type-tools.github.io/font-tech-notes/pdfs/5177.Type2.pdf)
+paths. It supports local and global subroutines, flex curves and CID-keyed
+faces. Use ordinary outlines for accents. Deprecated `endchar` composites,
+CFF2, variation selection and embedded bitmap strikes are unsupported.
+
+An invalid directory can fail the load. Glyph outlines are decoded on
+demand. A character map entry can exist even if an invalid outline or a
+resource limit prevents drawing its ink. Layout keeps the advance for
+that glyph, so the next character stays in place.
+
+Keep the [font licensing notices](../assets/fonts/README.md) with
+redistributed copies.
+
 ## Cache lifetime
 
 The stack retains up to 8,192 glyphs and 16 MiB of coverage masks. When
 either limit is reached it evicts the oldest entries needed to fit the
 incoming bitmap. The budget is shared by all sizes and faces in the stack.
 An individual mask larger than 16 MiB is skipped while retaining its
-advance. Layout storage and parsed font data are separate allocations.
+advance. Layout streams positions. A separate reusable work area grows
+as needed for up to 131,072 point records, 262,144 edges and four bytes
+per mask pixel plus 16 bytes for coverage accumulation. These limits
+apply per stack, shared between all glyph sizes and faces.
 
 Use `font.cache_stats()` for the current glyph count and allocated coverage
 bytes. Call `font.clear_cache()` after closing a large document to release
-both retained layout and bitmap storage while keeping the faces available.
+retained workspace and bitmap storage while keeping the faces available.
 Calling it on every frame forces fresh rasterization.

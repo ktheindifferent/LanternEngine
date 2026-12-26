@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Type 2 paths in design units. Horizontal segments affect the pen
+// position even when they contribute no area to the coverage mask.
+use native;
+use std math;
+
+copy struct SfCubic(SfPoint a, SfPoint b, SfPoint c, SfPoint d);
+copy struct CfPen(SfPath path, SfPoint at, SfPoint origin, bool drawing);
+
+// Flatten in the same order and at the same tolerance as quadratics.
+// Keep the original control points across every bisection.
+fn sf_split_cubic(native.Buffer edges, SfPath path, SfCubic q,
+    SfPoint a, SfPoint b, f32 start, f32 end, int depth) -> SfPath {
+    let t = (start+end)*0.5;
+    let s = 1.0-t;
+    let u = s*s*s;
+    let v = 3.0*(s*s)*t;
+    let w = 3.0*s*(t*t);
+    let z = t*t*t;
+    let p = SfPoint(u*q.a.x+v*q.b.x+w*q.c.x+z*q.d.x,u*q.a.y+v*q.b.y+w*q.c.y+z*q.d.y);
+    let area = (p.x-a.x)*(b.y-a.y)-(b.x-a.x)*(p.y-a.y);
+    if depth >= 14 || math.abs(area) <= path.tolerance { return sf_edge(edges,path,a,b); }
+    let right = sf_split_cubic(edges,path,q,p,b,t,end,depth+1);
+    if right.status != 0 { return right; }
+    return sf_split_cubic(edges,right,q,a,p,start,t,depth+1);
+}
+
+// Read a single operand after the operator checked its argument count.
+fn cf_arg(native.View args, int i) -> f32 {
+    return math.from_bits(native.u32(args,i*4));
+}
+
+// Ordinary coordinate pairs encode deltas from the last point.
+fn cf_pair(SfPoint a, native.View args, int i) -> SfPoint {
+    return SfPoint(a.x+cf_arg(args,i),a.y+cf_arg(args,i+1));
+}
+
+// Limit accumulated translations, including paths moving outside a
+// glyph's declared bounds. No hint or transformation code runs here.
+fn cf_inside(SfPoint p) -> bool {
+    return math.abs(p.x) <= 1048576.0 && math.abs(p.y) <= 1048576.0;
+}
+
+// Type 2 implicitly closes a contour before the next move. Its next
+// relative displacement still starts from the last explicit point.
+fn cf_move(native.Buffer edges, mut CfPen pen, SfPoint p) -> option<CfPen> {
+    if !cf_inside(p) { return none(); }
+    if pen.drawing { pen.path = sf_edge(edges,pen.path,pen.at,pen.origin); }
+    pen.at = p;
+    pen.origin = p;
+    pen.drawing = true;
+    return some(pen);
+}
+
+// Advance the current point on every line, including closing segments.
+fn cf_line(native.Buffer edges, mut CfPen pen, SfPoint p) -> option<CfPen> {
+    if !cf_inside(p) { return none(); }
+    pen.path = sf_edge(edges,pen.path,pen.at,p);
+    pen.at = p;
+    return some(pen);
+}
+
+// Control points are relative to the preceding control or endpoint.
+fn cf_curve(native.Buffer edges, mut CfPen pen, SfPoint b, SfPoint c, SfPoint d) -> option<CfPen> {
+    if !cf_inside(b) || !cf_inside(c) || !cf_inside(d) { return none(); }
+    let q = SfCubic(pen.at,b,c,d);
+    pen.path = sf_split_cubic(edges,pen.path,q,pen.at,d,0.0,1.0,0);
+    pen.at = d;
+    return some(pen);
+}
+
+// hlineto and vlineto alternate axes after each single operand.
+fn cf_axis_lines(native.Buffer edges, mut CfPen pen, native.View args, int n, int code) -> option<CfPen> {
+    if n == 0 { return none(); }
+    let mut horizontal = code == 6;
+    for i in 0..n {
+        let mut p = pen.at;
+        if horizontal { p.x += cf_arg(args,i); }
+        else { p.y += cf_arg(args,i); }
+        pen = cf_line(edges,pen,p)?;
+        if pen.path.status != 0 { return some(pen); }
+        horizontal = !horizontal;
+    }
+    return some(pen);
+}
+
+// rlineto, rrcurveto and the two mixed runs. Validate the complete
+// sequence before touching the first operand.
+fn cf_segments(native.Buffer edges, mut CfPen pen, native.View args, int n, int code) -> option<CfPen> {
+    let lines = code == 5 || code == 25;
+    let tail = if code == 24 { 2 } else if code == 25 { 6 } else { 0 };
+    let step = if lines { 2 } else { 6 };
+    if n < step+tail || (n-tail)%step != 0 { return none(); }
+    let mut i = 0;
+    while i < n {
+        let p = cf_pair(pen.at,args,i);
+        if lines != (n-i == tail) {
+            pen = cf_line(edges,pen,p)?;
+            i += 2;
+        } else {
+            let q = cf_pair(p,args,i+2);
+            pen = cf_curve(edges,pen,p,q,cf_pair(q,args,i+4))?;
+            i += 6;
+        }
+        if pen.path.status != 0 { return some(pen); }
+    }
+    return some(pen);
+}
+
+// hh/vv allow an extra first control coordinate. hv/vh alternate
+// direction and allow an extra coordinate on the last endpoint.
+fn cf_axis_curves(native.Buffer edges, mut CfPen pen, native.View args,
+    int n, int code) -> option<CfPen> {
+    if n < 4 || n%4 > 1 { return none(); }
+    let alternating = code == 30 || code == 31;
+    let mut horizontal = code == 27 || code == 31;
+    let mut i = if alternating { 0 } else { n%4 };
+    while i+4 <= n {
+        let mut p = pen.at;
+        let extra = if i == 1 { cf_arg(args,0) } else { 0.0 };
+        if horizontal {
+            p.x += cf_arg(args,i);
+            p.y += extra;
+        } else {
+            p.x += extra;
+            p.y += cf_arg(args,i);
+        }
+        let q = cf_pair(p,args,i+1);
+        let mut r = q;
+        if alternating { horizontal = !horizontal; }
+        let last = if alternating && i+5 == n { cf_arg(args,n-1) } else { 0.0 };
+        if horizontal {
+            r.x += cf_arg(args,i+3);
+            r.y += last;
+        } else {
+            r.x += last;
+            r.y += cf_arg(args,i+3);
+        }
+        pen = cf_curve(edges,pen,p,q,r)?;
+        if pen.path.status != 0 { return some(pen); }
+        i += 4;
+    }
+    return some(pen);
+}
+
+// Without hinting each flex is a pair of cubics. Restore the omitted
+// coordinate from the original point, avoiding accumulated roundoff.
+fn cf_flex(native.Buffer edges, CfPen pen, native.View args, int n, int code) -> option<CfPen> {
+    let a = pen.at;
+    let mut b = a;
+    let mut c = a;
+    let mut d = a;
+    let mut e = a;
+    let mut f = a;
+    let mut g = a;
+    if code == 34 && n == 7 {
+        b.x += cf_arg(args,0);
+        c = cf_pair(b,args,1);
+        d = SfPoint(c.x+cf_arg(args,3),c.y);
+        e = SfPoint(d.x+cf_arg(args,4),d.y);
+        f.x = e.x+cf_arg(args,5);
+        g.x = f.x+cf_arg(args,6);
+    } else if code == 36 && n == 9 {
+        b = cf_pair(a,args,0);
+        c = cf_pair(b,args,2);
+        d = SfPoint(c.x+cf_arg(args,4),c.y);
+        e = SfPoint(d.x+cf_arg(args,5),d.y);
+        f = cf_pair(e,args,6);
+        g.x = f.x+cf_arg(args,8);
+    } else if (code == 35 && n == 13) || (code == 37 && n == 11) {
+        b = cf_pair(a,args,0);
+        c = cf_pair(b,args,2);
+        d = cf_pair(c,args,4);
+        e = cf_pair(d,args,6);
+        f = cf_pair(e,args,8);
+        if code == 35 { g = cf_pair(f,args,10); }
+        else if math.abs(f.x-a.x) > math.abs(f.y-a.y) { g.x = f.x+cf_arg(args,10); }
+        else { g.y = f.y+cf_arg(args,10); }
+    } else {
+        return none();
+    }
+    let half = cf_curve(edges,pen,b,c,d)?;
+    if half.path.status != 0 { return some(half); }
+    return cf_curve(edges,half,e,f,g);
+}

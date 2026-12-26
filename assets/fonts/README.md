@@ -16,3 +16,11 @@ line endings. The 10,640-byte result has SHA-256 digest
 Keep the [Noto Sans Mono and raster notices](NotoSansMono-LICENSE.txt)
 with redistributed builds. No system font or font package is needed for
 these labels.
+
+## Proportional text
+
+The [outline rasterizer](../../src/rustv/type_raster.rv) uses the layout
+and coverage conventions of fontdue 0.9.4. Keep the
+[MIT notice](LICENSE-fontdue) with redistributed builds. This engine
+reads the application's own OpenType files at run time. The built-in
+atlas above is independent of those files.

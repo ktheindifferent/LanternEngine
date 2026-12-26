@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Measure and draw through the same streaming cursor. A fallback face
+// changes the advance but never the line height or shared baseline.
+use std math;
+
+copy struct SfRun(f32 px, f32 line, f32 ascent, f32 x, f32 y, f32 next,
+    f32 width, f32 height, int previous);
+
+// The host skips empty strings. A nonempty line is at least one em
+// pixel in scale, even when zoom puts the requested size below one.
+export fn type_start(SfntFace face, f32 px) -> SfRun {
+    let empty = SfRun(0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0);
+    if face.units < 16 || face.units > 16384 || !math.finite(px) || px <= 0.0 { return empty; }
+    let size = math.max(1.0,px);
+    let scale = size/math.from_int(face.units);
+    let ascent = math.ceil(face.ascent*scale);
+    let height = math.ceil((face.ascent-face.descent+face.gap)*scale);
+    if !math.finite(ascent) || !math.finite(height) { return empty; }
+    return SfRun(size,height,ascent,0.0,ascent,0.0,0.0,height,0);
+}
+
+// A terminal separator does not create another empty line. CR LF is
+// one break. C0 controls do not advance the current position.
+fn sf_break(int previous, int scalar) -> bool {
+    if previous == 13 { return scalar != 10; }
+    return previous == 10 || previous == 11 || previous == 12 || previous == 133 ||
+        previous == 0x2028 || previous == 0x2029;
+}
+
+// Place the current character on the baseline and return its successor
+// position. Round each advance independently as in the original UI.
+export fn type_place(mut SfRun cursor, int scalar, int units, f32 advance) -> SfRun {
+    let mut step = 0.0;
+    if units >= 16 && units <= 16384 && scalar > 31 && scalar != 127 {
+        step = math.ceil(advance*(cursor.px/math.from_int(units)));
+    }
+    let mut start = cursor.next;
+    if sf_break(cursor.previous,scalar) || (start > 0.0 && start+step > 1000000.0) {
+        start = 0.0;
+        cursor.y += cursor.line;
+        cursor.height += cursor.line;
+    }
+    cursor.x = start;
+    cursor.previous = scalar;
+    cursor.next = start+step;
+    cursor.width = math.max(cursor.width,cursor.next);
+    return cursor;
+}

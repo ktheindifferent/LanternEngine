@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Decode TrueType contours in a host-supplied workspace. Each point uses
+// two f32 coordinates and a flag byte. Bit 0 marks on-curve points and
+// bit 1 terminates a contour. Never execute font hinting instructions.
+use native;
+use std math;
+
+copy struct SfPoint(f32 x, f32 y);
+copy struct SfList(int points, int components, bool short);
+copy struct SfMatrix(f32 a, f32 b, f32 c, f32 d);
+
+// Read two floats from an already bounded vertex or edge.
+fn sf_point(native.View data, int at) -> SfPoint {
+    return SfPoint(math.from_bits(native.u32(data,at)),math.from_bits(native.u32(data,at+4)));
+}
+
+// Store a coordinate pair in native order. Every reader uses the same
+// byte operations, including when the host only guarantees byte alignment.
+fn sf_store(native.Buffer data, int at, SfPoint p) {
+    native.put_u32(data,at,math.bits(p.x));
+    native.put_u32(data,at+4,math.bits(p.y));
+}
+
+// Expand the flag runs first so both independent delta streams can use
+// them. Reject a run that crosses the declared number of points.
+fn sf_flags(native.View glyph, mut int at, native.Buffer work, int first, int count) -> option<int> {
+    let mut used = 0;
+    while used < count {
+        if at >= native.length(glyph) { return none(); }
+        let flag = native.u8(glyph,at);
+        at += 1;
+        let mut run = 1;
+        if (flag&8) != 0 {
+            if at >= native.length(glyph) { return none(); }
+            run += native.u8(glyph,at);
+            at += 1;
+        }
+        if run > count-used { return none(); }
+        for i in 0..run { native.put_u8(work,(first+used+i)*12+8,flag); }
+        used += run;
+    }
+    return some(at);
+}
+
+// Decode signed deltas. The same bit means "positive" for a short
+// delta and "unchanged" for a long delta.
+fn sf_axis(native.View glyph, mut int at, native.Buffer work, int first, int count,
+    int axis) -> option<int> {
+    let mut value = 0.0;
+    let flags = native.view(work);
+    for i in 0..count {
+        let pos = (first+i)*12;
+        let flag = native.u8(flags,pos+8)>>axis;
+        if (flag&2) != 0 {
+            if at >= native.length(glyph) { return none(); }
+            let delta = math.from_int(native.u8(glyph,at));
+            value += if (flag&16) != 0 { delta } else { -delta };
+            at += 1;
+        } else if (flag&16) == 0 {
+            if at+2 > native.length(glyph) { return none(); }
+            value += sf_signed(sf16(glyph,at));
+            at += 2;
+        }
+        if value < -32768.0 || value > 32767.0 { return none(); }
+        native.put_u32(work,pos+4*axis,math.bits(value));
+    }
+    return some(at);
+}
+
+// Validate sorted contour endpoints before turning them into flags.
+fn sf_simple(native.View glyph, int contours, native.Buffer work, SfList state) -> option<SfList> {
+    let after = 10+2*contours;
+    if after+2 > native.length(glyph) { return none(); }
+    let count = sf16(glyph,after-2)+1;
+    if count+state.points > 131072 { return none(); }
+    if (count+state.points)*12 > native.capacity(work) {
+        return some(SfList(state.points+count,state.components,true));
+    }
+    let start = after+2+sf16(glyph,after);
+    let flags = sf_flags(glyph,start,work,state.points,count)?;
+    let y = sf_axis(glyph,flags,work,state.points,count,0)?;
+    let end = sf_axis(glyph,y,work,state.points,count,1)?;
+    if end > native.length(glyph) { return none(); }
+    let raw = native.view(work);
+    let mut first = 0;
+    for i in 0..contours {
+        let last = sf16(glyph,10+i*2);
+        if last < first || last >= count { return none(); }
+        for j in first..(last+1) {
+            let at = (state.points+j)*12+8;
+            let terminal = if j == last { 2 } else { 0 };
+            native.put_u8(work,at,(native.u8(raw,at)&1)|terminal);
+        }
+        first = last+1;
+    }
+    return some(SfList(state.points+count,state.components,false));
+}
+
+// Parse the optional signed 2.14 transform. Only one transform encoding
+// is legal for a given component.
+fn sf_matrix(native.View glyph, int at, int flags) -> option<(SfMatrix,int)> {
+    let mode = flags&200;
+    if mode == 0 { return some((SfMatrix(1.0,0.0,0.0,1.0),at)); }
+    let bytes_needed = if mode == 8 { 2 } else if mode == 64 { 4 } else { 8 };
+    if at+bytes_needed > native.length(glyph) { return none(); }
+    let a = sf_signed(sf16(glyph,at))/16384.0;
+    if mode == 8 { return some((SfMatrix(a,0.0,0.0,a),at+2)); }
+    let b = sf_signed(sf16(glyph,at+2))/16384.0;
+    if mode == 64 { return some((SfMatrix(a,0.0,0.0,b),at+4)); }
+    if mode != 128 { return none(); }
+    let c = sf_signed(sf16(glyph,at+4))/16384.0;
+    let d = sf_signed(sf16(glyph,at+6))/16384.0;
+    return some((SfMatrix(a,b,c,d),at+8));
+}
+
+// Apply the linear part before resolving a point-to-point attachment.
+fn sf_transform(SfMatrix m, SfPoint p) -> SfPoint {
+    return SfPoint(m.a*p.x+m.c*p.y,m.b*p.x+m.d*p.y);
+}
+
+// Interpret a component's translation argument as a signed byte or word.
+fn sf_offset(int value, bool wide) -> f32 {
+    if wide { return sf_signed(value); }
+    if value >= 128 { return math.from_int(value)-256.0; }
+    return math.from_int(value);
+}
+
+// For an anchor pair, number parent points relative to the current
+// composite, even when it is itself a component of a larger glyph.
+fn sf_attach(native.Buffer work, int base, int first, int end, SfMatrix matrix,
+    int flags, int one, int two) -> bool {
+    let raw = native.view(work);
+    let mut delta = SfPoint(0.0,0.0);
+    if (flags&2) != 0 {
+        delta = SfPoint(sf_offset(one,(flags&1)!=0),sf_offset(two,(flags&1)!=0));
+        if (flags&2048) != 0 { delta = sf_transform(matrix,delta); }
+    } else {
+        if base+one >= first || first+two >= end { return false; }
+        let a = sf_point(raw,12*(base+one));
+        let b = sf_transform(matrix,sf_point(raw,12*(first+two)));
+        delta = SfPoint(a.x-b.x,a.y-b.y);
+    }
+    for i in first..end {
+        let p = sf_transform(matrix,sf_point(raw,12*i));
+        let next = SfPoint(p.x+delta.x,p.y+delta.y);
+        if math.abs(next.x) > 1048576.0 || math.abs(next.y) > 1048576.0 { return false; }
+        sf_store(work,12*i,next);
+    }
+    return true;
+}
+
+// Resolve one glyph using a pair of consecutive loca entries. Retest
+// both offsets here because the caller owns the input bytes.
+fn sf_slice(native.View file, SfntFace face, int index) -> option<native.View> {
+    let stride = face.offset_size;
+    if (stride != 2 && stride != 4) || index >= face.glyphs || face.glyphs > 65535 ||
+        !native.contains_range(native.length(file),face.loca,stride*(face.glyphs+1)) ||
+        !native.contains_range(native.length(file),face.glyf,face.size) { return none(); }
+    let at = face.loca+stride*index;
+    let start = if stride == 2 { sf16(file,at)*2 } else { sf32(file,at) };
+    let end = if stride == 2 { sf16(file,at+2)*2 } else { sf32(file,at+4) };
+    if start > end || end > face.size { return none(); }
+    return some(native.slice(file,face.glyf+start,end-start));
+}
+
+// Cap both nesting and total visits, including empty components, to
+// bound cycles and repeated expansion without a host recursion service.
+fn sf_points(native.View file, SfntFace face, int index, native.Buffer work,
+    mut SfList state, int depth) -> option<SfList> {
+    if depth >= 32 || state.components >= 4096 { return none(); }
+    state.components += 1;
+    let glyph = sf_slice(file,face,index)?;
+    let length = native.length(glyph);
+    if length == 0 { return some(state); }
+    if length < 10 { return none(); }
+    let contours = sf16(glyph,0);
+    if contours == 0 { return some(state); }
+    if contours < 32768 { return sf_simple(glyph,contours,work,state); }
+    if contours != 65535 { return none(); }
+    let base = state.points;
+    let mut at = 10;
+    loop {
+        if at+6 > length { return none(); }
+        let flags = sf16(glyph,at);
+        let child = sf16(glyph,at+2);
+        if (flags&6144) == 6144 { return none(); }
+        let wide = (flags&1) != 0;
+        if wide && at+8 > length { return none(); }
+        let one = if wide { sf16(glyph,at+4) } else { native.u8(glyph,at+4) };
+        let two = if wide { sf16(glyph,at+6) } else { native.u8(glyph,at+5) };
+        let (matrix,next) = sf_matrix(glyph,at+(if wide { 8 } else { 6 }),flags)?;
+        at = next;
+        let first = state.points;
+        state = sf_points(file,face,child,work,state,depth+1)?;
+        if state.short { return some(state); }
+        if !sf_attach(work,base,first,state.points,matrix,flags,one,two) { return none(); }
+        if (flags&32) == 0 {
+            if (flags&256) != 0 && (at+2 > length || at+2+sf16(glyph,at) > length) {
+                return none();
+            }
+            break;
+        }
+    }
+    return some(state);
+}

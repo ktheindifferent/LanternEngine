@@ -112,7 +112,7 @@ fn compile_rustv() {
         println!("cargo:rerun-if-changed={}", compiler.display());
     }
     lower_native(&compiler);
-    // Both implementations use the SDK's portable PNG reader and writer.
+    // Both renderers share the RustV image and font kernels.
     // Add the still-image import adapter to authoring builds only.
     let all = env::var_os("CARGO_FEATURE_RUSTV").is_some();
     let authoring = env::var_os("CARGO_FEATURE_GLTF_IMPORT").is_some();
@@ -125,6 +125,9 @@ fn compile_rustv() {
                 authoring
             } else {
                 all || path.ends_with("png.rv")
+                    || path
+                        .file_stem()
+                        .is_some_and(|stem| stem.as_encoded_bytes().starts_with(b"type_"))
             }
         })
         .collect::<Vec<_>>();

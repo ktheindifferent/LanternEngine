@@ -7,7 +7,6 @@ authors = ["Mr. Wane project owner"]
 build = "build.rs"
 
 [dependencies]
-fontdue = "0.9.4"
 gltf = { version = "1.4.1", default-features = false, features = ["extras", "KHR_materials_emissive_strength", "names", "utils"], optional = true }
 serde_json = { version = "1.0.145", optional = true }
 

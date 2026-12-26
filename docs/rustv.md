@@ -1341,7 +1341,7 @@ refresh the compatibility files with `scripts/rustv-api.sh --write`.
 | Pointer motion, pressure, tilt, focus changes and cancellations | [pointer.rv](../src/rustv/pointer.rv) |
 | Pixel text, scaled bitmap cells and clipped drawing | [pixel.rv](../src/rustv/pixel.rv) and [text.rv](../src/native/text.rv) |
 | Built-in label sizes, coverage and contrast | [ui_font.rv](../src/rustv/ui_font.rv) and [source rasters](../assets/fonts/README.md) |
-| Proportional text, ordered fallback fonts, clip bounds and the glyph cache | [typeface.rv](../src/native/typeface.rv) |
+| Proportional text, ordered fallback fonts, clip bounds and the glyph cache | [typeface.rv](../src/native/typeface.rv) and [RustV outline readers](../src/rustv/README.md) |
 | Framebuffer colors, multiplication, shading and blending | [color.rv](../src/rustv/color.rv) |
 | Small previews and data textures | [texture.rv](../src/rustv/texture.rv) and [example](#make-a-small-texture-preview) |
 | Scaling, clipping and compositing images | [blit.rv](../src/rustv/blit.rv) |
@@ -1681,7 +1681,7 @@ rustv1 --lantern
 rustv1 run tests/fonts/stack.rv
 ```
 
-A Cargo application can call `TrueTypeFont::from_faces([regular, fallback])` with an iterator of font bytes. Supply one to eight nonempty faces, up to 32 MiB each and 64 MiB total. Parse them once and reuse the resulting font for `measure`, `draw` and `draw_clipped`. The draw and measure paths use the same glyph positions.
+A Cargo application can call `TrueTypeFont::from_faces([regular, fallback])` with an iterator of font bytes. Supply one to eight nonempty faces, up to 32 MiB each and 64 MiB total. Parse them once and reuse the resulting font for `measure`, `draw` and `draw_clipped`. The draw and measure paths use the same glyph positions. [Outline formats and working memory](rendering.md#outline-formats) describe the capabilities of both targets.
 
 The tests use [two small fixtures](../tests/fonts) with different ascents, advances and glyph coverage. They need no installed fonts. To rebuild those fixtures, use `python3 tests/fonts/generate.py` with fontTools installed.
 

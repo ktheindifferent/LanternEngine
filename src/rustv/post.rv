@@ -33,6 +33,19 @@ fn pixel_luma(int p) -> f32 { return luminance(div3(pixel_rgb(p), 255.0)); }
 export fn frame_fade(native.U32Buffer pixels, int tint, f32 amount) -> unit {
     let src = native.u32_view(pixels);
     let t = clamp(amount, 0.0, 1.0);
+    // Most scene frames are between transitions. Fade still writes
+    // opaque pixels at zero, including on a transparent overlay.
+    if t == 0.0 {
+        for i in 0..native.u32_length(src) {
+            native.u32_set(pixels, i, native.u32_get(src, i) | 0xff000000);
+        }
+        return;
+    }
+    if t == 1.0 {
+        let solid = (tint & 0xffffff) | 0xff000000;
+        for i in 0..native.u32_length(src) { native.u32_set(pixels, i, solid); }
+        return;
+    }
     for i in 0..native.u32_length(src) {
         native.u32_set(pixels, i, color_mix(native.u32_get(src, i), tint, t));
     }

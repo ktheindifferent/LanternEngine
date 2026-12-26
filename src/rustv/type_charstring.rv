@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Bounded CFF 1 / Type 2 charstrings (Adobe Technical Note 5177).
+// Subroutines share the operand stack, current point and hint count.
+// No native callbacks, hint execution or dynamic code are permitted.
+use native;
+use std math;
+
+copy struct CfState(CfPen pen, int count, int stems, bool width, bool done, int steps);
+
+// Type 2 byte 255 is signed 16.16, unlike the DICT operand encodings.
+fn cf_number(native.View program, int at, int code) -> option<(f32,int)> {
+    let size = native.length(program);
+    if code == 28 && at+2 <= size { return some((sf_signed(sf16(program,at)),at+2)); }
+    if code >= 32 && code <= 246 { return some((math.from_int(code)-139.0,at)); }
+    if code >= 247 && code <= 254 && at < size {
+        let byte = native.u8(program,at);
+        if code < 251 { return some((math.from_int(108+(code-247)*256+byte),at+1)); }
+        return some((-math.from_int(108+(code-251)*256+byte),at+1));
+    }
+    if code == 255 && at+4 <= size {
+        let upper = sf_signed(sf16(program,at));
+        let fraction = math.from_int(sf16(program,at+2))/65536.0;
+        return some((upper+fraction,at+4));
+    }
+    return none();
+}
+
+// The encoded subroutine numbers favor the short operand forms. Check
+// the biased number before converting it to an unsigned array index.
+fn cf_subroutine(native.View data, CfIndex index, f32 value) -> option<native.View> {
+    let bias = if index.count < 1240 { 107.0 } else if index.count < 33900 { 1131.0 } else { 32768.0 };
+    let number = value+bias;
+    if number < 0.0 || math.floor(value) != value { return none(); }
+    return cf_item(data,index,math.saturating_int(number));
+}
+
+// hmtx supplies the actual advance. Skip an optional leading width
+// only once and only at a width-carrying operator.
+fn cf_moveto(native.Buffer edges, CfState state, native.View args, int code) -> option<CfPen> {
+    let size = if code == 21 { 2 } else { 1 };
+    let skip = if !state.width && state.count == size+1 { 1 } else { 0 };
+    if state.count != size+skip { return none(); }
+    let mut target = state.pen.at;
+    if code == 21 { target = cf_pair(target,args,skip); }
+    else if code == 22 { target.x += cf_arg(args,skip); }
+    else { target.y += cf_arg(args,skip); }
+    return cf_move(edges,state.pen,target);
+}
+
+// Dispatch a drawing operator after the stack has been filled.
+fn cf_draw(native.Buffer edges, CfState state, native.View args, int code) -> option<CfPen> {
+    let pen = state.pen;
+    let n = state.count;
+    if !pen.drawing { return none(); }
+    if code == 5 || code == 8 || code == 24 || code == 25 {
+        return cf_segments(edges,pen,args,n,code);
+    }
+    if code == 6 || code == 7 { return cf_axis_lines(edges,pen,args,n,code); }
+    if code == 26 || code == 27 || code == 30 || code == 31 {
+        return cf_axis_curves(edges,pen,args,n,code);
+    }
+    if code >= 1234 && code <= 1237 { return cf_flex(edges,pen,args,n,code-1200); }
+    return none();
+}
+
+// Follow calls only within the selected font. A shared instruction
+// budget also bounds programs built from many repeated short calls.
+fn cf_execute(native.View data, CfFont font, native.View program, native.Buffer stack,
+    native.Buffer edges, mut CfState state, int depth) -> option<CfState> {
+    let size = native.length(program);
+    let args = native.view(stack);
+    let mut at = 0;
+    while at < size {
+        if state.steps >= 131072 { return none(); }
+        state.steps += 1;
+        let mut code = native.u8(program,at);
+        at += 1;
+        if code == 28 || code >= 32 {
+            if state.count >= 48 { return none(); }
+            let (value,next) = cf_number(program,at,code)?;
+            native.put_u32(stack,state.count*4,math.bits(value));
+            state.count += 1;
+            at = next;
+            continue;
+        }
+        if code == 11 {
+            if depth == 0 { return none(); }
+            return some(state);
+        }
+        if code == 10 || code == 29 {
+            if depth >= 10 || state.count == 0 { return none(); }
+            state.count -= 1;
+            let index = if code == 10 { font.local } else { font.global };
+            let sub = cf_subroutine(data,index,cf_arg(args,state.count))?;
+            state = cf_execute(data,font,sub,stack,edges,state,depth+1)?;
+            if state.pen.path.status != 0 || state.done { return some(state); }
+            continue;
+        }
+        if code == 12 {
+            if at >= size { return none(); }
+            code = 1200+native.u8(program,at);
+            at += 1;
+        }
+        if code == 14 {
+            if state.count != 0 && (state.width || state.count != 1) { return none(); }
+            if state.pen.drawing {
+                state.pen = cf_line(edges,state.pen,state.pen.origin)?;
+            }
+            state.done = true;
+            return some(state);
+        }
+        if code == 1 || code == 3 || code == 18 || code == 23 || code == 19 || code == 20 {
+            if state.width && state.count%2 != 0 { return none(); }
+            state.stems += state.count/2;
+            if state.stems > 96 { return none(); }
+            if code == 19 || code == 20 {
+                at += (state.stems+7)/8;
+                if at > size { return none(); }
+            }
+        } else if code == 4 || code == 21 || code == 22 {
+            state.pen = cf_moveto(edges,state,args,code)?;
+        } else {
+            state.pen = cf_draw(edges,state,args,code)?;
+        }
+        if state.pen.path.status != 0 { return some(state); }
+        state.width = true;
+        state.count = 0;
+    }
+    return none();
+}
+
+// Start each glyph with a fresh 48-element argument stack. Treat
+// invalid or truncated outlines as errors instead of returning a prefix.
+fn cf_outline(native.View file, SfntFace face, int glyph, native.Buffer stack,
+    native.Buffer edges) -> option<SfPath> {
+    let path = sf_empty(0,face.units);
+    if native.capacity(stack) < 192 { return some(sf_empty(2,face.units)); }
+    if !native.contains_range(native.length(file),face.cff,face.cff_size) { return none(); }
+    let data = native.slice(file,face.cff,face.cff_size);
+    let font = cf_open(data,glyph,face.glyphs)?;
+    let program = cf_item(data,font.glyphs,glyph)?;
+    let zero = SfPoint(0.0,0.0);
+    let start = CfState(CfPen(path,zero,zero,false),0,0,false,false,0);
+    let state = cf_execute(data,font,program,stack,edges,start,0)?;
+    if state.pen.path.status != 0 { return some(sf_empty(state.pen.path.status,face.units)); }
+    if !state.done { return none(); }
+    return some(state.pen.path);
+}

@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Area coverage for unhinted text. Each output cell stores the change
+// in coverage across its left boundary. Integrating those differences
+// along the scanline fills counters and holes with nonzero winding.
+// The scale, pixel offsets and accumulation order preserve the previous
+// Lantern font renderer's measurements. See assets/fonts/LICENSE-fontdue.
+use std math;
+use native;
+
+copy struct SfBox(int width, int height, f32 x, f32 y, f32 dx, f32 dy, f32 scale);
+
+// A signed fractional part keeps pixel alignment for negative bearings.
+fn sf_fract(f32 value) -> f32 {
+    if value < 0.0 { return value-math.ceil(value); }
+    return value-math.floor(value);
+}
+
+// Place the upper left of the ink relative to the text baseline. Width
+// and height are integral pixel extents including partial boundary cells.
+export fn type_box(SfPath path, int units, f32 px) -> SfBox {
+    let empty = SfBox(0,0,0.0,0.0,0.0,0.0,0.0);
+    if units < 16 || units > 16384 || !math.finite(px) || px <= 0.0 ||
+        path.status != 0 || path.count == 0 { return empty; }
+    let scale = px/math.from_int(units);
+    let x = path.left*scale;
+    let low = path.low*scale;
+    let w = (path.right-path.left)*scale;
+    let h = (path.high-path.low)*scale;
+    if !math.finite(x) || !math.finite(low) || !math.finite(w) || !math.finite(h) ||
+        w < 0.0 || h < 0.0 { return empty; }
+    let mut dx = sf_fract(x);
+    if dx < 0.0 { dx += 1.0; }
+    let mut dy = sf_fract(1.0-sf_fract(h)-sf_fract(low));
+    if dy < 0.0 { dy += 1.0; }
+    return SfBox(math.saturating_int(math.ceil(w+dx)),math.saturating_int(math.ceil(h+dy)),
+        math.floor(x),math.floor(-h-low),dx,dy,scale);
+}
+
+// Add the oriented area left by a segment inside one pixel. The next
+// cell carries its remaining contribution, including at the row end.
+fn sf_area(native.Buffer sums, int i, f32 height, f32 fraction) {
+    let view = native.view(sums);
+    let head = math.from_bits(native.u32(view,i*4));
+    let tail = math.from_bits(native.u32(view,i*4+4));
+    let right = height*fraction;
+    native.put_u32(sums,i*4,math.bits(head+(height-right)));
+    native.put_u32(sums,i*4+4,math.bits(tail+right));
+}
+
+// A line travelling toward smaller coordinates begins in the cell on
+// the lower side of an integral boundary. Clamp negative zero to zero.
+fn sf_cell(f32 p, bool backward) -> int {
+    if p <= 0.0 { return 0; }
+    if backward { return math.saturating_int(math.ceil(p))-1; }
+    return math.saturating_int(p);
+}
+
+// Clip arithmetic to the computed bitmap before stepping the pixel
+// grid. Even a forged edge list cannot advance outside the output.
+fn sf_line(native.Buffer sums, SfBox box, SfPoint a, SfPoint b, int budget) -> option<int> {
+    let sx = if b.x < a.x { -1.0 } else { 1.0 };
+    let sy = if b.y < a.y { -1.0 } else { 1.0 };
+    let x = a.x*box.scale+box.dx;
+    let y = a.y*box.scale+box.dy;
+    let xend = b.x*box.scale+box.dx;
+    let yend = b.y*box.scale+box.dy;
+    if !math.finite(x) || !math.finite(y) || !math.finite(xend) || !math.finite(yend) ||
+        x < 0.0 || xend < 0.0 || y < 0.0 || yend < 0.0 { return none(); }
+    if y == yend { return some(budget); }
+    let mut col = sf_cell(x,sx < 0.0);
+    let mut row = sf_cell(y,sy < 0.0);
+    let last_col = sf_cell(xend,b.x > a.x);
+    let last_row = sf_cell(yend,sy > 0.0);
+    if col > box.width || last_col > box.width || row >= box.height || last_row >= box.height {
+        return none();
+    }
+    let steps = math.abs_diff(col,last_col)+math.abs_diff(row,last_row);
+    if steps >= budget { return none(); }
+    let mut vx = math.from_int(col)+(if sx > 0.0 { 1.0 } else { 0.0 });
+    let mut vy = math.from_int(row)+(if sy > 0.0 { 1.0 } else { 0.0 });
+    let dx = (b.x-a.x)*box.scale;
+    let dy = (b.y-a.y)*box.scale;
+    let ix = if b.x != a.x { (1.0/(b.x-a.x))*(1.0/box.scale) } else { 0.0 };
+    let iy = (1.0/(b.y-a.y))*(1.0/box.scale);
+    let mut tx = (vx-x)*ix;
+    let mut ty = (vy-y)*iy;
+    let mut prev_x = x;
+    let mut prev_y = y;
+    for i in 0..steps {
+        let at = row*box.width+col;
+        let mut next_x = vx;
+        let mut next_y = tx*dy+y;
+        if col != last_col && (row == last_row || tx < ty) {
+            tx += math.abs(ix);
+            vx += sx;
+            col = if col < last_col { col+1 } else { col-1 };
+        } else {
+            next_y = vy;
+            next_x = if a.x == b.x { x } else { ty*dx+x };
+            ty += math.abs(iy);
+            vy += sy;
+            row = if row < last_row { row+1 } else { row-1 };
+        }
+        if !math.finite(next_y) || !math.finite(next_x) { return none(); }
+        sf_area(sums,at,prev_y-next_y,sf_fract((prev_x+next_x)*0.5));
+        prev_x = next_x;
+        prev_y = next_y;
+    }
+    sf_area(sums,last_row*box.width+last_col,prev_y-yend,sf_fract((prev_x+xend)*0.5));
+    return some(budget-steps-1);
+}
+
+// Turn integrated area into an unsigned eight-bit coverage value.
+fn sf_alpha(f32 value) -> int {
+    return math.saturating_int(math.min(255.0,math.abs(value)*255.9));
+}
+
+// Integrate in four-cell groups. Read all differences in a group
+// before packing its bytes over the consumed prefix of the same buffer.
+fn sf_integrate(native.Buffer sums, int size) {
+    let raw = native.view(sums);
+    let mut carry = 0.0;
+    for i in 0..((size+3)/4) {
+        let at = i*16;
+        let a = math.from_bits(native.u32(raw,at));
+        let b = math.from_bits(native.u32(raw,at+4));
+        let c = math.from_bits(native.u32(raw,at+8));
+        let d = math.from_bits(native.u32(raw,at+12));
+        let ab = a+b;
+        let abc = (c+b)+a;
+        let all = (d+c)+ab;
+        native.put_u8(sums,4*i,sf_alpha(a+carry));
+        native.put_u8(sums,4*i+1,sf_alpha(ab+carry));
+        native.put_u8(sums,4*i+2,sf_alpha(abc+carry));
+        carry += all;
+        native.put_u8(sums,4*i+3,sf_alpha(carry));
+    }
+}
+
+// Return a complete mask in the first width*height bytes. The four
+// extra floats cover the last edge and final integration group. Split
+// vertical segments into their own pass for consistent rounding.
+export fn type_mask(native.View edges, SfPath path, SfBox box, native.Buffer sums) -> bool {
+    if path.status != 0 || path.count > 262144 || path.count*16 > native.length(edges) ||
+        box.width == 0 || box.height == 0 || box.width > 16777216/box.height ||
+        !math.finite(box.scale) || box.scale <= 0.0 ||
+        native.overlaps(edges,native.view(sums)) { return false; }
+    let size = box.width*box.height;
+    let bytes_needed = (size+4)*4;
+    if native.capacity(sums) < bytes_needed { return false; }
+    native.fill_u8(sums,0,bytes_needed,0);
+    let mut budget = 33554432;
+    for pass in 0..2 {
+        for i in 0..path.count {
+            let at = i*16;
+            let reverse = path.winding > 0.0;
+            let a = sf_point(edges,if reverse { at+8 } else { at });
+            let b = sf_point(edges,if reverse { at } else { at+8 });
+            if (a.x == b.x) != (pass == 0) { continue; }
+            let from = SfPoint(a.x-path.left,path.high-a.y);
+            let to = SfPoint(b.x-path.left,path.high-b.y);
+            let some(rest) = sf_line(sums,box,from,to,budget) else { return false; };
+            budget = rest;
+        }
+    }
+    sf_integrate(sums,size);
+    return true;
+}

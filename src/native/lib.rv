@@ -39,6 +39,14 @@ pub mod render3d;
 pub mod replay;
 #[cfg(feature = "rustv")]
 mod rustv;
+// Even the comparison renderer uses the same portable image and font
+// kernels. They need no window driver or graphics device.
+#[cfg(not(feature = "rustv"))]
+mod portable {
+    include!(concat!(env!("OUT_DIR"), "/lantern.rs"));
+}
+#[cfg(not(feature = "rustv"))]
+pub(crate) use portable::rustv;
 #[cfg(feature = "rustv")]
 pub use rustv::pointer::PointerContact;
 pub mod scene;

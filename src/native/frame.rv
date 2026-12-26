@@ -1612,6 +1612,25 @@ mod tests {
     }
 
     #[test]
+    fn fade_endpoints_keep_rgb_and_force_opaque_alpha() {
+        for amount in [-5.0, -0.0, 0.0, 0.5, 1.0, 1.25] {
+            let mut frame = Frame::new(3, 1);
+            frame.clear_transparent();
+            frame.set_argb(0, 0, 0x8040_2010);
+            frame.set(1, 0, Color::rgb(7, 8, 9));
+            frame.fade(Color::rgb(10, 20, 30), amount);
+            let expected = if amount <= 0.0 {
+                [0xff40_2010, 0xff07_0809, 0xff00_0000]
+            } else if amount >= 1.0 {
+                [0xff0a_141e; 3]
+            } else {
+                [0xff25_1a17, 0xff08_0e13, 0xff05_0a0f]
+            };
+            assert_eq!(frame.pixels(), &expected);
+        }
+    }
+
+    #[test]
     fn transparent_clear_and_argb_draws_preserve_overlay_alpha() {
         let mut frame = Frame::new(2, 1);
         frame.clear(Color::rgb(10, 20, 30));

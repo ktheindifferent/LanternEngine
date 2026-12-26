@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// CFF 1 directory (Adobe Technical Note 5176). Every offset is relative
+// to the bounded CFF table. INDEX offsets are one-based within the data.
+use native;
+
+copy struct CfIndex(int offsets, int width, int count, int base, int end);
+copy struct CfDict(int strings, int private_at, int private_size, int subrs,
+    int font_dicts, int select_at, int charset);
+copy struct CfFont(CfIndex glyphs, CfIndex global, CfIndex local, int charset);
+
+// Read a previously checked entry of a variable-width offset array.
+fn cf_offset(native.View data, int at, int width) -> int {
+    let mut n = 0;
+    for i in 0..width { n = (n<<8) | native.u8(data,at+i); }
+    return n;
+}
+
+// Treat an empty INDEX as just a zero count. Check both ends up front.
+// Check interior offsets in pairs on demand, including repeated offsets.
+fn cf_index(native.View data, int start) -> option<CfIndex> {
+    let size = native.length(data);
+    if !native.contains_range(size,start,2) { return none(); }
+    let count = sf16(data,start);
+    if count == 0 { return some(CfIndex(0,0,0,0,start+2)); }
+    if start+2 >= size { return none(); }
+    let width = native.u8(data,start+2);
+    let offsets = start+3;
+    let base = offsets+width*(count+1);
+    if width == 0 || width > 4 || base > size ||
+        cf_offset(data,offsets,width) != 1 { return none(); }
+    let last = cf_offset(data,base-width,width);
+    if last == 0 || last-1 > size-base { return none(); }
+    return some(CfIndex(offsets,width,count,base,base+last-1));
+}
+
+// The offset after the selected element is its exclusive bound.
+fn cf_item(native.View data, CfIndex index, int number) -> option<native.View> {
+    if number >= index.count { return none(); }
+    let at = index.offsets+number*index.width;
+    let first = cf_offset(data,at,index.width);
+    let end = cf_offset(data,at+index.width,index.width);
+    if first == 0 || end < first || end-1 > index.end-index.base { return none(); }
+    return some(native.slice(data,index.base+first-1,end-first));
+}
+
+// Negative and real DICT operands may occur in unrelated entries but
+// cannot serve as file offsets. Distinguish them from a legal zero.
+fn cf_operand(native.View data, int at, int code) -> option<(int,int)> {
+    let length = native.length(data);
+    let invalid = 0xffffffff;
+    if code >= 32 && code <= 246 {
+        if code < 139 { return some((invalid,at)); }
+        return some((code-139,at));
+    }
+    if code >= 247 && code <= 254 && at < length {
+        if code >= 251 { return some((invalid,at+1)); }
+        return some(((code-247)*256+native.u8(data,at)+108,at+1));
+    }
+    if code == 28 && at+2 <= length {
+        let n = sf16(data,at);
+        return some((if n >= 32768 { invalid } else { n },at+2));
+    }
+    if code == 29 && at+4 <= length {
+        let n = sf32(data,at);
+        return some((if n >= 0x80000000 { invalid } else { n },at+4));
+    }
+    if code == 30 {
+        for i in at..length {
+            let byte = native.u8(data,i);
+            if (byte&15) == 15 || byte >= 240 { return some((invalid,i+1)); }
+            if (byte&15) == 13 || (byte>>4) == 13 { return none(); }
+        }
+    }
+    return none();
+}
+
+// Read only structural operands. Font and private dictionaries use
+// the same encoding. Hint values and names never become executable.
+fn cf_dict(native.View data) -> option<CfDict> {
+    let length = native.length(data);
+    if length > 65535 { return none(); }
+    let mut result = CfDict(0,0,0,0,0,0,0);
+    let mut at = 0;
+    let mut count = 0;
+    let mut first = 0;
+    let mut second = 0;
+    while at < length {
+        let mut code = native.u8(data,at);
+        at += 1;
+        if code >= 28 {
+            let (value,end) = cf_operand(data,at,code)?;
+            at = end;
+            if count == 0 { first = value; }
+            if count == 1 { second = value; }
+            count += 1;
+            if count > 48 { return none(); }
+            continue;
+        }
+        if code == 12 {
+            if at >= length { return none(); }
+            code = 1200+native.u8(data,at);
+            at += 1;
+        }
+        if code == 18 {
+            if count != 2 || first == 0xffffffff || second == 0xffffffff { return none(); }
+            result.private_size = first;
+            result.private_at = second;
+        } else if code == 15 || code == 17 || code == 19 || code == 1236 || code == 1237 {
+            if count != 1 || first == 0xffffffff { return none(); }
+            if code == 15 { result.charset = first; }
+            if code == 17 { result.strings = first; }
+            if code == 19 { result.subrs = first; }
+            if code == 1236 { result.font_dicts = first; }
+            if code == 1237 { result.select_at = first; }
+        } else if code == 1206 && (count != 1 || first != 2) {
+            return none();
+        }
+        count = 0;
+    }
+    if count != 0 { return none(); }
+    return some(result);
+}
+
+// CID-keyed fonts map a glyph to a Font DICT by byte or by range.
+// The last range ends at the glyph count, with no trailing selector.
+fn cf_select(native.View data, int at, int glyph, int count) -> option<int> {
+    let length = native.length(data);
+    if glyph >= count || at >= length { return none(); }
+    let format = native.u8(data,at);
+    if format == 0 && at+1+count <= length { return some(native.u8(data,at+1+glyph)); }
+    if format != 3 || at+3 > length { return none(); }
+    let ranges = sf16(data,at+1);
+    let base = at+3;
+    if ranges == 0 || ranges > count || base+3*ranges+2 > length ||
+        sf16(data,base) != 0 || sf16(data,base+3*ranges) != count { return none(); }
+    let mut low = 0;
+    let mut high = ranges;
+    while low < high {
+        let mid = (low+high)/2;
+        let entry = base+3*mid;
+        if glyph < sf16(data,entry) { high = mid; }
+        else if glyph >= sf16(data,entry+3) { low = mid+1; }
+        else { return some(native.u8(data,entry+2)); }
+    }
+    return none();
+}
+
+// Private offset is absolute within CFF. Subrs is relative to the
+// beginning of that private dictionary and may point past its end.
+fn cf_locals(native.View data, CfDict dict) -> option<CfIndex> {
+    let empty = CfIndex(0,0,0,0,0);
+    if dict.private_size == 0 { return some(empty); }
+    if !native.contains_range(native.length(data),dict.private_at,dict.private_size) { return none(); }
+    let info = cf_dict(native.slice(data,dict.private_at,dict.private_size))?;
+    if info.subrs == 0 { return some(empty); }
+    if info.subrs < dict.private_size { return none(); }
+    return cf_index(data,dict.private_at+info.subrs);
+}
+
+// OpenType carries a single font per CFF table. Resolve the directory
+// and the selected glyph's local subroutines without allocating a map.
+fn cf_open(native.View data, int glyph, int glyphs) -> option<CfFont> {
+    if native.length(data) < 4 || native.u8(data,0) != 1 || native.u8(data,2) < 4 ||
+        native.u8(data,3) == 0 || native.u8(data,3) > 4 || glyph >= glyphs { return none(); }
+    let names = cf_index(data,native.u8(data,2))?;
+    let tops = cf_index(data,names.end)?;
+    if names.count != 1 || tops.count != 1 { return none(); }
+    let top = cf_dict(cf_item(data,tops,0)?)?;
+    let strings = cf_index(data,tops.end)?;
+    let shared = cf_index(data,strings.end)?;
+    if top.strings < shared.end { return none(); }
+    let chars = cf_index(data,top.strings)?;
+    if chars.count != glyphs { return none(); }
+    let mut dict = top;
+    if top.font_dicts != 0 || top.select_at != 0 {
+        if top.font_dicts < shared.end || top.select_at < shared.end { return none(); }
+        let fonts = cf_index(data,top.font_dicts)?;
+        let number = cf_select(data,top.select_at,glyph,glyphs)?;
+        dict = cf_dict(cf_item(data,fonts,number)?)?;
+    }
+    let local = cf_locals(data,dict)?;
+    return some(CfFont(chars,shared,local,top.charset));
+}
