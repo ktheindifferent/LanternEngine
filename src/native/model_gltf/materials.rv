@@ -1,0 +1,75 @@
+use rust native;
+//! Resolve texture, sampler and image references before constructing PBR materials.
+
+use super::{Field, GltfImportOptions, PbrAlphaMode, PbrMaterialAsset, PbrTextureRef,
+    Read, Vec3, invalid, texture_ref};
+
+/// Prefer the WebP image when provided. The core source can supply a fallback
+/// for other clients and must also refer to an existing image when present.
+fn texture_sources(&Field doc) -> Read<list<usize>> {
+    let count = len(doc.many("images")?);
+    let samplers = len(doc.many("samplers")?);
+    let mut sources = Vec::new();
+    for texture in doc.many("textures")? {
+        texture.reference("sampler", samplers)?;
+        let fallback = texture.reference("source", count)?;
+        let webp = match texture.get("extensions")? {
+            some(ext) => ext.get("EXT_texture_webp")?,
+            none() => none(),
+        };
+        let id = match webp {
+            some(field) => field.reference("source", count)?,
+            none() => fallback,
+        };
+        push(sources, id.ok_or_else(|| invalid("missing texture source"))?);
+    }
+    ok(sources)
+}
+
+/// Translate glTF texture indices to Lantern's stable image asset identifiers.
+fn texture(&Field owner, &str name, &[usize] sources, &str prefix) -> Read<option<PbrTextureRef>> {
+    let some(info) = owner.get(name)? else { return ok(none()); };
+    let id = info.index("index")?;
+    let image = sources.get(id).ok_or_else(|| invalid("invalid glTF texture reference"))?;
+    let uv = unwrap_or(info.number("texCoord")?, 0);
+    ok(some(texture_ref(prefix, *image, uv as u32)))
+}
+
+/// Read metallic/roughness materials. Missing factors have the glTF defaults.
+pub(super) fn import_materials(&Field doc, &GltfImportOptions options) -> Read<list<PbrMaterialAsset>> {
+    let sources = texture_sources(doc)?;
+    let prefix = &options.texture_id_prefix;
+    let empty = Field::Object(Default::default());
+    let mut materials = Vec::new();
+    for (index, material) in doc.many("materials")?.iter().enumerate() {
+        let pbr = unwrap_or(material.get("pbrMetallicRoughness")?, &empty);
+        let normal = unwrap_or(material.get("normalTexture")?, &empty);
+        let occlusion = unwrap_or(material.get("occlusionTexture")?, &empty);
+        let extensions = unwrap_or(material.get("extensions")?, &empty);
+        let emission = unwrap_or(extensions.get("KHR_materials_emissive_strength")?, &empty);
+        let alpha_mode = match unwrap_or(material.label("alphaMode")?, "OPAQUE") {
+            "OPAQUE" => PbrAlphaMode::Opaque,
+            "MASK" => PbrAlphaMode::Mask { cutoff: material.factor("alphaCutoff", 0.5)? },
+            "BLEND" => PbrAlphaMode::Blend,
+            _ => return err(invalid("invalid alphaMode")),
+        };
+        push(materials, PbrMaterialAsset {
+            name: material.named("material", index)?,
+            base_color_factor: pbr.vector("baseColorFactor", [1.0;4])?,
+            base_color_texture: texture(pbr, "baseColorTexture", &sources, prefix)?,
+            metallic_factor: pbr.factor("metallicFactor", 1.0)?,
+            roughness_factor: pbr.factor("roughnessFactor", 1.0)?,
+            metallic_roughness_texture: texture(pbr, "metallicRoughnessTexture", &sources, prefix)?,
+            normal_texture: texture(material, "normalTexture", &sources, prefix)?,
+            normal_scale: normal.factor("scale", 1.0)?,
+            occlusion_texture: texture(material, "occlusionTexture", &sources, prefix)?,
+            occlusion_strength: occlusion.factor("strength", 1.0)?,
+            emissive_factor: Vec3::from(material.vector("emissiveFactor", [0.0;3])?),
+            emissive_texture: texture(material, "emissiveTexture", &sources, prefix)?,
+            emissive_strength: emission.factor("emissiveStrength", 1.0)?,
+            alpha_mode,
+            double_sided: material.flag("doubleSided")?,
+        });
+    }
+    ok(materials)
+}

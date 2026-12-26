@@ -42,7 +42,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ktheindifferent/RustV
-          ref: a5a03b0cdc91d57b3c1ed95a097ac50243d0e307
+          ref: 3537d2eef3aec698d76869e405850b3b4375ac2a
           path: .rustv-tools
           persist-credentials: false
       - name: Prepare matching RustV compiler and importer

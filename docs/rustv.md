@@ -9,7 +9,7 @@ Lantern’s default build combines the [native RustV engine](../src/native/lib.r
 
 ## Build and test
 
-Install the [native prerequisites](../README.md#native-prerequisites) and a matching `rustv1` and `rustv-import` pair from [RustV 0.1.0-dev](https://github.com/ktheindifferent/RustV/tree/a5a03b0cdc91d57b3c1ed95a097ac50243d0e307). Use the SDK for your **build machine** even when targeting another platform. Keep both executables together. Build the pair in the RustV checkout with `make build/rustv1 build/rustv-import build/sdk.version`. Put them on `PATH`, point `RUSTV_SDK` at the SDK directory, or select the compiler directly with `RUSTV_COMPILER`.
+Install the [native prerequisites](../README.md#native-prerequisites) and a matching `rustv1` and `rustv-import` pair from [RustV 0.1.0-dev](https://github.com/ktheindifferent/RustV/tree/3537d2eef3aec698d76869e405850b3b4375ac2a). Use the SDK for your **build machine** even when targeting another platform. Keep both executables together. Build the pair in the RustV checkout with `make build/rustv1 build/rustv-import build/sdk.version`. Put them on `PATH`, point `RUSTV_SDK` at the SDK directory, or select the compiler directly with `RUSTV_COMPILER`.
 
 ```sh
 export RUSTV_COMPILER=/absolute/path/to/rustv1
@@ -28,6 +28,42 @@ scripts/check-rustv.sh
 ```
 
 Both configurations require RustV. The `rustv` feature is enabled by default. Disabling it selects the reference calculations in the native modules. The same native engine still manages scene resources, drivers, window lifetime, input, audio, model loading, graphics submissions and platform callbacks.
+
+## Compile the engine directly on Linux
+
+Use [the RustV build driver](../src/sdk_build.rv) for the two-library Linux
+SDK. It translates the engine and binds a local RustV-SDL library. The
+Cargo compatibility build is independent of this path.
+
+Set `RUSTV_COMPILER` to the absolute path of a RustV compiler with its
+matching importer. Set `RUSTV_SDL_DIR` to a checkout of
+[RustV-SDL](https://github.com/ktheindifferent/RustV-SDL). From the
+LanternEngine root, create a new output directory for each build.
+
+```sh
+mkdir -p target
+out=$(mktemp -d "$PWD/target/lantern.XXXXXXXX")
+backend=$(command -v rustc)
+cmake -S "$RUSTV_SDL_DIR/port/cmake" -B "$out/sdl" -G Ninja \
+    -DRUSTV_SDL_PROFILE=full -DRUSTV_SDL_BINDINGS=ON \
+    -DRUSTV_COMPILER="$RUSTV_COMPILER" -DRUSTV_NATIVE_RUSTC="$backend"
+cmake --build "$out/sdl" --target SDL3-rustv
+"$RUSTV_COMPILER" project lower src/sdk_build.rv > "$out/build_engine.rs"
+"$backend" --edition=2024 "$out/build_engine.rs" -o "$out/build-engine"
+"$out/build-engine" "$RUSTV_COMPILER" "$backend" "$out/sdl/libsdl3_sys.rlib" "$out/engine"
+```
+
+Keep `engine/liblantern_engine.rlib` and `sdl/libsdl3_sys.rlib` together.
+The second library contains the RustV client declarations and SDL objects.
+The driver uses the installed Rust backend and ordinary system libraries.
+It never resolves packages. For a smaller player that consumes prepared
+packs, append `--player` to omit the [authoring modules](model_asset_packs.md#import-a-scene).
+Use `--test` with a fresh output directory to build a test binary.
+
+```sh
+"$out/build-engine" "$RUSTV_COMPILER" "$backend" "$out/sdl/libsdl3_sys.rlib" "$out/checks" --test
+SDL_VIDEO_DRIVER=dummy SDL_AUDIO_DRIVER=dummy "$out/checks/lantern-tests" model_gltf::
+```
 
 ## Build a scene with the Lantern SDK
 
@@ -341,7 +377,7 @@ separately. For the CPU canvas and WebGL the method returns `none()`.
 
 * Files in [src/native](../src/native) start with `use rust native;`. This profile preserves ownership, traits, macros, platform bindings and target-specific configuration. It uses the Rust backend and Cargo dependencies. Edit these files for the engine, examples and tests. For example, `"$RUSTV_COMPILER" project lower src/native/engine.rv` displays the generated code for one module.
 * The [build script](../build.rs) uses `project emit --modules-only` to generate the native module tree in Cargo’s `OUT_DIR`. The small Cargo entry points include that output. [The SDK-facing declarations](../src/native/sdk) are RustV too. Older binding builders read four specific `src/*.rs` files directly from the Git archive. After editing a declaration under `src/native/sdk`, run `scripts/rustv-api.sh --write` to refresh those generated copies. `scripts/check-rustv.sh` checks that the copies match. Cargo executes the code lowered from the RustV modules.
-* Every build compiles [the PNG kernels](../src/rustv/png.rv) with `emit-sync --slices`. The `gltf-import` feature adds [JPEG and WebP import](../src/rustv/image_import.rv). The `rustv` feature compiles the rest of the portable group. The adapter modules in [src/native/rustv](../src/native/rustv) translate records, borrow scratch storage and supply callbacks. The public API stays usable from Cargo games without a second graphics loop or runtime interpreter.
+* Every build compiles [the PNG kernels](../src/rustv/png.rv) with `emit-sync --slices`. The `gltf-import` feature adds [scene import](model_asset_packs.md#import-a-scene), [matrix decomposition](../src/rustv/gltf_transform.rv) and [JPEG and WebP import](../src/rustv/image_import.rv). The `rustv` feature compiles the rest of the portable group. The adapter modules in [src/native/rustv](../src/native/rustv) translate records, borrow scratch storage and supply callbacks. The public API stays usable from Cargo games without a second graphics loop or runtime interpreter.
 * The normal Cargo build uses the platform’s configured SDL dependency. A Lantern-enabled RustV SDK can select its own SDL implementation when it builds the binding. Check that choice with `rustv1 --sdl`.
 
 ## Build with a local RustV-SDL checkout

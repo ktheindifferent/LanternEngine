@@ -1,0 +1,90 @@
+use rust native;
+// SPDX-License-Identifier: GPL-3.0-only
+//! Standalone engine build for a matching RustV compiler and RustV-SDL.
+//! Run from the engine source root with an unused output directory.
+
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Report which phase failed without hiding compiler diagnostics.
+fn run(&mut Command command, &str phase) -> io::Result<()> {
+    let status = command.status().map_err(|error| io::Error::other(format!("{phase}: {error}")))?;
+    if !status.success() {
+        return err(io::Error::other(format!("{phase} exited with {status}")));
+    }
+    ok(())
+}
+
+/// Use deterministic module order and omit authoring-only kernels for a player.
+fn kernels(bool authoring) -> io::Result<list<PathBuf>> {
+    let mut sources = Vec::new();
+    for entry in fs::read_dir("src/rustv")? {
+        let path = entry?.path();
+        if !path.extension().is_some_and(|ext| ext == "rv") { continue; }
+        if !authoring && (path.ends_with("image_import.rv") ||
+            path.file_stem().is_some_and(|stem| stem.as_encoded_bytes().starts_with(b"gltf_"))) {
+            continue;
+        }
+        push(sources, path);
+    }
+    sources.sort();
+    if is_empty(sources) { return err(io::Error::other("missing Lantern kernel sources")); }
+    ok(sources)
+}
+
+/// Translate the native profile and the synchronous kernels directly. No
+/// manifest, package manager, foreign build script or dependency search path
+/// is required. The one input library comes from RustV-SDL's SDL3-rustv target.
+fn prepare(&Path compiler, &Path out, bool authoring) -> io::Result<()> {
+    run(Command::new(compiler).args(["project","emit","src/native","-o"])
+        .arg(out.join("lowered")).arg("--modules-only"), "native RustV")?;
+    run(Command::new(compiler).args(["emit-sync","--slices"]).args(kernels(authoring)?)
+        .arg("-o").arg(out.join("lantern.rs")), "portable RustV")
+}
+
+/// Bind exactly the caller-selected SDL interface. The host library includes
+/// SDL's native objects, so the engine can move with just that second file.
+fn compile(&Path backend, &Path binding, &Path out, bool tests, bool authoring) -> io::Result<()> {
+    let root = env::current_dir()?;
+    let mut sdl = OsString::from("sdl3_sys=");
+    sdl.push(binding);
+    let mut command = Command::new(backend);
+    command.env("OUT_DIR", out).env("CARGO_MANIFEST_DIR", &root)
+        .args(["--edition=2024","--crate-name","lantern_engine","--cfg",r#"feature="rustv""#])
+        .args(["--extern"]).arg(sdl)
+        .args(["-Cdebuginfo=0","-Copt-level=2","-Cmetadata=rustv_lantern_direct"]);
+    if authoring { command.args(["--cfg",r#"feature="gltf-import""#]); }
+    if tests {
+        command.args(["--test","-o"]).arg(out.join("lantern-tests"));
+    } else {
+        command.args(["--crate-type=rlib","-o"]).arg(out.join("liblantern_engine.rlib"));
+    }
+    command.arg(out.join("lowered/lib.rs"));
+    run(&mut command,"Lantern backend")
+}
+
+/// Create a fresh build tree and refuse accidental reuse of another job's
+/// files. The caller can cache the final pair by compiler and source hashes.
+fn main() -> io::Result<()> {
+    let args = env::args_os().skip(1).collect::<list<_>>();
+    if len(args) < 4 || len(args) > 6 ||
+        args[4..].iter().any(|flag| flag != "--test" && flag != "--player") {
+        return err(io::Error::other("usage: build-engine COMPILER BACKEND SDL.rlib NEW_DIRECTORY [--test] [--player]"));
+    }
+    let compiler = Path::new(&args[0]);
+    let backend = Path::new(&args[1]);
+    let binding = Path::new(&args[2]).canonicalize()?;
+    if !binding.is_file() || !binding.extension().is_some_and(|ext| ext == "rlib") {
+        return err(io::Error::other("expected the compiled RustV-SDL binding"));
+    }
+    let tests = args[4..].iter().any(|flag| flag == "--test");
+    let authoring = !args[4..].iter().any(|flag| flag == "--player");
+    fs::create_dir(&args[3])?;
+    let out = Path::new(&args[3]).canonicalize()?;
+    prepare(compiler, &out, authoring)?;
+    compile(backend, &binding, &out, tests, authoring)
+}

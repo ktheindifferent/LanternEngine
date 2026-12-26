@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// glTF 2.0 authoring. The host owns the file, index and attribute storage.
+// Offsets here are relative to the caller's bounded byte windows.
+use native;
+use std math;
+
+copy struct GlbParts(int json_at, int json_bytes, int blob_at, int blob_bytes);
+copy struct GlbSpan(int start, int end, int next);
+
+// Accept standalone JSON or a version-2 GLB. First comes JSON, then
+// optional BIN. Skip later unknown chunks only after checking each size.
+export fn gltf_parts(native.View file) -> GlbParts {
+    let n = native.length(file);
+    let bad = GlbParts(0,0,0,0);
+    if n == 0 || n > 0x7fffffff { return bad; }
+    if n < 4 || native.u32(file,0) != 0x46546c67 { return GlbParts(0,n,0,0); }
+    if n < 20 || native.u32(file,4) != 2 || native.u32(file,8) != n { return bad; }
+    let mut at = 12;
+    let mut count = 0;
+    let mut json = 0;
+    let mut bin = 0;
+    let mut size = 0;
+    while at < n {
+        if n-at < 8 { return bad; }
+        let width = native.u32(file,at);
+        let kind = native.u32(file,at+4);
+        at += 8;
+        if width > n-at || (width&3) != 0 { return bad; }
+        if count == 0 {
+            if kind != 0x4e4f534a || width == 0 { return bad; }
+            json = width;
+        } else if kind == 0x004e4942 {
+            if count != 1 { return bad; }
+            bin = at;
+            size = width;
+        } else if kind == 0x4e4f534a { return bad; }
+        count += 1;
+        at += width;
+    }
+    GlbParts(20,json,bin,size)
+}
+
+// Report exact index bytes for a valid document, or zero on failure.
+export fn gltf_index(native.View data, native.Buffer table) -> int {
+    let some(layout) = native.json_index(data,table) else { return 0; };
+    return layout.bytes;
+}
+
+// A successful span always advances. Invalid or truncated tables return
+// the empty sentinel and cannot trap a caller in a traversal loop.
+export fn gltf_token(native.View data, native.View table, int index) -> GlbSpan {
+    let some(t) = native.json_token(data,table,index) else { return GlbSpan(0,0,0); };
+    return GlbSpan(t.start,t.end,t.next);
+}
+
+// Decode one complete scalar string. The caller reserves at most its
+// quoted byte length, so an error cannot be mistaken for an empty string.
+export fn gltf_string(native.View quoted, native.Buffer output) -> int {
+    let some(size) = native.json_string(quoted,output) else { return ~0; };
+    return size;
+}
+
+// Validate an entire strided lane using subtraction and division before
+// forming any product of caller-supplied element counts and strides.
+export fn gltf_extent(int size, int start, int width, int stride, int count) -> bool {
+    if count == 0 || width == 0 || stride < width || start > size || width > size-start {
+        return false;
+    }
+    count-1 <= (size-start-width)/stride
+}
+
+// Read integer indices without routing large u32 values through a float.
+export fn gltf_unsigned(native.View input, int at, int kind) -> int {
+    if kind == 5121 && at < native.length(input) { return native.u8(input,at); }
+    if kind == 5123 && native.contains_range(native.length(input),at,2) { return native.u16(input,at); }
+    if kind == 5125 && native.contains_range(native.length(input),at,4) { return native.u32(input,at); }
+    ~0
+}
+
+// Decode glTF's byte, short and float component types. A malformed
+// component returns NaN, which the reader rejects before publishing.
+export fn gltf_component(native.View input, int at, int kind, bool normalized) -> f32 {
+    if kind == 5126 && !normalized && native.contains_range(native.length(input),at,4) {
+        return native.f32(input,at);
+    }
+    let byte = kind == 5120 || kind == 5121;
+    let signed = kind == 5120 || kind == 5122;
+    if !byte && kind != 5122 && kind != 5123 { return math.from_bits(0x7fc00000); }
+    let raw = gltf_unsigned(input,at,if byte { 5121 } else { 5123 });
+    if raw == ~0 { return math.from_bits(0x7fc00000); }
+    let span = if byte { 256 } else { 65536 };
+    let value = if signed && raw >= span/2 { -math.from_int(span-raw) } else { math.from_int(raw) };
+    if !normalized { return value; }
+    let maximum = if signed { span/2-1 } else { span-1 };
+    let unit = value*(1.0/math.from_int(maximum));
+    if unit < -1.0 { -1.0 } else { unit }
+}
+
+// Convert one hex digit in a percent-encoded URI. A value above 15
+// distinguishes an invalid digit from a valid zero.
+fn gltf_hex(int value) -> int {
+    if value >= 48 && value <= 57 { return value-48; }
+    let lower = value|32;
+    if lower >= 97 && lower <= 102 { return lower-87; }
+    16
+}
+
+// Decode a file URI relative to the model. Disallow schemes, absolute
+// roots and encoded separators. The host checks the canonical destination
+// too, since a symlink can leave the source directory without a "..".
+export fn gltf_relative(native.View uri, native.Buffer path) -> int {
+    let n = native.length(uri);
+    if n == 0 || n > native.capacity(path) || native.overlaps(uri,native.view(path)) { return 0; }
+    let mut i = 0;
+    let mut count = 0;
+    while i < n {
+        let mut ch = native.u8(uri,i);
+        i += 1;
+        if ch == 35 || ch == 63 { break; }
+        if ch == 37 {
+            if n-i < 2 { return 0; }
+            let hi = gltf_hex(native.u8(uri,i));
+            let lo = gltf_hex(native.u8(uri,i+1));
+            if hi >= 16 || lo >= 16 { return 0; }
+            ch = hi*16+lo;
+            i += 2;
+            if ch == 47 { return 0; }
+        }
+        if ch < 32 || ch == 127 || ch == 58 || ch == 92 || (count == 0 && ch == 47) {
+            return 0;
+        }
+        native.put_u8(path,count,ch);
+        count += 1;
+    }
+    count
+}

@@ -10,8 +10,30 @@ use std::fmt::{Display, Formatter};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use gltf::animation::util::ReadOutputs;
-use gltf::mesh::Mode;
+mod accessors;
+mod document;
+mod materials;
+mod scene;
+#[cfg(test)]
+mod checks;
+
+use accessors::{Data, Encoding};
+use document::{Field, Read, invalid, parse_document};
+use materials::import_materials;
+use scene::{import_animations, import_nodes, import_skins};
+
+/// Primitive topology from glTF 2.0. Lantern renders triangle lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Mode {
+    Points = 0,
+    Lines = 1,
+    LineLoop = 2,
+    LineStrip = 3,
+    Triangles = 4,
+    TriangleStrip = 5,
+    TriangleFan = 6,
+}
 
 use crate::{
     AnimationChannel, AnimationClip, AnimationInterpolation, Mat4, ModelAsset, ModelMeshAsset,
@@ -243,7 +265,7 @@ impl Error for GltfImportError {
     }
 }
 
-/// Imports a binary glTF file without changing its topology, UVs, PBR material
+/// Imports a glTF 2.0 JSON or binary file without changing its topology, UVs, PBR material
 /// identity, node hierarchy, skin or animation tracks.
 ///
 /// Image payloads are returned as PNG so the caller can write them to its asset
@@ -255,29 +277,27 @@ pub fn import_glb(
     &GltfImportOptions options,
 ) -> result<ImportedGltfModel, GltfImportError> {
     let path = path.as_ref();
-    let source_bytes = fs::read(path).map_err(|source| GltfImportError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let source_bytes = read_file(path,1024*1024*1024)?;
     if let some(size) = git_lfs_pointer_size(&source_bytes) {
         return err(GltfImportError::GitLfsPointer {
             path: path.to_path_buf(),
             size: some(size),
         });
     }
-    let gltf = parse_gltf(&source_bytes)?;
-    let source_directory = path.parent().unwrap_or_else(|| Path::new("."));
-    let buffers = load_buffers(&gltf, source_directory)?;
-    let images = load_images(&gltf, &buffers, source_directory, options)?;
+    let (doc, blob) = parse_gltf(&source_bytes)?;
+    let directory = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let buffers = load_buffers(&doc, blob, directory)?;
+    let data = Data::new(&doc, &buffers)?;
+    let images = load_images(&doc, &data, directory, options)?;
     let mut report = GltfImportReport {
         image_count: len(images),
         ..GltfImportReport::default()
     };
-    let materials = import_materials(&gltf, options);
-    let meshes = import_meshes(&gltf, &buffers, &mut report)?;
-    let nodes = import_nodes(&gltf);
-    let skins = import_skins(&gltf, &buffers);
-    let animations = import_animations(&gltf, &buffers, &meshes)?;
+    let materials = import_materials(&doc, options)?;
+    let meshes = import_meshes(&doc, &data, &mut report)?;
+    let nodes = import_nodes(&doc, &data)?;
+    let skins = import_skins(&doc, &data)?;
+    let animations = import_animations(&doc, &data, &nodes, &meshes)?;
 
     let name = options.model_name.clone().unwrap_or_else(|| {
         path.file_stem()
@@ -324,93 +344,55 @@ pub fn import_glb(
     })
 }
 
-fn parse_gltf(&[u8] source_bytes) -> result<gltf::Gltf, GltfImportError> {
-    let (json_bytes, blob) = if source_bytes.starts_with(b"glTF") {
-        let mut glb = gltf::binary::Glb::from_slice(source_bytes)
-            .map_err(|error| GltfImportError::Parse(error.to_string()))?;
-        (
-            glb.json.into_owned(),
-            glb.bin.take().map(std::borrow::Cow::into_owned),
-        )
-    } else {
-        (source_bytes.to_vec(), none())
-    };
-
-    let mut json: serde_json::Value = serde_json::from_slice(&json_bytes)
-        .map_err(|error| GltfImportError::Parse(error.to_string()))?;
-    normalize_ext_texture_webp(&mut json)?;
-    let normalized_json =
-        serde_json::to_vec(&json).map_err(|error| GltfImportError::Parse(error.to_string()))?;
-    let root = gltf::json::deserialize::from_slice(&normalized_json)
-        .map_err(|error| GltfImportError::Parse(error.to_string()))?;
-    let document = gltf::Document::from_json(root)
-        .map_err(|error| GltfImportError::Parse(error.to_string()))?;
-    ok(gltf::Gltf { document, blob })
-}
-
-fn normalize_ext_texture_webp(&mut serde_json::Value json) -> result<(), GltfImportError> {
-    let some(root) = json.as_object_mut() else {
-        return err(GltfImportError::Parse(
-            "the glTF JSON root must be an object".to_string(),
-        ));
-    };
-
-    if let some(textures) = root
-        .get_mut("textures")
-        .and_then(|value| value.as_array_mut())
-    {
-        for (index, texture) in textures.iter_mut().enumerate() {
-            let some(texture) = texture.as_object_mut() else {
-                continue;
-            };
-            let webp_source = texture
-                .get("extensions")
-                .and_then(|value| value.as_object())
-                .and_then(|extensions| extensions.get("EXT_texture_webp"));
-            let some(webp_extension) = webp_source else {
-                continue;
-            };
-            let source = webp_extension
-                .as_object()
-                .and_then(|extension| extension.get("source"))
-                .cloned()
-                .ok_or_else(|| {
-                    GltfImportError::Parse(format!(
-                        "textures[{index}].extensions.EXT_texture_webp.source is missing"
-                    ))
-                })?;
-            texture.insert("source".to_string(), source);
-
-            let remove_extensions = texture
-                .get_mut("extensions")
-                .and_then(|value| value.as_object_mut())
-                .is_some_and(|extensions| {
-                    extensions.remove("EXT_texture_webp");
-                    is_empty(extensions)
-                });
-            if remove_extensions {
-                texture.remove("extensions");
-            }
+/// Check the version and extension contract before loading external resources.
+fn parse_gltf(&[u8] source) -> Read<(Field,option<&[u8]>)> {
+    let parts = crate::rustv::rv_gltf_parts(source);
+    if parts.p_json_bytes == 0 { return err(invalid("invalid GLB header or chunk layout")); }
+    let at = parts.p_json_at as usize;
+    let root = parse_document(&source[at..at+parts.p_json_bytes as usize])?;
+    let asset = root.require("asset")?;
+    if asset.require("version")?.string()? != "2.0" ||
+       asset.label("minVersion")?.is_some_and(|s| s != "2.0") {
+        return err(invalid("expected glTF 2.0"));
+    }
+    for extension in root.many("extensionsRequired")? {
+        let name = extension.string()?;
+        if !matches!(name,"EXT_texture_webp" | "KHR_materials_emissive_strength") {
+            return err(invalid(format!("unsupported required glTF extension {name}")));
         }
     }
-
-    for declaration in ["extensionsRequired", "extensionsUsed"] {
-        let remove_declaration = root
-            .get_mut(declaration)
-            .and_then(|value| value.as_array_mut())
-            .is_some_and(|extensions| {
-                extensions.retain(|extension| extension != "EXT_texture_webp");
-                is_empty(extensions)
-            });
-        if remove_declaration {
-            root.remove(declaration);
+    let scenes = root.many("scenes")?;
+    root.reference("scene",len(scenes))?;
+    let nodes = root.many("nodes")?;
+    for scene in scenes {
+        for node in scene.many("nodes")? {
+            if node.unsigned()? >= len(nodes) { return err(invalid("invalid scene root")); }
         }
     }
-
-    ok(())
+    let bin = parts.p_blob_at as usize;
+    let blob = if bin == 0 { none() } else { some(&source[bin..bin+parts.p_blob_bytes as usize]) };
+    ok((root,blob))
 }
 
+/// Limit reads independently of the file's advertised length. Some data
+/// sources can grow between obtaining metadata and reading the final byte.
+fn read_file(&Path path, usize limit) -> Read<list<u8>> {
+    use std::io::Read as _;
+    let io_error = |source| GltfImportError::Io { path: path.to_path_buf(),source };
+    let metadata = fs::metadata(path).map_err(io_error)?;
+    if !metadata.is_file() || metadata.len() > limit as int {
+        return err(invalid("glTF asset must be a bounded regular file"));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path).map_err(io_error)?.take(limit as int+1)
+        .read_to_end(&mut bytes).map_err(io_error)?;
+    if len(bytes)>limit { return err(invalid("glTF asset grew past its size limit")); }
+    ok(bytes)
+}
+
+/// Recognize an unhydrated Git LFS pointer before checking file format.
 fn git_lfs_pointer_size(&[u8] bytes) -> option<int> {
+    if !bytes.starts_with(b"version ") { return none(); }
     let text = std::str::from_utf8(bytes).ok()?;
     let mut lines = text.lines();
     if lines.next()? != "version https://git-lfs.github.com/spec/v1" {
@@ -419,37 +401,45 @@ fn git_lfs_pointer_size(&[u8] bytes) -> option<int> {
     lines.find_map(|line| line.strip_prefix("size ")?.parse::<int>().ok())
 }
 
-fn load_buffers(
-    &gltf::Gltf gltf,
-    &Path source_directory,
-) -> result<list<list<u8>>, GltfImportError> {
-    let mut buffers = Vec::with_capacity(len(gltf.document.buffers()));
-    for buffer in gltf.document.buffers() {
-        let bytes = match buffer.source() {
-            gltf::buffer::Source::Bin => gltf
-                .blob
-                .as_ref()
-                .ok_or(GltfImportError::MissingBinaryBlob)?
-                .clone(),
-            gltf::buffer::Source::Uri(uri) => read_external_resource(source_directory, uri)?,
+/// Load the BIN chunk at most once. A buffer view must never see GLB padding.
+fn load_buffers(&Field doc, option<&[u8]> blob, &Path directory) -> Read<list<list<u8>>> {
+    let mut buffers = Vec::new();
+    let mut remaining = crate::ModelAssetPackLimits::default().max_pack_bytes;
+    for (index,buffer) in doc.many("buffers")?.iter().enumerate() {
+        let expected = buffer.index("byteLength")?;
+        if expected == 0 || expected > remaining { return err(invalid("invalid glTF buffer size")); }
+        let mut bytes = if let some(uri) = buffer.label("uri")? {
+            read_external_resource(directory,uri,remaining)?
+        } else {
+            let source = blob.ok_or(GltfImportError::MissingBinaryBlob)?;
+            if index != 0 || len(source) > remaining || len(source) > expected+3 { return err(invalid("invalid glTF BIN length")); }
+            source.to_vec()
         };
-        if len(bytes) < buffer.length() {
-            return err(GltfImportError::BufferOutOfBounds {
-                index: buffer.index(),
-                expected: buffer.length(),
-                actual: len(bytes),
-            });
+        if len(bytes) < expected {
+            return err(GltfImportError::BufferOutOfBounds { index, expected, actual: len(bytes) });
         }
-        push(buffers, bytes);
+        // Vec::truncate retains the allocation. Account for all bytes
+        // read even when a view only describes the start of a larger file.
+        remaining -= len(bytes);
+        bytes.truncate(expected);
+        push(buffers,bytes);
     }
     ok(buffers)
 }
 
-fn read_external_resource(&Path source_directory, &str uri) -> result<list<u8>, GltfImportError> {
+/// Resolve relative filenames against the canonical directory. Never
+/// dereference a network URI or allow a symlink into a sibling asset tree.
+fn read_external_resource(&Path source_directory, &str uri, usize limit) -> Read<list<u8>> {
     if uri.starts_with("data:") {
-        return decode_data_uri(uri);
+        return decode_uri(uri, limit);
     }
-    let candidate = source_directory.join(uri);
+    if len(uri) > 16384 { return err(invalid("glTF resource path is too long")); }
+    let mut path = list![0u8; uri.len()];
+    let size = crate::rustv::rv_gltf_relative(uri.as_bytes(), &mut path);
+    if size == 0 { return err(invalid("expected a local relative glTF URI")); }
+    let name = std::str::from_utf8(&path[..size as usize])
+        .map_err(|_| invalid("invalid UTF-8 in glTF URI"))?;
+    let candidate = source_directory.join(name);
     let source_root = fs::canonicalize(source_directory).map_err(|source| GltfImportError::Io {
         path: source_directory.to_path_buf(),
         source,
@@ -461,13 +451,16 @@ fn read_external_resource(&Path source_directory, &str uri) -> result<list<u8>, 
     if !canonical.starts_with(&source_root) {
         return err(GltfImportError::ExternalResourceEscapesSource(canonical));
     }
-    fs::read(&canonical).map_err(|source| GltfImportError::Io {
-        path: canonical,
-        source,
-    })
+    read_file(&canonical, limit)
 }
 
-fn decode_data_uri(&str uri) -> result<list<u8>, GltfImportError> {
+#[cfg(test)]
+fn decode_data_uri(&str uri) -> Read<list<u8>> {
+    decode_uri(uri, MAX_DATA_URI_DECODED_BYTES)
+}
+
+/// Validate the complete encoding and the caller's remaining allowance before allocating.
+fn decode_uri(&str uri, usize limit) -> Read<list<u8>> {
     let encoded = uri
         .strip_prefix("data:")
         .ok_or_else(|| GltfImportError::UnsupportedDataUri("missing data: prefix".to_string()))?;
@@ -533,9 +526,10 @@ fn decode_data_uri(&str uri) -> result<list<u8>, GltfImportError> {
         .ok_or_else(|| {
             GltfImportError::UnsupportedDataUri("decoded length overflowed".to_string())
         })?;
-    if decoded_length > MAX_DATA_URI_DECODED_BYTES {
+    let available = limit.min(MAX_DATA_URI_DECODED_BYTES);
+    if decoded_length > available {
         return err(GltfImportError::UnsupportedDataUri(format!(
-            "decoded payload requires {decoded_length} bytes; the importer limit is {MAX_DATA_URI_DECODED_BYTES} bytes"
+            "decoded payload needs {decoded_length} bytes with {available} remaining"
         )));
     }
 
@@ -553,6 +547,10 @@ fn decode_data_uri(&str uri) -> result<list<u8>, GltfImportError> {
         };
         quartet_length += 1;
         if quartet_length == 4 {
+            if (quartet[2] == 64 && quartet[1] & 15 != 0)
+                || (quartet[3] == 64 && quartet[2] != 64 && quartet[2] & 3 != 0) {
+                return err(GltfImportError::UnsupportedDataUri("nonzero base64 padding bits".to_string()));
+            }
             push(decoded, (quartet[0] << 2) | (quartet[1] >> 4));
             if quartet[2] != 64 {
                 push(decoded, (quartet[1] << 4) | (quartet[2] >> 2));
@@ -582,55 +580,36 @@ fn base64_value(u8 byte) -> option<u8> {
     }
 }
 
-fn load_images(
-    &gltf::Gltf gltf,
-    &[list<u8>] buffers,
-    &Path source_directory,
-    &GltfImportOptions options,
-) -> result<list<GltfImageAsset>, GltfImportError> {
-    let mut images = Vec::with_capacity(len(gltf.document.images()));
-    for image in gltf.document.images() {
-        let (bytes, mime_type) = match image.source() {
-            gltf::image::Source::View { view, mime_type } => {
-                let buffer = ok_or(buffers.get(view.buffer().index()),
-                    GltfImportError::ImageOutOfBounds {
-                        index: image.index(),
-                    },
-                )?;
-                let end = ok_or(view.offset().checked_add(view.length()),
-                    GltfImportError::ImageOutOfBounds {
-                        index: image.index(),
-                    },
-                )?;
-                let bytes =
-                    buffer
-                        .get(view.offset()..end)
-                        .ok_or(GltfImportError::ImageOutOfBounds {
-                            index: image.index(),
-                        })?;
-                (bytes.to_vec(), mime_type.to_string())
+/// Preserve PNG bytes and normalize supported JPEG and WebP textures.
+fn load_images(&Field doc, &Data<'_> data, &Path directory, &GltfImportOptions options)
+    -> Read<list<GltfImageAsset>> {
+    let mut images = Vec::new();
+    let mut remaining = MAX_DECODED_IMAGE_BYTES;
+    for (index,image) in doc.many("images")?.iter().enumerate() {
+        let mime = image.label("mimeType")?;
+        let (bytes,mime_type) = match (image.number("bufferView")?,image.label("uri")?) {
+            (some(id),none()) => {
+                let bytes = data.image(id).map_err(|_| GltfImportError::ImageOutOfBounds { index })?;
+                if len(bytes) > remaining { return err(invalid("glTF image budget exceeded")); }
+                let kind = mime.ok_or_else(|| invalid("missing MIME type for embedded image"))?;
+                (bytes.to_vec(),kind.to_string())
             }
-            gltf::image::Source::Uri { uri, mime_type } => {
-                let mime_type = mime_type
-                    .map(str::to_string)
-                    .or_else(|| mime_from_uri(uri))
+            (none(),some(uri)) => {
+                let kind = mime.map(str::to_string).or_else(|| mime_from_uri(uri))
                     .unwrap_or_else(|| "application/octet-stream".to_string());
-                (read_external_resource(source_directory, uri)?, mime_type)
+                (read_external_resource(directory,uri,remaining)?,kind)
             }
+            _ => return err(invalid("expected exactly one glTF image source")),
         };
         let bytes = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             bytes
         } else if is_webp(&bytes) || is_jpeg(&bytes) {
-            crate::assets::png::import(&bytes, MAX_DECODED_IMAGE_BYTES)
-                .map_err(|message| GltfImportError::ImageDecode { index: image.index(), message })?
-        } else {
-            return err(GltfImportError::UnsupportedImageMime {
-                index: image.index(),
-                mime_type,
-            });
-        };
-        push(images, GltfImageAsset {
-            asset_id: texture_asset_id(&options.texture_id_prefix, image.index()),
+            crate::assets::png::import(&bytes,remaining)
+                .map_err(|message| GltfImportError::ImageDecode { index,message })?
+        } else { return err(GltfImportError::UnsupportedImageMime { index,mime_type }); };
+        remaining = remaining.checked_sub(len(bytes)).ok_or_else(|| invalid("glTF image budget exceeded"))?;
+        push(images,GltfImageAsset {
+            asset_id: texture_asset_id(&options.texture_id_prefix,index),
             mime_type: "image/png".to_string(),
             suggested_extension: "png".to_string(),
             bytes,
@@ -671,119 +650,77 @@ fn texture_asset_id(&str prefix, usize image_index) -> text {
     format!("{prefix}_image_{image_index}")
 }
 
-fn import_materials(&gltf::Gltf gltf, &GltfImportOptions options) -> list<PbrMaterialAsset> {
-    gltf.document
-        .materials()
-        .map(|material| {
-            let pbr = material.pbr_metallic_roughness();
-            let base_color_texture = pbr.base_color_texture().map(|texture| {
-                texture_ref(
-                    &options.texture_id_prefix,
-                    texture.texture().source().index(),
-                    texture.tex_coord(),
-                )
-            });
-            let metallic_roughness_texture = pbr.metallic_roughness_texture().map(|texture| {
-                texture_ref(
-                    &options.texture_id_prefix,
-                    texture.texture().source().index(),
-                    texture.tex_coord(),
-                )
-            });
-            let normal_texture = material.normal_texture();
-            let occlusion_texture = material.occlusion_texture();
-            let emissive_texture = material.emissive_texture();
-            PbrMaterialAsset {
-                name: material
-                    .name()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("material_{}", material.index().unwrap_or(0))),
-                base_color_factor: pbr.base_color_factor(),
-                base_color_texture,
-                metallic_factor: pbr.metallic_factor(),
-                roughness_factor: pbr.roughness_factor(),
-                metallic_roughness_texture,
-                normal_texture: normal_texture.as_ref().map(|texture| {
-                    texture_ref(
-                        &options.texture_id_prefix,
-                        texture.texture().source().index(),
-                        texture.tex_coord(),
-                    )
-                }),
-                normal_scale: normal_texture.map_or(1.0, |texture| texture.scale()),
-                occlusion_texture: occlusion_texture.as_ref().map(|texture| {
-                    texture_ref(
-                        &options.texture_id_prefix,
-                        texture.texture().source().index(),
-                        texture.tex_coord(),
-                    )
-                }),
-                occlusion_strength: occlusion_texture.map_or(1.0, |texture| texture.strength()),
-                emissive_factor: Vec3::from(material.emissive_factor()),
-                emissive_texture: emissive_texture.map(|texture| {
-                    texture_ref(
-                        &options.texture_id_prefix,
-                        texture.texture().source().index(),
-                        texture.tex_coord(),
-                    )
-                }),
-                emissive_strength: unwrap_or(material.emissive_strength(), 1.0),
-                alpha_mode: match material.alpha_mode() {
-                    gltf::material::AlphaMode::Opaque => PbrAlphaMode::Opaque,
-                    gltf::material::AlphaMode::Mask => PbrAlphaMode::Mask {
-                        cutoff: unwrap_or(material.alpha_cutoff(), 0.5),
-                    },
-                    gltf::material::AlphaMode::Blend => PbrAlphaMode::Blend,
-                },
-                double_sided: material.double_sided(),
-            }
-        })
-        .collect()
-}
-
 fn texture_ref(&str prefix, usize image_index, u32 tex_coord) -> PbrTextureRef {
     PbrTextureRef::new(texture_asset_id(prefix, image_index))
         .with_tex_coord(unwrap_or(tex_coord.try_into(), u8::MAX))
 }
 
-fn import_meshes(
-    &gltf::Gltf gltf,
-    &[list<u8>] buffers,
-    &mut GltfImportReport report,
-) -> result<list<ModelMeshAsset>, GltfImportError> {
-    let mut meshes = Vec::with_capacity(len(gltf.document.meshes()));
-    for mesh in gltf.document.meshes() {
-        let morph_target_names =
-            parse_morph_target_names(mesh.extras().as_ref().map(|extras| extras.get()));
-        let mut primitives = Vec::with_capacity(len(mesh.primitives()));
-        for primitive in mesh.primitives() {
-            let mesh_index = mesh.index();
-            let primitive_index = primitive.index();
-            if primitive.mode() != Mode::Triangles {
+/// Decode the numeric topology before asking the geometry pipeline for triangles.
+fn topology(&Field primitive) -> Read<Mode> {
+    match unwrap_or(primitive.number("mode")?, 4) {
+        0 => ok(Mode::Points),
+        1 => ok(Mode::Lines),
+        2 => ok(Mode::LineLoop),
+        3 => ok(Mode::LineStrip),
+        4 => ok(Mode::Triangles),
+        5 => ok(Mode::TriangleStrip),
+        6 => ok(Mode::TriangleFan),
+        _ => err(invalid("unknown glTF topology")),
+    }
+}
+
+/// Decode one optional vector attribute or morph delta stream.
+fn vectors(&Data<'_> data, &Field attrs, &str name) -> Read<option<list<Vec3>>> {
+    let some(index) = attrs.number(name)? else { return ok(none()); };
+    let values = data.floats::<3>(index, Encoding::Float)?;
+    ok(some(values.into_iter().map(Vec3::from).collect()))
+}
+
+/// Convert both floating point and normalized integer texture coordinates.
+fn tex_coords(&Data<'_> data, &Field attrs, &str name, usize count) -> Read<list<Vec2>> {
+    let some(index) = attrs.number(name)? else { return ok(list![Vec2::new(0.0,0.0); count]); };
+    let values = data.floats::<2>(index, Encoding::UnsignedUnit)?;
+    ok(values.into_iter().map(Vec2::from).collect())
+}
+
+/// Resolve each mesh in source order. Validate index and attribute bounds
+/// before computing fallback normals or indexing the per-vertex arrays.
+fn import_meshes(&Field doc, &Data<'_> data, &mut GltfImportReport report) -> Read<list<ModelMeshAsset>> {
+    let materials = len(doc.many("materials")?);
+    let mut meshes = Vec::new();
+    for (mesh_index, mesh) in doc.many("meshes")?.iter().enumerate() {
+        let morph_target_names = morph_names(mesh.get("extras")?);
+        let source = mesh.require("primitives")?.items()?;
+        if is_empty(source) { return err(invalid("empty glTF mesh")); }
+        let mut primitives = Vec::with_capacity(len(source));
+        for (primitive_index, primitive) in source.iter().enumerate() {
+            let mode = topology(primitive)?;
+            if mode != Mode::Triangles {
                 return err(GltfImportError::UnsupportedPrimitiveMode {
                     mesh: mesh_index,
                     primitive: primitive_index,
-                    mode: primitive.mode(),
+                    mode,
                 });
             }
-            let reader = primitive.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
-            let positions = reader
-                .read_positions()
-                .ok_or(GltfImportError::MissingPositions {
-                    mesh: mesh_index,
-                    primitive: primitive_index,
-                })?
-                .map(Vec3::from)
-                .collect::<list<_>>();
-            let vertex_count = len(positions);
-            let indices = reader
-                .read_indices()
-                .map(|indices| indices.into_u32().collect::<list<_>>())
-                .unwrap_or_else(|| (0..vertex_count as u32).collect());
-            let mut normals = reader
-                .read_normals()
-                .map(|values| values.map(Vec3::from).collect::<list<_>>())
-                .unwrap_or_default();
+            let attributes = primitive.require("attributes")?;
+            let id = attributes.number("POSITION")?.ok_or(GltfImportError::MissingPositions {
+                mesh: mesh_index,
+                primitive: primitive_index,
+            })?;
+            let vertex_count = data.vertices(id)?;
+            let positions = data.floats::<3>(id, Encoding::Float)?.into_iter()
+                .map(Vec3::from).collect::<list<_>>();
+            let indices = match primitive.number("indices")? {
+                some(index) => data.indices(index)?,
+                none() => {
+                    data.charge(vertex_count, 4)?;
+                    (0..vertex_count as u32).collect()
+                }
+            };
+            if !len(indices).is_multiple_of(3) || indices.iter().any(|&i| i as usize >= vertex_count) {
+                return err(invalid("invalid triangle indices"));
+            }
+            let mut normals = vectors(data, attributes, "NORMAL")?.unwrap_or_default();
             if is_empty(normals) {
                 normals = generated_normals(&positions, &indices);
                 report.generated_normal_primitive_count += 1;
@@ -797,10 +734,7 @@ fn import_meshes(
             )?;
             report.repaired_normal_vertex_count +=
                 repair_invalid_normals(&positions, &indices, &mut normals);
-            let uv0 = reader
-                .read_tex_coords(0)
-                .map(|values| values.into_f32().map(Vec2::from).collect::<list<_>>())
-                .unwrap_or_else(|| list![Vec2::new(0.0, 0.0); vertex_count]);
+            let uv0 = tex_coords(data, attributes, "TEXCOORD_0", vertex_count)?;
             require_count(
                 mesh_index,
                 primitive_index,
@@ -808,10 +742,7 @@ fn import_meshes(
                 vertex_count,
                 len(uv0),
             )?;
-            let uv1 = reader
-                .read_tex_coords(1)
-                .map(|values| values.into_f32().map(Vec2::from).collect::<list<_>>())
-                .unwrap_or_else(|| list![Vec2::new(0.0, 0.0); vertex_count]);
+            let uv1 = tex_coords(data, attributes, "TEXCOORD_1", vertex_count)?;
             require_count(
                 mesh_index,
                 primitive_index,
@@ -819,9 +750,7 @@ fn import_meshes(
                 vertex_count,
                 len(uv1),
             )?;
-            let colors = reader
-                .read_colors(0)
-                .map(|values| values.into_rgba_f32().collect::<list<_>>())
+            let colors = attributes.number("COLOR_0")?.map(|i| data.colors(i)).transpose()?
                 .unwrap_or_else(|| list![[1.0; 4]; vertex_count]);
             require_count(
                 mesh_index,
@@ -830,9 +759,7 @@ fn import_meshes(
                 vertex_count,
                 len(colors),
             )?;
-            let joints = reader
-                .read_joints(0)
-                .map(|values| values.into_u16().collect::<list<_>>())
+            let joints = attributes.number("JOINTS_0")?.map(|i| data.joints(i)).transpose()?
                 .unwrap_or_else(|| list![[0; 4]; vertex_count]);
             require_count(
                 mesh_index,
@@ -841,9 +768,8 @@ fn import_meshes(
                 vertex_count,
                 len(joints),
             )?;
-            let mut weights = reader
-                .read_weights(0)
-                .map(|values| values.into_f32().collect::<list<_>>())
+            let mut weights = attributes.number("WEIGHTS_0")?
+                .map(|i| data.floats::<4>(i, Encoding::UnsignedUnit)).transpose()?
                 .unwrap_or_else(|| list![[0.0; 4]; vertex_count]);
             require_count(
                 mesh_index,
@@ -855,9 +781,8 @@ fn import_meshes(
             for weights in &mut weights {
                 normalize_weights(weights);
             }
-            let mut tangents = reader
-                .read_tangents()
-                .map(|values| values.collect::<list<_>>());
+            let mut tangents = attributes.number("TANGENT")?
+                .map(|i| data.floats::<4>(i, Encoding::Float)).transpose()?;
             if is_none(tangents) {
                 tangents = some(generated_tangents(&positions, &normals, &uv0, &indices));
                 report.generated_tangent_primitive_count += 1;
@@ -893,18 +818,20 @@ fn import_meshes(
                 })
                 .collect::<list<_>>();
             let mut morph_targets = Vec::new();
-            for (target_index, (position, normal, tangent)) in
-                reader.read_morph_targets().enumerate()
-            {
-                let position_deltas = position
-                    .map(|values| values.map(Vec3::from).collect::<list<_>>())
-                    .unwrap_or_else(|| list![Vec3::ZERO; vertex_count]);
-                let normal_deltas = normal
-                    .map(|values| values.map(Vec3::from).collect::<list<_>>())
-                    .unwrap_or_default();
-                let tangent_deltas = tangent
-                    .map(|values| values.map(Vec3::from).collect::<list<_>>())
-                    .unwrap_or_default();
+            for (target_index, target) in primitive.many("targets")?.iter().enumerate() {
+                let position = vectors(data, target, "POSITION")?;
+                let normal_deltas = vectors(data, target, "NORMAL")?.unwrap_or_default();
+                let tangent_deltas = vectors(data, target, "TANGENT")?.unwrap_or_default();
+                let position_deltas = match position {
+                    some(values) => values,
+                    none() => {
+                        if is_empty(normal_deltas) && is_empty(tangent_deltas) {
+                            return err(invalid("missing glTF morph attributes"));
+                        }
+                        data.charge(vertex_count, std::mem::size_of::<Vec3>())?;
+                        list![Vec3::ZERO; vertex_count]
+                    }
+                };
                 require_count(
                     mesh_index,
                     primitive_index,
@@ -947,15 +874,12 @@ fn import_meshes(
             push(primitives, ModelPrimitiveAsset {
                 vertices,
                 indices,
-                material: primitive.material().index(),
+                material: primitive.reference("material", materials)?,
                 morph_targets,
             });
         }
         push(meshes, ModelMeshAsset {
-            name: mesh
-                .name()
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("mesh_{}", mesh.index())),
+            name: mesh.named("mesh", mesh_index)?,
             primitives,
         });
     }
@@ -966,23 +890,20 @@ fn import_meshes(
 /// standard `mesh.extras.targetNames` array. glTF core keeps target payloads
 /// ordered but otherwise anonymous, so retaining this metadata is necessary
 /// for gameplay channels such as blink and mouth-open to survive conversion.
-fn parse_morph_target_names(option<&str> extras) -> list<text> {
-    let some(extras) = extras else {
-        return Vec::new();
-    };
-    let ok(value) = serde_json::from_str::<serde_json::Value>(extras) else {
-        return Vec::new();
-    };
-    value
-        .get("targetNames")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
+fn morph_names(option<&Field> extras) -> list<text> {
+    let some(Field::Object(map)) = extras else { return Vec::new(); };
+    let some(Field::Array(items)) = map.get("targetNames") else { return Vec::new(); };
+    items.iter().filter_map(|item| item.string().ok())
         .map(str::trim)
         .filter(|name| !is_empty(name))
         .map(str::to_string)
         .collect()
+}
+
+#[cfg(test)]
+fn parse_morph_target_names(option<&str> extras) -> list<text> {
+    let parsed = extras.and_then(|value| parse_document(value.as_bytes()).ok());
+    morph_names(parsed.as_ref())
 }
 
 fn require_count(
@@ -1130,175 +1051,6 @@ fn normalize_weights(&mut [f32; 4] weights) {
     } else {
         *weights = [0.0; 4];
     }
-}
-
-fn import_nodes(&gltf::Gltf gltf) -> list<ModelNodeAsset> {
-    let mut parents = list![None; gltf.document.nodes().len()];
-    for node in gltf.document.nodes() {
-        for child in node.children() {
-            parents[child.index()] = some(node.index());
-        }
-    }
-    gltf.document
-        .nodes()
-        .map(|node| {
-            let (translation, rotation, scale) = node.transform().decomposed();
-            ModelNodeAsset {
-                name: node
-                    .name()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("node_{}", node.index())),
-                parent: parents[node.index()],
-                local_transform: TransformTrs {
-                    translation: Vec3::from(translation),
-                    rotation: Quat::from(rotation).normalized(),
-                    scale: Vec3::from(scale),
-                },
-                mesh: node.mesh().map(|mesh| mesh.index()),
-                skin: node.skin().map(|skin| skin.index()),
-                morph_weights: node
-                    .weights()
-                    .map(|weights| weights.to_vec())
-                    .unwrap_or_default(),
-            }
-        })
-        .collect()
-}
-
-fn import_skins(&gltf::Gltf gltf, &[list<u8>] buffers) -> list<SkinAsset> {
-    gltf.document
-        .skins()
-        .map(|skin| {
-            let joints = skin.joints().map(|joint| joint.index()).collect::<list<_>>();
-            let reader = skin.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
-            let inverse_bind_matrices = reader
-                .read_inverse_bind_matrices()
-                .map(|matrices| matrices.map(mat4_from_gltf).collect::<list<_>>())
-                .unwrap_or_else(|| list![Mat4::IDENTITY; joints.len()]);
-            SkinAsset {
-                name: skin
-                    .name()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("skin_{}", skin.index())),
-                skeleton_root: skin.skeleton().map(|node| node.index()),
-                joints,
-                inverse_bind_matrices,
-            }
-        })
-        .collect()
-}
-
-fn mat4_from_gltf([[f32; 4]; 4] columns) -> Mat4 {
-    let mut rows = [[0.0; 4]; 4];
-    for (column_index, column) in columns.into_iter().enumerate() {
-        for (row_index, value) in column.into_iter().enumerate() {
-            rows[row_index][column_index] = value;
-        }
-    }
-    Mat4 { m: rows }
-}
-
-fn import_animations(
-    &gltf::Gltf gltf,
-    &[list<u8>] buffers,
-    &[ModelMeshAsset] meshes,
-) -> result<list<AnimationClip>, GltfImportError> {
-    let mut animations = Vec::with_capacity(len(gltf.document.animations()));
-    for animation in gltf.document.animations() {
-        let mut channels = Vec::with_capacity(animation.channels().size_hint().0);
-        let mut duration = 0.0_f32;
-        for channel in animation.channels() {
-            let interpolation = match channel.sampler().interpolation() {
-                gltf::animation::Interpolation::Step => AnimationInterpolation::Step,
-                gltf::animation::Interpolation::Linear => AnimationInterpolation::Linear,
-                gltf::animation::Interpolation::CubicSpline => {
-                    return err(GltfImportError::UnsupportedCubicSpline {
-                        animation: animation.index(),
-                        channel: channel.index(),
-                    });
-                }
-            };
-            let reader = channel.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
-            let some(times) = reader
-                .read_inputs()
-                .map(|values| values.collect::<list<_>>())
-            else {
-                continue;
-            };
-            duration = duration.max(unwrap_or(times.last().copied(), 0.0));
-            let node = channel.target().node();
-            let some(outputs) = reader.read_outputs() else {
-                continue;
-            };
-            let imported = match outputs {
-                ReadOutputs::Translations(values) => AnimationChannel::Translation {
-                    node: node.index(),
-                    track: Vec3AnimationTrack {
-                        times,
-                        values: values.map(Vec3::from).collect(),
-                        interpolation,
-                    },
-                },
-                ReadOutputs::Rotations(values) => AnimationChannel::Rotation {
-                    node: node.index(),
-                    track: QuatAnimationTrack {
-                        times,
-                        values: values
-                            .into_f32()
-                            .map(|value| Quat::from(value).normalized())
-                            .collect(),
-                        interpolation,
-                    },
-                },
-                ReadOutputs::Scales(values) => AnimationChannel::Scale {
-                    node: node.index(),
-                    track: Vec3AnimationTrack {
-                        times,
-                        values: values.map(Vec3::from).collect(),
-                        interpolation,
-                    },
-                },
-                ReadOutputs::MorphTargetWeights(values) => {
-                    let target_count = node
-                        .mesh()
-                        .and_then(|mesh| meshes.get(mesh.index()))
-                        .and_then(|mesh| mesh.primitives.first())
-                        .map(|primitive| len(primitive.morph_targets))
-                        .unwrap_or(0);
-                    let flat = values.into_f32().collect::<list<_>>();
-                    if target_count == 0 || len(flat) != len(times) * target_count {
-                        return err(GltfImportError::InvalidMorphWeightTrack {
-                            animation: animation.index(),
-                            channel: channel.index(),
-                        });
-                    }
-                    AnimationChannel::MorphWeights {
-                        node: node.index(),
-                        track: MorphWeightAnimationTrack {
-                            times,
-                            values: flat
-                                .chunks_exact(target_count)
-                                .map(<[f32]>::to_vec)
-                                .collect(),
-                            interpolation,
-                        },
-                    }
-                }
-            };
-            push(channels, imported);
-        }
-        if !is_empty(channels) {
-            push(animations, AnimationClip {
-                name: animation
-                    .name()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("animation_{}", animation.index())),
-                duration,
-                channels,
-            });
-        }
-    }
-    ok(animations)
 }
 
 impl From<[f32; 2]> for Vec2 {

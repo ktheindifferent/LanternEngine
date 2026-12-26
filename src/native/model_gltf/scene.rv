@@ -1,0 +1,189 @@
+use rust native;
+//! Scene hierarchy, bind poses and time-sampled node transformations.
+
+use super::{AnimationChannel, AnimationClip, AnimationInterpolation, Data, Encoding, Field,
+    GltfImportError, Mat4, ModelMeshAsset, ModelNodeAsset, MorphWeightAnimationTrack,
+    Quat, QuatAnimationTrack, Read, SkinAsset, TransformTrs, Vec3, Vec3AnimationTrack, invalid};
+use crate::rustv as kernel;
+
+/// Read either a column-major affine matrix or separate TRS components.
+/// Mixed representations are ambiguous even if one looks like identity.
+fn local_pose(&Field node) -> Read<TransformTrs> {
+    if node.get("matrix")?.is_none() {
+        return ok(TransformTrs {
+            translation: Vec3::from(node.vector("translation", [0.0;3])?),
+            rotation: Quat::from(node.vector("rotation", [0.0,0.0,0.0,1.0])?).normalized(),
+            scale: Vec3::from(node.vector("scale", [1.0;3])?),
+        });
+    }
+    if node.get("translation")?.is_some() || node.get("rotation")?.is_some()
+        || node.get("scale")?.is_some() {
+        return err(invalid("a node may use matrix or TRS"));
+    }
+    let m = node.vector("matrix", [0.0;16])?;
+    if m[3] != 0.0 || m[7] != 0.0 || m[11] != 0.0 || m[15] != 1.0 {
+        return err(invalid("non-affine glTF matrix"));
+    }
+    let column = |i: usize| kernel::rv_V3 { p_x: m[i], p_y: m[i+1], p_z: m[i+2] };
+    let basis = kernel::rv_gltf_basis(column(0), column(4), column(8));
+    if !basis.p_valid { return err(invalid("matrix has no finite TRS decomposition")); }
+    let scale = basis.p_scale;
+    let q = basis.p_rotation;
+    ok(TransformTrs {
+        translation: Vec3::new(m[12],m[13],m[14]),
+        rotation: Quat::new(q.p_x,q.p_y,q.p_z,q.p_w),
+        scale: Vec3::new(scale.p_x,scale.p_y,scale.p_z),
+    })
+}
+
+/// Invert child lists once. Reject multiple owners before the model's
+/// iterative cycle check. A node may override its mesh's initial weights.
+pub(super) fn import_nodes(&Field doc, &Data<'_> data) -> Read<list<ModelNodeAsset>> {
+    let nodes = doc.many("nodes")?;
+    let meshes = doc.many("meshes")?;
+    let skins = doc.many("skins")?;
+    let mut parents = list![None; nodes.len()];
+    for (index, node) in nodes.iter().enumerate() {
+        for child in node.many("children")? {
+            let child = child.unsigned()?;
+            if child >= len(nodes) || parents[child].replace(index).is_some() {
+                return err(invalid("invalid or multiply parented glTF node"));
+            }
+        }
+    }
+    for scene in doc.many("scenes")? {
+        for root in scene.many("nodes")? {
+            if parents.get(root.unsigned()?).is_none_or(|parent| parent.is_some()) {
+                return err(invalid("a scene root must be a parentless node"));
+            }
+        }
+    }
+    let mut output = Vec::with_capacity(len(nodes));
+    for (index, node) in nodes.iter().enumerate() {
+        let mesh = node.reference("mesh", len(meshes))?;
+        let weights = match (node.get("weights")?, mesh) {
+            (some(field), _) => field.items()?,
+            (none(), some(id)) => meshes[id].many("weights")?,
+            (none(), none()) => &[],
+        };
+        data.charge(len(weights), 4)?;
+        push(output, ModelNodeAsset {
+            name: node.named("node", index)?,
+            parent: parents[index],
+            local_transform: local_pose(node)?,
+            mesh,
+            skin: node.reference("skin", len(skins))?,
+            morph_weights: weights.iter().map(Field::scalar).collect::<Read<_>>()?,
+        });
+    }
+    ok(output)
+}
+
+/// Copy each inverse-bind matrix from glTF columns into Lantern rows.
+/// An omitted set of matrices is equivalent to one identity per joint.
+pub(super) fn import_skins(&Field doc, &Data<'_> data) -> Read<list<SkinAsset>> {
+    let count = len(doc.many("nodes")?);
+    let mut output = Vec::new();
+    for (index, skin) in doc.many("skins")?.iter().enumerate() {
+        let mut joints = Vec::new();
+        let mut distinct = std::collections::BTreeSet::new();
+        for joint in skin.require("joints")?.items()? {
+            let id = joint.unsigned()?;
+            if id >= count || !distinct.insert(id) { return err(invalid("invalid glTF joint")); }
+            push(joints, id);
+        }
+        let inverse_bind_matrices = match skin.number("inverseBindMatrices")? {
+            some(id) => data.floats::<16>(id, Encoding::Float)?.into_iter()
+                .map(|m| Mat4 { m: std::array::from_fn(|r| std::array::from_fn(|c| m[4*c+r])) })
+                .collect(),
+            none() => {
+                data.charge(len(joints), std::mem::size_of::<Mat4>())?;
+                list![Mat4::IDENTITY; joints.len()]
+            }
+        };
+        push(output, SkinAsset {
+            name: skin.named("skin", index)?,
+            skeleton_root: skin.reference("skeleton", count)?,
+            joints,
+            inverse_bind_matrices,
+        });
+    }
+    ok(output)
+}
+
+/// Decode a linear or step channel. Validate the flat weight stream before
+/// turning it into one vector per key. Each channel owns its sampled keys.
+pub(super) fn import_animations(
+    &Field doc,
+    &Data<'_> data,
+    &[ModelNodeAsset] nodes,
+    &[ModelMeshAsset] meshes,
+) -> Read<list<AnimationClip>> {
+    let mut animations = Vec::new();
+    for (id, animation) in doc.many("animations")?.iter().enumerate() {
+        let samplers = animation.require("samplers")?.items()?;
+        let mut channels = Vec::new();
+        let mut duration = 0.0_f32;
+        let mut seen = std::collections::BTreeSet::new();
+        for (index, channel) in animation.require("channels")?.items()?.iter().enumerate() {
+            let sampler = samplers.get(channel.index("sampler")?)
+                .ok_or_else(|| invalid("missing glTF animation sampler"))?;
+            let interpolation = match unwrap_or(sampler.label("interpolation")?, "LINEAR") {
+                "STEP" => AnimationInterpolation::Step,
+                "LINEAR" => AnimationInterpolation::Linear,
+                "CUBICSPLINE" => return err(GltfImportError::UnsupportedCubicSpline {
+                    animation: id, channel: index,
+                }),
+                _ => return err(invalid("unknown animation interpolation")),
+            };
+            let target = channel.require("target")?;
+            let node = target.index("node")?;
+            let path = target.require("path")?.string()?;
+            if node >= len(nodes) || !seen.insert((node, path)) {
+                return err(invalid("invalid or duplicate animation target"));
+            }
+            let times = data.floats::<1>(sampler.index("input")?, Encoding::Float)?
+                .into_iter().map(|[t]| t).collect::<list<_>>();
+            duration = duration.max(unwrap_or(times.last().copied(), 0.0));
+            let output = sampler.index("output")?;
+            let imported = match path {
+                "translation" | "scale" => {
+                    let values = data.floats::<3>(output, Encoding::Float)?.into_iter()
+                        .map(Vec3::from).collect();
+                    let track = Vec3AnimationTrack { times, values, interpolation };
+                    if path == "translation" { AnimationChannel::Translation { node, track } }
+                    else { AnimationChannel::Scale { node, track } }
+                }
+                "rotation" => {
+                    let values = data.floats::<4>(output, Encoding::Animation)?.into_iter()
+                        .map(|q| Quat::from(q).normalized()).collect();
+                    AnimationChannel::Rotation { node, track: QuatAnimationTrack {
+                        times, values, interpolation,
+                    }}
+                }
+                "weights" => {
+                    let width = nodes[node].mesh.and_then(|mesh| meshes.get(mesh))
+                        .and_then(|mesh| mesh.primitives.first())
+                        .map_or(0, |primitive| len(primitive.morph_targets));
+                    let flat = data.floats::<1>(output, Encoding::Animation)?;
+                    if width == 0 || len(times).checked_mul(width) != some(len(flat)) {
+                        return err(GltfImportError::InvalidMorphWeightTrack {
+                            animation: id, channel: index,
+                        });
+                    }
+                    data.charge(len(times), std::mem::size_of::<list<f32>>())?;
+                    let values = flat.chunks_exact(width)
+                        .map(|chunk| chunk.iter().map(|v| v[0]).collect()).collect();
+                    AnimationChannel::MorphWeights { node, track: MorphWeightAnimationTrack {
+                        times, values, interpolation,
+                    }}
+                }
+                _ => return err(invalid("unsupported animation path")),
+            };
+            push(channels, imported);
+        }
+        if is_empty(channels) { return err(invalid("empty glTF animation")); }
+        push(animations, AnimationClip { name: animation.named("animation", id)?, duration, channels });
+    }
+    ok(animations)
+}

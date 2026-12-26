@@ -198,7 +198,7 @@ pub use model_asset_pack::{
 #[cfg(feature = "gltf-import")]
 pub use model_gltf::{
     GltfImageAsset, GltfImportError, GltfImportOptions, GltfImportReport, ImportedGltfModel,
-    import_glb,
+    Mode as GltfPrimitiveMode, import_glb,
 };
 pub use model_graphics::{
     ModelGraphicsBindings, ModelGraphicsError, PbrMaterialBinding, PbrTextureBinding,

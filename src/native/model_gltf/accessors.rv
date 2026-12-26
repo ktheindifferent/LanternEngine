@@ -1,0 +1,263 @@
+use rust native;
+//! Read dense, interleaved and sparse accessor data through checked
+//! byte windows. References and layouts are checked once per document.
+
+use std::cell::Cell;
+use super::document::{Field, Read, invalid};
+use crate::rustv as kernel;
+use crate::{ModelAssetPackLimits, ModelVertex};
+
+#[derive(Clone, Copy)]
+struct Span {
+    usize buffer,
+    usize offset,
+    usize size,
+    usize stride,
+}
+
+struct Patch {
+    usize count,
+    usize kind,
+    Span indices,
+    Span values,
+}
+
+struct Accessor {
+    usize count,
+    usize kind,
+    usize width,
+    usize components,
+    bool matrix,
+    bool normalized,
+    option<Span> dense,
+    option<Patch> sparse,
+}
+
+pub(super) struct Data<'a> {
+    &'a [list<u8>] buffers,
+    list<Span> views,
+    list<Accessor> accessors,
+    Cell<usize> remaining,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Encoding {
+    Float,
+    UnsignedUnit,
+    Animation,
+}
+
+/// Return the component width in bytes for a glTF numeric type.
+fn component_size(usize kind) -> Read<usize> {
+    match kind {
+        5120 | 5121 => ok(1),
+        5122 | 5123 => ok(2),
+        5125 | 5126 => ok(4),
+        _ => err(invalid("invalid accessor componentType")),
+    }
+}
+
+/// Return row and column counts, including padded matrix formats.
+fn shape(&str name) -> Read<(usize, usize)> {
+    match name {
+        "SCALAR" => ok((1,1)), "VEC2" => ok((2,1)), "VEC3" => ok((3,1)), "VEC4" => ok((4,1)),
+        "MAT2" => ok((2,2)), "MAT3" => ok((3,3)), "MAT4" => ok((4,4)),
+        _ => err(invalid("invalid accessor type")),
+    }
+}
+
+/// Resolve a view only within the declared buffer. BIN chunk padding is
+/// excluded when loading the backing buffer.
+fn view(&Field field, &[list<u8>] buffers) -> Read<Span> {
+    let buffer = field.index("buffer")?;
+    let source = buffers.get(buffer).ok_or_else(|| invalid("missing buffer for bufferView"))?;
+    let offset = unwrap_or(field.number("byteOffset")?,0);
+    let size = field.index("byteLength")?;
+    let step = field.number("byteStride")?;
+    if size == 0 || offset > len(source) || size > len(source)-offset ||
+       step.is_some_and(|s| !(4..=252).contains(&s) || s%4 != 0) {
+        return err(invalid("invalid bufferView byte range or stride"));
+    }
+    if let some(t) = field.number("target")? && t != 34962 && t != 34963 {
+        return err(invalid("unknown bufferView target"));
+    }
+    ok(Span { buffer, offset, size, stride: unwrap_or(step,0) })
+}
+
+/// Check a typed view before multiplying count by byteStride. Sparse
+/// index and value views must be tightly packed.
+fn lane(&Field field, &[Span] views, usize count, usize width,
+        usize alignment, bool packed) -> Read<Span> {
+    let i = field.index("bufferView")?;
+    let span = views.get(i).ok_or_else(|| invalid("accessor refers to a missing view"))?;
+    let start = unwrap_or(field.number("byteOffset")?,0);
+    let step = if span.stride == 0 { width } else { span.stride };
+    if (packed && span.stride != 0) || !start.is_multiple_of(alignment) ||
+       !span.offset.is_multiple_of(alignment) ||
+       !kernel::rv_gltf_extent(span.size as int,start as int,width as int,step as int,count as int) {
+        return err(invalid("accessor crosses its view or uses a misaligned stride"));
+    }
+    ok(Span { buffer: span.buffer, offset: span.offset+start, size: span.size-start, stride: step })
+}
+
+/// Validate the type, count, alignment and optional sparse overrides.
+fn accessor(&Field field, &[Span] views) -> Read<Accessor> {
+    let count = field.index("count")?;
+    if count == 0 { return err(invalid("empty glTF accessor")); }
+    let kind = field.index("componentType")?;
+    let unit = component_size(kind)?;
+    let normalized = field.flag("normalized")?;
+    if normalized && kind >= 5125 { return err(invalid("invalid normalized accessor")); }
+    let (rows,cols) = shape(field.require("type")?.string()?)?;
+    let width = if cols == 1 { rows*unit } else { (rows*unit).next_multiple_of(4)*cols };
+    let dense = if field.get("bufferView")?.is_some() {
+        some(lane(field,views,count,width,unit,false)?)
+    } else {
+        if unwrap_or(field.number("byteOffset")?,0) != 0 {
+            return err(invalid("accessor offset without bufferView"));
+        }
+        none()
+    };
+    let sparse = if let some(s) = field.get("sparse")? {
+        let updates = s.index("count")?;
+        let indices = s.require("indices")?;
+        let base = indices.index("componentType")?;
+        if updates == 0 || updates > count || !matches!(base,5121|5123|5125) {
+            return err(invalid("invalid sparse accessor count or index type"));
+        }
+        let bytes = component_size(base)?;
+        some(Patch {
+            count: updates, kind: base,
+            indices: lane(indices,views,updates,bytes,bytes,true)?,
+            values: lane(s.require("values")?,views,updates,width,unit,true)?,
+        })
+    } else { none() };
+    for name in ["min","max"] {
+        if let some(bound) = field.get(name)? {
+            if len(bound.items()?) != rows*cols { return err(invalid("invalid accessor bound")); }
+            for value in bound.items()? { value.scalar()?; }
+        }
+    }
+    ok(Accessor { count,kind,width,components: rows*cols,matrix: cols != 1,normalized,dense,sparse })
+}
+
+impl<'a> Data<'a> {
+    /// Build the lookup tables once. The output budget is shared among
+    /// primitives, animation tracks and sparse expansions.
+    pub(super) fn new(&Field doc, &'a [list<u8>] buffers) -> Read<Self> {
+        let views = doc.many("bufferViews")?.iter()
+            .map(|raw| view(raw,buffers)).collect::<Read<list<_>>>()?;
+        let accessors = doc.many("accessors")?.iter()
+            .map(|raw| accessor(raw,&views)).collect::<Read<list<_>>>()?;
+        ok(Self { buffers, views, accessors,
+            remaining: Cell::new(ModelAssetPackLimits::default().max_pack_bytes) })
+    }
+
+    /// Borrow the full payload of a checked buffer view.
+    pub(super) fn image(&self, usize index) -> Read<&[u8]> {
+        let span = self.views.get(index).ok_or_else(|| invalid("missing image bufferView"))?;
+        if span.stride != 0 { return err(invalid("strided image bufferView")); }
+        ok(&self.buffers[span.buffer][span.offset..span.offset+span.size])
+    }
+
+    /// Resolve an accessor without indexing unchecked user data.
+    fn entry(&self, usize index) -> Read<&Accessor> {
+        self.accessors.get(index).ok_or_else(|| invalid("missing glTF accessor"))
+    }
+
+    /// Charge a checked product against the decoded model storage budget.
+    pub(super) fn charge(&self, usize count, usize width) -> Read<()> {
+        let left = self.remaining.get();
+        if count > left/width { return err(invalid("decoded glTF exceeds the model storage budget")); }
+        self.remaining.set(left-count*width);
+        ok(())
+    }
+
+    /// A shared accessor can be used by many primitives. Account for
+    /// every copy of vertices, including defaulted channels.
+    pub(super) fn vertices(&self, usize index) -> Read<usize> {
+        let n = self.entry(index)?.count;
+        if n > ModelAssetPackLimits::default().max_vertices {
+            return err(invalid("too many vertices in glTF primitive"));
+        }
+        self.charge(n,std::mem::size_of::<ModelVertex>())?;
+        ok(n)
+    }
+
+    /// Copy a dense lane, or initialize an implicit zero lane, and then
+    /// apply sorted sparse replacement values. Never truncate a bad index.
+    fn read<T: Copy>(&self, &Accessor a, T zero, impl Fn(&[u8]) -> T decode) -> Read<list<T>> {
+        self.charge(a.count,std::mem::size_of::<T>())?;
+        let mut result = Vec::new();
+        result.try_reserve_exact(a.count).map_err(|_| invalid("cannot allocate accessor"))?;
+        if let some(span) = a.dense {
+            let bytes = &self.buffers[span.buffer];
+            for i in 0..a.count {
+                let at = span.offset + span.stride*i;
+                push(result,decode(&bytes[at..at+a.width]));
+            }
+        } else { result.resize(a.count,zero); }
+        if let some(patch) = &a.sparse {
+            let mut previous = none();
+            for i in 0..patch.count {
+                let start = patch.indices.offset + patch.indices.stride*i;
+                let id = kernel::rv_gltf_unsigned(&self.buffers[patch.indices.buffer],start as int,patch.kind as int);
+                if id >= a.count as int || previous.is_some_and(|p| p >= id) {
+                    return err(invalid("glTF sparse indices must increase and stay in bounds"));
+                }
+                let at = patch.values.offset + patch.values.stride*i;
+                result[id as usize] = decode(&self.buffers[patch.values.buffer][at..at+a.width]);
+                previous = some(id);
+            }
+        }
+        ok(result)
+    }
+
+    /// Read unsigned scalar indices at the original integer precision.
+    pub(super) fn indices(&self, usize index) -> Read<list<u32>> {
+        let a = self.entry(index)?;
+        if a.components != 1 || a.normalized || !matches!(a.kind,5121|5123|5125) ||
+           a.count > ModelAssetPackLimits::default().max_indices {
+            return err(invalid("invalid index accessor"));
+        }
+        self.read(a,0,|bytes| kernel::rv_gltf_unsigned(bytes,0,a.kind as int) as u32)
+    }
+
+    /// Read four byte or short joint IDs without normalization.
+    pub(super) fn joints(&self, usize index) -> Read<list<[u16;4]>> {
+        let a = self.entry(index)?;
+        if a.components != 4 || a.matrix || a.normalized || !matches!(a.kind,5121|5123) {
+            return err(invalid("invalid joint accessor"));
+        }
+        let stride = component_size(a.kind)?;
+        self.read(a,[0;4],|bytes| std::array::from_fn(|j|
+            kernel::rv_gltf_unsigned(bytes,(j*stride) as int,a.kind as int) as u16))
+    }
+
+    /// Convert authoring channels to floating point. Matrix accessors
+    /// are supported here only for the 4x4 inverse-bind transform.
+    pub(super) fn floats<const N: usize>(&self, usize index, Encoding encoding) -> Read<list<[f32;N]>> {
+        let a = self.entry(index)?;
+        let integer = match encoding {
+            Encoding::Float => false,
+            Encoding::UnsignedUnit => matches!(a.kind,5121|5123),
+            Encoding::Animation => matches!(a.kind,5120..=5123),
+        };
+        if a.components != N || a.matrix != (N == 16) ||
+           !(a.kind == 5126 || (a.normalized && integer)) {
+            return err(invalid("wrong glTF component type or dimensions"));
+        }
+        let stride = component_size(a.kind)?;
+        self.read(a,[0.0;N],|bytes| std::array::from_fn(|j|
+            kernel::rv_gltf_component(bytes,(j*stride) as int,a.kind as int,a.normalized)))
+    }
+
+    /// Supply an opaque alpha channel for RGB vertex colors.
+    pub(super) fn colors(&self, usize index) -> Read<list<[f32;4]>> {
+        if self.entry(index)?.components == 3 {
+            return ok(self.floats::<3>(index,Encoding::UnsignedUnit)?.into_iter()
+                .map(|[r,g,b]| [r,g,b,1.0]).collect());
+        }
+        self.floats(index,Encoding::UnsignedUnit)
+    }
+}

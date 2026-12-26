@@ -43,6 +43,7 @@ and [how the build works](docs/rustv.md#how-the-build-works).
 | Engine API | [Native RustV modules](src/native/lib.rv) and [prelude](src/native/prelude.rv) |
 | Portable calculations | [RustV source](src/rustv) and [native adapters](src/native/rustv) |
 | Examples | [Scene sources](src/native/examples) and [RustV guide](docs/rustv.md) |
+| Direct Linux SDK | [Build from RustV sources](docs/rustv.md#compile-the-engine-directly-on-linux) with [RustV-SDL](https://github.com/ktheindifferent/RustV-SDL) |
 | Cargo integration | [Build script](build.rs) and [compatibility entry point](src/lib.rs) |
 
 ## Graphics backends and scene packets
@@ -57,8 +58,9 @@ or [the CPU renderer](docs/rustv.md#choose-a-software-3d-pass).
 The [material reference](docs/engine.md#native-pbr-materials) covers texture
 slots, filtering, normal maps, material replacement and shader inputs.
 See [offline model asset packs](docs/model_asset_packs.md) for importing and
-storing animated models. The native SDK includes the binary glTF importer. With
-Cargo, enable `gltf-import` to use it.
+storing animated models. The [RustV importer](docs/model_asset_packs.md#import-a-scene)
+reads both JSON glTF and binary GLB. Use the native SDK or enable
+`gltf-import` in a Cargo tool.
 
 ## Guides
 

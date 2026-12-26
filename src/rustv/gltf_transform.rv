@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Decompose glTF's column-major transform into the same signed scale
+// and unit rotation on desktop and in the portable authoring build.
+use std math;
+
+copy struct GlbBasis(bool valid, V3 scale, Quaternion rotation);
+
+// Pick the trace or dominant diagonal so the divisor is well conditioned
+// near half turns. Inputs are the three columns of an orthonormal matrix.
+fn gltf_rotation(V3 x, V3 y, V3 z) -> Quaternion {
+    let trace = x.x+y.y+z.z;
+    if trace >= 0.0 {
+        let root = sqrt(1.0+trace);
+        let s = 0.5/root;
+        return Quaternion((y.z-z.y)*s,(z.x-x.z)*s,(x.y-y.x)*s,root*0.5);
+    }
+    if x.x > y.y && x.x > z.z {
+        let root = sqrt(x.x-y.y-z.z+1.0);
+        let s = 0.5/root;
+        return Quaternion(root*0.5,(y.x+x.y)*s,(x.z+z.x)*s,(y.z-z.y)*s);
+    }
+    if y.y > z.z {
+        let root = sqrt(y.y-x.x-z.z+1.0);
+        let s = 0.5/root;
+        return Quaternion((y.x+x.y)*s,root*0.5,(z.y+y.z)*s,(z.x-x.z)*s);
+    }
+    let root = sqrt(z.z-x.x-y.y+1.0);
+    let s = 0.5/root;
+    return Quaternion((x.z+z.x)*s,(z.y+y.z)*s,root*0.5,(x.y-y.x)*s);
+}
+
+// Choose a perpendicular when two scaled axes have collapsed. Never
+// divide by a zero scale, including for invisible nodes in a rig.
+fn gltf_perpendicular(V3 direction) -> V3 {
+    let seed = if math.abs(direction.x) < 0.75 { V3(1.0,0.0,0.0) } else { V3(0.0,1.0,0.0) };
+    normalize3(cross(direction,seed))
+}
+
+// Preserve reflection in the third scale component. An affine matrix
+// with shear has no TRS representation and cannot become a Lantern pose.
+export fn gltf_basis(V3 a, V3 b, V3 c) -> GlbBasis {
+    let sx = length3(a);
+    let sy = length3(b);
+    let sz = if dot3(cross(a,b),c) < 0.0 { -length3(c) } else { length3(c) };
+    let scale = V3(sx,sy,sz);
+    let bad = GlbBasis(false,scale,identity_rotation());
+    if !finite3(scale) { return bad; }
+    if sx == 0.0 && sy == 0.0 && sz == 0.0 { return GlbBasis(true,scale,identity_rotation()); }
+    let mut x = if sx == 0.0 { a } else { scale3(a,1.0/sx) };
+    let mut y = if sy == 0.0 { b } else { scale3(b,1.0/sy) };
+    let mut z = if sz == 0.0 { c } else { scale3(c,1.0/sz) };
+    if !finite3(x) || !finite3(y) || !finite3(z) ||
+       math.abs(dot3(x,y)) > 0.0001 || math.abs(dot3(y,z)) > 0.0001 ||
+       math.abs(dot3(z,x)) > 0.0001 { return bad; }
+    if sx == 0.0 {
+        if sy == 0.0 { y = gltf_perpendicular(z); }
+        if sz == 0.0 { z = gltf_perpendicular(y); }
+        x = cross(y,z);
+    } else if sy == 0.0 {
+        if sz == 0.0 { z = gltf_perpendicular(x); }
+        y = cross(z,x);
+    } else if sz == 0.0 { z = cross(x,y); }
+    GlbBasis(true,scale,unit_quat(gltf_rotation(x,y,z)))
+}

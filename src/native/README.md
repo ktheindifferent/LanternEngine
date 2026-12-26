@@ -11,6 +11,7 @@
 - [GPU scene rendering](gpu_scene/README.md)
 - [Graphics resources](graphics/README.md)
 - [Input events](input/README.md)
+- [Model and animation authoring](model_gltf/README.md)
 - [Portable kernel adapters](rustv/README.md)
 - [2D viewports](scene2d/README.md)
 - [SDK declaration sources](sdk/README.md)

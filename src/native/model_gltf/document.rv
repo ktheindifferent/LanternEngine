@@ -1,0 +1,204 @@
+use rust native;
+//! Build a typed tree from the SDK's checked byte index. All strings pass
+//! through one decoder. A repeated key is an authoring error even when
+//! one spelling uses a Unicode escape.
+
+use std::collections::BTreeMap;
+use super::GltfImportError;
+use crate::rustv as read;
+
+pub(super) type Read<T> = result<T, GltfImportError>;
+
+/// A single asset may contain a large base64 string. Bound node count
+/// independently of bytes so an array of tiny values cannot exhaust RAM.
+const MAX_TOKENS: usize = 2 * 1024 * 1024;
+
+pub(super) enum Field {
+    Null,
+    Boolean(bool),
+    Number(f64),
+    Text(text),
+    Array(list<Field>),
+    Object(BTreeMap<text, Field>),
+}
+
+/// Keep parse errors separate from disk access and invalid model errors.
+pub(super) fn invalid(impl Into<text> message) -> GltfImportError {
+    GltfImportError::Parse(message.into())
+}
+
+/// Decode a document in two passes without trusting a file-provided count.
+pub(super) fn parse_document(&[u8] bytes) -> Read<Field> {
+    let required = read::rv_gltf_index(bytes, &mut []);
+    if required < 20 || required > (8 + MAX_TOKENS * 12) as int {
+        return err(invalid("invalid or oversized glTF JSON"));
+    }
+    let mut index = vec![0u8; required as usize];
+    if read::rv_gltf_index(bytes, &mut index) != required {
+        return err(invalid("glTF index size changed"));
+    }
+    let (value, _) = decode(bytes, &index, 0)?;
+    ok(value)
+}
+
+/// Read one token and return the position after its complete subtree.
+fn decode(&[u8] bytes, &[u8] index, int position) -> Read<(Field, int)> {
+    let token = read::rv_gltf_token(bytes, index, position);
+    if token.p_next <= position { return err(invalid("invalid glTF JSON index")); }
+    let slice = &bytes[token.p_start as usize..token.p_end as usize];
+    let end = token.p_next;
+    let mut i = position + 1;
+    let value = match slice[0] {
+        b'{' => {
+            let mut fields = BTreeMap::new();
+            while i < end {
+                let (Field::Text(key), at) = decode(bytes, index, i)? else {
+                    return err(invalid("expected glTF member name"));
+                };
+                let (child, next) = decode(bytes, index, at)?;
+                if fields.insert(key, child).is_some() {
+                    return err(invalid("duplicate glTF member name"));
+                }
+                i = next;
+            }
+            Field::Object(fields)
+        }
+        b'[' => {
+            let mut values = Vec::new();
+            while i < end {
+                let (child, next) = decode(bytes, index, i)?;
+                push(values, child);
+                i = next;
+            }
+            Field::Array(values)
+        }
+        b'"' => {
+            let mut text_bytes = list![0u8; slice.len()-2];
+            let used = read::rv_gltf_string(slice, &mut text_bytes);
+            if used > len(text_bytes) as int { return err(invalid("bad glTF string")); }
+            text_bytes.truncate(used as usize);
+            Field::Text(String::from_utf8(text_bytes).map_err(|_| invalid("invalid UTF-8"))?)
+        }
+        b't' => Field::Boolean(true),
+        b'f' => Field::Boolean(false),
+        b'n' => Field::Null,
+        _ => {
+            let value = std::str::from_utf8(slice).ok()
+                .and_then(|number| number.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| invalid("invalid glTF number"))?;
+            Field::Number(value)
+        }
+    };
+    ok((value, end))
+}
+
+impl Field {
+    /// Validate object shape even when all of its members are optional.
+    pub(super) fn object(&self) -> Read<&BTreeMap<text, Field>> {
+        match self {
+            Self::Object(values) => ok(values),
+            _ => err(invalid("expected glTF object")),
+        }
+    }
+
+    /// A missing optional field is distinct from a field of the wrong type.
+    pub(super) fn get(&self, &str name) -> Read<option<&Self>> {
+        ok(self.object()?.get(name))
+    }
+
+    /// Look up a required field with its name in the diagnostic.
+    pub(super) fn require(&self, &str name) -> Read<&Self> {
+        self.get(name)?.ok_or_else(|| invalid(format!("missing glTF {name}")))
+    }
+
+    /// Borrow the children of one array.
+    pub(super) fn items(&self) -> Read<&[Self]> {
+        match self {
+            Self::Array(values) => ok(values.as_slice()),
+            _ => err(invalid("expected glTF array")),
+        }
+    }
+
+    /// Read an optional array, treating absence as zero entries.
+    pub(super) fn many(&self, &str name) -> Read<&[Self]> {
+        self.get(name)?.map(Self::items).transpose().map(|value| value.unwrap_or(&[]))
+    }
+
+    /// Return the unescaped contents of a JSON string.
+    pub(super) fn string(&self) -> Read<&str> {
+        match self {
+            Self::Text(s) => ok(s.as_str()),
+            _ => err(invalid("expected glTF string")),
+        }
+    }
+
+    /// Read an optional string without copying its contents.
+    pub(super) fn label(&self, &str name) -> Read<option<&str>> {
+        self.get(name)?.map(Self::string).transpose()
+    }
+
+    /// Supply deterministic fallback names for unnamed authoring objects.
+    pub(super) fn named(&self, &str kind, usize index) -> Read<text> {
+        ok(self.label("name")?.map(str::to_string).unwrap_or_else(|| format!("{kind}_{index}")))
+    }
+
+    /// Validate a JSON integer before converting to a memory index.
+    pub(super) fn unsigned(&self) -> Read<usize> {
+        if let Self::Number(n) = self
+            && *n >= 0.0 && *n <= u32::MAX as f64 && n.fract() == 0.0
+        { return ok(*n as usize); }
+        err(invalid("expected unsigned glTF integer"))
+    }
+
+    /// Read an optional index or byte count.
+    pub(super) fn number(&self, &str name) -> Read<option<usize>> {
+        self.get(name)?.map(Self::unsigned).transpose()
+    }
+
+    /// Read a required unsigned index or byte count.
+    pub(super) fn index(&self, &str name) -> Read<usize> {
+        self.require(name)?.unsigned()
+    }
+
+    /// Resolve an optional member against its own reference table.
+    pub(super) fn reference(&self, &str name, usize count) -> Read<option<usize>> {
+        let item = self.number(name)?;
+        if item.is_some_and(|i| i >= count) {
+            return err(invalid(format!("glTF {name} index outside table")));
+        }
+        ok(item)
+    }
+
+    /// Read an optional Boolean. Every supported flag defaults to false.
+    pub(super) fn flag(&self, &str name) -> Read<bool> {
+        match self.get(name)? {
+            some(Self::Boolean(value)) => ok(*value),
+            none() => ok(false),
+            _ => err(invalid(format!("invalid glTF {name} flag"))),
+        }
+    }
+
+    /// Convert a single finite authored number to engine precision.
+    pub(super) fn scalar(&self) -> Read<f32> {
+        if let Self::Number(n) = self && (*n as f32).is_finite() {
+            return ok(*n as f32);
+        }
+        err(invalid("expected finite glTF number"))
+    }
+
+    /// Apply the glTF default to a missing numeric field.
+    pub(super) fn factor(&self, &str name, f32 fallback) -> Read<f32> {
+        ok(unwrap_or(self.get(name)?.map(Self::scalar).transpose()?, fallback))
+    }
+
+    /// Read a fixed-size list such as a rotation or a material factor.
+    pub(super) fn vector<const N: usize>(&self, &str name, [f32; N] fallback) -> Read<[f32; N]> {
+        let some(value) = self.get(name)? else { return ok(fallback); };
+        let items = value.items()?;
+        if len(items) != N { return err(invalid(format!("wrong size for glTF {name}"))); }
+        let mut vector = [0.0; N];
+        for (dest, item) in vector.iter_mut().zip(items) { *dest = item.scalar()?; }
+        ok(vector)
+    }
+}

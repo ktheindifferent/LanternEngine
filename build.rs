@@ -113,7 +113,7 @@ fn compile_rustv() {
     }
     lower_native(&compiler);
     // Both renderers share the RustV image and font kernels.
-    // Add the still-image import adapter to authoring builds only.
+    // Keep scene and still-image readers in authoring builds only.
     let all = env::var_os("CARGO_FEATURE_RUSTV").is_some();
     let authoring = env::var_os("CARGO_FEATURE_GLTF_IMPORT").is_some();
     let mut inputs = fs::read_dir("src/rustv")
@@ -121,10 +121,15 @@ fn compile_rustv() {
         .map(|entry| entry.expect("read RustV module").path())
         .filter(|path| path.extension().is_some_and(|suffix| suffix == "rv"))
         .filter(|path| {
-            if path.ends_with("image_import.rv") {
+            if path.ends_with("image_import.rv")
+                || path
+                    .file_stem()
+                    .is_some_and(|stem| stem.as_encoded_bytes().starts_with(b"gltf_"))
+            {
                 authoring
             } else {
                 all || path.ends_with("png.rv")
+                    || (authoring && (path.ends_with("vector.rv") || path.ends_with("rotation.rv")))
                     || path
                         .file_stem()
                         .is_some_and(|stem| stem.as_encoded_bytes().starts_with(b"type_"))

@@ -81,6 +81,60 @@ rename it after success. The filesystem helpers require the target platform's
 ordinary file APIs. Browser/wasm games should load pack bytes through their
 asset transport and call `decode_model_asset_pack`.
 
+## Import a scene
+
+Enable `gltf-import` and use a RustV SDK with `native.json_index`. The
+[reader](../src/native/model_gltf/README.md) handles JSON `.gltf` and
+binary `.glb` as specified by [glTF 2.0](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html).
+A tool can save a pack and its referenced images together.
+
+```rustv
+use rust native;
+use lantern_engine::{GltfImportOptions, encode_model_asset_pack, import_glb};
+use std::fs;
+
+fn main() -> result<(), Box<dyn std::error::Error>> {
+    let options = GltfImportOptions { texture_id_prefix: "pilot".into(), ..Default::default() };
+    let scene = import_glb("art/pilot.glb", &options)?;
+    fs::create_dir_all("export")?;
+    fs::write("export/pilot.lmodel", encode_model_asset_pack(&scene.model)?)?;
+    for image in scene.images {
+        fs::write(format!("export/{}.png", image.asset_id), image.bytes)?;
+    }
+    ok(())
+}
+```
+
+The sample chooses a fixed prefix for filenames. Give each source a unique
+prefix and register each PNG under its `asset_id` when loading the pack.
+Inspect `scene.report` for missing animation or skin data and for generated
+or repaired normals and tangents.
+
+* Triangles can use implicit or explicit indices, dense, interleaved or sparse
+  attributes, two UV sets, vertex colors, four skin weights and morph targets.
+  Node weights take precedence over weights stored on the mesh.
+* Matrices must decompose into translation, rotation and scale. Reflections
+  use a signed Z scale. Nodes can also provide those components separately.
+  Step and linear tracks animate translation, scale, rotation and weights.
+  Bake cubic splines to linear keys and triangulate strips or fans first.
+* Textures can use `EXT_texture_webp` and materials can use
+  `KHR_materials_emissive_strength`. Unknown required extensions fail the
+  import. Optional ones without a reader are ignored.
+* Use embedded bytes, base64 data URIs or relative filenames. URI escapes
+  such as `%20` are decoded before canonical path checks. All external files
+  must resolve inside the source directory. Use a private, stable directory
+  during import. The reader does not fetch network resources or lock the tree.
+* A source file may occupy at most 1 GiB. The SDK index permits 64 nested
+  containers and this reader permits up to 2,097,152 tokens. Buffers, extracted
+  images and expanded attribute data each have a separate 512 MiB allowance.
+  These are input and conversion limits. Simultaneous allocations, the JSON
+  tree and the final model also need memory.
+
+For code that matches `GltfImportError::UnsupportedPrimitiveMode`, import
+`lantern_engine::GltfPrimitiveMode` in place of `gltf::mesh::Mode`. Its seven
+variants use the topology values 0 through 6. The authoring feature no longer
+needs the `gltf` or `serde_json` packages.
+
 ## Prepare textures for the game
 
 Build the importer with `--features gltf-import`. It selects the file

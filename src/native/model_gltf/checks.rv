@@ -1,0 +1,299 @@
+use rust native;
+//! Complete files and malformed ranges for the authoring reader.
+
+use super::*;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// An exclusive, short-lived model directory shared by no other test.
+struct Source(PathBuf);
+
+impl Source {
+    /// Create a new directory before writing any input files.
+    fn new() -> Self {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("lantern-import-{}-{stamp}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+
+    /// Use the same public disk and validation path as an authoring client.
+    fn load(&self, &[u8] source) -> Read<ImportedGltfModel> {
+        let path = self.0.join("test.gltf");
+        fs::write(&path, source).unwrap();
+        import_glb(&path, &GltfImportOptions::default())
+    }
+}
+
+impl Drop for Source {
+    /// Clean up the fixture even if its assertion fails.
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// The sparse positions have no dense base. Three interleaved attributes
+// share a 12-byte lane. A reflected joint and asymmetric bind matrix catch
+// a transpose or a lost scale sign.
+const RIG: &str = r#"{
+  "asset":{"version":"2.0"},
+  "buffers":[{"uri":"my%20data.bin","byteLength":176}],
+  "bufferViews":[
+    {"buffer":0,"byteLength":2},
+    {"buffer":0,"byteOffset":4,"byteLength":24},
+    {"buffer":0,"byteOffset":28,"byteStride":12,"byteLength":36},
+    {"buffer":0,"byteOffset":64,"byteLength":8},
+    {"buffer":0,"byteOffset":72,"byteLength":24},
+    {"buffer":0,"byteOffset":96,"byteLength":2},
+    {"buffer":0,"byteOffset":100,"byteLength":64},
+    {"buffer":0,"byteOffset":164,"byteLength":3},
+    {"buffer":0,"byteOffset":168,"byteLength":8}
+  ],
+  "accessors":[
+    {"type":"VEC3","componentType":5126,"count":3,"min":[0,0,0],"max":[1,1,0],
+     "sparse":{"count":2,"indices":{"bufferView":0,"componentType":5121},"values":{"bufferView":1}}},
+    {"bufferView":2,"type":"VEC4","componentType":5121,"count":3,"normalized":true},
+    {"bufferView":2,"byteOffset":4,"type":"VEC4","componentType":5121,"count":3},
+    {"bufferView":2,"byteOffset":8,"type":"VEC4","componentType":5121,"count":3,"normalized":true},
+    {"bufferView":3,"type":"SCALAR","componentType":5126,"count":2,"min":[0],"max":[1]},
+    {"bufferView":4,"type":"VEC3","componentType":5126,"count":2},
+    {"bufferView":5,"type":"SCALAR","componentType":5121,"count":2,"normalized":true},
+    {"bufferView":6,"type":"MAT4","componentType":5126,"count":1},
+    {"bufferView":7,"type":"SCALAR","componentType":5121,"count":3},
+    {"bufferView":8,"type":"VEC4","componentType":5120,"count":2,"normalized":true}
+  ],
+  "meshes":[{"primitives":[{"indices":8,"material":0,
+     "attributes":{"POSITION":0,"COLOR_0":1,"JOINTS_0":2,"WEIGHTS_0":3},
+     "targets":[{"POSITION":0}]}],"weights":[0.25],"extras":{"targetNames":["R\u00eave"]}}],
+  "materials":[{"extensions":{"KHR_materials_emissive_strength":{"emissiveStrength":3.5}}}],
+  "nodes":[{"mesh":0,"skin":0,"children":[1]},
+           {"matrix":[2,0,0,0, 0,3,0,0, 0,0,-4,0, 0,3,0,1]}],
+  "skins":[{"joints":[1],"skeleton":1,"inverseBindMatrices":7}],
+  "animations":[{"samplers":[
+       {"input":4,"output":5,"interpolation":"STEP"},
+       {"input":4,"output":6},
+       {"input":4,"output":9}],
+     "channels":[{"sampler":0,"target":{"node":0,"path":"translation"}},
+                 {"sampler":1,"target":{"node":0,"path":"weights"}},
+                 {"sampler":2,"target":{"node":0,"path":"rotation"}}]}],
+  "scenes":[{"nodes":[0]}],"scene":0
+}"#;
+
+/// Produce the bytes at the documented offsets, including unused padding.
+fn rig_data() -> list<u8> {
+    let mut data = list![1,2,0,0];
+    for v in [1.0_f32,0.0,0.0,0.0,1.0,0.0] { data.extend(v.to_le_bytes()); }
+    for r in [0,127,255] { data.extend([r,0,255,255,0,0,0,0,255,0,0,0]); }
+    for v in [0.0_f32,1.0,0.0,0.0,0.0,2.0,0.0,0.0] { data.extend(v.to_le_bytes()); }
+    data.extend([0,255,0,0]);
+    for v in [1.0_f32,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,-3.0,0.0,1.0] {
+        data.extend(v.to_le_bytes());
+    }
+    data.extend([0,1,2,0,0,0,0,127,0,128,0,0]);
+    assert_eq!(data.len(), 176);
+    data
+}
+
+/// Preserve sparse defaults, packed channels, signed rotations and weights
+/// in the runtime pack after the importer releases its scratch data.
+#[test]
+fn rigged_sparse_scene_round_trips() {
+    let source = Source::new();
+    fs::write(source.0.join("my data.bin"), rig_data()).unwrap();
+    let imported = source.load(RIG.as_bytes()).unwrap();
+    let model = &imported.model;
+    assert!(imported.report.is_animated() && imported.report.is_rigged());
+    let primitive = &model.meshes[0].primitives[0];
+    assert_eq!(primitive.vertices[0].position, Vec3::ZERO);
+    assert_eq!(primitive.vertices[1].position, Vec3::X);
+    assert_eq!(primitive.vertices[2].position, Vec3::Y);
+    assert_eq!(primitive.vertices[2].color, [1.0,0.0,1.0,1.0]);
+    assert_eq!(primitive.morph_targets[0].name, "Rêve");
+    assert_eq!(model.materials[0].emissive_strength, 3.5);
+    assert_eq!(model.nodes[0].morph_weights, [0.25]);
+    assert_eq!(model.nodes[1].local_transform.scale, Vec3::new(2.0,3.0,-4.0));
+    assert_eq!(model.skins[0].inverse_bind_matrices[0].m[1][3], -3.0);
+    let channels = &model.animations[0].channels;
+    let AnimationChannel::Translation { track, .. } = &channels[0] else { panic!(); };
+    assert_eq!(track.interpolation, AnimationInterpolation::Step);
+    assert_eq!(track.values[1], Vec3::new(2.0,0.0,0.0));
+    let AnimationChannel::MorphWeights { track, .. } = &channels[1] else { panic!(); };
+    assert_eq!(track.values[1], [1.0]);
+    let AnimationChannel::Rotation { track, .. } = &channels[2] else { panic!(); };
+    assert_eq!(track.values[1].y, -1.0);
+    let bytes = crate::encode_model_asset_pack(model).unwrap();
+    assert_eq!(&crate::decode_model_asset_pack(&bytes).unwrap(), model);
+}
+
+/// All streams end inside the declared view, regardless of file padding.
+/// Invalid indices must fail before generated normals can dereference them.
+#[test]
+fn bounds_are_checked_before_mesh_expansion() {
+    let source = Source::new();
+    let file = source.0.join("my data.bin");
+    let fixture = rig_data();
+    fs::write(&file, &fixture).unwrap();
+    for (from, to) in [
+        (r#""byteLength":176"#,r#""byteLength":175"#),
+        (r#""byteLength":36"#,r#""byteLength":35"#),
+        (r#""byteStride":12"#,r#""byteStride":13"#),
+        (r#""byteStride":12"#,r#""byteStride":252"#),
+        (r#""byteOffset":28"#,r#""byteOffset":4294967295"#),
+        (r#""count":3"#,r#""count":4294967295"#),
+        (r#""indices":8"#,r#""indices":400"#),
+        (r#""material":0"#,r#""material":99"#),
+        (r#""POSITION":0"#,r#""POSITION":1"#),
+        (r#""children":[1]"#,r#""children":[1,1]"#),
+        (r#""scene":0"#,r#""scene":8"#),
+        (r#""sampler":2"#,r#""sampler":3"#),
+        (r#""input":4,"output":6"#,r#""input":4,"output":8"#),
+        (r#""STEP""#,r#""CUBICSPLINE""#),
+        (r#""matrix":["#,r#""scale":[1,1,1],"matrix":["#),
+    ] {
+        let changed = RIG.replacen(from,to,1);
+        assert_ne!(changed, RIG);
+        assert!(source.load(changed.as_bytes()).is_err(), "{from} => {to}");
+    }
+    for (at, byte) in [(0,2),(1,0),(1,3),(166,3),(166,255)] {
+        let mut bytes = fixture.clone();
+        bytes[at] = byte;
+        fs::write(&file, &bytes).unwrap();
+        assert!(source.load(RIG.as_bytes()).is_err(), "offset {at}");
+    }
+}
+
+/// Construct a JSON-only GLB and optionally add one tagged chunk.
+fn envelope(&[u8] body, u32 kind, &[u8] payload) -> list<u8> {
+    let mut json = body.to_vec();
+    json.resize(len(json).next_multiple_of(4), b' ');
+    let mut out = b"glTF".to_vec();
+    out.extend(2u32.to_le_bytes());
+    out.extend([0u8;4]);
+    out.extend((len(json) as u32).to_le_bytes());
+    out.extend(b"JSON");
+    out.extend(json);
+    if kind != 0 {
+        out.extend((len(payload) as u32).to_le_bytes());
+        out.extend(kind.to_le_bytes());
+        out.extend(payload);
+    }
+    let size = len(out) as u32;
+    out[8..12].copy_from_slice(&size.to_le_bytes());
+    out
+}
+
+/// Accept future chunks in their extension position. Never let truncated
+/// frames, a second JSON chunk or a partial BIN reach the scene reader.
+#[test]
+fn bounded_container_skips_only_well_formed_extra_chunks() {
+    let body = br#"{"asset":{"version":"2.0"}}"#;
+    let file = envelope(body,0x12345678,&[1,2,3,4]);
+    let (_,bin) = parse_gltf(&file).unwrap();
+    assert!(bin.is_none());
+    for i in 0..len(file) { assert!(parse_gltf(&file[..i]).is_err()); }
+    for bad in [
+        envelope(body,0x4e4f534a,b"true"),
+        envelope(body,0x004e4942,&[0]),
+        envelope(body,0x12345678,&[0,1]),
+    ] { assert!(parse_gltf(&bad).is_err()); }
+    for (offset, value) in [(4,1),(8,0),(12,u32::MAX),(16,0),(len(file)-12,u32::MAX)] {
+        let mut bad = file.clone();
+        bad[offset..offset+4].copy_from_slice(&value.to_le_bytes());
+        assert!(parse_gltf(&bad).is_err(), "offset {offset}");
+    }
+    let padded = envelope(br#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":1}]}"#,
+        0x004e4942,&[65,0,0,0]);
+    let (doc,bin) = parse_gltf(&padded).unwrap();
+    let buffers = load_buffers(&doc, bin, Path::new(".")).unwrap();
+    assert_eq!(buffers[0], [65]);
+}
+
+/// Reject malformed Unicode, duplicate decoded names and extensions that
+/// would silently change the semantics of required material or geometry data.
+#[test]
+fn invalid_json_and_unknown_required_features_stop_import() {
+    for bad in [
+        r#"{"asset":{"version":"2.0"},"\u0061sset":{}}"#,
+        r#"{"asset":{"version":"2.0"},"label":"\ud800"}"#,
+        r#"{"asset":{"version":"2.0"},"value":1e9999}"#,
+        r#"{"asset":{"version":"1.0"}}"#,
+        r#"{"asset":{"version":"2.0","minVersion":"2.1"}}"#,
+        r#"{"asset":{"version":"2.0"},"extensionsRequired":["UNKNOWN_required"]}"#,
+        r#"{"asset":{"version":"2.0"},"scenes":[{"nodes":[7]}]}"#,
+        r#"{"asset":{"version":"2.0"}} true"#,
+    ] { assert!(parse_gltf(bad.as_bytes()).is_err(), "{bad}"); }
+    assert!(parse_document(b"\"\xff\"").is_err());
+    let escaped = parse_document(br#""\ud83c\udf0c""#).unwrap();
+    assert_eq!(escaped.string().unwrap(), "🌌");
+}
+
+/// Keep the directory boundary after URI decoding and filesystem lookup.
+/// A smaller aggregate budget must cap both raw and data URI sources.
+#[test]
+fn resources_are_local_and_bounded() {
+    let source = Source::new();
+    let root = source.0.join("model");
+    fs::create_dir(&root).unwrap();
+    let outside = source.0.join("other.bin");
+    fs::write(&outside, [9,8,7]).unwrap();
+    fs::write(root.join("a b.bin"), [3,2,1]).unwrap();
+    fs::write(root.join("percent%.bin"), [1]).unwrap();
+    assert_eq!(read_external_resource(&root, "a%20b.bin?q=2#v",3).unwrap(), [3,2,1]);
+    assert_eq!(read_external_resource(&root, "percent%25.bin",1).unwrap(), [1]);
+    for bad in ["../other.bin","%2e%2e/other.bin","%2Fetc","a%00b.bin","a%2","a%zz",
+                "a%5cb.bin","%ff","http://example.invalid/b","file:///b","","/a b.bin","."] {
+        assert!(read_external_resource(&root,bad,99).is_err(), "{bad}");
+    }
+    assert!(read_external_resource(&root,"a%20b.bin",2).is_err());
+    assert!(read_external_resource(&root,"data:;base64,AAEC",2).is_err());
+    assert!(read_external_resource(&root,"data:;base64,Ax==",3).is_err());
+    assert!(read_external_resource(&root,"data:;base64,AAJ=",3).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside, root.join("link.bin")).unwrap();
+        assert!(matches!(read_external_resource(&root,"link.bin",3),
+                         Err(GltfImportError::ExternalResourceEscapesSource(_))));
+    }
+}
+
+/// Guard every stride, including a single item exactly at the end, with no
+/// product or sum that could wrap around an unsigned machine word.
+#[test]
+fn stride_limits_and_implicit_zero_buffers() {
+    use crate::rustv::rv_gltf_extent as fits;
+    assert!(fits(48,4,12,16,3));
+    assert!(!fits(47,4,12,16,3));
+    assert!(!fits(8,0,8,4,1));
+    assert!(!fits(u64::MAX,u64::MAX,1,1,1));
+    assert!(!fits(u64::MAX,0,4,u64::MAX,2));
+    assert!(fits(u64::MAX,0,1,1,u64::MAX));
+    let doc = parse_document(br#"{"accessors":[
+        {"componentType":5126,"type":"VEC3","count":3},
+        {"componentType":5126,"type":"VEC3","count":4294967295}
+    ]}"#).unwrap();
+    let data = Data::new(&doc,&[]).unwrap();
+    let zeroes = data.floats::<3>(0,Encoding::Float).unwrap();
+    assert_eq!(zeroes, [[0.0;3];3]);
+    assert!(data.floats::<3>(1,Encoding::Float).is_err());
+    assert!(data.vertices(1).is_err());
+    assert!(data.charge(usize::MAX,2).is_err());
+}
+
+/// Collapsed axes have no unique rotation. Their reconstructed matrix
+/// must agree with every observable input component.
+#[test]
+fn zero_axes_do_not_create_non_finite_rotations() {
+    for mask in 0..8 {
+        let x = if mask & 1 == 0 { 0 } else { 2 };
+        let y = if mask & 2 == 0 { 0 } else { 3 };
+        let z = if mask & 4 == 0 { 0 } else { -4 };
+        let source = format!(r#"{{"nodes":[{{"matrix":[0,{x},0,0, {y},0,0,0, 0,0,{z},0, 5,6,7,1]}}]}}"#);
+        let doc = parse_document(source.as_bytes()).unwrap();
+        let data = Data::new(&doc,&[]).unwrap();
+        let actual = import_nodes(&doc, &data).unwrap()[0].local_transform.matrix().m;
+        let values = doc.many("nodes").unwrap()[0].many("matrix").unwrap();
+        for (i, value) in values.iter().enumerate() {
+            let want = value.scalar().unwrap();
+            assert!((actual[i%4][i/4]-want).abs() < 0.00001, "mask {mask}, index {i}");
+        }
+    }
+}
