@@ -1,0 +1,273 @@
+use rust native;
+// SPDX-License-Identifier: GPL-3.0-only
+//! Small per-user files. The application controls the storage root and
+//! its ancestors. Never use a shared, attacker-writable directory here.
+//! Files are plaintext, so use an OS key store for encrypted persistence.
+
+use super::{FileStorage, storage_key_string};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Inspect each component before use. Windows junctions can be reparse
+/// points even when the ordinary symbolic-link test returns false.
+fn inspect(&Path path) -> result<option<Metadata>, text> {
+    let meta = match fs::symlink_metadata(path) {
+        ok(meta) => meta,
+        err(e) if e.kind() == ErrorKind::NotFound => return ok(none()),
+        err(_) => return err("cannot inspect private storage".into()),
+    };
+    if meta.file_type().is_symlink() { return err("private storage link".into()); }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return err("private storage reparse point".into()); }
+    }
+    ok(some(meta))
+}
+
+/// Create missing parent directories with restricted mode at creation.
+fn directory(&Path path, bool create, bool recursive) -> result<(), text> {
+    if inspect(path)?.is_none() {
+        if !create { return ok(()); }
+        let mut builder = DirBuilder::new();
+        builder.recursive(recursive);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        if let err(e) = builder.create(path) && e.kind() != ErrorKind::AlreadyExists {
+            return err("cannot create private directory".into());
+        }
+    }
+    if !inspect(path)?.is_some_and(|m| m.is_dir()) {
+        return err("invalid private directory".into());
+    }
+    ok(())
+}
+
+/// A record is an ordinary file with no other hard links on Unix.
+fn record(&Metadata meta, bool reading) -> result<(), text> {
+    if !meta.is_file() { return err("private key is not a regular file".into()); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 || (reading && meta.mode() & 0o077 != 0) {
+            return err("unsafe private file permissions or links".into());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = reading;
+    ok(())
+}
+
+/// Allocate a distinct sibling without opening a pre-existing path.
+/// A crash may leave an orphan. Later attempts skip occupied names.
+fn staging(&Path parent) -> result<(PathBuf, File), text> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    for _ in 0..32 {
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".lantern-private-{}-{serial}", std::process::id());
+        let path = parent.join(name);
+        match options.open(&path) {
+            ok(file) => return ok((path, file)),
+            err(reason) if reason.kind() == ErrorKind::AlreadyExists => continue,
+            err(_) => break,
+        }
+    }
+    err("cannot stage private file".into())
+}
+
+impl FileStorage {
+    /// Keep logical keys relative and reserve the temporary name prefix.
+    fn private_path(&self, &str key, bool create) -> result<PathBuf, text> {
+        let logical = storage_key_string(key)?;
+        let mut path = self.root().to_path_buf();
+        if path.as_os_str().is_empty() { return err("missing private root".into()); }
+        // Validate the whole name before creating even the first parent.
+        if logical.split('/').any(|part| part.is_empty() || part.contains(':') ||
+            part.ends_with(['.', ' ']) || part.to_ascii_lowercase().starts_with(".lantern-private-")) {
+            return err("invalid private key".into());
+        }
+        for (index, part) in logical.split('/').enumerate() {
+            directory(&path,create,index == 0)?;
+            path.push(part);
+        }
+        ok(path)
+    }
+
+    /// Replace a plaintext record in a trusted application directory.
+    /// Unix creates it with mode 0600. Other systems inherit directory ACLs.
+    /// An error leaves the previous file in place.
+    pub fn write_private(&self, &str key, &[u8] bytes) -> result<(), text> {
+        let path = self.private_path(key,true)?;
+        if let some(meta) = inspect(&path)? { record(&meta,false)?; }
+        let parent = path.parent().ok_or("missing private directory")?;
+        let (temporary, mut file) = staging(parent)?;
+        let saved = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if saved.is_err() || fs::rename(&temporary,&path).is_err() {
+            let _ = fs::remove_file(temporary);
+            return err("cannot commit private file".into());
+        }
+        ok(())
+    }
+
+    /// Read at most the specified bytes and distinguish absence from errors.
+    /// Unix rejects files with any group or other permission bits.
+    pub fn read_private(&self, &str key, usize limit) -> result<option<list<u8>>, text> {
+        let path = self.private_path(key,false)?;
+        let some(meta) = inspect(&path)? else { return ok(none()); };
+        record(&meta,true)?;
+        if meta.len() > limit as u64 { return err("private file exceeds limit".into()); }
+        let file = File::open(&path).map_err(|_| "cannot open private file")?;
+        let opened = file.metadata().map_err(|_| "cannot inspect private file")?;
+        record(&opened,true)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.dev() != opened.dev() || meta.ino() != opened.ino() {
+                return err("private file changed".into());
+            }
+        }
+        let mut bytes = Vec::new();
+        file.take((limit as u64).saturating_add(1)).read_to_end(&mut bytes)
+            .map_err(|_| "cannot read private file")?;
+        if len(bytes) > limit { return err("private file exceeds limit".into()); }
+        ok(some(bytes))
+    }
+
+    /// Remove an existing regular record. Return false when already absent.
+    pub fn delete_private(&self, &str key) -> result<bool, text> {
+        let path = self.private_path(key,false)?;
+        let some(meta) = inspect(&path)? else { return ok(false); };
+        record(&meta,false)?;
+        fs::remove_file(path).map_err(|_| "cannot remove private file")?;
+        ok(true)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Isolate concurrent harnesses and remove files even on assertion failure.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        /// Reserve a new directory without reusing another test's files.
+        fn new() -> Self {
+            let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-data");
+            fs::create_dir_all(&base).unwrap();
+            loop {
+                let n = NEXT.fetch_add(1,Ordering::Relaxed);
+                let path = base.join(format!("record-{}-{n}", std::process::id()));
+                match fs::create_dir(&path) {
+                    ok(()) => return Self(path),
+                    err(reason) if reason.kind() == ErrorKind::AlreadyExists => continue,
+                    err(reason) => panic!("{reason}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        /// Only remove the directory this harness created.
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn private_records_are_bounded_and_replace_as_a_unit() {
+        let scratch = Scratch::new();
+        let store = FileStorage::new(scratch.0.join("new"));
+        let key = "identities/夜.json";
+        assert_eq!(store.read_private(key,0).unwrap(),None);
+        assert!(!store.delete_private(key).unwrap());
+        assert!(!store.root().exists());
+        store.write_private(key,b"abcd").unwrap();
+        assert_eq!(store.read_private(key,4).unwrap().unwrap(),b"abcd");
+        assert!(store.read_private(key,3).is_err());
+        store.write_private(r"identities\夜.json",b"x").unwrap();
+        assert_eq!(store.read_private(key,1).unwrap().unwrap(),b"x");
+        assert_eq!(fs::read_dir(store.root().join("identities")).unwrap().count(),1);
+        store.write_private(key,b"").unwrap();
+        assert_eq!(store.read_private(key,0).unwrap().unwrap(),b"");
+        assert!(store.delete_private(key).unwrap());
+        assert_eq!(store.read_private(key,1).unwrap(),None);
+    }
+
+    #[test]
+    fn private_keys_reject_escape_and_reserved_names() {
+        let scratch = Scratch::new();
+        let store = FileStorage::new(&scratch.0);
+        for key in ["",".","../a","a/../b","a/./b",r"a\..\b",r"C:\data","d:save",
+            "nested/C:/test","/data",".lantern-private-1-1","user/.LANTERN-PRIVATE-x",
+            "a:stream","a.","a ","a\0b","a/"] {
+            assert!(store.write_private(key,b"test").is_err(),"{key}");
+            assert!(store.read_private(key,4).is_err(),"{key}");
+            assert!(store.delete_private(key).is_err(),"{key}");
+        }
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(),0);
+        fs::create_dir(scratch.0.join("folder")).unwrap();
+        assert!(store.write_private("folder",b"test").is_err());
+        assert!(store.delete_private("folder").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parallel_writes_publish_one_complete_record() {
+        let scratch = Scratch::new();
+        let store = FileStorage::new(scratch.0.join("slots"));
+        std::thread::scope(|scope| {
+            for byte in 0..8u8 {
+                let store = &store;
+                scope.spawn(move || store.write_private("session/id",&[byte; 8192]).unwrap());
+            }
+        });
+        let final_bytes = store.read_private("session/id",8192).unwrap().unwrap();
+        assert_eq!(final_bytes.len(),8192);
+        assert!(final_bytes[0] < 8);
+        assert!(final_bytes.iter().all(|&byte| byte == final_bytes[0]));
+        assert_eq!(fs::read_dir(store.root().join("session")).unwrap().count(),1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_records_check_links_and_modes_before_reading() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let scratch = Scratch::new();
+        let store = FileStorage::new(scratch.0.join("root"));
+        let name = "person/key";
+        store.write_private(name,b"first").unwrap();
+        let path = store.root().join(name);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o077,0);
+        assert_eq!(fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o077,0);
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(store.read_private(name,8).is_err());
+        store.write_private(name,b"second").unwrap();
+        assert_eq!(store.read_private(name,8).unwrap().unwrap(),b"second");
+        symlink(&path,store.root().join("alias")).unwrap();
+        symlink(path.parent().unwrap(),store.root().join("mirror")).unwrap();
+        for key in ["alias","mirror/key"] {
+            assert!(store.read_private(key,8).is_err());
+            assert!(store.delete_private(key).is_err());
+            assert!(store.write_private(key,b"other").is_err());
+        }
+        fs::hard_link(&path,store.root().join("copy")).unwrap();
+        assert!(store.write_private(name,b"third").is_err());
+        assert!(store.delete_private(name).is_err());
+        assert!(store.read_private(name,8).is_err());
+        assert_eq!(fs::read(&path).unwrap(),b"second");
+    }
+}

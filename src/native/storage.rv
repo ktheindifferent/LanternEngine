@@ -1,4 +1,5 @@
 use rust native;
+mod private;
 mod sdl;
 pub use sdl::SdlStorage;
 

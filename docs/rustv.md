@@ -89,6 +89,53 @@ The optional `worker-builder = 1` metadata identifies this argument
 order for the SDK. The driver requires a fresh output directory and a
 sysroot containing `lib/rustlib/wasm32-unknown-unknown/lib`.
 
+## Compile an Emscripten player directly
+
+Use this path for an SDL application with a browser canvas and DOM storage.
+It builds the eight-object RustV-SDL browser profile and a portable engine
+library. No Cargo project or SDL source download is needed. Use a matched
+RustV driver and importer, an edition 2024 backend with
+`wasm32-unknown-emscripten` installed, CMake, Ninja and the Emscripten
+tools on your path.
+
+```sh
+out="$PWD/target/web-client"
+backend=$(rustup which rustc)
+mkdir -p "$out"
+cmake -S "$RUSTV_SDL_DIR/port/cmake" -B "$out/sdl" -G Ninja \
+    -DRUSTV_COMPILER="$RUSTV_COMPILER" -DRUSTV_NATIVE_RUSTC="$backend" \
+    -DRUSTV_SDL_TARGET=wasm -DRUSTV_SDL_PROFILE=engine -DRUSTV_SDL_BINDINGS=ON
+cmake --build "$out/sdl" --target SDL3-rustv
+"$RUSTV_COMPILER" project lower src/sdk_build.rv > "$out/driver.rs"
+"$backend" --edition=2024 "$out/driver.rs" -o "$out/build-engine"
+"$out/build-engine" "$RUSTV_COMPILER" "$backend" "$out/sdl/libsdl3_sys.rlib" \
+    "$out/engine" --emscripten --player
+```
+
+Use a fresh `engine` directory for each invocation. The driver embeds the
+localStorage callback as an Emscripten data segment and links the selected
+RustV-SDL binding. Supply that same binding when linking your player.
+Omit `--player` to include the offline scene importer.
+
+For a small browser test, build [the storage demo](../src/native/examples/storage_demo.rv).
+Serve the output directory locally and open the test page. Refresh it and
+look for a second visit in the browser console. The demo saves four bytes
+under a Unicode key and removes its in-progress marker.
+
+```sh
+"$RUSTV_COMPILER" project lower src/native/examples/storage_demo.rv > "$out/visits.rs"
+"$backend" --edition=2024 --target=wasm32-unknown-emscripten \
+    -Ctarget-feature=+simd128 -Copt-level=2 \
+    --extern "lantern_engine=$out/engine/liblantern_engine.rlib" \
+    -L "$out/engine" -L "$out/sdl" "$out/visits.rs" -o "$out/visits.js"
+printf '%s\n' '<!doctype html><meta charset="utf-8"><script src="visits.js"></script>' > "$out/index.html"
+python3 -m http.server --bind 127.0.0.1 --directory "$out" 8080
+```
+
+A WebGL player also needs its own canvas, input bindings, stack budget
+and Emscripten exports. Keep these with the application. The standalone
+builder does not set a game's entry points.
+
 ## Build a scene with the Lantern SDK
 
 If you have a Linux Lantern SDK with this LanternEngine revision
@@ -623,6 +670,32 @@ examples=target/wasm32-unknown-emscripten/release/examples
 node tests/web_storage.mjs "$examples"
 LANTERN_BROWSER=firefox node tests/web_storage.mjs "$examples"
 ```
+
+### Store a private file
+
+For a small per-user record, create `FileStorage` with a trusted application
+data directory. Use `write_private(key, bytes)` to stage a new sibling,
+sync its contents and replace the old record. An unsuccessful write
+leaves the prior version in place. Concurrent writers replace entire
+files. There is no transaction across files or guarantee of directory
+durability after power loss.
+
+`read_private(key, limit)` checks the byte limit before and during reading.
+Missing records return `ok(none())`. The method rejects invalid files and
+over-limit records. `delete_private(key)` returns whether a file was removed.
+Use relative logical names. The prefix `.lantern-private-` is reserved in
+each component. A crash can leave a temporary file with this prefix.
+
+On Unix, newly created directories and files request modes 0700 and 0600
+respectively. Read checks reject files with group or other permissions.
+The methods reject links along the key and check the link count of regular
+files on Unix. Windows rejects reparse points and inherits the directory's
+access controls. Use an application-owned root with trusted ancestors.
+Path checks cannot isolate a hostile process that can replace directories
+during an operation. The contents are plaintext. Use an OS credential
+store when encryption at rest is required.
+
+See [the implementation and tests](../src/native/storage/private.rv).
 
 ### Use SDL storage
 

@@ -79,9 +79,41 @@ fn declarations(&Path compiler, &Path backend, &Path bindings, &Path sysroot, &P
     ok(library)
 }
 
+/// Link the fixed localStorage callback in Emscripten's addressable
+/// em_asm data segment. User keys and values travel only as arguments.
+/// A WebAssembly custom section with the same name cannot serve as data.
+fn browser_storage(&Path out) -> io::Result<()> {
+    let script = fs::read_to_string("src/browser_storage.js")?;
+    if script.is_empty() || !script.is_ascii() || script.contains('\0') {
+        return err(io::Error::other("invalid browser storage callback"));
+    }
+    let data = format!(
+        r#"    .type lantern_storage_js,@object
+    .section em_asm,"",@
+    .globl lantern_storage_js
+    .hidden lantern_storage_js
+lantern_storage_js:
+    .asciz {script:?}
+    .size lantern_storage_js, .-lantern_storage_js
+"#
+    );
+    fs::write(out.join("storage.s"), data)?;
+    run(Command::new("emcc").current_dir(out)
+        .args(["-c","storage.s","-o","storage.o"]), "browser storage callback")?;
+    run(Command::new("emar").current_dir(out)
+        .args(["crs","liblantern_storage.a","storage.o"]), "browser storage archive")
+}
+
+/// A regular application uses SDL. A worker supplies its own platform.
+enum Platform<'a> {
+    Desktop,
+    Worker(&'a Path),
+    Emscripten,
+}
+
 /// Bind exactly the caller-selected SDL interface. The host library includes
 /// SDL's native objects, so the engine can move with just that second file.
-fn compile(&Path backend, &Path binding, &Path out, bool tests, bool authoring, option<&Path> worker) -> io::Result<()> {
+fn compile(&Path backend, &Path binding, &Path out, bool tests, bool authoring, Platform<'_> platform) -> io::Result<()> {
     let root = env::current_dir()?;
     let mut sdl = OsString::from("sdl3_sys=");
     sdl.push(binding);
@@ -90,13 +122,20 @@ fn compile(&Path backend, &Path binding, &Path out, bool tests, bool authoring, 
         .args(["--edition=2024","--crate-name","lantern_engine","--cfg",r#"feature="rustv""#])
         .args(["--extern"]).arg(sdl)
         .args(["-Cdebuginfo=0","-Cmetadata=rustv_lantern_direct"]);
-    if let some(sysroot) = worker {
-        wasm(&mut command, sysroot);
-        remap(&mut command, &root, "lantern-engine");
-        remap(&mut command, out, "lantern-engine/generated");
-        command.args(["--cfg",r#"feature="rustv-worker""#]);
-    } else {
-        command.arg("-Copt-level=2");
+    remap(&mut command, &root, "lantern-engine");
+    remap(&mut command, out, "lantern-engine/generated");
+    match platform {
+        Platform::Worker(sysroot) => {
+            wasm(&mut command, sysroot);
+            command.args(["--cfg",r#"feature="rustv-worker""#]);
+        }
+        Platform::Desktop => { command.arg("-Copt-level=2"); }
+        Platform::Emscripten => {
+            browser_storage(out)?;
+            command.args(["--target=wasm32-unknown-emscripten","-Copt-level=3",
+                "-Ctarget-feature=+simd128","-Cembed-bitcode=yes","-Ccodegen-units=1","-L"])
+                .arg(out).arg("-lstatic=lantern_storage");
+        }
     }
     if authoring { command.args(["--cfg",r#"feature="gltf-import""#]); }
     if tests {
@@ -128,11 +167,11 @@ fn main() -> io::Result<()> {
         let out = Path::new(&args[5]).canonicalize()?;
         let api = declarations(compiler, backend, &bindings, &sysroot, &out)?;
         prepare(compiler, &out, false)?;
-        return compile(backend, &api, &out, false, false, some(&sysroot));
+        return compile(backend, &api, &out, false, false, Platform::Worker(&sysroot));
     }
     if len(args) < 4 || len(args) > 6 ||
-        args[4..].iter().any(|flag| flag != "--test" && flag != "--player") {
-        return err(io::Error::other("usage: build-engine COMPILER BACKEND SDL.rlib NEW_DIRECTORY [--test] [--player]"));
+        args[4..].iter().any(|flag| flag != "--test" && flag != "--player" && flag != "--emscripten") {
+        return err(io::Error::other("usage: build-engine COMPILER BACKEND SDL.rlib NEW_DIRECTORY [--test|--emscripten] [--player]"));
     }
     let compiler = Path::new(&args[0]);
     let backend = Path::new(&args[1]);
@@ -142,8 +181,12 @@ fn main() -> io::Result<()> {
     }
     let tests = args[4..].iter().any(|flag| flag == "--test");
     let authoring = !args[4..].iter().any(|flag| flag == "--player");
+    let platform = if args[4..].iter().any(|flag| flag == "--emscripten") {
+        if tests { return err(io::Error::other("run the test harness on desktop")); }
+        Platform::Emscripten
+    } else { Platform::Desktop };
     fs::create_dir(&args[3])?;
     let out = Path::new(&args[3]).canonicalize()?;
     prepare(compiler, &out, authoring)?;
-    compile(backend, &binding, &out, tests, authoring, none())
+    compile(backend, &binding, &out, tests, authoring, platform)
 }

@@ -45,6 +45,7 @@ and [how the build works](docs/rustv.md#how-the-build-works).
 | Messages and saves | [Read and write typed JSON packets](docs/json.md) |
 | Examples | [Scene sources](src/native/examples) and [RustV guide](docs/rustv.md) |
 | Windowless WebAssembly | [Build the browser worker from RustV](docs/rustv.md#compile-the-browser-worker-directly) without Cargo or a native SDL archive |
+| Browser canvas | [Build an Emscripten player directly](docs/rustv.md#compile-an-emscripten-player-directly) with WebAssembly SIMD and RustV-SDL |
 | Direct Linux SDK | [Build from RustV sources](docs/rustv.md#compile-the-engine-directly-on-linux) with [RustV-SDL](https://github.com/ktheindifferent/RustV-SDL) |
 | Cargo integration | [Build script](build.rs) and [compatibility entry point](src/lib.rs) |
 
