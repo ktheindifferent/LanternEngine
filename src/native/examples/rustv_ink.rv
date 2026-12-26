@@ -188,6 +188,7 @@ fn main() -> result<(), text> {
     config.fixed_timestep = some(1.0 / 60.0);
     config.target_fps = some(60);
     config.graphics_backend = GraphicsBackendKind::Software;
+    config.startup_capture_path = std::env::var("LANTERN_CAPTURE_FRAME").ok();
     let engine = Engine::from_config(config)?.with_touch_mouse_events(false);
     engine.play(Pad::new())
 }

@@ -107,6 +107,7 @@ lantern_storage_js:
 /// A regular application uses SDL. A worker supplies its own platform.
 enum Platform<'a> {
     Desktop,
+    LinuxArm64,
     Worker(&'a Path),
     Emscripten,
 }
@@ -130,6 +131,12 @@ fn compile(&Path backend, &Path binding, &Path out, bool tests, bool authoring, 
             command.args(["--cfg",r#"feature="rustv-worker""#]);
         }
         Platform::Desktop => { command.arg("-Copt-level=2"); }
+        Platform::LinuxArm64 => {
+            // The host runs the RustV compiler. Only the engine or its test
+            // harness links against the ARM64 declarations and SDL archive.
+            command.args(["--target=aarch64-unknown-linux-gnu", "-Copt-level=2"]);
+            if tests { command.arg("-Clinker=aarch64-linux-gnu-gcc"); }
+        }
         Platform::Emscripten => {
             browser_storage(out)?;
             command.args(["--target=wasm32-unknown-emscripten","-Copt-level=3",
@@ -145,6 +152,28 @@ fn compile(&Path backend, &Path binding, &Path out, bool tests, bool authoring, 
     }
     command.arg(out.join("lowered/lib.rs"));
     run(&mut command,"Lantern backend")
+}
+
+/// Validate the requested target and profile before creating any files.
+fn options(&[OsString] args) -> io::Result<(Platform<'static>,bool,bool)> {
+    let usage = "usage: build-engine COMPILER BACKEND SDL.rlib NEW_DIRECTORY [--linux-arm64|--emscripten] [--test] [--player]";
+    if len(args) < 4 { return err(io::Error::other(usage)); }
+    let mut tests = false;
+    let mut authoring = true;
+    let mut platform = Platform::Desktop;
+    for flag in &args[4..] {
+        match flag.to_str() {
+            Some("--test") if !tests => tests = true,
+            Some("--player") if authoring => authoring = false,
+            Some("--linux-arm64") if matches!(platform, Platform::Desktop) => platform = Platform::LinuxArm64,
+            Some("--emscripten") if matches!(platform, Platform::Desktop) => platform = Platform::Emscripten,
+            _ => return err(io::Error::other(usage)),
+        }
+    }
+    if tests && matches!(platform, Platform::Emscripten) {
+        return err(io::Error::other("run the test harness on desktop"));
+    }
+    ok((platform,tests,authoring))
 }
 
 /// Create a fresh build tree and refuse accidental reuse of another job's
@@ -169,24 +198,49 @@ fn main() -> io::Result<()> {
         prepare(compiler, &out, false)?;
         return compile(backend, &api, &out, false, false, Platform::Worker(&sysroot));
     }
-    if len(args) < 4 || len(args) > 6 ||
-        args[4..].iter().any(|flag| flag != "--test" && flag != "--player" && flag != "--emscripten") {
-        return err(io::Error::other("usage: build-engine COMPILER BACKEND SDL.rlib NEW_DIRECTORY [--test|--emscripten] [--player]"));
-    }
+    let (platform,tests,authoring) = options(&args)?;
     let compiler = Path::new(&args[0]);
     let backend = Path::new(&args[1]);
     let binding = Path::new(&args[2]).canonicalize()?;
     if !binding.is_file() || !binding.extension().is_some_and(|ext| ext == "rlib") {
         return err(io::Error::other("expected the compiled RustV-SDL binding"));
     }
-    let tests = args[4..].iter().any(|flag| flag == "--test");
-    let authoring = !args[4..].iter().any(|flag| flag == "--player");
-    let platform = if args[4..].iter().any(|flag| flag == "--emscripten") {
-        if tests { return err(io::Error::other("run the test harness on desktop")); }
-        Platform::Emscripten
-    } else { Platform::Desktop };
     fs::create_dir(&args[3])?;
     let out = Path::new(&args[3]).canonicalize()?;
     prepare(compiler, &out, authoring)?;
     compile(backend, &binding, &out, tests, authoring, platform)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // All build profiles accept flags in any order after the four paths.
+    fn arguments(&[&str] flags) -> list<OsString> {
+        ["driver","backend","sdl.rlib","out"].iter().chain(flags).map(OsString::from).collect()
+    }
+
+    #[test]
+    fn linux_arm64_supports_players_and_tests_without_changing_the_default() {
+        assert!(matches!(options(&arguments(&[])), Ok((Platform::Desktop,false,true))));
+        for flags in [
+            ["--test","--player","--linux-arm64"],
+            ["--linux-arm64","--test","--player"],
+        ] {
+            assert!(matches!(options(&arguments(&flags)), Ok((Platform::LinuxArm64,true,false))));
+        }
+        assert!(matches!(options(&arguments(&["--emscripten"])), Ok((Platform::Emscripten,false,true))));
+    }
+
+    #[test]
+    fn reject_ambiguous_or_unavailable_platform_requests() {
+        assert!(options(&[]).is_err());
+        for flags in [
+            ["--linux-arm64","--emscripten"], ["--emscripten","--linux-arm64"],
+            ["--linux-arm64","--linux-arm64"], ["--test","--emscripten"],
+            ["--test","--test"], ["--player","--player"], ["--linux-arm64","--unknown"],
+        ] {
+            assert!(options(&arguments(&flags)).is_err());
+        }
+    }
 }

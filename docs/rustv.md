@@ -58,12 +58,60 @@ The second library contains the RustV client declarations and SDL objects.
 The driver uses the installed Rust backend and ordinary system libraries.
 It never resolves packages. For a smaller player that consumes prepared
 packs, append `--player` to omit the [authoring modules](model_asset_packs.md#import-a-scene).
-Use `--test` with a fresh output directory to build a test binary.
+Use `--test` with a fresh output directory to build a test binary. Check
+the builder's own option handling on the host with the first two commands.
 
 ```sh
+"$backend" --edition=2024 --test "$out/build_engine.rs" -o "$out/options"
+"$out/options"
 "$out/build-engine" "$RUSTV_COMPILER" "$backend" "$out/sdl/libsdl3_sys.rlib" "$out/checks" --test
 SDL_VIDEO_DRIVER=dummy SDL_AUDIO_DRIVER=dummy "$out/checks/lantern-tests" model_gltf::
 ```
+
+## Cross-compile for ARM64 Linux
+
+Use an x86-64 Linux development host with the GNU ARM64 linker
+`aarch64-linux-gnu-gcc`, a backend with the `aarch64-unknown-linux-gnu`
+target and a matching ARM64 glibc sysroot. Follow
+[the ARM64 setup](https://github.com/ktheindifferent/RustV-SDL/blob/main/docs/linux-arm64.md)
+for the target libraries. Use the compiler, backend, output directory and
+host `build-engine` tool from [the Linux build](#compile-the-engine-directly-on-linux).
+You can skip both x86-64 library builds.
+
+```sh
+cmake -S "$RUSTV_SDL_DIR/port/cmake" -B "$out/sdl-arm64" -G Ninja \
+    -DRUSTV_SDL_TARGET=linux-arm64 -DRUSTV_SDL_PROFILE=full \
+    -DRUSTV_SDL_BINDINGS=ON -DRUSTV_COMPILER="$RUSTV_COMPILER" \
+    -DRUSTV_NATIVE_RUSTC="$backend"
+cmake --build "$out/sdl-arm64" --target SDL3-rustv
+api="$out/sdl-arm64/libsdl3_sys.rlib"
+"$out/build-engine" "$RUSTV_COMPILER" "$backend" "$api" "$out/arm64" --linux-arm64
+"$RUSTV_COMPILER" project lower src/native/examples/rustv_ink.rv > "$out/ink.rs"
+"$backend" --edition=2024 -O --target=aarch64-unknown-linux-gnu \
+    -Clinker=aarch64-linux-gnu-gcc -L "$out/sdl-arm64" \
+    --extern "lantern_engine=$out/arm64/liblantern_engine.rlib" \
+    --extern "sdl3_sys=$api" "$out/ink.rs" -o "$out/ink"
+```
+
+Run `ink` on the target for an interactive window. For a headless smoke
+test, set `QEMU_LD_PREFIX` to the ARM64 userland with its loader and
+device libraries. In a private dummy session, run the controller tests
+serially so each can own the SDL event queue.
+
+```sh
+"$out/build-engine" "$RUSTV_COMPILER" "$backend" "$api" "$out/arm-tests" --linux-arm64 --test
+(
+    export SDL_VIDEO_DRIVER=dummy SDL_AUDIO_DRIVER=dummy SDL_RENDER_DRIVER=software
+    LANTERN_CAPTURE_FRAME="$out/arm.ppm" qemu-aarch64 "$out/ink"
+    qemu-aarch64 "$out/arm-tests/lantern-tests" --test-threads=2
+    qemu-aarch64 "$out/arm-tests/lantern-tests" --ignored --test-threads=1
+)
+```
+
+The native game, engine and SDL bindings must target the same architecture.
+Use `--player` for a runtime without authoring support. When comparing
+captures of `sdl3_demo` across machines, set the same fresh `XDG_DATA_HOME`
+path on both. The console draws the save directory in the frame.
 
 ## Compile the browser worker directly
 
@@ -1845,6 +1893,10 @@ brush color. Draw a line, drop `#ff6f38` and draw another. Replay keeps
 both colors. Ink accepts six hexadecimal digits after `#` and ignores
 unrelated text. **Clear** or **C** restores the original palette and
 resets the paper and recording.
+
+For a repeatable desktop capture, set `LANTERN_CAPTURE_FRAME` to a writable
+`.ppm` path. Ink renders the initial 640 × 360 frame, writes it and exits.
+Leave it unset for an interactive drawing session.
 
 ```sh
 cargo run --locked --example rustv_ink
