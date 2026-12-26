@@ -64,6 +64,10 @@ pub mod visit;
 pub mod visual;
 #[cfg(target_os = "emscripten")]
 mod webgl;
+#[cfg(all(test, not(target_os = "emscripten")))]
+#[allow(dead_code)]
+#[path = "webgl/gles.rs"]
+mod webgl_gles;
 #[cfg(any(target_os = "emscripten", test))]
 #[path = "webgl/stream.rs"]
 mod webgl_stream;

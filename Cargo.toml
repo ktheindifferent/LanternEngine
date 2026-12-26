@@ -50,7 +50,6 @@ sdl3-sys = { version = "0.6.8", default-features = false, features = ["no-link"]
 # satisfy Lantern's SDL3 window, input, audio, or GPU symbols. Build the same
 # pinned SDL3 source used on Linux for the browser target instead.
 [target.'cfg(target_os = "emscripten")'.dependencies]
-glow = "0.13.1"
 sdl3-sys = { version = "0.6.8", default-features = false, features = ["build-from-source-static", "assert-level-release", "no-sdl-hidapi", "sdl-joystick", "no-sdl-haptic", "no-sdl-camera", "no-sdl-power", "no-sdl-sensor", "no-sdl-dialog", "no-sdl-tray"] }
 
 [target.'cfg(all(target_arch = "wasm32", not(target_os = "emscripten")))'.dependencies]

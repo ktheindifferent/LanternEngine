@@ -4,7 +4,7 @@ use rust native;
 
 use std::collections::HashMap;
 
-use glow::HasContext;
+use super::gles;
 
 use super::model_shaders::{MODEL_SHADOW_FRAGMENT_SHADER, MODEL_VERTEX_SHADER};
 use super::primitive::{Primitive, PrimitiveKey, data_texture, upload_records};
@@ -16,17 +16,17 @@ use crate::{
 };
 
 struct Program {
-    glow::NativeProgram id,
+    gles::Program id,
     SceneUniforms uniforms,
-    option<glow::UniformLocation> model,
-    option<glow::UniformLocation> pose,
-    option<glow::UniformLocation> channels,
-    option<glow::UniformLocation> occlusion_uv,
-    option<glow::UniformLocation> blend,
+    option<gles::Uniform> model,
+    option<gles::Uniform> pose,
+    option<gles::Uniform> channels,
+    option<gles::Uniform> occlusion_uv,
+    option<gles::Uniform> blend,
 }
 
 impl Program {
-    fn new(&glow::Context gl, &str fragment, bool low_power) -> result<Self, text> {
+    fn new(&gles::Context gl, &str fragment, bool low_power) -> result<Self, text> {
         unsafe {
             let id = compile_program(gl, MODEL_VERTEX_SHADER, fragment)?;
             let uniforms = SceneUniforms::new(gl, id);
@@ -52,13 +52,13 @@ pub(super) struct Renderer {
     Program depth,
     HashMap<PrimitiveKey, Primitive> geometry,
     Poses poses,
-    glow::NativeTexture atlas,
+    gles::Texture atlas,
     (i32, i32) extent,
     i32 limit,
 }
 
 impl Renderer {
-    fn new(&glow::Context gl, bool low_power) -> result<Self, text> {
+    fn new(&gles::Context gl, bool low_power) -> result<Self, text> {
         let fragment = SCENE_FRAGMENT_SHADER.replacen(
             "#version 300 es", "#version 300 es\n#define LANTERN_MODEL", 1,
         );
@@ -66,19 +66,19 @@ impl Renderer {
         unsafe {
             let depth = Program::new(gl, MODEL_SHADOW_FRAGMENT_SHADER, low_power)
                 .inspect_err(|_| gl.delete_program(color.id))?;
-            gl.active_texture(glow::TEXTURE6);
+            gl.active_texture(gles::TEXTURE6);
             let atlas = data_texture(gl).inspect_err(|_| {
                 gl.delete_program(depth.id);
                 gl.delete_program(color.id);
             })?;
             ok(Self {
                 color, depth, geometry: HashMap::new(), poses: Poses::default(),
-                atlas, extent: (0, 0), limit: gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE),
+                atlas, extent: (0, 0), limit: gl.get_parameter_i32(gles::MAX_TEXTURE_SIZE),
             })
         }
     }
 
-    pub(super) fn prune(&mut self, &glow::Context gl, &GraphicsResources resources) {
+    pub(super) fn prune(&mut self, &gles::Context gl, &GraphicsResources resources) {
         self.geometry.retain(|key, primitive| {
             let live = resources.model_revision(key.handle) == some(key.revision);
             if !live { primitive.destroy(gl); }
@@ -86,7 +86,7 @@ impl Renderer {
         });
     }
 
-    pub(super) fn destroy(&self, &glow::Context gl) {
+    pub(super) fn destroy(&self, &gles::Context gl) {
         for primitive in self.geometry.values() { primitive.destroy(gl); }
         unsafe {
             gl.delete_texture(self.atlas);
@@ -114,7 +114,7 @@ impl WebGlContext {
         }
         let renderer = self.models.as_mut().expect("model programs initialized");
         let extent = renderer.poses.prepare(draws, renderer.limit)?;
-        unsafe { gl.active_texture(glow::TEXTURE6); }
+        unsafe { gl.active_texture(gles::TEXTURE6); }
         upload_records(gl, renderer.atlas, extent, &renderer.poses.records, renderer.extent == extent);
         renderer.extent = extent;
         self.uploaded_poses = true;
@@ -131,7 +131,7 @@ impl WebGlContext {
         ok(())
     }
 
-    pub(super) fn model_color_program(&self) -> (glow::NativeProgram, &SceneUniforms) {
+    pub(super) fn model_color_program(&self) -> (gles::Program, &SceneUniforms) {
         let program = &self.models.as_ref().expect("prepared models").color;
         (program.id, &program.uniforms)
     }
@@ -218,23 +218,23 @@ impl WebGlContext {
                 gl.uniform_1_f32(uniforms.occlusion_strength.as_ref(), factors.pbr_factors[1]);
                 gl.uniform_1_i32(program.blend.as_ref(), i32::from(blend));
                 if blend {
-                    gl.enable(glow::BLEND);
-                    gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                    gl.enable(gles::BLEND);
+                    gl.blend_func(gles::SRC_ALPHA, gles::ONE_MINUS_SRC_ALPHA);
                 } else {
-                    gl.disable(glow::BLEND);
+                    gl.disable(gles::BLEND);
                 }
                 gl.depth_mask(!blend);
             }
 
-            gl.front_face(if mirrored_model(draw.transform) { glow::CW } else { glow::CCW });
-            if double_sided { gl.disable(glow::CULL_FACE); }
-            gl.cull_face(glow::BACK);
+            gl.front_face(if mirrored_model(draw.transform) { gles::CW } else { gles::CCW });
+            if double_sided { gl.disable(gles::CULL_FACE); }
+            gl.cull_face(gles::BACK);
             primitive.draw(gl, renderer.atlas);
 
             // Static runs can follow this primitive in either pass.
-            gl.front_face(glow::CCW);
-            if double_sided { gl.enable(glow::CULL_FACE); }
-            if shadow { gl.cull_face(glow::FRONT); }
+            gl.front_face(gles::CCW);
+            if double_sided { gl.enable(gles::CULL_FACE); }
+            if shadow { gl.cull_face(gles::FRONT); }
         }
         ok(())
     }

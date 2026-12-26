@@ -2,23 +2,23 @@ use rust native;
 //! Camera color and depth attachments owned by the WebGL context.
 //! The texture handle still identifies an ordinary asset outside this submission.
 
-use glow::HasContext;
+use super::gles;
 
 use super::{WebGlContext, color_f32};
 use crate::{GraphicsRenderTexture, GraphicsResources};
 
 pub(super) struct CameraTarget {
     (i32, i32) extent,
-    glow::NativeFramebuffer framebuffer,
-    glow::NativeRenderbuffer depth,
-    pub(super) glow::NativeTexture color,
+    gles::Framebuffer framebuffer,
+    gles::Renderbuffer depth,
+    pub(super) gles::Texture color,
 }
 
 impl CameraTarget {
-    fn new(&glow::Context gl, i32 width, i32 height) -> result<Self, text> {
+    fn new(&gles::Context gl, i32 width, i32 height) -> result<Self, text> {
         unsafe {
-            let limit = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE)
-                .min(gl.get_parameter_i32(glow::MAX_RENDERBUFFER_SIZE));
+            let limit = gl.get_parameter_i32(gles::MAX_TEXTURE_SIZE)
+                .min(gl.get_parameter_i32(gles::MAX_RENDERBUFFER_SIZE));
             if width > limit || height > limit {
                 return err(format!("WebGL camera extent {width}x{height} exceeds {limit}"));
             }
@@ -31,37 +31,37 @@ impl CameraTarget {
             })?;
             let target = Self { extent: (width, height), framebuffer, depth, color };
 
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, some(color));
+            gl.active_texture(gles::TEXTURE0);
+            gl.bind_texture(gles::TEXTURE_2D, some(color));
             // The main scene applies exposure and tone mapping exactly once.
             // Keep linear HDR where supported, otherwise use WebGL 2's
             // guaranteed color-renderable normalized format.
             let hdr = gl.supported_extensions().iter().any(|name| {
                 matches!(name.as_str(), "EXT_color_buffer_float" | "GL_EXT_color_buffer_float")
             });
-            let format = if hdr { glow::RGBA16F } else { glow::RGBA8 };
-            gl.tex_storage_2d(glow::TEXTURE_2D, 1, format, width, height);
-            for parameter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
-                gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, glow::LINEAR as i32);
+            let format = if hdr { gles::RGBA16F } else { gles::RGBA8 };
+            gl.tex_storage_2d(gles::TEXTURE_2D, 1, format, width, height);
+            for parameter in [gles::TEXTURE_MIN_FILTER, gles::TEXTURE_MAG_FILTER] {
+                gl.tex_parameter_i32(gles::TEXTURE_2D, parameter, gles::LINEAR as i32);
             }
-            for parameter in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
-                gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, glow::CLAMP_TO_EDGE as i32);
+            for parameter in [gles::TEXTURE_WRAP_S, gles::TEXTURE_WRAP_T] {
+                gl.tex_parameter_i32(gles::TEXTURE_2D, parameter, gles::CLAMP_TO_EDGE as i32);
             }
-            gl.bind_texture(glow::TEXTURE_2D, none());
-            gl.bind_renderbuffer(glow::RENDERBUFFER, some(depth));
-            gl.renderbuffer_storage(glow::RENDERBUFFER, glow::DEPTH_COMPONENT24, width, height);
-            gl.bind_renderbuffer(glow::RENDERBUFFER, none());
+            gl.bind_texture(gles::TEXTURE_2D, none());
+            gl.bind_renderbuffer(gles::RENDERBUFFER, some(depth));
+            gl.renderbuffer_storage(gles::RENDERBUFFER, gles::DEPTH_COMPONENT24, width, height);
+            gl.bind_renderbuffer(gles::RENDERBUFFER, none());
 
-            gl.bind_framebuffer(glow::FRAMEBUFFER, some(framebuffer));
+            gl.bind_framebuffer(gles::FRAMEBUFFER, some(framebuffer));
             gl.framebuffer_texture_2d(
-                glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, some(color), 0,
+                gles::FRAMEBUFFER, gles::COLOR_ATTACHMENT0, gles::TEXTURE_2D, some(color), 0,
             );
             gl.framebuffer_renderbuffer(
-                glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::RENDERBUFFER, some(depth),
+                gles::FRAMEBUFFER, gles::DEPTH_ATTACHMENT, gles::RENDERBUFFER, some(depth),
             );
-            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, none());
-            if status != glow::FRAMEBUFFER_COMPLETE {
+            let status = gl.check_framebuffer_status(gles::FRAMEBUFFER);
+            gl.bind_framebuffer(gles::FRAMEBUFFER, none());
+            if status != gles::FRAMEBUFFER_COMPLETE {
                 target.destroy(gl);
                 return err(format!("WebGL camera framebuffer is incomplete (0x{status:x})"));
             }
@@ -69,7 +69,7 @@ impl CameraTarget {
         }
     }
 
-    fn destroy(&self, &glow::Context gl) {
+    fn destroy(&self, &gles::Context gl) {
         unsafe {
             gl.delete_framebuffer(self.framebuffer);
             gl.delete_renderbuffer(self.depth);
@@ -114,13 +114,13 @@ impl WebGlContext {
             let packet = view.packet();
             let clear = color_f32(packet.environment().clear_color);
             unsafe {
-                self.gl.bind_framebuffer(glow::FRAMEBUFFER, some(framebuffer));
+                self.gl.bind_framebuffer(gles::FRAMEBUFFER, some(framebuffer));
                 self.gl.depth_mask(true);
                 // Match the scene shader's conversion to linear light.
                 self.gl.clear_color(clear[0] * clear[0], clear[1] * clear[1], clear[2] * clear[2], 1.0);
-                self.gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+                self.gl.clear(gles::COLOR_BUFFER_BIT | gles::DEPTH_BUFFER_BIT);
                 let result = self.draw_scene(packet, resources, width, height, some(framebuffer));
-                self.gl.bind_framebuffer(glow::FRAMEBUFFER, none());
+                self.gl.bind_framebuffer(gles::FRAMEBUFFER, none());
                 result.map_err(|error| format!("WebGL camera {handle}: {error}"))?;
             }
         }

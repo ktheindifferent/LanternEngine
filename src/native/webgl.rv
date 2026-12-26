@@ -24,7 +24,8 @@ use camera::CameraTarget;
 use crate::graphics::GraphicsResourceStamp;
 use crate::webgl_stream::{Batch, batches};
 
-use glow::HasContext;
+#[path = "webgl/gles.rs"]
+mod gles;
 
 use crate::{
     Color, Frame, FrameCapture, GraphicsMaterial, GraphicsResources, GraphicsSubmission, Mat4,
@@ -44,9 +45,9 @@ struct MeshCacheKey {
 }
 
 struct CachedMesh {
-    glow::NativeVertexArray vao,
-    glow::NativeBuffer vertex_buffer,
-    glow::NativeBuffer index_buffer,
+    gles::VertexArray vao,
+    gles::Buffer vertex_buffer,
+    gles::Buffer index_buffer,
     i32 index_count,
     // Attribute bindings belong to the VAO. Shadow and color passes normally
     // reuse the exact same run in the shared instance ring.
@@ -60,61 +61,61 @@ struct TextureCacheKey {
 }
 
 struct SceneUniforms {
-    option<glow::UniformLocation> view_projection,
-    option<glow::UniformLocation> view_position,
-    option<glow::UniformLocation> material_uv_scale,
-    option<glow::UniformLocation> albedo_factor,
-    option<glow::UniformLocation> emissive_factor,
-    option<glow::UniformLocation> material_params,
-    option<glow::UniformLocation> normal_scale,
-    option<glow::UniformLocation> occlusion_strength,
-    option<glow::UniformLocation> camera_pass,
-    option<glow::UniformLocation> albedo_source,
-    option<glow::UniformLocation> has_normal,
-    option<glow::UniformLocation> has_orm,
-    option<glow::UniformLocation> emissive_source,
-    option<glow::UniformLocation> directional_direction,
-    option<glow::UniformLocation> directional_color,
-    option<glow::UniformLocation> ambient_sky,
-    option<glow::UniformLocation> ambient_ground,
-    option<glow::UniformLocation> ambient_intensity,
-    option<glow::UniformLocation> point_count,
-    option<glow::UniformLocation> point_geometry,
-    option<glow::UniformLocation> point_radiance,
-    option<glow::UniformLocation> fog_color,
-    option<glow::UniformLocation> fog_range,
-    option<glow::UniformLocation> exposure,
-    option<glow::UniformLocation> tone_mapper,
-    option<glow::UniformLocation> vignette,
-    option<glow::UniformLocation> grain,
-    option<glow::UniformLocation> viewport,
-    option<glow::UniformLocation> low_power,
-    option<glow::UniformLocation> shadow_view_projection,
-    option<glow::UniformLocation> shadow_parameters,
-    option<glow::UniformLocation> has_shadow,
+    option<gles::Uniform> view_projection,
+    option<gles::Uniform> view_position,
+    option<gles::Uniform> material_uv_scale,
+    option<gles::Uniform> albedo_factor,
+    option<gles::Uniform> emissive_factor,
+    option<gles::Uniform> material_params,
+    option<gles::Uniform> normal_scale,
+    option<gles::Uniform> occlusion_strength,
+    option<gles::Uniform> camera_pass,
+    option<gles::Uniform> albedo_source,
+    option<gles::Uniform> has_normal,
+    option<gles::Uniform> has_orm,
+    option<gles::Uniform> emissive_source,
+    option<gles::Uniform> directional_direction,
+    option<gles::Uniform> directional_color,
+    option<gles::Uniform> ambient_sky,
+    option<gles::Uniform> ambient_ground,
+    option<gles::Uniform> ambient_intensity,
+    option<gles::Uniform> point_count,
+    option<gles::Uniform> point_geometry,
+    option<gles::Uniform> point_radiance,
+    option<gles::Uniform> fog_color,
+    option<gles::Uniform> fog_range,
+    option<gles::Uniform> exposure,
+    option<gles::Uniform> tone_mapper,
+    option<gles::Uniform> vignette,
+    option<gles::Uniform> grain,
+    option<gles::Uniform> viewport,
+    option<gles::Uniform> low_power,
+    option<gles::Uniform> shadow_view_projection,
+    option<gles::Uniform> shadow_parameters,
+    option<gles::Uniform> has_shadow,
 }
 
 struct ShadowUniforms {
-    option<glow::UniformLocation> light_view_projection,
-    option<glow::UniformLocation> material_uv_scale,
-    option<glow::UniformLocation> alpha_cutoff,
-    option<glow::UniformLocation> has_albedo,
-    option<glow::UniformLocation> opacity,
+    option<gles::Uniform> light_view_projection,
+    option<gles::Uniform> material_uv_scale,
+    option<gles::Uniform> alpha_cutoff,
+    option<gles::Uniform> has_albedo,
+    option<gles::Uniform> opacity,
 }
 
 struct ShadowTarget {
-    glow::NativeFramebuffer framebuffer,
-    glow::NativeTexture depth_texture,
+    gles::Framebuffer framebuffer,
+    gles::Texture depth_texture,
     i32 resolution,
 }
 
 struct SkyUniforms {
-    option<glow::UniformLocation> clear_color,
-    option<glow::UniformLocation> viewport,
+    option<gles::Uniform> clear_color,
+    option<gles::Uniform> viewport,
 }
 
 impl SkyUniforms {
-    fn new(&glow::Context gl, glow::NativeProgram program) -> Self {
+    fn new(&gles::Context gl, gles::Program program) -> Self {
         unsafe {
             Self {
                 clear_color: gl.get_uniform_location(program, "u_clear_color"),
@@ -125,7 +126,7 @@ impl SkyUniforms {
 }
 
 impl SceneUniforms {
-    fn configure(&self, &glow::Context gl, glow::NativeProgram scene_program, bool low_power_adapter) {
+    fn configure(&self, &gles::Context gl, gles::Program scene_program, bool low_power_adapter) {
         unsafe {
             gl.use_program(some(scene_program));
             for (name, unit) in [
@@ -145,7 +146,7 @@ impl SceneUniforms {
         }
     }
 
-    unsafe fn new(&glow::Context gl, glow::NativeProgram program) -> Self {
+    unsafe fn new(&gles::Context gl, gles::Program program) -> Self {
         let location = |name| unsafe { gl.get_uniform_location(program, name) };
         Self {
             view_projection: location("u_view_projection"),
@@ -185,32 +186,32 @@ impl SceneUniforms {
 }
 
 pub(crate) struct WebGlContext {
-    glow::Context gl,
-    glow::NativeProgram scene_program,
+    gles::Context gl,
+    gles::Program scene_program,
     SceneUniforms scene_uniforms,
-    glow::NativeProgram shadow_program,
+    gles::Program shadow_program,
     ShadowUniforms shadow_uniforms,
     option<ShadowTarget> shadow_target,
-    glow::NativeProgram sky_program,
+    gles::Program sky_program,
     SkyUniforms sky_uniforms,
-    glow::NativeProgram overlay_program,
-    glow::NativeVertexArray fullscreen_vao,
-    glow::NativeBuffer instance_buffer,
+    gles::Program overlay_program,
+    gles::VertexArray fullscreen_vao,
+    gles::Buffer instance_buffer,
     HashMap<MeshCacheKey, CachedMesh> mesh_cache,
-    HashMap<TextureCacheKey, glow::NativeTexture> texture_cache,
+    HashMap<TextureCacheKey, gles::Texture> texture_cache,
     HashMap<TextureHandle, CameraTarget> camera_targets,
     option<model::Renderer> models,
     option<GraphicsResourceStamp> cached_resources,
-    glow::NativeTexture white_texture,
-    glow::NativeTexture flat_normal_texture,
-    glow::NativeTexture neutral_orm_texture,
-    glow::NativeTexture black_texture,
-    glow::NativeTexture overlay_texture,
+    gles::Texture white_texture,
+    gles::Texture flat_normal_texture,
+    gles::Texture neutral_orm_texture,
+    gles::Texture black_texture,
+    gles::Texture overlay_texture,
     (i32, i32) overlay_extent,
     f32 texture_anisotropy,
     bool low_power_adapter,
     bool uploaded_poses,
-    option<glow::NativeFence> pending_frame,
+    option<gles::Fence> pending_frame,
     list<u8> instance_bytes,
     usize instance_slot_capacity,
     usize next_instance_slot,
@@ -244,7 +245,7 @@ impl Drop for WebGlContext {
 }
 
 impl CachedMesh {
-    fn destroy(&self, &glow::Context gl) {
+    fn destroy(&self, &gles::Context gl) {
         unsafe {
             gl.delete_vertex_array(self.vao);
             gl.delete_buffer(self.vertex_buffer);
@@ -260,7 +261,7 @@ impl WebGlContext {
     // ABI-compatible with every Emscripten GL procedure table.
     pub(crate) fn frame_ready(&self) -> bool {
         self.pending_frame.is_none_or(|fence| unsafe {
-            self.gl.get_sync_status(fence) != glow::UNSIGNALED
+            self.gl.get_sync_status(fence) != gles::UNSIGNALED
         })
     }
 
@@ -281,21 +282,19 @@ impl WebGlContext {
             return;
         }
         unsafe {
-            self.pending_frame = self.gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)
-                .ok()
-                .filter(|fence| !fence.0.is_null());
+            self.pending_frame = self.gl.fence_sync(gles::SYNC_GPU_COMMANDS_COMPLETE, 0);
             self.gl.flush();
         }
     }
 
     pub(crate) fn new(
-        &crate::sdl::SdlApp sdl,
+        &crate::sdl::SdlApp _sdl,
         f32 requested_texture_anisotropy,
     ) -> result<Self, text> {
-        let gl =
-            unsafe { glow::Context::from_loader_function(|name| sdl.webgl_proc_address(name)) };
+        // The browser owns the current WebGL 2 context on this thread.
+        let gl = unsafe { gles::Context::current() };
         unsafe {
-            let version = gl.get_parameter_string(glow::VERSION);
+            let version = gl.get_parameter_string(gles::VERSION);
             if !version.contains("WebGL 2") && !version.contains("OpenGL ES 3") {
                 return err(format!(
                     "Lantern requires WebGL 2 / OpenGL ES 3, received {version}"
@@ -355,11 +354,11 @@ impl WebGlContext {
             let black_texture = solid_texture(&gl, [0, 0, 0, 255])?;
             let overlay_texture = solid_texture(&gl, [0, 0, 0, 0])?;
 
-            gl.enable(glow::DEPTH_TEST);
-            gl.depth_func(glow::LEQUAL);
-            gl.enable(glow::CULL_FACE);
-            gl.cull_face(glow::BACK);
-            gl.front_face(glow::CCW);
+            gl.enable(gles::DEPTH_TEST);
+            gl.depth_func(gles::LEQUAL);
+            gl.enable(gles::CULL_FACE);
+            gl.cull_face(gles::BACK);
+            gl.front_face(gles::CCW);
 
             ok(Self {
                 gl,
@@ -467,7 +466,7 @@ impl WebGlContext {
             self.gl.viewport(0, 0, width, height);
             self.gl.clear_color(0.0, 0.0, 0.0, 1.0);
             self.gl
-                .clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+                .clear(gles::COLOR_BUFFER_BIT | gles::DEPTH_BUFFER_BIT);
             self.draw_overlay(frame, true)?;
         }
         if capture {
@@ -480,12 +479,12 @@ impl WebGlContext {
     unsafe fn draw_sky(&self, &ScenePacket packet, i32 width, i32 height) {
         let clear = color_f32(packet.environment().clear_color);
         unsafe {
-            self.gl.disable(glow::DEPTH_TEST);
-            self.gl.disable(glow::CULL_FACE);
-            self.gl.disable(glow::BLEND);
+            self.gl.disable(gles::DEPTH_TEST);
+            self.gl.disable(gles::CULL_FACE);
+            self.gl.disable(gles::BLEND);
             self.gl.clear_color(clear[0], clear[1], clear[2], 1.0);
             self.gl
-                .clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+                .clear(gles::COLOR_BUFFER_BIT | gles::DEPTH_BUFFER_BIT);
             self.gl.use_program(some(self.sky_program));
             self.gl.bind_vertex_array(some(self.fullscreen_vao));
             self.gl
@@ -495,8 +494,8 @@ impl WebGlContext {
                 width as f32,
                 height as f32,
             );
-            self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            self.gl.clear(glow::DEPTH_BUFFER_BIT);
+            self.gl.draw_arrays(gles::TRIANGLES, 0, 3);
+            self.gl.clear(gles::DEPTH_BUFFER_BIT);
         }
     }
 
@@ -506,7 +505,7 @@ impl WebGlContext {
         &GraphicsResources resources,
         i32 width,
         i32 height,
-        option<glow::NativeFramebuffer> framebuffer,
+        option<gles::Framebuffer> framebuffer,
     ) -> result<(), text> {
         self.prepare_models(packet, resources)?;
         let draws = packet.draws();
@@ -533,11 +532,11 @@ impl WebGlContext {
         let gl = &self.gl;
         unsafe {
             // A shadow pass binds its own depth-only framebuffer.
-            gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer);
+            gl.bind_framebuffer(gles::FRAMEBUFFER, framebuffer);
             gl.viewport(0, 0, width, height);
-            gl.enable(glow::DEPTH_TEST);
-            gl.enable(glow::CULL_FACE);
-            gl.disable(glow::BLEND);
+            gl.enable(gles::DEPTH_TEST);
+            gl.enable(gles::CULL_FACE);
+            gl.disable(gles::BLEND);
             gl.depth_mask(true);
             if !is_empty(packet.model_draws()) {
                 self.set_scene_view(
@@ -594,9 +593,9 @@ impl WebGlContext {
                     .ok_or_else(|| "WebGL instance stream offset overflowed".to_string())?;
                 let index_count = self.bind_instance_run(mesh_key, run_offset)?;
                 self.gl.draw_elements_instanced(
-                    glow::TRIANGLES,
+                    gles::TRIANGLES,
                     index_count,
-                    glow::UNSIGNED_INT,
+                    gles::UNSIGNED_INT,
                     0,
                     i32::try_from(end - start)
                         .map_err(|_| "WebGL instance count exceeds i32".to_string())?,
@@ -606,7 +605,7 @@ impl WebGlContext {
         unsafe {
             self.gl.bind_vertex_array(none());
             self.gl.depth_mask(true);
-            self.gl.disable(glow::BLEND);
+            self.gl.disable(gles::BLEND);
         }
         ok(())
     }
@@ -633,16 +632,16 @@ impl WebGlContext {
 
         unsafe {
             self.gl
-                .bind_framebuffer(glow::FRAMEBUFFER, some(framebuffer));
+                .bind_framebuffer(gles::FRAMEBUFFER, some(framebuffer));
             self.gl.viewport(0, 0, resolution, resolution);
-            self.gl.enable(glow::DEPTH_TEST);
-            self.gl.depth_func(glow::LEQUAL);
+            self.gl.enable(gles::DEPTH_TEST);
+            self.gl.depth_func(gles::LEQUAL);
             self.gl.depth_mask(true);
-            self.gl.enable(glow::CULL_FACE);
-            self.gl.cull_face(glow::FRONT);
-            self.gl.disable(glow::BLEND);
+            self.gl.enable(gles::CULL_FACE);
+            self.gl.cull_face(gles::FRONT);
+            self.gl.disable(gles::BLEND);
             self.gl.clear_depth_f32(1.0);
-            self.gl.clear(glow::DEPTH_BUFFER_BIT);
+            self.gl.clear(gles::DEPTH_BUFFER_BIT);
             if !is_empty(packet.model_draws()) {
                 self.set_model_shadow_view(shadow.light_view_projection);
             }
@@ -720,9 +719,9 @@ impl WebGlContext {
                         })?;
                     let index_count = self.bind_instance_run(mesh_key, run_offset)?;
                     self.gl.draw_elements_instanced(
-                        glow::TRIANGLES,
+                        gles::TRIANGLES,
                         index_count,
-                        glow::UNSIGNED_INT,
+                        gles::UNSIGNED_INT,
                         0,
                         i32::try_from(end - start)
                             .map_err(|_| "WebGL shadow instance count exceeds i32".to_string())?,
@@ -733,8 +732,8 @@ impl WebGlContext {
 
         unsafe {
             self.gl.bind_vertex_array(none());
-            self.gl.cull_face(glow::BACK);
-            self.gl.bind_framebuffer(glow::FRAMEBUFFER, none());
+            self.gl.cull_face(gles::BACK);
+            self.gl.bind_framebuffer(gles::FRAMEBUFFER, none());
         }
         ok(true)
     }
@@ -758,63 +757,63 @@ impl WebGlContext {
                 .inspect_err(|_| self.gl.delete_framebuffer(framebuffer))?;
             // A pose upload can leave unit six active. Allocate only on
             // the unit reserved for the shadow map.
-            self.gl.active_texture(glow::TEXTURE4);
-            self.gl.bind_texture(glow::TEXTURE_2D, some(depth_texture));
+            self.gl.active_texture(gles::TEXTURE4);
+            self.gl.bind_texture(gles::TEXTURE_2D, some(depth_texture));
             self.gl.tex_image_2d(
-                glow::TEXTURE_2D,
+                gles::TEXTURE_2D,
                 0,
-                glow::DEPTH_COMPONENT24 as i32,
+                gles::DEPTH_COMPONENT24 as i32,
                 resolution,
                 resolution,
                 0,
-                glow::DEPTH_COMPONENT,
-                glow::UNSIGNED_INT,
+                gles::DEPTH_COMPONENT,
+                gles::UNSIGNED_INT,
                 none(),
             );
             self.gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR as i32,
+                gles::TEXTURE_2D,
+                gles::TEXTURE_MIN_FILTER,
+                gles::LINEAR as i32,
             );
             self.gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
+                gles::TEXTURE_2D,
+                gles::TEXTURE_MAG_FILTER,
+                gles::LINEAR as i32,
             );
             self.gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
+                gles::TEXTURE_2D,
+                gles::TEXTURE_WRAP_S,
+                gles::CLAMP_TO_EDGE as i32,
             );
             self.gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
+                gles::TEXTURE_2D,
+                gles::TEXTURE_WRAP_T,
+                gles::CLAMP_TO_EDGE as i32,
             );
             self.gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_COMPARE_MODE,
-                glow::COMPARE_REF_TO_TEXTURE as i32,
+                gles::TEXTURE_2D,
+                gles::TEXTURE_COMPARE_MODE,
+                gles::COMPARE_REF_TO_TEXTURE as i32,
             );
             self.gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_COMPARE_FUNC,
-                glow::LEQUAL as i32,
+                gles::TEXTURE_2D,
+                gles::TEXTURE_COMPARE_FUNC,
+                gles::LEQUAL as i32,
             );
             self.gl
-                .bind_framebuffer(glow::FRAMEBUFFER, some(framebuffer));
+                .bind_framebuffer(gles::FRAMEBUFFER, some(framebuffer));
             self.gl.framebuffer_texture_2d(
-                glow::FRAMEBUFFER,
-                glow::DEPTH_ATTACHMENT,
-                glow::TEXTURE_2D,
+                gles::FRAMEBUFFER,
+                gles::DEPTH_ATTACHMENT,
+                gles::TEXTURE_2D,
                 some(depth_texture),
                 0,
             );
-            self.gl.draw_buffers(&[glow::NONE]);
-            self.gl.read_buffer(glow::NONE);
-            let status = self.gl.check_framebuffer_status(glow::FRAMEBUFFER);
-            self.gl.bind_framebuffer(glow::FRAMEBUFFER, none());
-            if status != glow::FRAMEBUFFER_COMPLETE {
+            self.gl.draw_buffers(&[gles::NONE]);
+            self.gl.read_buffer(gles::NONE);
+            let status = self.gl.check_framebuffer_status(gles::FRAMEBUFFER);
+            self.gl.bind_framebuffer(gles::FRAMEBUFFER, none());
+            if status != gles::FRAMEBUFFER_COMPLETE {
                 self.gl.delete_framebuffer(framebuffer);
                 self.gl.delete_texture(depth_texture);
                 return err(format!(
@@ -843,9 +842,9 @@ impl WebGlContext {
                 .map_err(|_| "WebGL instance ring exceeds i32".to_string())?;
             unsafe {
                 self.gl
-                    .bind_buffer(glow::ARRAY_BUFFER, some(self.instance_buffer));
+                    .bind_buffer(gles::ARRAY_BUFFER, some(self.instance_buffer));
                 self.gl
-                    .buffer_data_size(glow::ARRAY_BUFFER, total_capacity, glow::DYNAMIC_DRAW);
+                    .buffer_data_size(gles::ARRAY_BUFFER, total_capacity, gles::DYNAMIC_DRAW);
             }
             self.instance_slot_capacity = slot_capacity;
             self.next_instance_slot = 0;
@@ -860,9 +859,9 @@ impl WebGlContext {
             .map_err(|_| "WebGL instance ring offset exceeds i32".to_string())?;
         unsafe {
             self.gl
-                .bind_buffer(glow::ARRAY_BUFFER, some(self.instance_buffer));
+                .bind_buffer(gles::ARRAY_BUFFER, some(self.instance_buffer));
             self.gl
-                .buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, offset, &self.instance_bytes);
+                .buffer_sub_data_u8_slice(gles::ARRAY_BUFFER, offset, &self.instance_bytes);
         }
         ok(base)
     }
@@ -877,7 +876,7 @@ impl WebGlContext {
             self.gl.bind_vertex_array(some(vao));
             if previous != base {
                 self.gl
-                    .bind_buffer(glow::ARRAY_BUFFER, some(self.instance_buffer));
+                    .bind_buffer(gles::ARRAY_BUFFER, some(self.instance_buffer));
                 self.configure_instance_attributes(base)?;
                 // The backing object is stable even when buffer_data grows
                 // the ring. No GL state query or per-frame invalidation is
@@ -899,7 +898,7 @@ impl WebGlContext {
                 .ok_or_else(|| "WebGL instance matrix offset exceeds i32".to_string())?;
             unsafe {
                 self.gl
-                    .vertex_attrib_pointer_f32(location, 4, glow::FLOAT, false, stride, offset);
+                    .vertex_attrib_pointer_f32(location, 4, gles::FLOAT, false, stride, offset);
             }
         }
         let uv_offset = base
@@ -908,14 +907,14 @@ impl WebGlContext {
             .ok_or_else(|| "WebGL instance UV offset exceeds i32".to_string())?;
         unsafe {
             self.gl
-                .vertex_attrib_pointer_f32(8, 2, glow::FLOAT, false, stride, uv_offset);
+                .vertex_attrib_pointer_f32(8, 2, gles::FLOAT, false, stride, uv_offset);
         }
         ok(())
     }
 
     fn set_scene_view(
         &self,
-        (glow::NativeProgram, &SceneUniforms) pipeline,
+        (gles::Program, &SceneUniforms) pipeline,
         &ScenePacket packet,
         (i32, i32) extent,
         bool shadow_rendered,
@@ -1060,8 +1059,8 @@ impl WebGlContext {
                     shadow.settings.strength,
                 );
                 gl.uniform_1_i32(uniforms.has_shadow.as_ref(), 1);
-                gl.active_texture(glow::TEXTURE4);
-                gl.bind_texture(glow::TEXTURE_2D, some(target.depth_texture));
+                gl.active_texture(gles::TEXTURE4);
+                gl.bind_texture(gles::TEXTURE_2D, some(target.depth_texture));
             } else {
                 gl.uniform_1_i32(uniforms.has_shadow.as_ref(), 0);
                 gl.uniform_4_f32(
@@ -1079,18 +1078,18 @@ impl WebGlContext {
         &mut self,
         &GraphicsMaterial material,
         &GraphicsResources resources,
-        &mut [option<glow::NativeTexture>; 4] bound_textures,
+        &mut [option<gles::Texture>; 4] bound_textures,
     ) -> result<(), text> {
         let albedo = color_f32(material.albedo);
         let emissive = color_f32(material.emissive);
         unsafe {
             if material.opacity < 0.999 {
-                self.gl.enable(glow::BLEND);
+                self.gl.enable(gles::BLEND);
                 self.gl
-                    .blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                    .blend_func(gles::SRC_ALPHA, gles::ONE_MINUS_SRC_ALPHA);
                 self.gl.depth_mask(false);
             } else {
-                self.gl.disable(glow::BLEND);
+                self.gl.disable(gles::BLEND);
                 self.gl.depth_mask(true);
             }
             self.gl.uniform_2_f32(
@@ -1137,7 +1136,7 @@ impl WebGlContext {
                 (material.orm_texture.filter(|_| detail_maps), self.neutral_orm_texture),
                 (material.emissive_texture, self.black_texture),
             ];
-            self.gl.active_texture(glow::TEXTURE0);
+            self.gl.active_texture(gles::TEXTURE0);
             let mut textures = [self.white_texture; 4];
             let mut sources = [0; 4];
             for (unit, (handle, fallback)) in bindings.into_iter().enumerate() {
@@ -1150,8 +1149,8 @@ impl WebGlContext {
             bound_textures[0] = none();
             for (unit, texture) in textures.into_iter().enumerate() {
                 if bound_textures[unit] != some(texture) {
-                    self.gl.active_texture(glow::TEXTURE0 + unit as u32);
-                    self.gl.bind_texture(glow::TEXTURE_2D, some(texture));
+                    self.gl.active_texture(gles::TEXTURE0 + unit as u32);
+                    self.gl.bind_texture(gles::TEXTURE_2D, some(texture));
                     bound_textures[unit] = some(texture);
                 }
             }
@@ -1169,12 +1168,12 @@ impl WebGlContext {
         &mut self,
         u32 unit,
         option<TextureHandle> handle,
-        glow::NativeTexture fallback,
+        gles::Texture fallback,
         &GraphicsResources resources,
     ) -> result<i32, text> {
-        unsafe { self.gl.active_texture(glow::TEXTURE0 + unit); }
+        unsafe { self.gl.active_texture(gles::TEXTURE0 + unit); }
         let (texture, source) = self.scene_texture(handle, fallback, resources)?;
-        unsafe { self.gl.bind_texture(glow::TEXTURE_2D, some(texture)); }
+        unsafe { self.gl.bind_texture(gles::TEXTURE_2D, some(texture)); }
         ok(source)
     }
 
@@ -1183,9 +1182,9 @@ impl WebGlContext {
     fn scene_texture(
         &mut self,
         option<TextureHandle> handle,
-        glow::NativeTexture fallback,
+        gles::Texture fallback,
         &GraphicsResources resources,
-    ) -> result<(glow::NativeTexture, i32), text> {
+    ) -> result<(gles::Texture, i32), text> {
         let (texture, source) = if let some(target) = handle.and_then(|id| self.camera_targets.get(&id)) {
             (target.color, 2)
         } else if let some(handle) = handle {
@@ -1245,15 +1244,15 @@ impl WebGlContext {
             let vertex_buffer = self.gl.create_buffer()?;
             let index_buffer = self.gl.create_buffer()?;
             self.gl.bind_vertex_array(some(vao));
-            self.gl.bind_buffer(glow::ARRAY_BUFFER, some(vertex_buffer));
+            self.gl.bind_buffer(gles::ARRAY_BUFFER, some(vertex_buffer));
             self.gl
-                .buffer_data_u8_slice(glow::ARRAY_BUFFER, &vertex_bytes, glow::STATIC_DRAW);
+                .buffer_data_u8_slice(gles::ARRAY_BUFFER, &vertex_bytes, gles::STATIC_DRAW);
             self.gl
-                .bind_buffer(glow::ELEMENT_ARRAY_BUFFER, some(index_buffer));
+                .bind_buffer(gles::ELEMENT_ARRAY_BUFFER, some(index_buffer));
             self.gl.buffer_data_u8_slice(
-                glow::ELEMENT_ARRAY_BUFFER,
+                gles::ELEMENT_ARRAY_BUFFER,
                 &index_bytes,
-                glow::STATIC_DRAW,
+                gles::STATIC_DRAW,
             );
             let stride = (STATIC_VERTEX_FLOATS * 4) as i32;
             for (location, size, offset) in [(0, 3, 0), (1, 3, 12), (2, 2, 24), (3, 4, 32)] {
@@ -1261,14 +1260,14 @@ impl WebGlContext {
                 self.gl.vertex_attrib_pointer_f32(
                     location,
                     size,
-                    glow::FLOAT,
+                    gles::FLOAT,
                     false,
                     stride,
                     offset,
                 );
             }
             self.gl
-                .bind_buffer(glow::ARRAY_BUFFER, some(self.instance_buffer));
+                .bind_buffer(gles::ARRAY_BUFFER, some(self.instance_buffer));
             // Enable/divisor state is immutable for this mesh's lifetime.
             // Reissuing it in every shadow/color draw forces needless browser
             // validation and WASM-to-JavaScript crossings.
@@ -1312,42 +1311,42 @@ impl WebGlContext {
             let gpu_texture = self.gl.create_texture()?;
             // The caller selected either the destination unit or unit zero
             // for a staged material upload. Unit four belongs to the depth map.
-            self.gl.bind_texture(glow::TEXTURE_2D, some(gpu_texture));
-            self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            self.gl.bind_texture(gles::TEXTURE_2D, some(gpu_texture));
+            self.gl.pixel_store_i32(gles::UNPACK_ALIGNMENT, 1);
             self.gl.tex_image_2d(
-                glow::TEXTURE_2D,
+                gles::TEXTURE_2D,
                 0,
-                glow::RGBA8 as i32,
+                gles::RGBA8 as i32,
                 width,
                 height,
                 0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
+                gles::RGBA,
+                gles::UNSIGNED_BYTE,
                 some(&rgba),
             );
-            self.gl.generate_mipmap(glow::TEXTURE_2D);
+            self.gl.generate_mipmap(gles::TEXTURE_2D);
             self.gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR_MIPMAP_LINEAR as i32,
+                gles::TEXTURE_2D,
+                gles::TEXTURE_MIN_FILTER,
+                gles::LINEAR_MIPMAP_LINEAR as i32,
             );
             self.gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
+                gles::TEXTURE_2D,
+                gles::TEXTURE_MAG_FILTER,
+                gles::LINEAR as i32,
             );
             if self.texture_anisotropy > 1.0 {
                 const TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84fe;
                 self.gl.tex_parameter_f32(
-                    glow::TEXTURE_2D,
+                    gles::TEXTURE_2D,
                     TEXTURE_MAX_ANISOTROPY_EXT,
                     self.texture_anisotropy,
                 );
             }
             self.gl
-                .tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
+                .tex_parameter_i32(gles::TEXTURE_2D, gles::TEXTURE_WRAP_S, gles::REPEAT as i32);
             self.gl
-                .tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
+                .tex_parameter_i32(gles::TEXTURE_2D, gles::TEXTURE_WRAP_T, gles::REPEAT as i32);
             self.texture_cache.insert(key, gpu_texture);
         }
         ok(())
@@ -1363,9 +1362,9 @@ impl WebGlContext {
         let height = i32::try_from(overlay.height())
             .map_err(|_| "WebGL overlay height exceeds i32".to_string())?;
         unsafe {
-            self.gl.active_texture(glow::TEXTURE0);
+            self.gl.active_texture(gles::TEXTURE0);
             self.gl
-                .bind_texture(glow::TEXTURE_2D, some(self.overlay_texture));
+                .bind_texture(gles::TEXTURE_2D, some(self.overlay_texture));
             let resized = self.overlay_extent != (width, height);
             if overlay_changed || resized {
                 // Frame pixels are ARGB u32 values. WebAssembly is
@@ -1375,65 +1374,65 @@ impl WebGlContext {
                     overlay.pixels().as_ptr().cast::<u8>(),
                     std::mem::size_of_val(overlay.pixels()),
                 );
-                self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                self.gl.pixel_store_i32(gles::UNPACK_ALIGNMENT, 1);
                 if resized {
                     self.gl.tex_image_2d(
-                        glow::TEXTURE_2D,
+                        gles::TEXTURE_2D,
                         0,
-                        glow::RGBA8 as i32,
+                        gles::RGBA8 as i32,
                         width,
                         height,
                         0,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
+                        gles::RGBA,
+                        gles::UNSIGNED_BYTE,
                         some(overlay_bytes),
                     );
                 } else {
                     self.gl.tex_sub_image_2d(
-                        glow::TEXTURE_2D,
+                        gles::TEXTURE_2D,
                         0,
                         0,
                         0,
                         width,
                         height,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        glow::PixelUnpackData::Slice(overlay_bytes),
+                        gles::RGBA,
+                        gles::UNSIGNED_BYTE,
+                        overlay_bytes,
                     );
                 }
             }
             if resized {
                 self.gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MIN_FILTER,
-                    glow::LINEAR as i32,
+                    gles::TEXTURE_2D,
+                    gles::TEXTURE_MIN_FILTER,
+                    gles::LINEAR as i32,
                 );
                 self.gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_MAG_FILTER,
-                    glow::LINEAR as i32,
+                    gles::TEXTURE_2D,
+                    gles::TEXTURE_MAG_FILTER,
+                    gles::LINEAR as i32,
                 );
                 self.gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_WRAP_S,
-                    glow::CLAMP_TO_EDGE as i32,
+                    gles::TEXTURE_2D,
+                    gles::TEXTURE_WRAP_S,
+                    gles::CLAMP_TO_EDGE as i32,
                 );
                 self.gl.tex_parameter_i32(
-                    glow::TEXTURE_2D,
-                    glow::TEXTURE_WRAP_T,
-                    glow::CLAMP_TO_EDGE as i32,
+                    gles::TEXTURE_2D,
+                    gles::TEXTURE_WRAP_T,
+                    gles::CLAMP_TO_EDGE as i32,
                 );
                 self.overlay_extent = (width, height);
             }
-            self.gl.disable(glow::DEPTH_TEST);
-            self.gl.disable(glow::CULL_FACE);
-            self.gl.enable(glow::BLEND);
+            self.gl.disable(gles::DEPTH_TEST);
+            self.gl.disable(gles::CULL_FACE);
+            self.gl.enable(gles::BLEND);
             self.gl
-                .blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                .blend_func(gles::SRC_ALPHA, gles::ONE_MINUS_SRC_ALPHA);
             self.gl.use_program(some(self.overlay_program));
             self.gl.bind_vertex_array(some(self.fullscreen_vao));
-            self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            self.gl.disable(glow::BLEND);
+            self.gl.draw_arrays(gles::TRIANGLES, 0, 3);
+            self.gl.disable(gles::BLEND);
         }
         ok(())
     }
@@ -1455,9 +1454,9 @@ impl WebGlContext {
                 0,
                 width,
                 height,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(&mut bottom_up),
+                gles::RGBA,
+                gles::UNSIGNED_BYTE,
+                &mut bottom_up,
             );
         }
         let row_bytes = usize::try_from(width).unwrap_or_default() * 4;
@@ -1473,15 +1472,15 @@ impl WebGlContext {
 }
 
 unsafe fn compile_program(
-    &glow::Context gl,
+    &gles::Context gl,
     &str vertex_source,
     &str fragment_source,
-) -> result<glow::NativeProgram, text> {
+) -> result<gles::Program, text> {
     unsafe {
         let program = gl.create_program()?;
-        let vertex = compile_shader(gl, glow::VERTEX_SHADER, vertex_source)
+        let vertex = compile_shader(gl, gles::VERTEX_SHADER, vertex_source)
             .inspect_err(|_| gl.delete_program(program))?;
-        let fragment = compile_shader(gl, glow::FRAGMENT_SHADER, fragment_source).inspect_err(|_| {
+        let fragment = compile_shader(gl, gles::FRAGMENT_SHADER, fragment_source).inspect_err(|_| {
             gl.delete_shader(vertex);
             gl.delete_program(program);
         })?;
@@ -1504,10 +1503,10 @@ unsafe fn compile_program(
 }
 
 unsafe fn compile_shader(
-    &glow::Context gl,
+    &gles::Context gl,
     u32 kind,
     &str source,
-) -> result<glow::NativeShader, text> {
+) -> result<gles::Shader, text> {
     unsafe {
         let shader = gl.create_shader(kind)?;
         gl.shader_source(shader, source);
@@ -1521,30 +1520,30 @@ unsafe fn compile_shader(
     }
 }
 
-unsafe fn solid_texture(&glow::Context gl, [u8; 4] rgba) -> result<glow::NativeTexture, text> {
+unsafe fn solid_texture(&gles::Context gl, [u8; 4] rgba) -> result<gles::Texture, text> {
     unsafe {
         let texture = gl.create_texture()?;
-        gl.bind_texture(glow::TEXTURE_2D, some(texture));
+        gl.bind_texture(gles::TEXTURE_2D, some(texture));
         gl.tex_image_2d(
-            glow::TEXTURE_2D,
+            gles::TEXTURE_2D,
             0,
-            glow::RGBA8 as i32,
+            gles::RGBA8 as i32,
             1,
             1,
             0,
-            glow::RGBA,
-            glow::UNSIGNED_BYTE,
+            gles::RGBA,
+            gles::UNSIGNED_BYTE,
             some(&rgba),
         );
         gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_MIN_FILTER,
-            glow::LINEAR as i32,
+            gles::TEXTURE_2D,
+            gles::TEXTURE_MIN_FILTER,
+            gles::LINEAR as i32,
         );
         gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_MAG_FILTER,
-            glow::LINEAR as i32,
+            gles::TEXTURE_2D,
+            gles::TEXTURE_MAG_FILTER,
+            gles::LINEAR as i32,
         );
         ok(texture)
     }

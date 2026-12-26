@@ -53,7 +53,7 @@ mod native {
     use sdl3_sys::video::{
         SDL_GLContext, SDL_GL_CONTEXT_MAJOR_VERSION, SDL_GL_CONTEXT_MINOR_VERSION, SDL_GL_CONTEXT_PROFILE_ES,
         SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CreateContext, SDL_GL_DEPTH_SIZE,
-        SDL_GL_DestroyContext, SDL_GL_GetProcAddress, SDL_GL_MULTISAMPLEBUFFERS,
+        SDL_GL_DestroyContext, SDL_GL_MULTISAMPLEBUFFERS,
         SDL_GL_MULTISAMPLESAMPLES, SDL_GL_SetAttribute, SDL_GL_SetSwapInterval, SDL_GL_SwapWindow,
     };
     #[cfg(not(target_os = "emscripten"))]
@@ -795,18 +795,6 @@ mod native {
 
         pub(crate) fn raw_window(&self) -> *mut c_void {
             self.window.cast()
-        }
-
-        #[cfg(target_os = "emscripten")]
-        pub(crate) fn webgl_proc_address(&self, &str name) -> *const c_void {
-            let ok(name) = CString::new(name) else {
-                return std::ptr::null();
-            };
-            unsafe {
-                SDL_GL_GetProcAddress(name.as_ptr()).map_or(std::ptr::null(), |function| {
-                    function as *const () as *const c_void
-                })
-            }
         }
 
         #[cfg(target_os = "emscripten")]

@@ -2,7 +2,7 @@ use rust native;
 //! A revisioned, immutable vertex array and optional morph texture per primitive.
 //! Joint palettes and weights live in a separate per-packet texture.
 
-use glow::HasContext;
+use super::gles;
 
 use crate::gpu_shader::{
     GpuModelMorphDelta, GpuModelVertex, MODEL_VERTEX_STRIDE, MODEL_POSITION_OFFSET,
@@ -30,10 +30,10 @@ impl From<&SceneModelDraw> for PrimitiveKey {
 }
 
 pub(super) struct Primitive {
-    glow::NativeVertexArray vao,
-    glow::NativeBuffer vertices,
-    option<glow::NativeBuffer> indices,
-    option<glow::NativeTexture> deltas,
+    gles::VertexArray vao,
+    gles::Buffer vertices,
+    option<gles::Buffer> indices,
+    option<gles::Texture> deltas,
     pub(super) i32 vertex_count,
     i32 index_count,
 }
@@ -44,23 +44,23 @@ unsafe fn bytes<T>(&[T] data) -> &[u8] {
     unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), std::mem::size_of_val(data)) }
 }
 
-pub(super) fn data_texture(&glow::Context gl) -> result<glow::NativeTexture, text> {
+pub(super) fn data_texture(&gles::Context gl) -> result<gles::Texture, text> {
     unsafe {
         let texture = gl.create_texture()?;
-        gl.bind_texture(glow::TEXTURE_2D, some(texture));
-        for parameter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
-            gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, glow::NEAREST as i32);
+        gl.bind_texture(gles::TEXTURE_2D, some(texture));
+        for parameter in [gles::TEXTURE_MIN_FILTER, gles::TEXTURE_MAG_FILTER] {
+            gl.tex_parameter_i32(gles::TEXTURE_2D, parameter, gles::NEAREST as i32);
         }
-        for parameter in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
-            gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, glow::CLAMP_TO_EDGE as i32);
+        for parameter in [gles::TEXTURE_WRAP_S, gles::TEXTURE_WRAP_T] {
+            gl.tex_parameter_i32(gles::TEXTURE_2D, parameter, gles::CLAMP_TO_EDGE as i32);
         }
         ok(texture)
     }
 }
 
 pub(super) fn upload_records(
-    &glow::Context gl,
-    glow::NativeTexture texture,
+    &gles::Context gl,
+    gles::Texture texture,
     (i32, i32) extent,
     &[[f32; 4]] records,
     bool reuse,
@@ -68,18 +68,18 @@ pub(super) fn upload_records(
     let (width, height) = extent;
     debug_assert_eq!(records.len(), (width * height) as usize);
     unsafe {
-        gl.bind_texture(glow::TEXTURE_2D, some(texture));
+        gl.bind_texture(gles::TEXTURE_2D, some(texture));
         // Four contiguous floats per texel, no alignment gaps.
         let data = bytes(records);
         if reuse {
             gl.tex_sub_image_2d(
-                glow::TEXTURE_2D, 0, 0, 0, width, height, glow::RGBA, glow::FLOAT,
-                glow::PixelUnpackData::Slice(data),
+                gles::TEXTURE_2D, 0, 0, 0, width, height, gles::RGBA, gles::FLOAT,
+                data,
             );
         } else {
             gl.tex_image_2d(
-                glow::TEXTURE_2D, 0, glow::RGBA32F as i32, width, height,
-                0, glow::RGBA, glow::FLOAT, some(data),
+                gles::TEXTURE_2D, 0, gles::RGBA32F as i32, width, height,
+                0, gles::RGBA, gles::FLOAT, some(data),
             );
         }
     }
@@ -87,7 +87,7 @@ pub(super) fn upload_records(
 
 impl Primitive {
     pub(super) fn new(
-        &glow::Context gl,
+        &gles::Context gl,
         &ModelPrimitiveAsset primitive,
         i32 limit,
     ) -> result<Self, text> {
@@ -127,22 +127,22 @@ impl Primitive {
                 result.indices = some(gl.create_buffer().inspect_err(|_| result.destroy(gl))?);
             }
             if !is_empty(records) {
-                gl.active_texture(glow::TEXTURE7);
+                gl.active_texture(gles::TEXTURE7);
                 let texture = data_texture(gl).inspect_err(|_| result.destroy(gl))?;
                 upload_records(gl, texture, extent, &records, false);
                 result.deltas = some(texture);
             }
 
             gl.bind_vertex_array(some(vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, some(vertices));
+            gl.bind_buffer(gles::ARRAY_BUFFER, some(vertices));
             // GpuModelVertex is repr(C) with 18 floats, four u16s and
             // four more floats. The exact stride leaves no padding.
             const { assert!(MODEL_VERTEX_STRIDE == 96); }
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&packed), glow::STATIC_DRAW);
+            gl.buffer_data_u8_slice(gles::ARRAY_BUFFER, bytes(&packed), gles::STATIC_DRAW);
             if let some(indices) = result.indices {
-                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, some(indices));
+                gl.bind_buffer(gles::ELEMENT_ARRAY_BUFFER, some(indices));
                 gl.buffer_data_u8_slice(
-                    glow::ELEMENT_ARRAY_BUFFER, bytes(&primitive.indices), glow::STATIC_DRAW,
+                    gles::ELEMENT_ARRAY_BUFFER, bytes(&primitive.indices), gles::STATIC_DRAW,
                 );
             }
             let stride = MODEL_VERTEX_STRIDE as i32;
@@ -156,31 +156,31 @@ impl Primitive {
                 (7, 4, MODEL_WEIGHTS_OFFSET),
             ] {
                 gl.enable_vertex_attrib_array(location);
-                gl.vertex_attrib_pointer_f32(location, size, glow::FLOAT, false, stride, offset as i32);
+                gl.vertex_attrib_pointer_f32(location, size, gles::FLOAT, false, stride, offset as i32);
             }
             gl.enable_vertex_attrib_array(6);
-            gl.vertex_attrib_pointer_i32(6, 4, glow::UNSIGNED_SHORT, stride, MODEL_JOINTS_OFFSET as i32);
+            gl.vertex_attrib_pointer_i32(6, 4, gles::UNSIGNED_SHORT, stride, MODEL_JOINTS_OFFSET as i32);
             gl.bind_vertex_array(none());
             ok(result)
         }
     }
 
-    pub(super) fn draw(&self, &glow::Context gl, glow::NativeTexture poses) {
+    pub(super) fn draw(&self, &gles::Context gl, gles::Texture poses) {
         unsafe {
-            gl.active_texture(glow::TEXTURE7);
+            gl.active_texture(gles::TEXTURE7);
             // A statically active sampler always needs a complete texture,
             // even when a zero target count bypasses the morph loop.
-            gl.bind_texture(glow::TEXTURE_2D, some(unwrap_or(self.deltas, poses)));
+            gl.bind_texture(gles::TEXTURE_2D, some(unwrap_or(self.deltas, poses)));
             gl.bind_vertex_array(some(self.vao));
             if is_some(self.indices) {
-                gl.draw_elements(glow::TRIANGLES, self.index_count, glow::UNSIGNED_INT, 0);
+                gl.draw_elements(gles::TRIANGLES, self.index_count, gles::UNSIGNED_INT, 0);
             } else {
-                gl.draw_arrays(glow::TRIANGLES, 0, self.vertex_count);
+                gl.draw_arrays(gles::TRIANGLES, 0, self.vertex_count);
             }
         }
     }
 
-    pub(super) fn destroy(&self, &glow::Context gl) {
+    pub(super) fn destroy(&self, &gles::Context gl) {
         unsafe {
             gl.delete_vertex_array(self.vao);
             gl.delete_buffer(self.vertices);

@@ -1,0 +1,771 @@
+use rust native;
+// SPDX-License-Identifier: GPL-3.0-only
+//! OpenGL ES 3 calls provided directly by Emscripten's WebGL 2 runtime.
+//! The canvas owner makes a context current before calling this module.
+//! Buffer offsets refer to the active VBO or index buffer. All pixel
+//! transfers use client slices, with no pixel pack or unpack buffer bound.
+//! The constants and function signatures follow GLES3/gl3.h.
+
+use std::ffi::{CStr, CString, c_char, c_void};
+
+pub(super) const ARRAY_BUFFER: u32 = 0x8892;
+pub(super) const BACK: u32 = 0x0405;
+pub(super) const BLEND: u32 = 0x0BE2;
+pub(super) const CCW: u32 = 0x0901;
+pub(super) const CLAMP_TO_EDGE: u32 = 0x812F;
+pub(super) const COLOR_ATTACHMENT0: u32 = 0x8CE0;
+pub(super) const COLOR_BUFFER_BIT: u32 = 0x00004000;
+pub(super) const COMPARE_REF_TO_TEXTURE: u32 = 0x884E;
+pub(super) const CULL_FACE: u32 = 0x0B44;
+pub(super) const CW: u32 = 0x0900;
+pub(super) const DEPTH_ATTACHMENT: u32 = 0x8D00;
+pub(super) const DEPTH_BUFFER_BIT: u32 = 0x00000100;
+pub(super) const DEPTH_COMPONENT: u32 = 0x1902;
+pub(super) const DEPTH_COMPONENT24: u32 = 0x81A6;
+pub(super) const DEPTH_TEST: u32 = 0x0B71;
+pub(super) const DYNAMIC_DRAW: u32 = 0x88E8;
+pub(super) const ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
+pub(super) const FLOAT: u32 = 0x1406;
+pub(super) const FRAGMENT_SHADER: u32 = 0x8B30;
+pub(super) const FRAMEBUFFER: u32 = 0x8D40;
+pub(super) const FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
+pub(super) const FRONT: u32 = 0x0404;
+pub(super) const LEQUAL: u32 = 0x0203;
+pub(super) const LINEAR: u32 = 0x2601;
+pub(super) const LINEAR_MIPMAP_LINEAR: u32 = 0x2703;
+pub(super) const MAX_RENDERBUFFER_SIZE: u32 = 0x84E8;
+pub(super) const MAX_TEXTURE_SIZE: u32 = 0x0D33;
+pub(super) const NEAREST: u32 = 0x2600;
+pub(super) const NONE: u32 = 0;
+pub(super) const ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
+pub(super) const RENDERBUFFER: u32 = 0x8D41;
+pub(super) const REPEAT: u32 = 0x2901;
+pub(super) const RGBA: u32 = 0x1908;
+pub(super) const RGBA16F: u32 = 0x881A;
+pub(super) const RGBA32F: u32 = 0x8814;
+pub(super) const RGBA8: u32 = 0x8058;
+pub(super) const SRC_ALPHA: u32 = 0x0302;
+pub(super) const STATIC_DRAW: u32 = 0x88E4;
+pub(super) const SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+pub(super) const TEXTURE0: u32 = 0x84C0;
+pub(super) const TEXTURE4: u32 = 0x84C4;
+pub(super) const TEXTURE6: u32 = 0x84C6;
+pub(super) const TEXTURE7: u32 = 0x84C7;
+pub(super) const TEXTURE_2D: u32 = 0x0DE1;
+pub(super) const TEXTURE_COMPARE_FUNC: u32 = 0x884D;
+pub(super) const TEXTURE_COMPARE_MODE: u32 = 0x884C;
+pub(super) const TEXTURE_MAG_FILTER: u32 = 0x2800;
+pub(super) const TEXTURE_MIN_FILTER: u32 = 0x2801;
+pub(super) const TEXTURE_WRAP_S: u32 = 0x2802;
+pub(super) const TEXTURE_WRAP_T: u32 = 0x2803;
+pub(super) const TRIANGLES: u32 = 0x0004;
+pub(super) const UNPACK_ALIGNMENT: u32 = 0x0CF5;
+pub(super) const UNSIGNALED: u32 = 0x9118;
+pub(super) const UNSIGNED_BYTE: u32 = 0x1401;
+pub(super) const UNSIGNED_INT: u32 = 0x1405;
+pub(super) const UNSIGNED_SHORT: u32 = 0x1403;
+pub(super) const VERSION: u32 = 0x1F02;
+pub(super) const VERTEX_SHADER: u32 = 0x8B31;
+
+// Different resource kinds cannot be bound or deleted interchangeably.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Program(u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Shader(u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Texture(u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Framebuffer(u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Renderbuffer(u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Buffer(u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct VertexArray(u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Uniform(i32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Fence(*mut SyncObject);
+
+/// Opaque GLsync pointee. Only GLES may dereference it.
+#[repr(C)]
+struct SyncObject { [u8;0] opaque }
+
+unsafe extern "C" {
+    fn glGetString(u32 parameter) -> *const u8;
+    fn glGetStringi(u32 parameter, u32 index) -> *const u8;
+    fn glGetIntegerv(u32 parameter, *mut i32 value);
+    fn glGetFloatv(u32 parameter, *mut f32 value);
+    fn glBufferData(u32 target, isize size, *const c_void bytes, u32 usage);
+    fn glBufferSubData(u32 target, isize offset, isize size, *const c_void bytes);
+    fn glDrawBuffers(i32 count, *const u32 buffers);
+    fn glCreateProgram() -> u32;
+    fn glCreateShader(u32 kind) -> u32;
+    fn glShaderSource(u32 shader, i32 count, *const *const c_char sources, *const i32 lengths);
+    fn glGetProgramiv(u32 program, u32 key, *mut i32 value);
+    fn glGetShaderiv(u32 shader, u32 key, *mut i32 value);
+    fn glGetProgramInfoLog(u32 program, i32 capacity, *mut i32 used, *mut c_char log);
+    fn glGetShaderInfoLog(u32 shader, i32 capacity, *mut i32 used, *mut c_char log);
+    fn glGetUniformLocation(u32 program, *const c_char name) -> i32;
+    fn glFenceSync(u32 condition, u32 flags) -> *mut SyncObject;
+    fn glGetSynciv(*mut SyncObject sync, u32 name, i32 capacity, *mut i32 count, *mut i32 value);
+    fn glTexImage2D(u32 target, i32 level, i32 internal, i32 width, i32 height,
+        i32 border, u32 format, u32 kind, *const c_void data);
+    fn glTexSubImage2D(u32 target, i32 level, i32 x, i32 y, i32 width, i32 height,
+        u32 format, u32 kind, *const c_void data);
+    fn glReadPixels(i32 x, i32 y, i32 width, i32 height, u32 format, u32 kind, *mut c_void data);
+    fn glUniformMatrix4fv(i32 location, i32 count, u8 transpose, *const f32 values);
+    fn glUniform3fv(i32 location, i32 count, *const f32 values);
+    fn glUniform4fv(i32 location, i32 count, *const f32 values);
+    fn glActiveTexture(u32 slot);
+    fn glAttachShader(u32 program, u32 shader);
+    fn glDetachShader(u32 program, u32 shader);
+    fn glBindVertexArray(u32 array);
+    fn glBindBuffer(u32 target, u32 buffer);
+    fn glBindFramebuffer(u32 target, u32 framebuffer);
+    fn glBindRenderbuffer(u32 target, u32 renderbuffer);
+    fn glBindTexture(u32 target, u32 texture);
+    fn glBlendFunc(u32 source, u32 destination);
+    fn glCheckFramebufferStatus(u32 target) -> u32;
+    fn glClear(u32 mask);
+    fn glClearColor(f32 red, f32 green, f32 blue, f32 alpha);
+    fn glClearDepthf(f32 depth);
+    fn glCompileShader(u32 shader);
+    fn glCullFace(u32 mode);
+    fn glDeleteProgram(u32 program);
+    fn glDeleteShader(u32 shader);
+    fn glDeleteSync(*mut SyncObject fence);
+    fn glDepthFunc(u32 comparison);
+    fn glDepthMask(u8 writable);
+    fn glDisable(u32 state);
+    fn glDrawArrays(u32 mode, i32 first, i32 count);
+    fn glDrawElements(u32 mode, i32 count, u32 kind, *const c_void offset);
+    fn glDrawElementsInstanced(u32 mode, i32 count, u32 kind, *const c_void offset, i32 instances);
+    fn glEnable(u32 state);
+    fn glEnableVertexAttribArray(u32 index);
+    fn glFlush();
+    fn glFramebufferRenderbuffer(u32 target, u32 attachment, u32 kind, u32 buffer);
+    fn glFramebufferTexture2D(u32 target, u32 attachment, u32 kind, u32 texture, i32 level);
+    fn glFrontFace(u32 winding);
+    fn glGenerateMipmap(u32 target);
+    fn glLinkProgram(u32 program);
+    fn glPixelStorei(u32 parameter, i32 value);
+    fn glReadBuffer(u32 source);
+    fn glRenderbufferStorage(u32 target, u32 format, i32 width, i32 height);
+    fn glTexParameterf(u32 target, u32 parameter, f32 value);
+    fn glTexParameteri(u32 target, u32 parameter, i32 value);
+    fn glTexStorage2D(u32 target, i32 levels, u32 format, i32 width, i32 height);
+    fn glUseProgram(u32 program);
+    fn glVertexAttribDivisor(u32 index, u32 divisor);
+    fn glVertexAttribPointer(u32 index, i32 size, u32 kind, u8 normalized, i32 stride, *const c_void offset);
+    fn glVertexAttribIPointer(u32 index, i32 size, u32 kind, i32 stride, *const c_void offset);
+    fn glViewport(i32 x, i32 y, i32 width, i32 height);
+    fn glGenTextures(i32 count, *mut u32 names);
+    fn glDeleteTextures(i32 count, *const u32 names);
+    fn glGenFramebuffers(i32 count, *mut u32 names);
+    fn glDeleteFramebuffers(i32 count, *const u32 names);
+    fn glGenRenderbuffers(i32 count, *mut u32 names);
+    fn glDeleteRenderbuffers(i32 count, *const u32 names);
+    fn glGenBuffers(i32 count, *mut u32 names);
+    fn glDeleteBuffers(i32 count, *const u32 names);
+    fn glGenVertexArrays(i32 count, *mut u32 names);
+    fn glDeleteVertexArrays(i32 count, *const u32 names);
+    fn glUniform1i(i32 location, i32 x);
+    fn glUniform1f(i32 location, f32 x);
+    fn glUniform2f(i32 location, f32 x, f32 y);
+    fn glUniform3f(i32 location, f32 x, f32 y, f32 z);
+    fn glUniform4f(i32 location, f32 x, f32 y, f32 z, f32 w);
+    fn glUniform4i(i32 location, i32 x, i32 y, i32 z, i32 w);
+}
+
+/// One live WebGL 2 context on the canvas thread. This token and the
+/// associated names are dropped together when the browser loses the canvas.
+pub(super) struct Context {
+    list<text> extensions,
+    std::marker::PhantomData<std::rc::Rc<()>> thread,
+}
+
+/// Convert only complete vectors. WebGL receives a vector count, not a byte count.
+fn elements(&[f32] data, usize width) -> i32 {
+    assert!(data.len().is_multiple_of(width));
+    i32::try_from(len(data) / width).expect("uniform count exceeds GLES range")
+}
+
+/// Transfers in this backend always use packed RGBA rows. With the default
+/// pack alignment or unpack alignment one, there is no inter-row padding.
+fn check_rgba(i32 width, i32 height, u32 format, u32 kind, usize available) {
+    assert_eq!(format, RGBA);
+    let stride = match kind {
+        UNSIGNED_BYTE => 4,
+        FLOAT => 16,
+        _ => panic!("unexpected WebGL pixel type"),
+    };
+    let size = usize::try_from(width).ok()
+        .and_then(|w| usize::try_from(height).ok()?.checked_mul(w))
+        .and_then(|count| count.checked_mul(stride));
+    assert!(size.is_some_and(|n| n <= available), "short WebGL pixel buffer");
+}
+
+/// Copy the driver-owned string immediately. A lost context may return null.
+unsafe fn driver_text(*const u8 value) -> text {
+    if value.is_null() { String::new() }
+    else { unsafe { CStr::from_ptr(value.cast()) }.to_string_lossy().into_owned() }
+}
+
+/// Bound the diagnostic even if a driver reports a nonsensical log length.
+fn information(i32 advertised, impl FnOnce(i32, *mut i32, *mut c_char) read) -> text {
+    let capacity = advertised.clamp(1, 1_048_576);
+    let mut bytes = list![0_u8; capacity as usize];
+    let mut used = 0;
+    read(capacity, &mut used, bytes.as_mut_ptr().cast());
+    bytes.truncate(used.clamp(0,capacity) as usize);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+impl Context {
+    /// Read extension names after SDL has made the GLES 3 context current.
+    /// Emscripten versions can expose either spelling of the GL_ prefix.
+    pub(super) unsafe fn current() -> Self {
+        let mut count = 0;
+        unsafe { glGetIntegerv(0x821d, &mut count); } // GL_NUM_EXTENSIONS
+        let mut extensions = Vec::new();
+        for i in 0..count.clamp(0, 65536) {
+            let name = unsafe { driver_text(glGetStringi(0x1f03, i as u32)) };
+            if !is_empty(name) {
+                push(extensions, name.strip_prefix("GL_").unwrap_or(&name).to_string());
+            }
+        }
+        Self { extensions, thread: std::marker::PhantomData }
+    }
+
+    /// Borrow the extension list for this context generation.
+    pub(super) fn supported_extensions(&self) -> &[text] { &self.extensions }
+
+    /// Return the GLES or WebGL version string exposed by the browser.
+    pub(super) unsafe fn get_parameter_string(&self, u32 parameter) -> text {
+        unsafe { driver_text(glGetString(parameter)) }
+    }
+
+    /// Query a scalar texture or framebuffer limit into one integer.
+    pub(super) unsafe fn get_parameter_i32(&self, u32 parameter) -> i32 {
+        assert!(matches!(parameter, MAX_RENDERBUFFER_SIZE | MAX_TEXTURE_SIZE));
+        let mut value = 0;
+        unsafe { glGetIntegerv(parameter, &mut value); }
+        value
+    }
+
+    /// Read GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT as a scalar.
+    pub(super) unsafe fn get_parameter_f32(&self, u32 parameter) -> f32 {
+        assert_eq!(parameter, 0x84ff);
+        let mut value = 1.0;
+        unsafe { glGetFloatv(parameter, &mut value); }
+        value
+    }
+
+    /// Reserve a mutable buffer without passing an application pointer.
+    pub(super) unsafe fn buffer_data_size(&self, u32 target, i32 size, u32 usage) {
+        assert!(size >= 0);
+        unsafe { glBufferData(target, size as isize, std::ptr::null(), usage); }
+    }
+
+    /// Copy exactly the initialized vertex or index bytes.
+    pub(super) unsafe fn buffer_data_u8_slice(&self, u32 target, &[u8] bytes, u32 usage) {
+        unsafe { glBufferData(target, len(bytes) as isize, bytes.as_ptr().cast(), usage); }
+    }
+
+    /// Update a range of the active buffer using byte offsets.
+    pub(super) unsafe fn buffer_sub_data_u8_slice(&self, u32 target, i32 offset, &[u8] bytes) {
+        assert!(offset >= 0);
+        unsafe { glBufferSubData(target, offset as isize, len(bytes) as isize, bytes.as_ptr().cast()); }
+    }
+
+    /// Choose which framebuffer attachments receive the fragment outputs.
+    pub(super) unsafe fn draw_buffers(&self, &[u32] buffers) {
+        unsafe { glDrawBuffers(len(buffers) as i32, buffers.as_ptr()); }
+    }
+
+    /// Send a single UTF-8 shader with an explicit byte length.
+    pub(super) unsafe fn shader_source(&self, Shader shader, &str source) {
+        let size = i32::try_from(len(source)).expect("shader exceeds GLES length");
+        let raw = source.as_ptr().cast::<c_char>();
+        unsafe { glShaderSource(shader.0, 1, &raw, &size); }
+    }
+
+    /// Check GL_COMPILE_STATUS after compiling a vertex or fragment stage.
+    pub(super) unsafe fn get_shader_compile_status(&self, Shader shader) -> bool {
+        let mut compiled = 0;
+        unsafe { glGetShaderiv(shader.0, 0x8b81, &mut compiled); }
+        compiled != 0
+    }
+
+    /// Check GL_LINK_STATUS before installing a program.
+    pub(super) unsafe fn get_program_link_status(&self, Program program) -> bool {
+        let mut linked = 0;
+        unsafe { glGetProgramiv(program.0, 0x8b82, &mut linked); }
+        linked != 0
+    }
+
+    /// Return the bounded shader compiler log without the trailing NUL.
+    pub(super) unsafe fn get_shader_info_log(&self, Shader shader) -> text {
+        let mut size = 0;
+        unsafe { glGetShaderiv(shader.0, 0x8b84, &mut size); }
+        information(size, |cap, used, dst| unsafe { glGetShaderInfoLog(shader.0, cap, used, dst) })
+    }
+
+    /// Return the bounded program linker log without the trailing NUL.
+    pub(super) unsafe fn get_program_info_log(&self, Program program) -> text {
+        let mut size = 0;
+        unsafe { glGetProgramiv(program.0, 0x8b84, &mut size); }
+        information(size, |cap, used, dst| unsafe { glGetProgramInfoLog(program.0, cap, used, dst) })
+    }
+
+    /// A negative location denotes a missing or unused shader input.
+    pub(super) unsafe fn get_uniform_location(&self, Program program, &str name) -> option<Uniform> {
+        let name = CString::new(name).ok()?;
+        let id = unsafe { glGetUniformLocation(program.0, name.as_ptr()) };
+        (id >= 0).then_some(Uniform(id))
+    }
+
+    /// Create a fence only when the browser accepted the request.
+    pub(super) unsafe fn fence_sync(&self, u32 condition, u32 flags) -> option<Fence> {
+        let sync = unsafe { glFenceSync(condition, flags) };
+        (!sync.is_null()).then_some(Fence(sync))
+    }
+
+    /// Query GL_SYNC_STATUS without a blocking client wait. On context loss,
+    /// leave the result at zero so the restoration path can run.
+    pub(super) unsafe fn get_sync_status(&self, Fence fence) -> u32 {
+        let mut value = 0;
+        unsafe { glGetSynciv(fence.0, 0x9114, 1, std::ptr::null_mut(), &mut value); }
+        value as u32
+    }
+
+    /// Allocate a texture or upload complete RGBA texels at this mip level.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn tex_image_2d(&self, u32 target, i32 level, i32 internal, i32 width,
+        i32 height, i32 border, u32 format, u32 kind, option<&[u8]> pixels) {
+        let data = pixels.map_or(std::ptr::null(), |bytes| {
+            check_rgba(width,height,format,kind,len(bytes));
+            bytes.as_ptr().cast()
+        });
+        unsafe { glTexImage2D(target, level, internal, width, height, border, format, kind, data); }
+    }
+
+    /// Update a texture subregion from a checked application slice.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn tex_sub_image_2d(&self, u32 target, i32 level, i32 x, i32 y, i32 width,
+        i32 height, u32 format, u32 kind, &[u8] pixels) {
+        check_rgba(width,height,format,kind,len(pixels));
+        unsafe { glTexSubImage2D(target,level,x,y,width,height,format,kind,pixels.as_ptr().cast()); }
+    }
+
+    /// Read a packed rectangle into a buffer large enough for all rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn read_pixels(&self, i32 x, i32 y, i32 width, i32 height, u32 format,
+        u32 kind, &mut [u8] pixels) {
+        check_rgba(width,height,format,kind,len(pixels));
+        unsafe { glReadPixels(x,y,width,height,format,kind,pixels.as_mut_ptr().cast()); }
+    }
+
+    /// Issue glActiveTexture on the current canvas.
+    pub(super) unsafe fn active_texture(&self, u32 slot) {
+        unsafe { glActiveTexture(slot) }
+    }
+
+    /// Issue glAttachShader on the current canvas.
+    pub(super) unsafe fn attach_shader(&self, Program program, Shader shader) {
+        unsafe { glAttachShader(program.0, shader.0) }
+    }
+
+    /// Issue glDetachShader on the current canvas.
+    pub(super) unsafe fn detach_shader(&self, Program program, Shader shader) {
+        unsafe { glDetachShader(program.0, shader.0) }
+    }
+
+    /// Issue glBindVertexArray on the current canvas.
+    pub(super) unsafe fn bind_vertex_array(&self, option<VertexArray> array) {
+        unsafe { glBindVertexArray(array.map_or(0, |value| value.0)) }
+    }
+
+    /// Issue glBindBuffer on the current canvas.
+    pub(super) unsafe fn bind_buffer(&self, u32 target, option<Buffer> buffer) {
+        unsafe { glBindBuffer(target, buffer.map_or(0, |value| value.0)) }
+    }
+
+    /// Issue glBindFramebuffer on the current canvas.
+    pub(super) unsafe fn bind_framebuffer(&self, u32 target, option<Framebuffer> framebuffer) {
+        unsafe { glBindFramebuffer(target, framebuffer.map_or(0, |value| value.0)) }
+    }
+
+    /// Issue glBindRenderbuffer on the current canvas.
+    pub(super) unsafe fn bind_renderbuffer(&self, u32 target, option<Renderbuffer> renderbuffer) {
+        unsafe { glBindRenderbuffer(target, renderbuffer.map_or(0, |value| value.0)) }
+    }
+
+    /// Issue glBindTexture on the current canvas.
+    pub(super) unsafe fn bind_texture(&self, u32 target, option<Texture> texture) {
+        unsafe { glBindTexture(target, texture.map_or(0, |value| value.0)) }
+    }
+
+    /// Issue glBlendFunc on the current canvas.
+    pub(super) unsafe fn blend_func(&self, u32 source, u32 destination) {
+        unsafe { glBlendFunc(source, destination) }
+    }
+
+    /// Issue glCheckFramebufferStatus on the current canvas.
+    pub(super) unsafe fn check_framebuffer_status(&self, u32 target) -> u32 {
+        unsafe { glCheckFramebufferStatus(target) }
+    }
+
+    /// Issue glClear on the current canvas.
+    pub(super) unsafe fn clear(&self, u32 mask) {
+        unsafe { glClear(mask) }
+    }
+
+    /// Issue glClearColor on the current canvas.
+    pub(super) unsafe fn clear_color(&self, f32 red, f32 green, f32 blue, f32 alpha) {
+        unsafe { glClearColor(red, green, blue, alpha) }
+    }
+
+    /// Issue glClearDepthf on the current canvas.
+    pub(super) unsafe fn clear_depth_f32(&self, f32 depth) {
+        unsafe { glClearDepthf(depth) }
+    }
+
+    /// Issue glCompileShader on the current canvas.
+    pub(super) unsafe fn compile_shader(&self, Shader shader) {
+        unsafe { glCompileShader(shader.0) }
+    }
+
+    /// Issue glCullFace on the current canvas.
+    pub(super) unsafe fn cull_face(&self, u32 mode) {
+        unsafe { glCullFace(mode) }
+    }
+
+    /// Issue glDeleteProgram on the current canvas.
+    pub(super) unsafe fn delete_program(&self, Program program) {
+        unsafe { glDeleteProgram(program.0) }
+    }
+
+    /// Issue glDeleteShader on the current canvas.
+    pub(super) unsafe fn delete_shader(&self, Shader shader) {
+        unsafe { glDeleteShader(shader.0) }
+    }
+
+    /// Issue glDeleteSync on the current canvas.
+    pub(super) unsafe fn delete_sync(&self, Fence fence) {
+        unsafe { glDeleteSync(fence.0) }
+    }
+
+    /// Issue glDepthFunc on the current canvas.
+    pub(super) unsafe fn depth_func(&self, u32 comparison) {
+        unsafe { glDepthFunc(comparison) }
+    }
+
+    /// Issue glDepthMask on the current canvas.
+    pub(super) unsafe fn depth_mask(&self, bool writable) {
+        unsafe { glDepthMask(writable as u8) }
+    }
+
+    /// Issue glDisable on the current canvas.
+    pub(super) unsafe fn disable(&self, u32 state) {
+        unsafe { glDisable(state) }
+    }
+
+    /// Issue glDrawArrays on the current canvas.
+    pub(super) unsafe fn draw_arrays(&self, u32 mode, i32 first, i32 count) {
+        unsafe { glDrawArrays(mode, first, count) }
+    }
+
+    /// Issue glDrawElements on the current canvas.
+    pub(super) unsafe fn draw_elements(&self, u32 mode, i32 count, u32 kind, i32 offset) {
+        unsafe { glDrawElements(mode, count, kind, offset as usize as *const c_void) }
+    }
+
+    /// Issue glDrawElementsInstanced on the current canvas.
+    pub(super) unsafe fn draw_elements_instanced(&self, u32 mode, i32 count, u32 kind, i32 offset, i32 instances) {
+        unsafe { glDrawElementsInstanced(mode, count, kind, offset as usize as *const c_void, instances) }
+    }
+
+    /// Issue glEnable on the current canvas.
+    pub(super) unsafe fn enable(&self, u32 state) {
+        unsafe { glEnable(state) }
+    }
+
+    /// Issue glEnableVertexAttribArray on the current canvas.
+    pub(super) unsafe fn enable_vertex_attrib_array(&self, u32 index) {
+        unsafe { glEnableVertexAttribArray(index) }
+    }
+
+    /// Issue glFlush on the current canvas.
+    pub(super) unsafe fn flush(&self) {
+        unsafe { glFlush() }
+    }
+
+    /// Issue glFramebufferRenderbuffer on the current canvas.
+    pub(super) unsafe fn framebuffer_renderbuffer(&self, u32 target, u32 attachment, u32 kind, option<Renderbuffer> buffer) {
+        unsafe { glFramebufferRenderbuffer(target, attachment, kind, buffer.map_or(0, |value| value.0)) }
+    }
+
+    /// Issue glFramebufferTexture2D on the current canvas.
+    pub(super) unsafe fn framebuffer_texture_2d(&self, u32 target, u32 attachment, u32 kind, option<Texture> texture, i32 level) {
+        unsafe { glFramebufferTexture2D(target, attachment, kind, texture.map_or(0, |value| value.0), level) }
+    }
+
+    /// Issue glFrontFace on the current canvas.
+    pub(super) unsafe fn front_face(&self, u32 winding) {
+        unsafe { glFrontFace(winding) }
+    }
+
+    /// Issue glGenerateMipmap on the current canvas.
+    pub(super) unsafe fn generate_mipmap(&self, u32 target) {
+        unsafe { glGenerateMipmap(target) }
+    }
+
+    /// Issue glLinkProgram on the current canvas.
+    pub(super) unsafe fn link_program(&self, Program program) {
+        unsafe { glLinkProgram(program.0) }
+    }
+
+    /// Issue glPixelStorei on the current canvas.
+    pub(super) unsafe fn pixel_store_i32(&self, u32 parameter, i32 value) {
+        unsafe { glPixelStorei(parameter, value) }
+    }
+
+    /// Issue glReadBuffer on the current canvas.
+    pub(super) unsafe fn read_buffer(&self, u32 source) {
+        unsafe { glReadBuffer(source) }
+    }
+
+    /// Issue glRenderbufferStorage on the current canvas.
+    pub(super) unsafe fn renderbuffer_storage(&self, u32 target, u32 format, i32 width, i32 height) {
+        unsafe { glRenderbufferStorage(target, format, width, height) }
+    }
+
+    /// Issue glTexParameterf on the current canvas.
+    pub(super) unsafe fn tex_parameter_f32(&self, u32 target, u32 parameter, f32 value) {
+        unsafe { glTexParameterf(target, parameter, value) }
+    }
+
+    /// Issue glTexParameteri on the current canvas.
+    pub(super) unsafe fn tex_parameter_i32(&self, u32 target, u32 parameter, i32 value) {
+        unsafe { glTexParameteri(target, parameter, value) }
+    }
+
+    /// Issue glTexStorage2D on the current canvas.
+    pub(super) unsafe fn tex_storage_2d(&self, u32 target, i32 levels, u32 format, i32 width, i32 height) {
+        unsafe { glTexStorage2D(target, levels, format, width, height) }
+    }
+
+    /// Issue glUseProgram on the current canvas.
+    pub(super) unsafe fn use_program(&self, option<Program> program) {
+        unsafe { glUseProgram(program.map_or(0, |value| value.0)) }
+    }
+
+    /// Issue glVertexAttribDivisor on the current canvas.
+    pub(super) unsafe fn vertex_attrib_divisor(&self, u32 index, u32 divisor) {
+        unsafe { glVertexAttribDivisor(index, divisor) }
+    }
+
+    /// Issue glVertexAttribPointer on the current canvas.
+    pub(super) unsafe fn vertex_attrib_pointer_f32(&self, u32 index, i32 size, u32 kind, bool normalized, i32 stride, i32 offset) {
+        unsafe { glVertexAttribPointer(index, size, kind, normalized as u8, stride, offset as usize as *const c_void) }
+    }
+
+    /// Issue glVertexAttribIPointer on the current canvas.
+    pub(super) unsafe fn vertex_attrib_pointer_i32(&self, u32 index, i32 size, u32 kind, i32 stride, i32 offset) {
+        unsafe { glVertexAttribIPointer(index, size, kind, stride, offset as usize as *const c_void) }
+    }
+
+    /// Issue glViewport on the current canvas.
+    pub(super) unsafe fn viewport(&self, i32 x, i32 y, i32 width, i32 height) {
+        unsafe { glViewport(x, y, width, height) }
+    }
+
+    /// Reserve one program. Zero denotes context or allocation failure.
+    pub(super) unsafe fn create_program(&self) -> result<Program, text> {
+        let name = unsafe { glCreateProgram() };
+        if name == 0 { return err("WebGL could not allocate a program".to_string()); }
+        ok(Program(name))
+    }
+
+    /// Reserve one shader. Zero denotes context or allocation failure.
+    pub(super) unsafe fn create_shader(&self, u32 kind) -> result<Shader, text> {
+        let name = unsafe { glCreateShader(kind) };
+        if name == 0 { return err("WebGL could not allocate a shader".to_string()); }
+        ok(Shader(name))
+    }
+
+    /// Release one texture in this context.
+    pub(super) unsafe fn delete_texture(&self, Texture value) {
+        unsafe { glDeleteTextures(1, &value.0); }
+    }
+
+    /// Reserve one texture. Zero denotes context or allocation failure.
+    pub(super) unsafe fn create_texture(&self) -> result<Texture, text> {
+        let mut name = 0;
+        unsafe { glGenTextures(1, &mut name); }
+        if name == 0 { return err("WebGL could not allocate a texture".to_string()); }
+        ok(Texture(name))
+    }
+
+    /// Release one framebuffer in this context.
+    pub(super) unsafe fn delete_framebuffer(&self, Framebuffer value) {
+        unsafe { glDeleteFramebuffers(1, &value.0); }
+    }
+
+    /// Reserve one framebuffer. Zero denotes context or allocation failure.
+    pub(super) unsafe fn create_framebuffer(&self) -> result<Framebuffer, text> {
+        let mut name = 0;
+        unsafe { glGenFramebuffers(1, &mut name); }
+        if name == 0 { return err("WebGL could not allocate a framebuffer".to_string()); }
+        ok(Framebuffer(name))
+    }
+
+    /// Release one renderbuffer in this context.
+    pub(super) unsafe fn delete_renderbuffer(&self, Renderbuffer value) {
+        unsafe { glDeleteRenderbuffers(1, &value.0); }
+    }
+
+    /// Reserve one renderbuffer. Zero denotes context or allocation failure.
+    pub(super) unsafe fn create_renderbuffer(&self) -> result<Renderbuffer, text> {
+        let mut name = 0;
+        unsafe { glGenRenderbuffers(1, &mut name); }
+        if name == 0 { return err("WebGL could not allocate a renderbuffer".to_string()); }
+        ok(Renderbuffer(name))
+    }
+
+    /// Release one buffer in this context.
+    pub(super) unsafe fn delete_buffer(&self, Buffer value) {
+        unsafe { glDeleteBuffers(1, &value.0); }
+    }
+
+    /// Reserve one buffer. Zero denotes context or allocation failure.
+    pub(super) unsafe fn create_buffer(&self) -> result<Buffer, text> {
+        let mut name = 0;
+        unsafe { glGenBuffers(1, &mut name); }
+        if name == 0 { return err("WebGL could not allocate a buffer".to_string()); }
+        ok(Buffer(name))
+    }
+
+    /// Release one vertex array in this context.
+    pub(super) unsafe fn delete_vertex_array(&self, VertexArray value) {
+        unsafe { glDeleteVertexArrays(1, &value.0); }
+    }
+
+    /// Reserve one vertex array. Zero denotes context or allocation failure.
+    pub(super) unsafe fn create_vertex_array(&self) -> result<VertexArray, text> {
+        let mut name = 0;
+        unsafe { glGenVertexArrays(1, &mut name); }
+        if name == 0 { return err("WebGL could not allocate a vertex array".to_string()); }
+        ok(VertexArray(name))
+    }
+
+    /// Skip the update if the shader optimized this uniform away.
+    pub(super) unsafe fn uniform_1_i32(&self, option<&Uniform> location, i32 x) {
+        if let some(slot) = location { unsafe { glUniform1i(slot.0, x); } }
+    }
+
+    /// Skip the update if the shader optimized this uniform away.
+    pub(super) unsafe fn uniform_1_f32(&self, option<&Uniform> location, f32 x) {
+        if let some(slot) = location { unsafe { glUniform1f(slot.0, x); } }
+    }
+
+    /// Skip the update if the shader optimized this uniform away.
+    pub(super) unsafe fn uniform_2_f32(&self, option<&Uniform> location, f32 x, f32 y) {
+        if let some(slot) = location { unsafe { glUniform2f(slot.0, x, y); } }
+    }
+
+    /// Skip the update if the shader optimized this uniform away.
+    pub(super) unsafe fn uniform_3_f32(&self, option<&Uniform> location, f32 x, f32 y, f32 z) {
+        if let some(slot) = location { unsafe { glUniform3f(slot.0, x, y, z); } }
+    }
+
+    /// Skip the update if the shader optimized this uniform away.
+    pub(super) unsafe fn uniform_4_f32(&self, option<&Uniform> location, f32 x, f32 y, f32 z, f32 w) {
+        if let some(slot) = location { unsafe { glUniform4f(slot.0, x, y, z, w); } }
+    }
+
+    /// Skip the update if the shader optimized this uniform away.
+    pub(super) unsafe fn uniform_4_i32(&self, option<&Uniform> location, i32 x, i32 y, i32 z, i32 w) {
+        if let some(slot) = location { unsafe { glUniform4i(slot.0, x, y, z, w); } }
+    }
+
+    /// Upload complete vectors to an active uniform.
+    pub(super) unsafe fn uniform_3_f32_slice(&self, option<&Uniform> location, &[f32] values) {
+        if let some(slot) = location {
+            let count = elements(values, 3);
+            unsafe { glUniform3fv(slot.0, count, values.as_ptr()); }
+        }
+    }
+
+    /// Upload complete vectors to an active uniform.
+    pub(super) unsafe fn uniform_4_f32_slice(&self, option<&Uniform> location, &[f32] values) {
+        if let some(slot) = location {
+            let count = elements(values, 4);
+            unsafe { glUniform4fv(slot.0, count, values.as_ptr()); }
+        }
+    }
+
+    /// Upload complete column-major matrices to an active uniform.
+    pub(super) unsafe fn uniform_matrix_4_f32_slice(&self, option<&Uniform> location, bool transpose, &[f32] values) {
+        if let some(slot) = location {
+            let count = elements(values, 16);
+            unsafe { glUniformMatrix4fv(slot.0, count, transpose as u8, values.as_ptr()); }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::catch_unwind;
+
+    /// Test byte counts on the host before passing a borrowed slice to GL.
+    #[test]
+    fn pixel_transfers_require_full_rgba_rows() {
+        check_rgba(3, 7, RGBA, UNSIGNED_BYTE, 84);
+        check_rgba(3, 7, RGBA, FLOAT, 336);
+        check_rgba(0, 7, RGBA, FLOAT, 0);
+        for (w, h, format, kind, available) in [
+            (3, 7, RGBA, UNSIGNED_BYTE, 83),
+            (3, 7, RGBA, FLOAT, 335),
+            (1, 1, RGBA, UNSIGNED_INT, 16),
+            (1, 1, DEPTH_COMPONENT, FLOAT, 16),
+            (-1, 7, RGBA, FLOAT, usize::MAX),
+            (3, -1, RGBA, FLOAT, usize::MAX),
+            (i32::MAX, i32::MAX, RGBA, FLOAT, usize::MAX),
+        ] {
+            assert!(catch_unwind(|| check_rgba(w, h, format, kind, available)).is_err());
+        }
+    }
+
+    /// Do not silently truncate the last vector or matrix on upload.
+    #[test]
+    fn uniforms_require_complete_elements() {
+        for width in [2, 3, 4, 9, 16] {
+            let data = [0.0; 32];
+            assert_eq!(elements(&data[..2 * width], width), 2);
+            assert_eq!(elements(&[], width), 0);
+            assert!(catch_unwind(|| elements(&data[..width - 1], width)).is_err());
+        }
+    }
+
+    /// A missing GL string or malformed log must still produce a bounded message.
+    #[test]
+    fn driver_messages_are_owned_and_bounded() {
+        assert!(unsafe { driver_text(std::ptr::null()) }.is_empty());
+        let value = b"WebGL\0ignored";
+        assert_eq!(unsafe { driver_text(value.as_ptr()) }, "WebGL");
+        let log = information(i32::MAX, |cap, used, dst| unsafe {
+            assert_eq!(cap, 1_048_576);
+            dst.cast::<u8>().write(0xff);
+            *used = 1;
+        });
+        assert_eq!(log, "\u{fffd}");
+        assert!(information(-1, |cap, used, _| unsafe {
+            assert_eq!(cap, 1);
+            *used = -2;
+        }).is_empty());
+    }
+}

@@ -1211,6 +1211,21 @@ their restored pixels, size and format.
 
 ## Keep WebGL input responsive
 
+The Emscripten renderer calls OpenGL ES 3 directly through the
+[engine's RustV bindings](../src/native/webgl/gles.rv). SDL owns the
+canvas and selects the current context. Keep WebGL 2 enabled during
+linking. No procedure loader or separate GL crate is needed. The SDK
+worker uses its own software renderer.
+
+The bindings use the [Emscripten WebGL 2 subset](https://emscripten.org/docs/porting/multimedia_and_graphics/OpenGL-support.html)
+and the [WebGL 2 API](https://registry.khronos.org/webgl/specs/latest/2.0/).
+Keep buffer offsets, transfer lengths and string lifetimes explicit when
+adding a call. The host tests cover packed pixel slices, uniform counts
+and driver diagnostics. Run `node scripts/webgl-water-smoke.mjs` and
+`node scripts/webgl-cutout-shadow-smoke.mjs` with Chromium and Playwright
+for shader coverage, then load a game in a browser and exercise context
+loss, resizing and restoration.
+
 For Emscripten builds use `GraphicsBackendKind::WebGl` and export
 `_lantern_browser_configure` along with your other entry points. In the
 page's existing `Module.onRuntimeInitialized` callback, select a tier
