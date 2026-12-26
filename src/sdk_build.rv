@@ -37,8 +37,7 @@ fn kernels(bool authoring) -> io::Result<list<PathBuf>> {
 }
 
 /// Translate the native profile and the synchronous kernels directly. No
-/// manifest, package manager, foreign build script or dependency search path
-/// is required. The one input library comes from RustV-SDL's SDL3-rustv target.
+/// manifest, package manager or dependency search path is required.
 fn prepare(&Path compiler, &Path out, bool authoring) -> io::Result<()> {
     run(Command::new(compiler).args(["project","emit","src/native","-o"])
         .arg(out.join("lowered")).arg("--modules-only"), "native RustV")?;
@@ -46,9 +45,43 @@ fn prepare(&Path compiler, &Path out, bool authoring) -> io::Result<()> {
         .arg("-o").arg(out.join("lantern.rs")), "portable RustV")
 }
 
+/// Keep local checkout and temporary build paths out of distributed games.
+fn remap(&mut Command command, &Path directory, &str name) {
+    let mut mapping = directory.as_os_str().to_owned();
+    mapping.push("=");
+    mapping.push(name);
+    command.arg("--remap-path-prefix").arg(mapping);
+}
+
+/// Set one ABI and release profile for the declarations and the player.
+/// Worker programs supply presentation, input and sound from the host.
+fn wasm(&mut Command command, &Path sysroot) {
+    command.args(["--target=wasm32-unknown-unknown","--sysroot"]).arg(sysroot)
+        .args(["-Cpanic=abort","-Copt-level=s","-Ccodegen-units=4",
+            "-Coverflow-checks=yes","-Cstrip=symbols"]);
+}
+
+/// Many shared types refer to SDL. Only their declarations belong in a
+/// windowless worker. Linking the desktop archive would mix target ABIs.
+fn declarations(&Path compiler, &Path backend, &Path bindings, &Path sysroot, &Path out) -> io::Result<PathBuf> {
+    let api = out.join("api");
+    let library = out.join("libsdl3_sys.rlib");
+    run(Command::new(compiler).args(["project","emit"]).arg(bindings)
+        .arg("-o").arg(&api).arg("--modules-only"), "SDL declarations")?;
+    let mut command = Command::new(backend);
+    wasm(&mut command, sysroot);
+    remap(&mut command, &env::current_dir()?, "lantern-engine");
+    remap(&mut command, out, "rustv-sdl");
+    command.args(["--edition=2024","--crate-name=sdl3_sys","--crate-type=rlib",
+        "--cfg",r#"feature="assert-level-release""#,"--cfg",r#"feature="no-link""#])
+        .arg(api.join("lib.rs")).arg("-o").arg(&library);
+    run(&mut command, "WebAssembly SDL interface")?;
+    ok(library)
+}
+
 /// Bind exactly the caller-selected SDL interface. The host library includes
 /// SDL's native objects, so the engine can move with just that second file.
-fn compile(&Path backend, &Path binding, &Path out, bool tests, bool authoring) -> io::Result<()> {
+fn compile(&Path backend, &Path binding, &Path out, bool tests, bool authoring, option<&Path> worker) -> io::Result<()> {
     let root = env::current_dir()?;
     let mut sdl = OsString::from("sdl3_sys=");
     sdl.push(binding);
@@ -56,7 +89,15 @@ fn compile(&Path backend, &Path binding, &Path out, bool tests, bool authoring) 
     command.env("OUT_DIR", out).env("CARGO_MANIFEST_DIR", &root)
         .args(["--edition=2024","--crate-name","lantern_engine","--cfg",r#"feature="rustv""#])
         .args(["--extern"]).arg(sdl)
-        .args(["-Cdebuginfo=0","-Copt-level=2","-Cmetadata=rustv_lantern_direct"]);
+        .args(["-Cdebuginfo=0","-Cmetadata=rustv_lantern_direct"]);
+    if let some(sysroot) = worker {
+        wasm(&mut command, sysroot);
+        remap(&mut command, &root, "lantern-engine");
+        remap(&mut command, out, "lantern-engine/generated");
+        command.args(["--cfg",r#"feature="rustv-worker""#]);
+    } else {
+        command.arg("-Copt-level=2");
+    }
     if authoring { command.args(["--cfg",r#"feature="gltf-import""#]); }
     if tests {
         command.args(["--test","-o"]).arg(out.join("lantern-tests"));
@@ -71,6 +112,24 @@ fn compile(&Path backend, &Path binding, &Path out, bool tests, bool authoring) 
 /// files. The caller can cache the final pair by compiler and source hashes.
 fn main() -> io::Result<()> {
     let args = env::args_os().skip(1).collect::<list<_>>();
+    if len(args) >= 3 && args[2] == "--worker" {
+        if len(args) != 6 {
+            return err(io::Error::other("usage: build-engine COMPILER BACKEND --worker SDL_BINDINGS SYSROOT NEW_DIRECTORY"));
+        }
+        let compiler = Path::new(&args[0]);
+        let backend = Path::new(&args[1]);
+        let bindings = Path::new(&args[3]).canonicalize()?;
+        let sysroot = Path::new(&args[4]).canonicalize()?;
+        if !bindings.join("lib.rv").is_file() ||
+            !sysroot.join("lib/rustlib/wasm32-unknown-unknown/lib").is_dir() {
+            return err(io::Error::other("expected RustV-SDL bindings and the wasm32-unknown-unknown sysroot"));
+        }
+        fs::create_dir(&args[5])?;
+        let out = Path::new(&args[5]).canonicalize()?;
+        let api = declarations(compiler, backend, &bindings, &sysroot, &out)?;
+        prepare(compiler, &out, false)?;
+        return compile(backend, &api, &out, false, false, some(&sysroot));
+    }
     if len(args) < 4 || len(args) > 6 ||
         args[4..].iter().any(|flag| flag != "--test" && flag != "--player") {
         return err(io::Error::other("usage: build-engine COMPILER BACKEND SDL.rlib NEW_DIRECTORY [--test] [--player]"));
@@ -86,5 +145,5 @@ fn main() -> io::Result<()> {
     fs::create_dir(&args[3])?;
     let out = Path::new(&args[3]).canonicalize()?;
     prepare(compiler, &out, authoring)?;
-    compile(backend, &binding, &out, tests, authoring)
+    compile(backend, &binding, &out, tests, authoring, none())
 }

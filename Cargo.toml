@@ -6,6 +6,10 @@ license = "GPL-3.0-only"
 authors = ["Mr. Wane project owner"]
 build = "build.rs"
 
+[package.metadata.rustv]
+# Interface implemented by src/sdk_build.rv for windowless browser players.
+worker-builder = 1
+
 [features]
 default = ["rustv"]
 rustv = []

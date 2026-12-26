@@ -65,6 +65,30 @@ Use `--test` with a fresh output directory to build a test binary.
 SDL_VIDEO_DRIVER=dummy SDL_AUDIO_DRIVER=dummy "$out/checks/lantern-tests" model_gltf::
 ```
 
+## Compile the browser worker directly
+
+For a windowless game, build the driver above with `project lower` and
+the backend. You can skip the CMake steps. The `--worker` form targets
+`wasm32-unknown-unknown` and selects the player profile. Pass the RustV-SDL
+declarations and the sysroot for your matching backend.
+
+```sh
+sysroot=$("$backend" --print sysroot)
+"$out/build-engine" "$RUSTV_COMPILER" "$backend" --worker \
+    "$RUSTV_SDL_DIR/bindings/native" "$sysroot" "$out/worker"
+```
+
+If you use RustV’s staged target, set `sysroot` to its `build/wasm-sysroot`
+directory instead. Keep both `worker/liblantern_engine.rlib` and
+`worker/libsdl3_sys.rlib` in the worker target’s library path. The latter
+provides type declarations only. The worker host drives frame presentation,
+input, audio buffers and storage. A desktop window loop needs a native build.
+For SDL in a browser canvas, use the Emscripten build.
+
+The optional `worker-builder = 1` metadata identifies this argument
+order for the SDK. The driver requires a fresh output directory and a
+sysroot containing `lib/rustlib/wasm32-unknown-unknown/lib`.
+
 ## Build a scene with the Lantern SDK
 
 If you have a Linux Lantern SDK with this LanternEngine revision
