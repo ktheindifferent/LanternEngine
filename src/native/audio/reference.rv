@@ -25,7 +25,7 @@ pub(super) fn mix_tone(&mut [f32] output, int frames, f32 rate, f32 hz, f32 gain
     for (i, pair) in output.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let t = i as f32 / rate;
         let env = 1.0 - i as f32 / frames as f32;
-        let sample = (t * hz * std::f32::consts::TAU).sin() * gain * env * volume;
+        let sample = crate::math::reference_sine(t * hz * std::f32::consts::TAU) * gain * env * volume;
         pair[0] += sample;
         pair[1] += sample;
     }

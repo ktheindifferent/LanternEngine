@@ -108,12 +108,13 @@ lantern_storage_js:
 enum Platform<'a> {
     Desktop,
     LinuxArm64,
+    Win64,
     Worker(&'a Path),
     Emscripten,
 }
 
-/// Bind exactly the caller-selected SDL interface. The host library includes
-/// SDL's native objects, so the engine can move with just that second file.
+/// Bind the caller-selected SDL interface. Linux binds SDL's native objects
+/// statically. The Windows linker needs the import library beside the binding.
 fn compile(&Path backend, &Path binding, &Path out, bool tests, bool authoring, Platform<'_> platform) -> io::Result<()> {
     let root = env::current_dir()?;
     let mut sdl = OsString::from("sdl3_sys=");
@@ -137,6 +138,13 @@ fn compile(&Path backend, &Path binding, &Path out, bool tests, bool authoring, 
             command.args(["--target=aarch64-unknown-linux-gnu", "-Copt-level=2"]);
             if tests { command.arg("-Clinker=aarch64-linux-gnu-gcc"); }
         }
+        Platform::Win64 => {
+            command.args(["--target=x86_64-pc-windows-gnu", "-Copt-level=2"]);
+            if tests {
+                command.args(["-Clinker=x86_64-w64-mingw32-gcc", "-L"])
+                    .arg(binding.parent().ok_or_else(|| io::Error::other("missing SDL import directory"))?);
+            }
+        }
         Platform::Emscripten => {
             browser_storage(out)?;
             command.args(["--target=wasm32-unknown-emscripten","-Copt-level=3",
@@ -146,7 +154,8 @@ fn compile(&Path backend, &Path binding, &Path out, bool tests, bool authoring, 
     }
     if authoring { command.args(["--cfg",r#"feature="gltf-import""#]); }
     if tests {
-        command.args(["--test","-o"]).arg(out.join("lantern-tests"));
+        let name = if matches!(platform, Platform::Win64) { "lantern-tests.exe" } else { "lantern-tests" };
+        command.args(["--test","-o"]).arg(out.join(name));
     } else {
         command.args(["--crate-type=rlib","-o"]).arg(out.join("liblantern_engine.rlib"));
     }
@@ -156,7 +165,7 @@ fn compile(&Path backend, &Path binding, &Path out, bool tests, bool authoring, 
 
 /// Validate the requested target and profile before creating any files.
 fn options(&[OsString] args) -> io::Result<(Platform<'static>,bool,bool)> {
-    let usage = "usage: build-engine COMPILER BACKEND SDL.rlib NEW_DIRECTORY [--linux-arm64|--emscripten] [--test] [--player]";
+    let usage = "usage: build-engine COMPILER BACKEND SDL.rlib NEW_DIRECTORY [--linux-arm64|--win64|--emscripten] [--test] [--player]";
     if len(args) < 4 { return err(io::Error::other(usage)); }
     let mut tests = false;
     let mut authoring = true;
@@ -166,6 +175,7 @@ fn options(&[OsString] args) -> io::Result<(Platform<'static>,bool,bool)> {
             Some("--test") if !tests => tests = true,
             Some("--player") if authoring => authoring = false,
             Some("--linux-arm64") if matches!(platform, Platform::Desktop) => platform = Platform::LinuxArm64,
+            Some("--win64") if matches!(platform, Platform::Desktop) => platform = Platform::Win64,
             Some("--emscripten") if matches!(platform, Platform::Desktop) => platform = Platform::Emscripten,
             _ => return err(io::Error::other(usage)),
         }
@@ -205,6 +215,10 @@ fn main() -> io::Result<()> {
     if !binding.is_file() || !binding.extension().is_some_and(|ext| ext == "rlib") {
         return err(io::Error::other("expected the compiled RustV-SDL binding"));
     }
+    if tests && matches!(platform, Platform::Win64) &&
+        !binding.with_file_name("libSDL3.dll.a").is_file() {
+        return err(io::Error::other("expected libSDL3.dll.a beside the Win64 RustV-SDL binding"));
+    }
     fs::create_dir(&args[3])?;
     let out = Path::new(&args[3]).canonicalize()?;
     prepare(compiler, &out, authoring)?;
@@ -233,9 +247,19 @@ mod tests {
     }
 
     #[test]
+    fn windows_accepts_authoring_players_and_desktop_tests() {
+        assert!(matches!(options(&arguments(&["--win64"])), Ok((Platform::Win64,false,true))));
+        assert!(matches!(options(&arguments(&["--win64","--player"])), Ok((Platform::Win64,false,false))));
+        assert!(matches!(options(&arguments(&["--test","--win64"])), Ok((Platform::Win64,true,true))));
+        assert!(matches!(options(&arguments(&["--test","--player","--win64"])), Ok((Platform::Win64,true,false))));
+    }
+
+    #[test]
     fn reject_ambiguous_or_unavailable_platform_requests() {
         assert!(options(&[]).is_err());
         for flags in [
+            ["--win64","--win64"], ["--win64","--linux-arm64"], ["--linux-arm64","--win64"],
+            ["--emscripten","--win64"], ["--win64","--emscripten"],
             ["--linux-arm64","--emscripten"], ["--emscripten","--linux-arm64"],
             ["--linux-arm64","--linux-arm64"], ["--test","--emscripten"],
             ["--test","--test"], ["--player","--player"], ["--linux-arm64","--unknown"],

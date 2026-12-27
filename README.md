@@ -47,6 +47,7 @@ and [how the build works](docs/rustv.md#how-the-build-works).
 | Windowless WebAssembly | [Build the browser worker from RustV](docs/rustv.md#compile-the-browser-worker-directly) without Cargo or a native SDL archive |
 | Browser canvas | [Build an Emscripten player directly](docs/rustv.md#compile-an-emscripten-player-directly) with WebAssembly SIMD and RustV-SDL |
 | Direct Linux SDK | [Build from RustV sources](docs/rustv.md#compile-the-engine-directly-on-linux) with [RustV-SDL](https://github.com/ktheindifferent/RustV-SDL) |
+| Direct Win64 SDK | [Cross-compile Lantern Ink](docs/rustv.md#cross-compile-for-win64) with RustV-SDL and run the engine tests |
 | Cargo integration | [Build script](build.rs) and [compatibility entry point](src/lib.rs) |
 
 ## Graphics backends and scene packets

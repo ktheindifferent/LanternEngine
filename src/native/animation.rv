@@ -339,7 +339,7 @@ mod reference {
     }
 
     pub(super) fn sample_pulse(f32 time, f32 hz, f32 low, f32 high) -> f32 {
-        let t = (time * hz * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+        let t = crate::math::reference_sine(time * hz * std::f32::consts::TAU) * 0.5 + 0.5;
         low + (high - low) * t
     }
 

@@ -113,6 +113,54 @@ Use `--player` for a runtime without authoring support. When comparing
 captures of `sdl3_demo` across machines, set the same fresh `XDG_DATA_HOME`
 path on both. The console draws the save directory in the frame.
 
+## Cross-compile for Win64
+
+Build a Windows game on x86-64 Linux with the `x86_64-pc-windows-gnu`
+backend target, MinGW-w64 GCC and `x86_64-w64-mingw32-windres`.
+Use the compiler, backend, fresh output directory and host `build-engine`
+from [the Linux instructions](#compile-the-engine-directly-on-linux).
+You can skip the Linux SDL and engine builds.
+
+```sh
+cmake -S "$RUSTV_SDL_DIR/port/cmake" -B "$out/sdl-win64" -G Ninja \
+    -DRUSTV_SDL_TARGET=windows -DRUSTV_SDL_PROFILE=engine \
+    -DRUSTV_SDL_BINDINGS=ON -DRUSTV_COMPILER="$RUSTV_COMPILER" \
+    -DRUSTV_NATIVE_RUSTC="$backend"
+cmake --build "$out/sdl-win64" --target SDL3-rustv
+api="$out/sdl-win64/libsdl3_sys.rlib"
+"$out/build-engine" "$RUSTV_COMPILER" "$backend" "$api" "$out/win64" --win64
+"$RUSTV_COMPILER" project lower src/native/examples/rustv_ink.rv > "$out/ink.rs"
+"$backend" --edition=2024 -O --target=x86_64-pc-windows-gnu \
+    -Clinker=x86_64-w64-mingw32-gcc -L "$out/sdl-win64" \
+    --extern "lantern_engine=$out/win64/liblantern_engine.rlib" \
+    --extern "sdl3_sys=$api" "$out/ink.rs" -o "$out/ink.exe"
+cp "$out/sdl-win64/SDL3.dll" "$out/"
+```
+
+Run `ink.exe` on Windows with the matching [RustV-SDL
+DLL](https://github.com/ktheindifferent/RustV-SDL/blob/main/docs/direct.md#win64-clients)
+beside it. Keep `libSDL3.dll.a` next to the binding during linking. Use
+`--player` for a runtime without asset authoring. To build the engine tests
+in a separate directory, run the following commands on the development host.
+
+```sh
+"$out/build-engine" "$RUSTV_COMPILER" "$backend" "$api" "$out/win-tests" --win64 --test
+cp "$out/sdl-win64/SDL3.dll" "$out/win-tests/"
+```
+
+For a headless test with a 64-bit Wine installation, point `WINEPREFIX`
+at a disposable directory. The Windows build omits the Linux virtual
+device tests. Use a Windows display to check presentation and physical input.
+
+```sh
+(
+    export SDL_VIDEO_DRIVER=dummy SDL_AUDIO_DRIVER=dummy SDL_RENDER_DRIVER=software
+    cd "$out"
+    LANTERN_CAPTURE_FRAME=ink.ppm wine ink.exe
+    wine win-tests/lantern-tests.exe --test-threads=2
+)
+```
+
 ## Compile the browser worker directly
 
 For a windowless game, build the driver above with `project lower` and
@@ -1001,6 +1049,14 @@ on a mutable pose each frame, with `dt` in seconds.
 brightness, blend fraction and shortest rotation on each axis. The
 [native rig](../src/native/animation.rv) keeps the joint names and
 local transforms. Joint indices must be in parent-first order.
+
+Clock pulses and synthesized tones share `phase_sine`. The Win64 C
+runtime rounds some phases differently. The [waveform tests](../src/native/math.rv)
+check the same Linux reference bit streams on every target, then use double
+precision to check each sample to 0.56 units in the last place. The Windows
+test mixer uses the verified scalar while testing every channel bit, gain,
+envelope and mix independently. Run `lantern-tests.exe math::waveform`
+from [the Win64 build](#cross-compile-for-win64) to check both phase sets.
 
 ### Play a clip forward and backward
 

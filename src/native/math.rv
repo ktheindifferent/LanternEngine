@@ -655,6 +655,61 @@ impl Color {
     }
 }
 
+// These samples also drive the independent clock and audio references.
+// Windows' host sinf rounds some phases differently from the Linux
+// reference. Compare the assembled signals using the same scalar there.
+// The separate waveform tests below check its exact reference bits and
+// its distance from double precision before any gain or interpolation.
+#[cfg(any(test, not(feature = "rustv")))]
+pub(crate) fn reference_sine(f32 phase) -> f32 {
+    #[cfg(all(target_os = "windows", feature = "rustv"))]
+    { crate::rustv::rv_phase_sine(phase) }
+    #[cfg(not(all(target_os = "windows", feature = "rustv")))]
+    { phase.sin() }
+}
+
+#[cfg(all(test, feature = "rustv"))]
+mod waveform {
+    use std::f32::consts::TAU;
+
+    // Fold the original single-precision Linux reference words in order.
+    // Independent f64 samples also bound the error at each individual phase.
+    fn check(int digest, f32 phase) -> int {
+        let value = crate::rustv::rv_phase_sine(phase);
+        let wide = f64::from(phase).sin();
+        let magnitude = (wide as f32).abs();
+        let unit = f64::from(magnitude.next_up()) - f64::from(magnitude);
+        assert!((f64::from(value) - wide).abs() <= 0.56 * unit, "phase {phase}, {value} vs {wide}");
+        (digest ^ value.to_bits() as int).wrapping_mul(1_099_511_628_211)
+    }
+
+    #[test]
+    fn pulse_phases_match_linux_reference_bits() {
+        let mut digest = 0xcbf29ce484222325u64;
+        for i in -256..=256 {
+            let time = i as f32 / 60.0;
+            for hz in [-3.0, 0.0, 0.25, 1.0, 4.5, 120.0] {
+                digest = check(digest, time * hz * TAU);
+            }
+        }
+        assert_eq!(digest, 0xcd07934acaf16eb5);
+    }
+
+    #[test]
+    fn tone_phases_match_linux_reference_bits() {
+        let mut digest = 0xcbf29ce484222325u64;
+        for case in 0..1024 {
+            let frames = [0, 1, 2, 3, 9, 24, 65, 257, 511][case % 9];
+            let rate = [8000.0, 22050.0, 44100.0, 48000.0, 192000.0][case % 5];
+            let hz = [0.0, -30.0, 110.0, 440.0, 523.25, 7000.0, 12134.5][case % 7];
+            for i in 0..frames {
+                digest = check(digest, (i as f32 / rate) * hz * TAU);
+            }
+        }
+        assert_eq!(digest, 0x8fd4aa5fc4954f04);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Mat4, Quat, Vec3};

@@ -48,7 +48,7 @@ export fn audio_tone(native.F32Buffer dst, int duration, f32 rate, f32 hz, f32 g
     for i in 0..frames {
         let t = math.from_int(i) / rate;
         let envelope = 1.0 - math.from_int(i) / math.from_int(duration);
-        let sample = math.sin(t * hz * 6.2831855) * gain * envelope * volume;
+        let sample = phase_sine(t * hz * 6.2831855) * gain * envelope * volume;
         audio_add(dst, 2 * i, sample, sample);
     }
 }
