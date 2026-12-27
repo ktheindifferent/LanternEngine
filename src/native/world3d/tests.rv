@@ -21,9 +21,7 @@ use std::thread::sleep;
 use std::time::Duration;
 
 fn stable_test_dir(&str name) -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("test-data")
+    crate::test_data()
         .join("world3d")
         .join(format!("{name}-{}-{}", std::process::id(), unique_suffix()))
 }
@@ -733,9 +731,7 @@ fn world_save_store_persists_slots() {
 
 #[test]
 fn storage_paths_resolve_world_save_dir() {
-    let data_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("test-data")
+    let data_dir = crate::test_data()
         .join("lantern-world-storage-paths");
     let paths = StoragePaths::with_data_dir("LanternTest", &data_dir);
 

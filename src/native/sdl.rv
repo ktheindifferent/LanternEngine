@@ -2540,7 +2540,7 @@ mod native {
         }
 
         #[test]
-        fn window_flags_apply_high_density_only_to_native_graphics() {
+        fn window_flags_follow_the_target_density_policy() {
             assert_eq!(
                 window_flags(false, true, true, GraphicsBackendKind::SdlGpu).value(),
                 (SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY).value()
@@ -2549,8 +2549,18 @@ mod native {
                 window_flags(false, true, true, GraphicsBackendKind::Auto).value(),
                 (SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY).value()
             );
+            // Android's software surface uses the physical pixel grid.
+            let software = if cfg!(target_os = "android") {
+                SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY
+            } else {
+                SDL_WINDOW_RESIZABLE
+            };
             assert_eq!(
                 window_flags(false, true, true, GraphicsBackendKind::Software).value(),
+                software.value()
+            );
+            assert_eq!(
+                window_flags(false, true, false, GraphicsBackendKind::Software).value(),
                 SDL_WINDOW_RESIZABLE.value()
             );
         }

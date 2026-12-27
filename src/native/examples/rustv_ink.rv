@@ -180,6 +180,10 @@ impl Game for Pad {
     }
 }
 
+// SDLActivity invokes the same scene after its surface is ready. Each
+// Android restart constructs a new pad and releases the previous engine.
+lantern_engine::android_main!(main, "Lantern Ink", recreate);
+
 fn main() -> result<(), text> {
     let mut config = EngineConfig::new("Lantern Ink", WIDTH, HEIGHT);
     config.scale = 2;

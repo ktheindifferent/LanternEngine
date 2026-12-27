@@ -656,15 +656,15 @@ impl Color {
 }
 
 // These samples also drive the independent clock and audio references.
-// Windows' host sinf rounds some phases differently from the Linux
+// Windows and Android round some host sinf phases differently from the Linux
 // reference. Compare the assembled signals using the same scalar there.
 // The separate waveform tests below check its exact reference bits and
 // its distance from double precision before any gain or interpolation.
 #[cfg(any(test, not(feature = "rustv")))]
 pub(crate) fn reference_sine(f32 phase) -> f32 {
-    #[cfg(all(target_os = "windows", feature = "rustv"))]
+    #[cfg(all(any(target_os = "windows", target_os = "android"), feature = "rustv"))]
     { crate::rustv::rv_phase_sine(phase) }
-    #[cfg(not(all(target_os = "windows", feature = "rustv")))]
+    #[cfg(not(all(any(target_os = "windows", target_os = "android"), feature = "rustv")))]
     { phase.sin() }
 }
 

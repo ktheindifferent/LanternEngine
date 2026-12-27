@@ -1,5 +1,12 @@
 # Lantern Android packaging
 
+Use [the RustV build driver](../../docs/rustv.md#build-a-local-android-apk-with-rustv)
+to package a native RustV file or module directory and a local RustV-SDL
+build. It produces a debug APK for Arm64 or x86-64 using the Android SDK
+and JDK. The `--apk` command uses the activity loader in RustV-SDL.
+
+## Package a Cargo project
+
 Lantern uses SDLActivity with two 64-bit shared libraries. The package includes
 the pinned SDL3 build and an application library exported as `libmain.so`.
 In the native RustV library, define `run() -> result<(), text>` and invoke

@@ -1180,9 +1180,7 @@ floor_tile missing_tex 255 255 255 0.24 0 0 0 0 0
         &str name,
         &str texture_manifest,
     ) -> (std::path::PathBuf, WorldAssetBundlePaths) {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("test-data")
+        let dir = crate::test_data()
             .join("world-bundles")
             .join(format!(
                 "lantern-{name}-{}-{}",

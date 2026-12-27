@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn sdl_directory_reopens_as_read_only_assets() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("test-data")
+        let root = crate::test_data()
             .join(format!("sdl-save-{}-夜", std::process::id()));
         std::fs::create_dir_all(root.parent().unwrap()).unwrap();
         std::fs::create_dir(&root).unwrap();

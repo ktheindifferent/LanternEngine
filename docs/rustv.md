@@ -4,7 +4,7 @@ Lantern’s default build combines the [native RustV engine](../src/native/lib.r
 
 - [Build the engine](#build-and-test) or [run an SDK scene](#build-a-scene-with-the-lantern-sdk)
 - [Start a game](#start-a-game-on-desktop-and-in-a-browser) and [choose a scene budget](#choose-a-scene-budget-at-startup)
-- [SDL builds](#build-with-a-local-rustv-sdl-checkout), [WebGL](#keep-webgl-input-responsive) and [Android](#android-from-linux)
+- [SDL builds](#build-with-a-local-rustv-sdl-checkout), [WebGL](#keep-webgl-input-responsive) and [Android APKs](#build-a-local-android-apk-with-rustv)
 - [Source map](#where-to-change-the-engine), [engine reference](engine.md) and [change review](#check-a-change)
 
 ## Build and test
@@ -1520,6 +1520,85 @@ the WebGL context.
 
 Keep game state changes in `update` or `update_frame`. A render callback
 can run less often than either update hook.
+
+## Build a local Android APK with RustV
+
+[Lantern Ink](../src/native/examples/rustv_ink.rv) runs the same drawing
+pad on desktop and Android. The application supplies its runner to
+`lantern_engine::android_main!`. On Android the macro exports `SDL_main`
+and asks SDL for the current thread's environment. Pass `recreate` when
+your runner can construct a new game on a later launch in the same
+process. Ink starts with a blank sheet on such a launch.
+
+Use a Linux x86-64 host with the RustV compiler and matching importer,
+an Android-capable [RustV-SDL](https://github.com/ktheindifferent/RustV-SDL)
+checkout containing `bindings/android/package.rv`, CMake, Ninja, a JDK,
+Android SDK platform 35, build tools 35 and NDK 27. Set `ANDROID_HOME`,
+`ANDROID_NDK_HOME`, `RUSTV_COMPILER` and `RUSTV_SDL_DIR` to absolute paths.
+Select a backend with the standard library for the chosen target.
+
+| Device | SDL target | Backend target | Engine library flag |
+| --- | --- | --- | --- |
+| 64-bit Arm | `android` | `aarch64-linux-android` | `--android-arm64` |
+| x86-64 emulator | `android-x86_64` | `x86_64-linux-android` | `--android-x86_64` |
+
+From the LanternEngine source root, choose either SDL target. This example
+builds the emulator app. Use separate SDL directories for different ABIs.
+
+```sh
+mkdir -p target
+out=$(mktemp -d "$PWD/target/phone.XXXXXXXX")
+backend=$(command -v rustc)
+sdl="$out/sdl"
+cmake -S "$RUSTV_SDL_DIR/port/cmake" -B "$sdl" -G Ninja \
+    -DRUSTV_SDL_TARGET=android-x86_64 -DRUSTV_SDL_PROFILE=engine \
+    -DRUSTV_SDL_BINDINGS=ON -DRUSTV_SDL_CARGO_BUILD=OFF \
+    -DRUSTV_COMPILER="$RUSTV_COMPILER" -DRUSTV_NATIVE_RUSTC="$backend"
+cmake --build "$sdl" --target SDL3-rustv SDL3-static SDL3-cargo
+"$RUSTV_COMPILER" project lower src/sdk_build.rv > "$out/builder.rs"
+"$backend" --edition=2024 "$out/builder.rs" -o "$out/build-engine"
+"$out/build-engine" "$RUSTV_COMPILER" "$backend" --apk "$RUSTV_SDL_DIR" \
+    "$sdl" "$out/ink" src/native/examples/rustv_ink.rv local.lantern.ink \
+    "Lantern Ink" sensorLandscape 1.0 1
+adb -s SERIAL install -r "$out/ink/game.apk"
+adb -s SERIAL shell am start -n local.lantern.ink/org.libsdl.app.SDLActivity
+```
+
+Replace `SERIAL` with a device from `adb devices`. Draw a few strokes.
+**Replay** redraws them in order. **Clear** returns to an empty pad.
+For your own game pass a native `.rv` file or a native module directory
+with `lib.rv`. Follow it with a dotted application ID. The optional last
+four arguments give the label, orientation, version name and positive
+version code. Append `--internet` after those four only when your game
+needs network access. Pick a new output directory on each run.
+
+The driver builds the engine, links `libmain.so` and invokes the
+[RustV-SDL packager](https://github.com/ktheindifferent/RustV-SDL/blob/main/bindings/android/README.md).
+The SDL3-cargo target emits native link information. This workflow uses
+neither Cargo nor Gradle. Android still needs the SDK tools and a Java
+SDLActivity loader. The APK has a local debug signature for device testing.
+
+### Build only the Android library or tests
+
+Use the same compiler and SDL build. The engine library and the game
+must link the same `libsdl3_sys.rlib`. Use the corresponding `libSDL3.so`
+at runtime. Replace both flags below for an Arm device.
+
+```sh
+api="$sdl/libsdl3_sys.rlib"
+"$out/build-engine" "$RUSTV_COMPILER" "$backend" "$api" "$out/engine" --android-x86_64
+"$out/build-engine" "$RUSTV_COMPILER" "$backend" "$api" "$out/check" --android-x86_64 --test
+device=$(adb -s SERIAL shell 'mktemp -d /data/local/tmp/lantern.XXXXXXXX')
+adb -s SERIAL push "$sdl/libSDL3.so" "$out/check/lantern-tests" "$device/"
+adb -s SERIAL shell "cd $device && mkdir cache && chmod 700 lantern-tests && \
+  export LD_LIBRARY_PATH=$device HOME=$device/cache TMPDIR=$device/cache \
+    XDG_CACHE_HOME=$device/cache XDG_DATA_HOME=$device/cache \
+    SDL_AUDIO_DRIVER=dummy SDL_VIDEO_DRIVER=dummy SDL_RENDER_DRIVER=software && \
+  ./lantern-tests --test-threads=1"
+```
+
+Run the APK as well as the shell tests to exercise the Android activity,
+real touch input and presentation. The shell tests use dummy devices.
 
 ## Android from Linux
 

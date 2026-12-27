@@ -90,9 +90,7 @@ mod tests {
 
     #[test]
     fn texture_loading_reports_failures() {
-        let missing = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("test-data")
+        let missing = crate::test_data()
             .join("lantern-missing-texture.ppm");
         let manifest = AssetManifest::parse(&format!("missing={}\n", missing.display())).unwrap();
 

@@ -1,4 +1,14 @@
 use rust native;
+/// Resolve writable test fixtures at run time on a device. The build host's
+/// source directory still supplies the immutable include_bytes resources.
+#[cfg(test)]
+fn test_data() -> std::path::PathBuf {
+    #[cfg(target_os = "android")]
+    { std::env::temp_dir().join(format!("lantern-tests-{}", std::process::id())) }
+    #[cfg(not(target_os = "android"))]
+    { std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-data") }
+}
+
 pub mod action;
 pub mod animation;
 pub mod assets;

@@ -109,8 +109,33 @@ enum Platform<'a> {
     Desktop,
     LinuxArm64,
     Win64,
+    AndroidArm64,
+    AndroidX86,
     Worker(&'a Path),
     Emscripten,
+}
+
+/// Build the Android library, or link an app or test executable with
+/// the matching NDK and RustV-SDL shared library. Reserve room for both
+/// 4 KiB and 16 KiB Android pages in every loadable segment.
+fn android(&mut Command command, &str target, &Path binding, bool link) -> io::Result<()> {
+    command.args(["--target", target, "-Copt-level=2", "--cfg", "rustv_android_sdl"]);
+    if !link { return ok(()); }
+    let library = binding.with_file_name("libSDL3.so");
+    if !library.is_file() {
+        return err(io::Error::other("expected libSDL3.so beside the Android RustV-SDL binding"));
+    }
+    let ndk = env::var_os("ANDROID_NDK_HOME").or_else(|| env::var_os("ANDROID_NDK_ROOT"))
+        .ok_or_else(|| io::Error::other("Android linking requires ANDROID_NDK_HOME"))?;
+    let compiler = Path::new(&ndk).join("toolchains/llvm/prebuilt/linux-x86_64/bin")
+        .join(format!("{target}22-clang"));
+    if !compiler.is_file() { return err(io::Error::other("missing Android API 22 linker")); }
+    let mut linker = OsString::from("linker=");
+    linker.push(compiler);
+    command.arg("-C").arg(linker).arg("-L")
+        .arg(library.parent().ok_or_else(|| io::Error::other("missing SDL directory"))?)
+        .args(["-ldylib=SDL3","-Clink-arg=-Wl,-z,max-page-size=16384,-z,common-page-size=16384"]);
+    ok(())
 }
 
 /// Bind the caller-selected SDL interface. Linux binds SDL's native objects
@@ -145,6 +170,8 @@ fn compile(&Path backend, &Path binding, &Path out, bool tests, bool authoring, 
                     .arg(binding.parent().ok_or_else(|| io::Error::other("missing SDL import directory"))?);
             }
         }
+        Platform::AndroidArm64 => android(&mut command,"aarch64-linux-android",binding,tests)?,
+        Platform::AndroidX86 => android(&mut command,"x86_64-linux-android",binding,tests)?,
         Platform::Emscripten => {
             browser_storage(out)?;
             command.args(["--target=wasm32-unknown-emscripten","-Copt-level=3",
@@ -163,9 +190,99 @@ fn compile(&Path backend, &Path binding, &Path out, bool tests, bool authoring, 
     run(&mut command,"Lantern backend")
 }
 
+/// Select exactly one Android target from the binding's own build record.
+/// Linking a host or stale ABI's declarations would give the game a
+/// different SDL interface than the one embedded in the APK.
+fn android_profile(&str record) -> io::Result<(Platform<'static>, &'static str)> {
+    let targets = record.lines().filter_map(|line| line.strip_prefix("RUSTV_SDL_TARGET:STRING="))
+        .collect::<list<_>>();
+    match targets.as_slice() {
+        ["android"] => ok((Platform::AndroidArm64, "aarch64-linux-android")),
+        ["android-x86_64"] => ok((Platform::AndroidX86, "x86_64-linux-android")),
+        _ => err(io::Error::other("expected one Android target in the RustV-SDL build")),
+    }
+}
+
+/// Validate the argument count and the optional permission before compiling.
+/// The shared SDL packager owns package ID, label and version validation.
+fn apk_options(&[OsString] args) -> io::Result<()> {
+    let count = len(args);
+    if (matches!(count, 8 | 12) || (count==13 && args[12]=="--internet"))
+        && args[2]=="--apk" {
+        return ok(());
+    }
+    err(io::Error::other("usage: build-engine COMPILER BACKEND --apk SDL_SOURCE SDL_BUILD NEW_DIRECTORY ENTRY.rv|MODULES ID [LABEL ORIENTATION VERSION CODE [--internet]]"))
+}
+
+/// Translate a single native source file or a directory rooted at lib.rv.
+fn lower_app(&Path compiler, &Path input, &Path out) -> io::Result<PathBuf> {
+    if input.is_dir() {
+        let modules = out.join("app");
+        run(Command::new(compiler).args(["project","emit"]).arg(input)
+            .arg("-o").arg(&modules).arg("--modules-only"),"lower application modules")?;
+        return ok(modules.join("lib.rs"));
+    }
+    let path = out.join("app.rs");
+    run(Command::new(compiler).args(["project","lower"]).arg(input)
+        .stdout(fs::File::create(&path)?),"lower application")?;
+    ok(path)
+}
+
+/// Build the game, the engine and a local debug APK with one RustV-SDL
+/// target. All generated files live under a fresh output directory.
+fn build_apk(&[OsString] args) -> io::Result<()> {
+    apk_options(args)?;
+    let compiler = Path::new(&args[0]);
+    let backend = Path::new(&args[1]);
+    let source = Path::new(&args[3]).canonicalize()?;
+    let sdl = Path::new(&args[4]).canonicalize()?;
+    let entry = Path::new(&args[6]).canonicalize()?;
+    let pack = source.join("bindings/android/package.rv");
+    let binding = sdl.join("libsdl3_sys.rlib");
+    if !pack.is_file() || !binding.is_file() {
+        return err(io::Error::other("expected the RustV-SDL Android packager and compiled SDL binding"));
+    }
+    if !(entry.is_dir() && entry.join("lib.rv").is_file()) &&
+        !(entry.is_file() && entry.extension().is_some_and(|ext| ext=="rv")) {
+        return err(io::Error::other("expected a native RustV file or directory with lib.rv"));
+    }
+    let (platform,target) = android_profile(&fs::read_to_string(sdl.join("CMakeCache.txt"))?)?;
+    let mut app = Command::new(backend);
+    android(&mut app,target,&binding,true)?;
+    fs::create_dir(&args[5])?;
+    let out = Path::new(&args[5]).canonicalize()?;
+    let game = lower_app(compiler,&entry,&out)?;
+    let tool = out.join("package");
+    let translated = out.join("package.rs");
+    run(Command::new(compiler).args(["project","lower"]).arg(pack)
+        .stdout(fs::File::create(&translated)?),"lower Android packager")?;
+    run(Command::new(backend).args(["--edition=2024","-Dwarnings"]).arg(translated)
+        .arg("-o").arg(&tool),"build Android packager")?;
+
+    let engine = out.join("engine");
+    fs::create_dir(&engine)?;
+    prepare(compiler,&engine,true)?;
+    compile(backend,&binding,&engine,false,true,platform)?;
+    let root = if entry.is_dir() { entry.as_path() } else {
+        entry.parent().ok_or_else(|| io::Error::other("expected a game directory"))?
+    };
+    remap(&mut app,&out,"game/generated");
+    remap(&mut app,root,"game");
+    let mut link = OsString::from("lantern_engine=");
+    link.push(engine.join("liblantern_engine.rlib"));
+    let library = out.join("libmain.so");
+    app.env("CARGO_MANIFEST_DIR",root).env("OUT_DIR",&out)
+        .args(["--edition=2024","--crate-type=cdylib","--crate-name=lantern_app",
+            "-Coverflow-checks=yes","-Cstrip=symbols","-Clink-arg=-Wl,-soname,libmain.so",
+            "--extern"]).arg(link).arg(game).arg("-o").arg(&library);
+    run(&mut app,"link Android game")?;
+    run(Command::new(tool).arg(source).arg(sdl).arg(library)
+        .arg(out.join("game.apk")).args(&args[7..]),"package Android game")
+}
+
 /// Validate the requested target and profile before creating any files.
 fn options(&[OsString] args) -> io::Result<(Platform<'static>,bool,bool)> {
-    let usage = "usage: build-engine COMPILER BACKEND SDL.rlib NEW_DIRECTORY [--linux-arm64|--win64|--emscripten] [--test] [--player]";
+    let usage = "usage: build-engine COMPILER BACKEND SDL.rlib NEW_DIRECTORY [--linux-arm64|--win64|--android-arm64|--android-x86_64|--emscripten] [--test] [--player]";
     if len(args) < 4 { return err(io::Error::other(usage)); }
     let mut tests = false;
     let mut authoring = true;
@@ -176,6 +293,8 @@ fn options(&[OsString] args) -> io::Result<(Platform<'static>,bool,bool)> {
             Some("--player") if authoring => authoring = false,
             Some("--linux-arm64") if matches!(platform, Platform::Desktop) => platform = Platform::LinuxArm64,
             Some("--win64") if matches!(platform, Platform::Desktop) => platform = Platform::Win64,
+            Some("--android-arm64") if matches!(platform, Platform::Desktop) => platform = Platform::AndroidArm64,
+            Some("--android-x86_64") if matches!(platform, Platform::Desktop) => platform = Platform::AndroidX86,
             Some("--emscripten") if matches!(platform, Platform::Desktop) => platform = Platform::Emscripten,
             _ => return err(io::Error::other(usage)),
         }
@@ -190,6 +309,7 @@ fn options(&[OsString] args) -> io::Result<(Platform<'static>,bool,bool)> {
 /// files. The caller can cache the final pair by compiler and source hashes.
 fn main() -> io::Result<()> {
     let args = env::args_os().skip(1).collect::<list<_>>();
+    if len(args) >= 3 && args[2] == "--apk" { return build_apk(&args); }
     if len(args) >= 3 && args[2] == "--worker" {
         if len(args) != 6 {
             return err(io::Error::other("usage: build-engine COMPILER BACKEND --worker SDL_BINDINGS SYSROOT NEW_DIRECTORY"));
@@ -229,6 +349,41 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
 
+
+    /// Reject ambiguous platform records instead of silently choosing an ABI.
+    #[test]
+    fn game_abi_comes_from_the_selected_sdl_build() {
+        let arm = "RUSTV_SDL_TARGET:STRING=android\n";
+        let x86 = "RUSTV_SDL_TARGET:STRING=android-x86_64\n";
+        assert!(matches!(android_profile(arm), Ok((Platform::AndroidArm64,"aarch64-linux-android"))));
+        assert!(matches!(android_profile(x86), Ok((Platform::AndroidX86,"x86_64-linux-android"))));
+        for broken in [String::new(),format!("{arm}{x86}"),format!("{arm}{arm}"),
+            "RUSTV_SDL_TARGET:STRING=windows".into(),"XXRUSTV_SDL_TARGET:STRING=android".into()] {
+            assert!(android_profile(&broken).is_err());
+        }
+    }
+
+    /// A permission is accepted only as the final, explicit option.
+    #[test]
+    fn game_metadata_and_network_permission_are_unambiguous() {
+        let mut args = ["compiler","backend","--apk","source","binding","output","ink.rv","local.lantern.ink"]
+            .into_iter().map(OsString::from).collect::<list<_>>();
+        for count in 0..len(args) { assert!(apk_options(&args[..count]).is_err()); }
+        apk_options(&args).unwrap();
+        for item in ["Lantern Ink","sensorLandscape","1.0"] {
+            push(args,OsString::from(item));
+            assert!(apk_options(&args).is_err());
+        }
+        push(args,OsString::from("1"));
+        apk_options(&args).unwrap();
+        push(args,OsString::from("--other"));
+        assert!(apk_options(&args).is_err());
+        args[12] = OsString::from("--internet");
+        apk_options(&args).unwrap();
+        push(args,OsString::from("--internet"));
+        assert!(apk_options(&args).is_err());
+    }
+
     // All build profiles accept flags in any order after the four paths.
     fn arguments(&[&str] flags) -> list<OsString> {
         ["driver","backend","sdl.rlib","out"].iter().chain(flags).map(OsString::from).collect()
@@ -252,6 +407,21 @@ mod tests {
         assert!(matches!(options(&arguments(&["--win64","--player"])), Ok((Platform::Win64,false,false))));
         assert!(matches!(options(&arguments(&["--test","--win64"])), Ok((Platform::Win64,true,true))));
         assert!(matches!(options(&arguments(&["--test","--player","--win64"])), Ok((Platform::Win64,true,false))));
+    }
+
+    /// Select the device or emulator independently of the player profile.
+    #[test]
+    fn android_abi_is_explicit_for_players_and_tests() {
+        assert!(matches!(options(&arguments(&["--android-arm64"])), Ok((Platform::AndroidArm64,false,true))));
+        assert!(matches!(options(&arguments(&["--player","--android-x86_64"])), Ok((Platform::AndroidX86,false,false))));
+        assert!(matches!(options(&arguments(&["--test","--android-arm64","--player"])), Ok((Platform::AndroidArm64,true,false))));
+        assert!(matches!(options(&arguments(&["--android-x86_64","--test"])), Ok((Platform::AndroidX86,true,true))));
+        for first in ["--android-arm64","--android-x86_64"] {
+            for other in ["--android-arm64","--android-x86_64","--linux-arm64","--win64","--emscripten"] {
+                assert!(options(&arguments(&[first,other])).is_err());
+                assert!(options(&arguments(&[other,first])).is_err());
+            }
+        }
     }
 
     #[test]

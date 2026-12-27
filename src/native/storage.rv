@@ -1225,7 +1225,7 @@ mod tests {
 
     #[test]
     fn logical_save_names_match_in_memory_and_on_disk() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("test-data")
+        let root = crate::test_data()
             .join(format!("logical-saves-{}", std::process::id()));
         let disk = StorageProvider::<NoopLanternApiClient>::file(&root);
         let memory = MemoryStorage::new();
@@ -1332,9 +1332,7 @@ mod tests {
 
     #[test]
     fn storage_paths_derive_scope_dirs_from_data_dir() {
-        let data_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("test-data")
+        let data_dir = crate::test_data()
             .join("lantern-storage-paths");
         let paths = StoragePaths::with_data_dir("LanternTest", &data_dir);
 
@@ -1359,9 +1357,7 @@ mod tests {
 
     #[test]
     fn file_storage_writes_lists_reads_and_deletes_keys() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("test-data")
+        let root = crate::test_data()
             .join(format!("lantern-file-storage-{}", std::process::id()));
         let store = FileStorage::new(&root);
 
@@ -1390,9 +1386,7 @@ mod tests {
     #[test]
     fn file_storage_rejects_unsafe_keys() {
         let store = FileStorage::new(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join("test-data")
+            crate::test_data()
                 .join("lantern-storage-rejects"),
         );
 

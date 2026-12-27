@@ -2092,9 +2092,7 @@ mod tests {
 
     #[test]
     fn filesystem_api_uses_the_same_pack_and_loads_a_valid_model() {
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("model_asset_pack_tests");
+        let directory = crate::test_data().join("model_asset_pack_tests");
         fs::create_dir_all(&directory).unwrap();
         let id = TEST_FILE_ID.fetch_add(1, Ordering::Relaxed);
         let path = directory.join(format!("model-pack-{}-{id}.lmodel", std::process::id()));

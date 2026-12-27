@@ -155,9 +155,7 @@ mod tests {
 
     #[test]
     fn file_watcher_reports_changes() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("test-data")
+        let path = crate::test_data()
             .join(format!(
                 "lantern_watch_{}_{}.txt",
                 std::process::id(),

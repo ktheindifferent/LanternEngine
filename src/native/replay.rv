@@ -596,9 +596,7 @@ mod tests {
     }
 
     fn test_path(&str name) -> PathBuf {
-        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("test-data")
+        let directory = crate::test_data()
             .join("replay");
         std::fs::create_dir_all(&directory).unwrap();
         directory.join(format!("{name}-{}.txt", std::process::id()))

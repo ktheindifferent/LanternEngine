@@ -4,6 +4,8 @@ Lantern is a RustV game engine for desktop, browser and Android games. It
 combines SDL3 windowing, input and audio with a software renderer, SDL GPU
 and WebGL 2. Games can use the engine through the RustV SDK or Cargo.
 
+[Build Lantern Ink for Android](docs/rustv.md#build-a-local-android-apk-with-rustv) with the RustV SDK, RustV-SDL and Android tools. The same scene accepts mouse, pen and touch input.
+
 ## Run a scene
 
 With a Linux [RustV 0.1.0-dev Lantern SDK](https://github.com/ktheindifferent/RustV/blob/main/docs/lantern.md#build-the-development-sdk),

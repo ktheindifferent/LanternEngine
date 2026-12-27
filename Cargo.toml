@@ -10,6 +10,9 @@ build = "build.rs"
 # Interface implemented by src/sdk_build.rv for windowless browser players.
 worker-builder = 1
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rustv_android_sdl)'] }
+
 [features]
 default = ["rustv"]
 rustv = []

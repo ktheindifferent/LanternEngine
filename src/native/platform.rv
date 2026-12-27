@@ -63,10 +63,26 @@ pub(crate) fn sdl_error() -> text {
     }
 }
 
-#[cfg(target_os = "android")]
+// Cargo applications can obtain the retained application context through
+// ndk-context. Direct applications only need the thread-local SDL environment.
+#[cfg(all(target_os = "android", not(rustv_android_sdl)))]
 static ANDROID_CONTEXT: std::sync::OnceLock<jni::objects::GlobalRef> = std::sync::OnceLock::new();
 
-#[cfg(target_os = "android")]
+/// Check that SDL attached this thread to the application's Java VM.
+/// Native clients request their own environments on their worker threads.
+/// Retaining the activity or its thread-local references here would make
+/// them outlive the window on a configuration change.
+#[cfg(all(target_os = "android", rustv_android_sdl))]
+pub(crate) fn initialize_android_context() -> result<(), text> {
+    let environment = unsafe { sdl3_sys::system::SDL_GetAndroidJNIEnv() };
+    if environment.is_null() {
+        return err(format!("SDL did not provide the Android JNI environment: {}", sdl_error()));
+    }
+    ok(())
+}
+
+/// Set up the application context expected by Cargo-based Android clients.
+#[cfg(all(target_os = "android", not(rustv_android_sdl)))]
 pub(crate) fn initialize_android_context() -> result<(), text> {
     if is_some(ANDROID_CONTEXT.get()) {
         return ok(());

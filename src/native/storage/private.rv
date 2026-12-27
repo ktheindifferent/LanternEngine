@@ -50,13 +50,20 @@ fn directory(&Path path, bool create, bool recursive) -> result<(), text> {
     ok(())
 }
 
+/// Unix records have a single directory entry. A caller can replace a
+/// record to restore owner-only access, but cannot read it before then.
+#[cfg(unix)]
+fn private_access(u64 links, u32 mode, bool reading) -> bool {
+    links == 1 && (!reading || mode & 0o077 == 0)
+}
+
 /// A record is an ordinary file with no other hard links on Unix.
 fn record(&Metadata meta, bool reading) -> result<(), text> {
     if !meta.is_file() { return err("private key is not a regular file".into()); }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if meta.nlink() != 1 || (reading && meta.mode() & 0o077 != 0) {
+        if !private_access(meta.nlink(), meta.mode(), reading) {
             return err("unsafe private file permissions or links".into());
         }
     }
@@ -168,7 +175,7 @@ mod tests {
     impl Scratch {
         /// Reserve a new directory without reusing another test's files.
         fn new() -> Self {
-            let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-data");
+            let base = crate::test_data();
             fs::create_dir_all(&base).unwrap();
             loop {
                 let n = NEXT.fetch_add(1,Ordering::Relaxed);
@@ -242,6 +249,20 @@ mod tests {
         assert_eq!(fs::read_dir(store.root().join("session")).unwrap().count(),1);
     }
 
+    /// Check every permission combination, even on filesystems which
+    /// reject attempts to construct a multiply linked fixture.
+    #[cfg(unix)]
+    #[test]
+    fn private_record_modes_require_one_link_and_owner_only_reads() {
+        for mode in 0..=0o777 {
+            let public = mode % 0o100 != 0;
+            for links in [0, 1, 2, 3, u64::MAX] {
+                assert_eq!(private_access(links, mode, false), links == 1);
+                assert_eq!(private_access(links, mode, true), links == 1 && !public);
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn private_records_check_links_and_modes_before_reading() {
@@ -264,7 +285,20 @@ mod tests {
             assert!(store.delete_private(key).is_err());
             assert!(store.write_private(key,b"other").is_err());
         }
-        fs::hard_link(&path,store.root().join("copy")).unwrap();
+        let copy = store.root().join("copy");
+        match fs::hard_link(&path, &copy) {
+            ok(()) => assert_eq!(fs::metadata(&path).unwrap().nlink(), 2),
+            // Android can prohibit link creation in both the shell and
+            // app sandbox. Check the original and absence of any alias.
+            #[cfg(target_os = "android")]
+            err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                assert_eq!(fs::metadata(&path).unwrap().nlink(), 1);
+                assert_eq!(fs::symlink_metadata(&copy).unwrap_err().kind(), ErrorKind::NotFound);
+                assert_eq!(store.read_private(name,8).unwrap().unwrap(),b"second");
+                return;
+            }
+            err(e) => panic!("failed to prepare hard link: {e}"),
+        }
         assert!(store.write_private(name,b"third").is_err());
         assert!(store.delete_private(name).is_err());
         assert!(store.read_private(name,8).is_err());

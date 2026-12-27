@@ -934,9 +934,7 @@ mod tests {
     use crate::Color;
 
     fn test_asset_path(&str name) -> PathBuf {
-        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("test-data")
+        let directory = crate::test_data()
             .join("assets");
         std::fs::create_dir_all(&directory).unwrap();
         let path = std::path::Path::new(name);
