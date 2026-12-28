@@ -30,7 +30,7 @@ pub use crate::{
     LevelValidationIssue, LocalStorageBackend, Mat4, Material, MaterialHandle, MemoryStorage, Mesh,
     MeshBatch, MeshHandle, MeshInstance, ModelHandle, MouseButton, NativeMultisampling,
     NativePresentMode, NativeShaderFormat, NoopBehaviorHost, NoopLanternApiClient, Particle3D,
-    ParticleEmitter3D, ParticleSystem3D, Plane, PointLight, PortalTransition, PresentationInput,
+    ParticleEmitter3D, ParticleSystem3D, Plane, PointLight, PortalTransition, PresentationInput, TextEditing,
     ProjectedTriangleHit, ScreenPick, Ray3, RenderOptions, RenderStats, Renderer3D, ResourceRevision, RigError, RigJoint,
     RoundedShadow, STORAGE_NS_APP_STATE, STORAGE_NS_NOTES, STORAGE_NS_SAVES, STORAGE_NS_SETTINGS,
     SaveSlot, ScatterArea, ScatterConfig, Scene, Scene2D, Scene2DAssets, Scene2DMoveReport,

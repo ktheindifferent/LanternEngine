@@ -235,6 +235,27 @@ disable it when focus leaves. `Input::text_input_fallback()` bridges the single
 focus-transition frame with best-effort ASCII while committed UTF-8 remains the
 authority for composition, paste, and non-US layouts.
 
+An editor that draws its own input method preview can call
+`Engine::request_text_editing()` on the main thread before creating the first
+engine. The hint applies to the process. A desktop setting can override it.
+Leave it out if the system should draw the preview. Committed input works
+either way.
+
+Render `Input::text_editing()` at the insertion point while it is present.
+`TextEditing.start` and `length` count Unicode scalars inside the preview.
+An unknown start places the caret at the end. A preview survives catch-up
+updates. Use `text_editing_changed()` to invalidate cached layouts on a
+change, including a cancellation. Only `text_input()` belongs in the saved
+document. Apply it before rendering the preview because another conversion
+can start in the same frame. Disabling text input or losing window focus
+discards the preview.
+
+For candidate placement, call `EngineControl::set_text_input_area` with the
+logical field rectangle and a horizontal caret offset measured from its
+left edge. Pass the new location when scrolling or resizing. Lantern maps
+the area to the window and clips it to visible bounds. The desktop may
+choose its own location. See [the name field example](rustv.md#preview-a-name).
+
 Desktop or headless tools that do not need sound can set
 `EngineConfig::audio_enabled` to `false`, avoiding audio-device initialization.
 Games can update master gain through `EngineControl::set_audio_volume`; the

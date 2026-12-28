@@ -685,6 +685,7 @@ pub struct EngineControl {
     pub(crate) option<bool> requested_mouse_capture,
     pub(crate) option<SystemCursor> requested_system_cursor,
     pub(crate) option<bool> requested_text_input,
+    pub(crate) option<((i32, i32, i32, i32), i32)> requested_text_input_area,
     pub(crate) option<text> requested_clipboard_text,
     pub(crate) option<f32> requested_audio_volume,
     option<MotorPulse> requested_gamepad_rumble,
@@ -740,6 +741,7 @@ impl EngineControl {
             requested_mouse_capture: none(),
             requested_system_cursor: none(),
             requested_text_input: none(),
+            requested_text_input_area: none(),
             requested_clipboard_text: none(),
             requested_audio_volume: none(),
             requested_gamepad_rumble: none(),
@@ -822,6 +824,20 @@ impl EngineControl {
     /// update. Applications should enable it only while a text field is active.
     pub fn set_text_input(&mut self, bool active) {
         self.requested_text_input = some(active);
+        if !active {
+            self.requested_text_input_area = none();
+        }
+    }
+
+    /// Place the IME candidate window near a visible field. Pass the field's
+    /// logical (x, y, width, height) and the caret offset from its left edge.
+    /// Empty fields have no candidate rectangle. The latest request wins.
+    pub fn set_text_input_area(&mut self, (i32, i32, i32, i32) bounds, i32 cursor) {
+        self.requested_text_input_area = if bounds.2 > 0 && bounds.3 > 0 {
+            some((bounds, cursor.clamp(0, bounds.2)))
+        } else {
+            none()
+        };
     }
 
     /// Applies master gain before this frame's samples are queued.
@@ -1237,6 +1253,13 @@ unsafe extern "C" {
 }
 
 impl Engine {
+    /// Ask SDL to forward provisional text to an application that draws it.
+    /// Call on the main thread before creating the first engine. A platform
+    /// override may keep the system's own preview in charge.
+    pub fn request_text_editing() -> bool {
+        sdl::SdlApp::request_text_editing()
+    }
+
     pub fn new(
         &str title,
         usize width,
@@ -1721,6 +1744,17 @@ impl Engine {
         {
             self.log.warn(&format!("text input change failed: {err}"));
             return err(err);
+        }
+        if control.requested_text_input == some(false) {
+            self.input.set_text_editing("", 0, 0);
+        }
+        if let some((bounds, cursor)) = control.requested_text_input_area
+            && let err(err) = self.sdl.set_text_input_area(
+                bounds, cursor, self.graphics_overlay_frame.logical_extent(),
+            )
+        {
+            // Some window systems own the placement of candidates.
+            self.log.warn(&format!("text input placement failed: {err}"));
         }
         if let some(text) = control.requested_clipboard_text.as_deref()
             && let err(err) = self.sdl.set_clipboard_text(text)
@@ -2233,8 +2267,16 @@ mod tests {
         control.set_text_input(true);
         assert_eq!(control.requested_text_input, Some(true));
 
+        let field = (5, 6, 72, 16);
+        control.set_text_input_area(field, 200);
+        assert_eq!(control.requested_text_input_area, Some((field, 72)));
+        control.set_text_input_area((5, 6, 0, 16), 4);
+        assert_eq!(control.requested_text_input_area, None);
+        control.set_text_input_area(field, -10);
+        assert_eq!(control.requested_text_input_area, Some((field, 0)));
         control.set_text_input(false);
         assert_eq!(control.requested_text_input, Some(false));
+        assert_eq!(control.requested_text_input_area, None);
     }
 
     #[test]

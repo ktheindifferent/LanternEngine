@@ -570,6 +570,39 @@ for paths and `Input::dropped_file_events()` for paths with positions.
 Read them during the frame in which they arrive. A file is available
 even when the desktop never sends the end of a drop batch.
 
+### Preview a name
+
+For a field that appends to a name, call `prepare_editor` before creating
+the first engine. Call `edit_name` in each focused update and draw its
+return value. Pass the measured horizontal caret offset in logical pixels.
+If the player cancels a conversion, the saved name stays unchanged.
+
+```rust
+use rust native;
+use lantern_engine::{Engine, EngineControl, Input};
+
+fn prepare_editor() {
+    let _ = Engine::request_text_editing();
+}
+
+fn edit_name(&Input input, &mut EngineControl control, &mut text name, i32 caret) -> text {
+    control.set_text_input(true);
+    control.set_text_input_area((18, 24, 230, 28), caret);
+    name.push_str(input.text_input());
+    let mut display = name.clone();
+    if let some(edit) = input.text_editing() {
+        display.push_str(&edit.text);
+    }
+    display
+}
+```
+
+When the field loses focus, call `control.set_text_input(false)`. Keep
+provisional text out of saved games and replays. For a selection inside a
+document, replace the selected range only when committed text arrives.
+Use `edit.start` and `edit.length` to highlight a selection inside the
+preview. Both count Unicode scalars.
+
 ### Accept a drop
 
 Use `Input::dropped_text_events()` for text dragged into the window. This
@@ -603,7 +636,9 @@ paths and text. Record only the actions that the game should reproduce.
 On Linux, run the event test in its own process with dummy drivers.
 It pastes UTF-8 text, checks that the matching text event is counted
 once, then receives an independent text commit, a wheel movement and
-a file drop. It also checks that the next frame starts empty.
+a file drop. A second test sends provisional text, checks the position of
+candidates, changes window focus and confirms that only the final commit
+reaches the field. Both tests use the same filter below.
 
 ```sh
 SDL_VIDEO_DRIVER=dummy SDL_AUDIO_DRIVER=dummy SDL_RENDER_DRIVER=software \

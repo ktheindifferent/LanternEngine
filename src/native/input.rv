@@ -291,6 +291,18 @@ impl PresentationInput {
     }
 }
 
+/// A temporary input-method candidate. Offsets count Unicode scalars
+/// in the candidate, independent of the document's insertion point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextEditing {
+    /// Replacement text still owned by the input method.
+    pub text text,
+    /// First selected scalar, or the caret for an empty selection.
+    pub usize start,
+    /// Selected scalar count, clipped to the end of the candidate.
+    pub usize length,
+}
+
 #[derive(Clone)]
 pub struct Input {
     #[cfg(feature = "rustv")]
@@ -334,6 +346,8 @@ pub struct Input {
     pub bool quit,
     text text_input,
     text text_input_fallback,
+    option<TextEditing> text_editing,
+    bool text_editing_changed,
     list<text> dropped_files,
     list<DroppedFile> dropped_file_events,
     list<DroppedText> dropped_text_events,
@@ -374,6 +388,8 @@ impl Default for Input {
             quit: false,
             text_input: String::new(),
             text_input_fallback: String::new(),
+            text_editing: none(),
+            text_editing_changed: false,
             dropped_files: Vec::new(),
             dropped_file_events: Vec::new(),
             dropped_text_events: Vec::new(),
@@ -604,6 +620,18 @@ impl Input {
         &self.text_input
     }
 
+    /// The current input-method preview. It persists until replaced,
+    /// committed, cancelled or the window loses focus.
+    pub fn text_editing(&self) -> option<&TextEditing> {
+        self.text_editing.as_ref()
+    }
+
+    /// Reports a preview update or cancellation since the last simulation
+    /// step. Multiple events in a step leave their final preview visible.
+    pub fn text_editing_changed(&self) -> bool {
+        self.text_editing_changed
+    }
+
     /// Best-effort ASCII text from physical key events received before the
     /// platform text-input stream became active.
     ///
@@ -770,7 +798,30 @@ impl Input {
     /// Append a UTF-8 commit to this frame for synthetic input or replay.
     /// The string may contain multiple scalars, as with paste or an IME.
     pub fn push_text_input(&mut self, &str text) {
-        self.text_input.push_str(text);
+        if !text.is_empty() {
+            self.set_text_editing("", 0, 0);
+            self.text_input.push_str(text);
+        }
+    }
+
+    /// Replace the preview for native input, tests or replay. Empty text
+    /// cancels it. An unspecified SDL caret goes at the end of the text.
+    pub fn set_text_editing(&mut self, &str value, i32 start, i32 length) {
+        if value.is_empty() {
+            self.text_editing_changed |= self.text_editing.take().is_some();
+            return;
+        }
+        let count = value.chars().count();
+        let start = usize::try_from(start).unwrap_or(count).min(count);
+        let length = usize::try_from(length).unwrap_or(0).min(count - start);
+        if self.text_editing.as_ref().is_some_and(|old| {
+            old.text == value && old.start == start && old.length == length
+        }) {
+            return;
+        }
+        self.text_editing = some(TextEditing { text: value.to_owned(), start, length });
+        self.text_editing_changed = true;
+        clear(self.text_input_fallback);
     }
 
     pub(crate) fn push_text_input_fallback(&mut self, &str text) {
@@ -849,6 +900,7 @@ impl Input {
         self.mouse_wheel_precise_y = 0.0;
         clear(self.text_input);
         clear(self.text_input_fallback);
+        self.text_editing_changed = false;
         clear(self.dropped_files);
         clear(self.dropped_file_events);
         clear(self.dropped_text_events);
@@ -1112,6 +1164,33 @@ mod tests {
         input.consume_transient();
         assert!(input.text_input().is_empty());
         assert!(input.text_input_fallback().is_empty());
+    }
+
+    #[test]
+    fn input_method_candidates_survive_until_commit_or_cancellation() {
+        let mut input = Input::default();
+        assert!(!input.text_editing_changed());
+        input.push_text_input_fallback("e");
+        input.set_text_editing("a🌙e\u{301}", 1, 12);
+        let edit = input.text_editing().unwrap();
+        assert_eq!((edit.text.as_str(), edit.start, edit.length), ("a🌙e\u{301}", 1, 3));
+        assert!(input.text_input().is_empty() && input.text_input_fallback().is_empty());
+        assert!(input.text_editing_changed());
+        input.consume_transient();
+        input.set_text_editing("a🌙e\u{301}", 1, 3);
+        assert!(!input.text_editing_changed());
+        assert_eq!(input.text_editing().unwrap().length, 3);
+        input.set_text_editing("東京", -1, -1);
+        assert_eq!((input.text_editing().unwrap().start, input.text_editing().unwrap().length), (2, 0));
+        input.push_text_input("東京");
+        assert!(input.text_editing_changed() && input.text_editing().is_none());
+        assert_eq!(input.text_input(), "東京");
+        input.begin_frame();
+        input.set_text_editing("港", i32::MAX, i32::MAX);
+        assert_eq!(input.text_editing().unwrap().start, 1);
+        input.set_text_editing("", 0, 0);
+        assert!(input.text_editing_changed() && input.text_editing().is_none());
+        assert!(input.text_input().is_empty());
     }
 
     #[test]

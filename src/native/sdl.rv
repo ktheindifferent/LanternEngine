@@ -37,7 +37,10 @@ mod native {
     };
     #[cfg(target_os = "android")]
     use sdl3_sys::hints::SDL_HINT_ANDROID_BLOCK_ON_PAUSE;
-    use sdl3_sys::hints::{SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, SDL_SetHint};
+    use sdl3_sys::hints::{
+        SDL_HINT_DEFAULT, SDL_HINT_IME_IMPLEMENTED_UI, SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE,
+        SDL_SetHint, SDL_SetHintWithPriority,
+    };
     use sdl3_sys::joystick::SDL_JoystickID;
     use sdl3_sys::mouse::{
         SDL_CreateSystemCursor, SDL_Cursor, SDL_DestroyCursor, SDL_GetDefaultCursor, SDL_SetCursor,
@@ -73,7 +76,8 @@ mod native {
         SDL_EVENT_DROP_POSITION, SDL_EVENT_DROP_TEXT,
         SDL_EVENT_GAMEPAD_ADDED, SDL_EVENT_GAMEPAD_REMOVED, SDL_EVENT_GAMEPAD_REMAPPED, SDL_EVENT_GAMEPAD_AXIS_MOTION,
         SDL_EVENT_GAMEPAD_BUTTON_DOWN, SDL_EVENT_GAMEPAD_BUTTON_UP,
-        SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP, SDL_EVENT_TEXT_INPUT,
+        SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP, SDL_EVENT_TEXT_EDITING, SDL_EVENT_TEXT_INPUT,
+        SDL_EVENT_WINDOW_FOCUS_GAINED, SDL_EVENT_WINDOW_FOCUS_LOST,
         SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_UP, SDL_EVENT_MOUSE_MOTION,
         SDL_EVENT_MOUSE_WHEEL, SDL_EVENT_QUIT,
         SDL_EVENT_RENDER_DEVICE_LOST, SDL_EVENT_RENDER_DEVICE_RESET,
@@ -88,7 +92,8 @@ mod native {
     #[cfg(not(target_os = "emscripten"))]
     use sdl3_sys::events::SDL_WaitEventTimeout;
     use sdl3_sys::init::{SDL_Init, SDL_Quit, SDL_INIT_AUDIO, SDL_INIT_GAMEPAD, SDL_INIT_VIDEO};
-    use sdl3_sys::keyboard::{SDL_StartTextInput, SDL_StopTextInput};
+    use sdl3_sys::keyboard::{SDL_SetTextInputArea, SDL_StartTextInput, SDL_StopTextInput};
+    use sdl3_sys::rect::SDL_Rect;
     use sdl3_sys::keycode::{
         SDL_KMOD_ALT, SDL_KMOD_CAPS, SDL_KMOD_CTRL, SDL_KMOD_GUI, SDL_KMOD_MODE, SDL_KMOD_SHIFT,
     };
@@ -99,6 +104,7 @@ mod native {
     use sdl3_sys::render::{
         SDL_ConvertEventToRenderCoordinates, SDL_CreateRenderer, SDL_CreateTexture,
         SDL_DestroyRenderer, SDL_DestroyTexture, SDL_RenderClear, SDL_RenderPresent,
+        SDL_RenderCoordinatesToWindow,
         SDL_RenderTexture, SDL_Renderer, SDL_RendererLogicalPresentation,
         SDL_SetRenderLogicalPresentation, SDL_Texture, SDL_UpdateTexture,
         SDL_LOGICAL_PRESENTATION_DISABLED, SDL_LOGICAL_PRESENTATION_LETTERBOX,
@@ -160,6 +166,7 @@ mod native {
         SystemCursor system_cursor,
         *mut SDL_Cursor owned_system_cursor,
         bool text_input_active,
+        bool text_unfocused,
         #[cfg(not(target_os = "emscripten"))]
         option<Box<WindowHitTestState>> window_hit_test,
         #[cfg(target_os = "android")]
@@ -267,6 +274,16 @@ mod native {
     }
 
     impl SdlApp {
+        // X11 chooses the preedit callback style before creating the
+        // input context. Respect a platform override of the default.
+        pub fn request_text_editing() -> bool {
+            unsafe {
+                SDL_SetHintWithPriority(
+                    SDL_HINT_IME_IMPLEMENTED_UI, c"composition".as_ptr(), SDL_HINT_DEFAULT,
+                )
+            }
+        }
+
         #[allow(clippy::too_many_arguments)]
         pub fn new(
             &str title,
@@ -495,6 +512,7 @@ mod native {
                     system_cursor: SystemCursor::Default,
                     owned_system_cursor: std::ptr::null_mut(),
                     text_input_active: false,
+                    text_unfocused: false,
                     #[cfg(not(target_os = "emscripten"))]
                     window_hit_test: none(),
                     #[cfg(target_os = "android")]
@@ -1082,6 +1100,52 @@ mod native {
             ok(())
         }
 
+        // Invert the same logical presentation used for pointer events.
+        // Native graphics overlays use the ratio of window to logical size.
+        fn text_point(&self, i32 x, i32 y, (usize, usize) overlay, (u32, u32) window)
+            -> result<(i32, i32), text> {
+            let (mut left, mut top) = (0.0f32, 0.0f32);
+            if let some(presenter) = &self.renderer {
+                if !unsafe { SDL_RenderCoordinatesToWindow(
+                    presenter.renderer, x as f32, y as f32, &mut left, &mut top,
+                ) } {
+                    return err(last_error());
+                }
+            } else {
+                left = x as f32 * window.0 as f32 / overlay.0.max(1) as f32;
+                top = y as f32 * window.1 as f32 / overlay.1.max(1) as f32;
+            }
+            ok((left.round() as i32, top.round() as i32))
+        }
+
+        // Clip the field in window coordinates, then measure the offset
+        // from its visible left edge. A minimized window has no visible area.
+        pub fn set_text_input_area(&mut self, (i32, i32, i32, i32) bounds, i32 cursor,
+            (usize, usize) overlay) -> result<(), text> {
+            if !self.text_input_active { return ok(()); }
+            let window = self.window_extent()?;
+            if window.0 == 0 || window.1 == 0 { return ok(()); }
+            let (x, y, w, h) = bounds;
+            if w <= 0 || h <= 0 { return ok(()); }
+            let (left, top) = self.text_point(x, y, overlay, window)?;
+            let (right, bottom) = self.text_point(
+                x.saturating_add(w), y.saturating_add(h), overlay, window,
+            )?;
+            let (caret, _) = self.text_point(x.saturating_add(cursor.clamp(0, w)), y, overlay, window)?;
+            let x = left.max(0);
+            let y = top.max(0);
+            let w = right.min(window.0 as i32).saturating_sub(x);
+            let h = bottom.min(window.1 as i32).saturating_sub(y);
+            if w <= 0 || h <= 0 { return ok(()); }
+            let area = SDL_Rect { x, y, w, h };
+            let offset = caret.saturating_sub(x).clamp(0, w);
+            if unsafe { SDL_SetTextInputArea(self.window, &area, offset) } {
+                ok(())
+            } else {
+                err(last_error())
+            }
+        }
+
         pub fn set_clipboard_text(&mut self, &str text) -> result<(), text> {
             #[cfg(not(target_os = "emscripten"))]
             {
@@ -1114,6 +1178,13 @@ mod native {
             let mut committed_text = String::new();
             let mut key_text_fallback = String::new();
             let mut clipboard_echo = none();
+            // A printable key can be part of a composition. Once the IME
+            // has handled a key, only its explicit commit is text.
+            let mut composing = self.text_unfocused || input.text_editing().is_some();
+            let mut preview = none();
+            if !self.text_input_active {
+                input.set_text_editing("", 0, 0);
+            }
             let mut gamepad = GamepadEvents::new(input.gamepad_axes);
             unsafe {
                 let mut event = SDL_Event::default();
@@ -1151,11 +1222,12 @@ mod native {
                         SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP => {
                             let key = event.key;
                             if kind == SDL_EVENT_KEY_DOWN
-                                && self.text_input_active
+                                && self.text_input_active && !self.text_unfocused
                                 && is_paste_shortcut(key)
                             {
                                 if let some(text) = clipboard_text() {
                                     committed_text.push_str(&text);
+                                    preview = none();
                                     clipboard_echo = some(text);
                                 }
                             } else if kind == SDL_EVENT_KEY_DOWN
@@ -1171,10 +1243,41 @@ mod native {
                                 input.keys[scancode] = down;
                             }
                         }
+                        SDL_EVENT_WINDOW_FOCUS_GAINED => {
+                            if event.window.windowID == SDL_GetWindowID(self.window) {
+                                self.text_unfocused = false;
+                            }
+                        }
+                        SDL_EVENT_WINDOW_FOCUS_LOST => {
+                            if event.window.windowID == SDL_GetWindowID(self.window) {
+                                self.text_unfocused = true;
+                                composing = true;
+                                preview = none();
+                                input.set_text_editing("", 0, 0);
+                            }
+                        }
+                        SDL_EVENT_TEXT_EDITING => {
+                            let edit = event.edit;
+                            if !self.text_input_active || self.text_unfocused
+                                || edit.windowID != SDL_GetWindowID(self.window) {
+                                continue;
+                            }
+                            composing = true;
+                            // SDL releases temporary strings at the next pump.
+                            let value = if edit.text.is_null() { String::new() } else {
+                                std::ffi::CStr::from_ptr(edit.text).to_string_lossy().into_owned()
+                            };
+                            preview = some((value, edit.start, edit.length));
+                        }
                         SDL_EVENT_TEXT_INPUT => {
                             let text = event.text.text;
+                            if self.text_unfocused || (event.text.windowID.0 != 0
+                                && event.text.windowID != SDL_GetWindowID(self.window)) {
+                                continue;
+                            }
                             if !text.is_null() {
                                 let value = std::ffi::CStr::from_ptr(text).to_string_lossy();
+                                if !value.is_empty() { preview = none(); }
                                 append_committed_text(
                                     &mut committed_text,
                                     &mut clipboard_echo,
@@ -1298,11 +1401,18 @@ mod native {
                 }
             }
             self.sync_gamepad_input(input, gamepad);
-            if self.text_input_active {
+            if composing {
+                input.push_text_input(&committed_text);
+            } else if self.text_input_active {
                 input.push_text_input(&reconcile_text_input(&committed_text, &key_text_fallback));
             } else {
                 input.push_text_input(&committed_text);
                 input.push_text_input_fallback(&key_text_fallback);
+            }
+            // A commit can be followed by the start of a new composition
+            // during the same poll. Preserve both in that order.
+            if let some((value, start, length)) = preview {
+                input.set_text_editing(&value, start, length);
             }
             ok(presentation_input)
         }
@@ -2342,6 +2452,93 @@ mod native {
             assert!(input.dropped_text_events().is_empty());
             assert_eq!(input.drop_events().len(), 0);
             assert_eq!(input.mouse_wheel_precise_y, 0.0);
+            app.set_text_input(false).unwrap();
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        #[ignore = "uses a private SDL event queue and the dummy video and audio drivers"]
+        fn typed_events_reach_an_input_method_in_order() {
+            use sdl3_sys::events::{
+                SDL_EVENT_KEY_DOWN, SDL_EVENT_TEXT_EDITING, SDL_EVENT_TEXT_INPUT,
+                SDL_EVENT_WINDOW_FOCUS_LOST, SDL_PushEvent, SDL_TextEditingEvent, SDL_WindowEvent,
+            };
+            use sdl3_sys::keyboard::SDL_GetTextInputArea;
+            assert_eq!(std::env::var("SDL_VIDEO_DRIVER").as_deref(), std::result::Result::Ok("dummy"));
+            assert_eq!(std::env::var("SDL_AUDIO_DRIVER").as_deref(), std::result::Result::Ok("dummy"));
+            let _ = crate::Engine::request_text_editing();
+            let mut app = super::SdlApp::new("Composition", 128, 96, 1,
+                false, true, SoftwarePresentation::Letterbox, false, false, false, false, false,
+                GraphicsBackendKind::Software, crate::NativeMultisampling::Off, crate::WebGlOptions::default()).unwrap();
+            let mut input = Input::default();
+            app.set_text_input(true).unwrap();
+            app.poll(&mut input, true, (128, 96)).unwrap();
+            input.begin_frame();
+            let window = unsafe { super::SDL_GetWindowID(app.window) };
+
+            // A scrolled field starts six pixels offscreen. The caret must
+            // move with the clipped left edge of the SDL input rectangle.
+            app.set_text_input_area((-6, 12, 80, 22), 16, (128, 96)).unwrap();
+            let mut rect = super::SDL_Rect::default();
+            let mut cursor = -1;
+            assert!(unsafe { SDL_GetTextInputArea(app.window, &mut rect, &mut cursor) });
+            assert_eq!((rect.x, rect.y, rect.w, rect.h, cursor), (0, 12, 74, 22, 10));
+
+            let key = SDL_Event { key: SDL_KeyboardEvent {
+                r#type: SDL_EVENT_KEY_DOWN, windowID: window,
+                scancode: SDL_Scancode(5), down: true, ..Default::default()
+            } };
+            let edit = SDL_Event { edit: SDL_TextEditingEvent {
+                r#type: SDL_EVENT_TEXT_EDITING, windowID: window,
+                text: c"あ🌙い".as_ptr(), start: 1, length: 1, ..Default::default()
+            } };
+            let commit = SDL_Event { text: SDL_TextInputEvent {
+                r#type: SDL_EVENT_TEXT_INPUT, windowID: window,
+                text: c"東京".as_ptr(), ..Default::default()
+            } };
+            for mut event in [key, edit] {
+                assert!(unsafe { SDL_PushEvent(&raw mut event) });
+            }
+            app.poll(&mut input, true, (128, 96)).unwrap();
+            assert!(input.text_input().is_empty() && input.text_input_fallback().is_empty());
+            let candidate = input.text_editing().unwrap();
+            assert_eq!((candidate.text.as_str(), candidate.start, candidate.length), ("あ🌙い", 1, 1));
+            input.begin_frame();
+            app.poll(&mut input, true, (128, 96)).unwrap();
+            assert!(input.text_editing().is_some() && !input.text_editing_changed());
+
+            // A commit and the next preview may arrive in one poll.
+            for mut event in [commit, edit] {
+                assert!(unsafe { SDL_PushEvent(&raw mut event) });
+            }
+            app.poll(&mut input, true, (128, 96)).unwrap();
+            assert_eq!(input.text_input(), "東京");
+            assert!(input.text_editing().is_some());
+            input.begin_frame();
+            let mut focus = SDL_Event { window: SDL_WindowEvent {
+                r#type: SDL_EVENT_WINDOW_FOCUS_LOST, windowID: window, ..Default::default()
+            } };
+            assert!(unsafe { SDL_PushEvent(&raw mut focus) });
+            app.poll(&mut input, true, (128, 96)).unwrap();
+            assert!(input.text_editing_changed() && input.text_editing().is_none());
+            assert!(input.text_input().is_empty());
+            input.begin_frame();
+            // Late events from the old focus must not populate a new field.
+            for mut event in [edit, key, commit] {
+                assert!(unsafe { SDL_PushEvent(&raw mut event) });
+            }
+            app.poll(&mut input, true, (128, 96)).unwrap();
+            assert!(input.text_editing().is_none() && input.text_input().is_empty());
+
+            let gain = SDL_Event { window: SDL_WindowEvent {
+                r#type: super::SDL_EVENT_WINDOW_FOCUS_GAINED, windowID: window, ..Default::default()
+            } };
+            for mut event in [gain, edit, key, commit] {
+                assert!(unsafe { SDL_PushEvent(&raw mut event) });
+            }
+            app.poll(&mut input, true, (128, 96)).unwrap();
+            assert_eq!(input.text_input(), "東京");
+            assert!(input.text_editing().is_none());
             app.set_text_input(false).unwrap();
         }
 
