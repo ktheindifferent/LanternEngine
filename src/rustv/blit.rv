@@ -157,12 +157,39 @@ fn blit_vertical(native.U32View a, native.U32View b, native.U32Buffer pixels, in
     }
 }
 
+// For a repeated scanline, return the width. Otherwise remember a column
+// that changed so moving details are usually found with a single read pair.
+// Compare complete ARGB words and never scan a wide clipped or reduced row.
+fn blit_change(native.U32View src, BlitAxis axis, int top, int bottom, int probe) -> int {
+    let size = axis.source;
+    if size == 0 || size > axis.count { return 0; }
+    let a = native.u32_slice(src, top * size, size);
+    let b = native.u32_slice(src, bottom * size, size);
+    if native.u32_length(a) != size || native.u32_length(b) != size { return 0; }
+    if native.u32_get(a, probe) != native.u32_get(b, probe) { return probe; }
+    for x in 0..size {
+        if native.u32_get(a, x) != native.u32_get(b, x) { return x; }
+    }
+    return size;
+}
+
+// Below the packed-index limit, a 1:1 mapping has exact integer
+// centers and the coordinate product cannot saturate.
+fn blit_direct(BlitAxis axis) -> bool {
+    return axis.source > 0 && axis.source == axis.span && axis.source <= 0x1000000;
+}
+
+// Filter a source row into a scratch slot or directly into the frame.
 fn blit_row(native.U32View src, native.U32Buffer rows, native.U32View taps,
-    BlitAxis axis, int y) -> unit {
+    BlitAxis axis, int y, int slot) -> unit {
     let data = native.u32_slice(src, y * axis.source, axis.source);
-    let out = native.u32_region(rows, (y & 1) * axis.count, axis.count);
+    let out = native.u32_region(rows, slot, axis.count);
     let width = axis.count;
     if native.u32_length(taps) < width || native.u32_length(native.u32_view(out)) != width { return; }
+    if blit_direct(axis) {
+        blit_copy(native.u32_slice(data, axis.skip, width), out, width);
+        return;
+    }
     for x in 0..width {
         let tap = if axis.source > 0x1000000 {
             blit_tap(axis, x)
@@ -183,36 +210,55 @@ fn blit_row(native.U32View src, native.U32Buffer rows, native.U32View taps,
 }
 
 // The two vertical taps are equal or adjacent and advance monotonically.
-// Alternating slots keep the last pair. Shrinking an image can jump over
+// Equal rows can share one slot. Shrinking an image can jump over
 // entire source rows, so only filter the rows the caller can actually see.
 export fn frame_linear(native.U32View src, native.U32Buffer dst, BlitRegion region,
     native.U32Buffer taps, native.U32Buffer rows) -> unit {
     let width = region.x.count;
     // One 24-bit source index and an 8-bit weight fit in a column.
     // For even wider sources compute the sample directly to avoid truncating.
-    if region.x.source <= 0x1000000 {
+    if !blit_direct(region.x) && region.x.source <= 0x1000000 {
         for x in 0..width {
             let tap = blit_tap(region.x, x);
             native.u32_set(taps, x, (tap.first << 8) | tap.blend);
         }
     }
     let xs = native.u32_view(taps);
+    if blit_direct(region.y) {
+        for y in 0..region.y.count {
+            blit_row(src, dst, xs, region.x, region.y.skip + y, region.start + y * region.stride);
+        }
+        return;
+    }
     let mut next = 0;
+    let mut current = 0;
+    let mut prior = 0;
+    let mut probe = 0;
     for y in 0..region.y.count {
         let vertical = blit_tap(region.y, y);
         if vertical.first >= next {
-            blit_row(src, rows, xs, region.x, vertical.first);
+            // No overlap with the previous source pair.
+            blit_row(src, rows, xs, region.x, vertical.first, current);
+            prior = current;
             next = vertical.first + 1;
         }
         if vertical.second >= next {
-            blit_row(src, rows, xs, region.x, vertical.second);
+            prior = current;
+            let change = blit_change(src, region.x, vertical.first, vertical.second, probe);
+            if change < region.x.source {
+                probe = change;
+                current = width - current;
+                blit_row(src, rows, xs, region.x, vertical.second, current);
+            }
             next = vertical.second + 1;
         }
-        let a = (vertical.first & 1) * width;
-        let b = (vertical.second & 1) * width;
+        // At the lower edge both taps select the newest row. With
+        // identical source rows the vertical mix is an exact copy.
+        let a = if vertical.first == vertical.second { current } else { prior };
         let output = region.start + y * region.stride;
         let filtered = native.u32_view(rows);
-        blit_vertical(native.u32_slice(filtered, a, width), native.u32_slice(filtered, b, width),
-            native.u32_region(dst, output, width), width, vertical.blend);
+        let blend = if a == current { 0 } else { vertical.blend };
+        blit_vertical(native.u32_slice(filtered, a, width), native.u32_slice(filtered, current, width),
+            native.u32_region(dst, output, width), width, blend);
     }
 }

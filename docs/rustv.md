@@ -1777,11 +1777,19 @@ position when a clip cuts through the image. The [RustV scaler](../src/rustv/bli
 maps each visible column once for ordinary images. Unscaled sprites
 follow the frame's logical pixel boundaries at fractional display scales.
 When each column occupies one physical pixel, these sprites read the
-source row directly and skip the column table. The bilinear pass
-needs one column table and two filtered rows, all reused by the frame.
-It copies matching horizontal neighbors without blending. The comparison
-includes alpha. When two different pixels contribute, the linear filter
-writes opaque RGB. Use `blit_argb_alpha_scaled` to composite a sprite.
+source row directly and skip the column table.
+
+The bilinear pass skips filtering on a one-to-one axis up to 16,777,216
+source pixels along that axis. A one-to-one vertical mapping writes
+each visible row straight to the frame. When there are at least as many
+visible columns as source columns, repeated source rows can share their
+filtered result. The scaler checks the last column that differed first.
+A matching pixel there still requires a comparison of the entire row
+before reuse.
+
+Matching samples preserve all four channels. A blend of different
+pixels writes opaque RGB. Use `blit_argb_alpha_scaled` to composite a
+sprite. The frame reuses one column table and two filtered rows.
 At 1,920 visible physical columns these hold 23,040 bytes of `u32` values.
 The storage needed for filtering stays the same as source height grows.
 A frame can retain capacity from a wider draw.

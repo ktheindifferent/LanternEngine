@@ -208,6 +208,32 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "rustv")]
+    #[test]
+    fn repeated_and_sparse_rows_match_four_tap_sampling() {
+        // Subsequent draws reuse the same scratch rows, including draws
+        // that skip horizontal or vertical filtering at their native size.
+        let mut frame = Frame::new(39, 41);
+        let size = (17usize, 13usize);
+        for column in 0..size.0 {
+            let source: list<u32> = (0..size.0 * size.1).map(|i| {
+                let (x, y) = (i % size.0, i / size.0);
+                let band = [0, 0, 1, 1, 1, 2, 0, 2, 2, 1, 1, 1, 0][y];
+                let alpha = if x == column { band << 24 } else { 0 };
+                alpha | (x as u32 * 0x000f_0101)
+            }).collect();
+            for dest in [size, (17, 38), (31, 13), (31, 38), (8, 7), (27, 5)] {
+                for (x, y) in [(1, 2), (-3, -2), (30, 32)] {
+                    let mut wanted = frame.pixels().to_vec();
+                    let area = frame.blit_region(x, y, dest, size, len(source)).unwrap();
+                    reference(&mut wanted, area, &source, Filter::Linear);
+                    frame.blit_argb_scaled_linear(x, y, dest, size, &source);
+                    assert_eq!(frame.pixels(), wanted, "column={column}, {dest:?} at {x},{y}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn sprite_grid_preserves_argb_and_respects_transparent_source_pixels() {
         let mut frame = Frame::new(5, 2);
