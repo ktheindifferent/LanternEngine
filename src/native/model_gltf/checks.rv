@@ -125,6 +125,142 @@ fn rigged_sparse_scene_round_trips() {
 }
 
 /// All streams end inside the declared view, regardless of file padding.
+// The same four positions represent a strip in source order and a fan
+// in perimeter order. Shared vertices expose incorrect winding in normals.
+const QUAD: &str = r#"{
+  "asset":{"version":"2.0"},
+  "buffers":[{"uri":"quad.bin","byteLength":52}],
+  "bufferViews":[{"buffer":0,"byteLength":48},
+                 {"buffer":0,"byteOffset":48,"byteLength":4}],
+  "accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":4,
+                "min":[0,0,0],"max":[1,1,0]},
+               {"bufferView":1,"componentType":5121,"type":"SCALAR","count":4}],
+  "meshes":[{"primitives":[{"attributes":{"POSITION":0},"mode":5},
+                           {"attributes":{"POSITION":0},"mode":6,"indices":1}]}],
+  "nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0
+}"#;
+
+/// Store the vertex buffer followed by a byte-wide index stream.
+fn quad(&Source source, [u8;4] order) {
+    let mut data = Vec::new();
+    for v in [0.0_f32,0.0,0.0, 1.0,0.0,0.0, 0.0,1.0,0.0, 1.0,1.0,0.0] {
+        data.extend(v.to_le_bytes());
+    }
+    data.extend(order);
+    fs::write(source.0.join("quad.bin"), data).unwrap();
+}
+
+/// Existing tools can recover the numeric tag and use the default topology.
+#[test]
+fn public_mode_tags_and_omitted_mode() {
+    use crate::GltfPrimitiveMode as Tag;
+    assert_eq!(Tag::default(), Tag::Triangles);
+    for tag in 0..=6 {
+        assert_eq!(Tag::from_gl_enum(tag).unwrap().as_gl_enum(), tag);
+    }
+    assert_eq!(Tag::from_gl_enum(7), None);
+    assert_eq!(Tag::from_gl_enum(u32::MAX), None);
+    let source = Source::new();
+    fs::write(source.0.join("my data.bin"), rig_data()).unwrap();
+    let imported = source.load(RIG.as_bytes()).unwrap();
+    assert_eq!(imported.report.triangle_count, 1);
+    for tag in 0..4 {
+        let input = QUAD.replace(r#""mode":5"#, &format!("\"mode\":{tag}"));
+        quad(&source, [0,1,3,2]);
+        let failure = source.load(input.as_bytes()).unwrap_err();
+        assert!(matches!(failure, GltfImportError::UnsupportedPrimitiveMode {
+            mesh: 0, primitive: 0, mode,
+        } if mode.as_gl_enum() == tag));
+    }
+}
+
+/// Import both kinds of triangle sequence and verify the serialized result.
+#[test]
+fn strip_and_fan_preserve_winding() {
+    let source = Source::new();
+    quad(&source, [0,1,3,2]);
+    let imported = source.load(QUAD.as_bytes()).unwrap();
+    let report = &imported.report;
+    assert_eq!(report.triangle_count, 4);
+    assert_eq!(report.generated_normal_primitive_count, 2);
+    let packed = crate::encode_model_asset_pack(&imported.model).unwrap();
+    let restored = crate::decode_model_asset_pack(&packed).unwrap();
+    let parts = &restored.meshes[0].primitives;
+    assert_eq!(parts[0].indices, [0,1,2, 1,3,2]);
+    assert_eq!(parts[1].indices, [1,3,0, 3,2,0]);
+    for part in parts {
+        assert!(part.vertices.iter().all(|vertex| vertex.normal == Vec3::Z));
+    }
+}
+
+/// Reject short, unsupported and out-of-range primitives before generating normals.
+#[test]
+fn invalid_triangle_streams() {
+    let source = Source::new();
+    quad(&source, [0,1,3,2]);
+    for (from,to) in [
+        (r#""mode":5"#, r#""mode":4"#),
+        (r#""mode":5"#, r#""mode":7"#),
+        (r#""mode":5"#, r#""mode":4294967301"#),
+        (r#""SCALAR","count":4"#, r#""SCALAR","count":2"#),
+    ] {
+        let changed = QUAD.replacen(from, to, 1);
+        assert!(source.load(changed.as_bytes()).is_err(), "{from} => {to}");
+    }
+    quad(&source, [0,1,4,2]);
+    assert!(source.load(QUAD.as_bytes()).is_err());
+    quad(&source, [0,1,255,2]);
+    assert!(matches!(source.load(QUAD.as_bytes()),
+        Err(GltfImportError::Parse(message)) if message.contains("restart index")));
+}
+
+/// Exercise the all-ones sentinel at the original component width. A
+/// sparse override can introduce it or replace it with an ordinary index.
+#[test]
+fn restart_indices_are_checked_after_sparse_patches() {
+    let layout = r#"{
+      "asset":{"version":"2.0"},
+      "bufferViews":[{"buffer":0,"byteLength":4},
+                     {"buffer":0,"byteOffset":4,"byteLength":1},
+                     {"buffer":0,"byteOffset":8,"byteLength":4}],
+      "accessors":[{"bufferView":0,"componentType":TYPE,"type":"SCALAR","count":1},
+                   {"bufferView":0,"componentType":TYPE,"type":"SCALAR","count":1,
+                    "sparse":{"count":1,"indices":{"bufferView":1,"componentType":5121},
+                              "values":{"bufferView":2}}}]
+    }"#;
+    for kind in ["5121","5123","5125"] {
+        let doc = parse_document(layout.replace("TYPE",kind).as_bytes()).unwrap();
+        let buffers = [list![255,255,255,255, 0,0,0,0, 7,0,0,0]];
+        let data = Data::new(&doc,&buffers).unwrap();
+        assert!(data.indices(0).is_err());
+        assert_eq!(data.indices(1).unwrap(), [7]);
+        let buffers = [list![5,0,0,0, 0,0,0,0, 255,255,255,255]];
+        let data = Data::new(&doc,&buffers).unwrap();
+        assert_eq!(data.indices(0).unwrap(), [5]);
+        assert!(data.indices(1).is_err());
+    }
+}
+
+/// Bound both packed index counts and scratch space, including degenerate joins.
+#[test]
+fn strip_parity_and_expansion_limits() {
+    let limit = crate::ModelAssetPackLimits::default().max_indices / 3;
+    assert_eq!(expanded_index_count(limit + 2).unwrap(), limit * 3);
+    for count in [0,1,2,limit+3,usize::MAX] {
+        assert!(expanded_index_count(count).is_err());
+    }
+    let doc = parse_document(br#"{"asset":{"version":"2.0"}}"#).unwrap();
+    let data = Data::new(&doc, &[]).unwrap();
+    let joined = triangle_indices(&data, Mode::TriangleStrip, list![0,1,2,2,3,3,4,5], 6).unwrap();
+    assert_eq!(joined, [0,1,2, 1,2,2, 2,2,3, 2,3,3, 3,3,4, 3,5,4]);
+    let budget = crate::ModelAssetPackLimits::default().max_pack_bytes;
+    data.charge(budget - 4 * len(joined) - 12, 1).unwrap();
+    let large = triangle_indices(&data, Mode::TriangleFan, list![0,1,2,3], 4);
+    assert!(large.is_err());
+    let small = triangle_indices(&data, Mode::TriangleFan, list![2,1,0], 3).unwrap();
+    assert_eq!(small, [1,0,2]);
+}
+
 /// Invalid indices must fail before generated normals can dereference them.
 #[test]
 fn bounds_are_checked_before_mesh_expansion() {

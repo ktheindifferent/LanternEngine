@@ -110,13 +110,18 @@ prefix and register each PNG under its `asset_id` when loading the pack.
 Inspect `scene.report` for missing animation or skin data and for generated
 or repaired normals and tangents.
 
-* Triangles can use implicit or explicit indices, dense, interleaved or sparse
-  attributes, two UV sets, vertex colors, four skin weights and morph targets.
-  Node weights take precedence over weights stored on the mesh.
+* Use triangle lists, strips or fans with explicit indices or vertices in
+  drawing order. Lantern expands strips and fans into triangles following
+  the [glTF vertex order](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html#meshes-overview)
+  before generating normals. Degenerate triangles still advance strip
+  winding. Points and lines return `UnsupportedPrimitiveMode`.
+* The reader supports dense, interleaved and sparse attributes, two UV sets,
+  vertex colors, four skin weights and morph targets. Node weights take
+  precedence over weights stored on the mesh.
 * Matrices must decompose into translation, rotation and scale. Reflections
   use a signed Z scale. Nodes can also provide those components separately.
   Step and linear tracks animate translation, scale, rotation and weights.
-  Bake cubic splines to linear keys and triangulate strips or fans first.
+  Bake cubic splines to linear keys.
 * Textures can use `EXT_texture_webp` and materials can use
   `KHR_materials_emissive_strength`. Unknown required extensions fail the
   import. Optional ones without a reader are ignored.
@@ -127,13 +132,18 @@ or repaired normals and tangents.
 * A source file may occupy at most 1 GiB. The SDK index permits 64 nested
   containers and this reader permits up to 2,097,152 tokens. Buffers, extracted
   images and expanded attribute data each have a separate 512 MiB allowance.
+  Both the source indices and the expanded triangles count toward decoded
+  storage. Each expanded primitive must fit within 16,777,216 indices.
+  Index streams must avoid the reserved all-ones value for their width.
   These are input and conversion limits. Simultaneous allocations, the JSON
   tree and the final model also need memory.
 
 For code that matches `GltfImportError::UnsupportedPrimitiveMode`, import
 `lantern_engine::GltfPrimitiveMode` in place of `gltf::mesh::Mode`. Its seven
-variants use the topology values 0 through 6. The authoring feature no longer
-needs the `gltf` or `serde_json` packages.
+variants use the topology values 0 through 6. Call `mode.as_gl_enum()` to
+get the number or `GltfPrimitiveMode::from_gl_enum(tag)` to check a tag.
+The default, `Triangles`, is also used when a primitive omits its mode.
+The authoring feature no longer needs the `gltf` or `serde_json` packages.
 
 ## Prepare textures for the game
 

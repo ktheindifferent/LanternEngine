@@ -23,16 +23,40 @@ use materials::import_materials;
 use scene::{import_animations, import_nodes, import_skins};
 
 /// Primitive topology from glTF 2.0. Lantern renders triangle lists.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[repr(u32)]
 pub enum Mode {
     Points = 0,
     Lines = 1,
     LineLoop = 2,
     LineStrip = 3,
+    /// glTF assumes a triangle list when a primitive omits its mode.
+    #[default]
     Triangles = 4,
     TriangleStrip = 5,
     TriangleFan = 6,
+}
+
+impl Mode {
+    /// Return the glTF mode tag, which also names the OpenGL primitive.
+    pub const fn as_gl_enum(self) -> u32 {
+        self as u32
+    }
+
+    /// Decode a glTF topology tag, including point and line modes that
+    /// the triangle renderer cannot display.
+    pub fn from_gl_enum(u32 tag) -> option<Self> {
+        match tag {
+            0 => some(Self::Points),
+            1 => some(Self::Lines),
+            2 => some(Self::LineLoop),
+            3 => some(Self::LineStrip),
+            4 => some(Self::Triangles),
+            5 => some(Self::TriangleStrip),
+            6 => some(Self::TriangleFan),
+            _ => none(),
+        }
+    }
 }
 
 use crate::{
@@ -265,8 +289,9 @@ impl Error for GltfImportError {
     }
 }
 
-/// Imports a glTF 2.0 JSON or binary file without changing its topology, UVs, PBR material
-/// identity, node hierarchy, skin or animation tracks.
+/// Import a glTF 2.0 JSON or binary file as triangle lists. Strips and fans
+/// retain vertex order within each triangle. UVs, PBR material identity,
+/// node hierarchy, skins and animation tracks stay attached to the model.
 ///
 /// Image payloads are returned as PNG so the caller can write them to its asset
 /// tree and register the stable IDs embedded in the model materials. Embedded
@@ -657,16 +682,52 @@ fn texture_ref(&str prefix, usize image_index, u32 tex_coord) -> PbrTextureRef {
 
 /// Decode the numeric topology before asking the geometry pipeline for triangles.
 fn topology(&Field primitive) -> Read<Mode> {
-    match unwrap_or(primitive.number("mode")?, 4) {
-        0 => ok(Mode::Points),
-        1 => ok(Mode::Lines),
-        2 => ok(Mode::LineLoop),
-        3 => ok(Mode::LineStrip),
-        4 => ok(Mode::Triangles),
-        5 => ok(Mode::TriangleStrip),
-        6 => ok(Mode::TriangleFan),
-        _ => err(invalid("unknown glTF topology")),
+    let some(tag) = primitive.number("mode")? else { return ok(Mode::default()); };
+    u32::try_from(tag).ok().and_then(Mode::from_gl_enum)
+        .ok_or_else(|| invalid("unknown glTF topology"))
+}
+
+/// Check the packed index count before allocating a strip or fan expansion.
+fn expanded_index_count(usize count) -> Read<usize> {
+    if count < 3 { return err(invalid("incomplete glTF triangle")); }
+    let triangles = count - 2;
+    if triangles > crate::ModelAssetPackLimits::default().max_indices / 3 {
+        return err(invalid("too many expanded glTF indices"));
     }
+    ok(triangles * 3)
+}
+
+/// Keep list storage intact. Convert each strip or fan to glTF's specified
+/// vertex order before generating missing normals and tangents.
+fn triangle_indices(&Data<'_> data, Mode mode, list<u32> source, usize vertices) -> Read<list<u32>> {
+    if len(source) < 3 || source.iter().any(|&i| i as usize >= vertices) {
+        return err(invalid("invalid triangle indices"));
+    }
+    if mode == Mode::Triangles {
+        if !len(source).is_multiple_of(3) { return err(invalid("incomplete glTF triangle")); }
+        return ok(source);
+    }
+    let count = expanded_index_count(len(source))?;
+    data.charge(count, std::mem::size_of::<u32>())?;
+    let mut result = Vec::new();
+    result.try_reserve_exact(count).map_err(|_| invalid("cannot allocate glTF triangles"))?;
+    match mode {
+        Mode::TriangleStrip => {
+            // Repeated vertices still advance parity, including degenerate
+            // triangles used to join two sections of a strip.
+            for (i, t) in source.windows(3).enumerate() {
+                if i % 2 == 0 { result.extend_from_slice(t); }
+                else { result.extend_from_slice(&[t[0], t[2], t[1]]); }
+            }
+        }
+        Mode::TriangleFan => {
+            for edge in source[1..].windows(2) {
+                result.extend_from_slice(&[edge[0], edge[1], source[0]]);
+            }
+        }
+        _ => return err(invalid("expected a triangle strip or fan")),
+    }
+    ok(result)
 }
 
 /// Decode one optional vector attribute or morph delta stream.
@@ -695,7 +756,7 @@ fn import_meshes(&Field doc, &Data<'_> data, &mut GltfImportReport report) -> Re
         let mut primitives = Vec::with_capacity(len(source));
         for (primitive_index, primitive) in source.iter().enumerate() {
             let mode = topology(primitive)?;
-            if mode != Mode::Triangles {
+            if !matches!(mode, Mode::Triangles | Mode::TriangleStrip | Mode::TriangleFan) {
                 return err(GltfImportError::UnsupportedPrimitiveMode {
                     mesh: mesh_index,
                     primitive: primitive_index,
@@ -717,9 +778,7 @@ fn import_meshes(&Field doc, &Data<'_> data, &mut GltfImportReport report) -> Re
                     (0..vertex_count as u32).collect()
                 }
             };
-            if !len(indices).is_multiple_of(3) || indices.iter().any(|&i| i as usize >= vertex_count) {
-                return err(invalid("invalid triangle indices"));
-            }
+            let indices = triangle_indices(data, mode, indices, vertex_count)?;
             let mut normals = vectors(data, attributes, "NORMAL")?.unwrap_or_default();
             if is_empty(normals) {
                 normals = generated_normals(&positions, &indices);

@@ -220,7 +220,16 @@ impl<'a> Data<'a> {
            a.count > ModelAssetPackLimits::default().max_indices {
             return err(invalid("invalid index accessor"));
         }
-        self.read(a,0,|bytes| kernel::rv_gltf_unsigned(bytes,0,a.kind as int) as u32)
+        let indices = self.read(a, 0, |bytes| kernel::rv_gltf_unsigned(bytes, 0, a.kind as int) as u32)?;
+        // glTF reserves the all-ones value for each index width. Validate
+        // the final stream after applying sparse overrides.
+        let restart = match a.kind {
+            5121 => u8::MAX as u32,
+            5123 => u16::MAX as u32,
+            _ => u32::MAX,
+        };
+        if indices.contains(&restart) { return err(invalid("reserved glTF restart index")); }
+        ok(indices)
     }
 
     /// Read four byte or short joint IDs without normalization.
